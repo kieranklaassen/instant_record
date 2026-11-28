@@ -1,0 +1,184 @@
+require "test_helper"
+require "stringio"
+require "tmpdir"
+require "instant_record/native/dev/command"
+require "instant_record/native/dev/parity"
+require "instant_record/native/dev/replica"
+require "instant_record/native/dev/runner"
+require "instant_record/native/dev/server"
+require "instant_record/native/dev/watcher"
+
+# The parts of the development engine, apart. NativeDevEngineTest runs it whole.
+class NativeDevTest < ActiveSupport::TestCase
+  Dev = InstantRecord::Native::Dev
+
+  test "a request is taken from a program on this Mac, by a loopback name" do
+    good = { "host" => "127.0.0.1:4000", "x-instant-record-development" => "1" }
+
+    ["127.0.0.1", "localhost:3000", "[::1]:3000", "LOCALHOST"].each { |host| assert_nil Dev::Doors.refusal(good.merge("host" => host)), host }
+    ["evil.test", "localhost.evil.test", "127.0.0.1.evil.test:3000", "localhost:3000@evil.test", "0.0.0.0", "192.168.1.4:3000", "", nil].each do |host|
+      assert Dev::Doors.refusal(good.merge("host" => host)), host.inspect
+    end
+    assert_equal({ "host" => "a", "x-forwarded-for" => "b" }, Dev::Doors.headers("HTTP_HOST" => "a", "HTTP_X_FORWARDED_FOR" => "b", "PATH_INFO" => "/"))
+  end
+
+  test "a schema written by PostgreSQL is read for SQLite" do
+    given = <<~RUBY
+      enable_extension "plpgsql"
+      create_enum "mood", ["sad"]
+      create_table "things", id: :uuid, default: -> { "gen_random_uuid()" }, force: :cascade do |t|
+        t.jsonb "data", default: {}, null: false
+        t.string "tags", default: [], array: true
+        t.enum "mood", default: "sad", enum_type: "mood"
+        t.inet "address", comment: "where, it is"
+        t.uuid "token", default: -> { "gen_random_uuid()" }, null: false
+        t.datetime "at", default: -> { "CURRENT_TIMESTAMP" }, null: false
+        t.decimal "price", precision: 10, scale: 2
+        t.index "lower((name)::text)", name: "by_name"
+        t.index ["data"], name: "by_data", using: :gin
+        t.index ["token"], name: "by_token", unique: true, include: ["data"]
+        t.check_constraint "price > 0"
+      end
+      add_foreign_key "things", "owners"
+      add_foreign_key "things", "parts"
+    RUBY
+
+    assert_equal <<~RUBY, Dev::Replica.sqlite_schema(given, synced_tables: %w[things parts])
+      create_table "things", id: :string do |t|
+        t.json "data", default: {}, null: false
+        t.json "tags", default: []
+        t.string "mood", default: "sad"
+        t.string "address"
+        t.string "token", null: false
+        t.datetime "at", default: -> { "CURRENT_TIMESTAMP" }, null: false
+        t.decimal "price", precision: 10, scale: 2
+        t.index "lower((name))", name: "by_name"
+        t.index ["token"], name: "by_token", unique: true
+      end
+      add_foreign_key "things", "parts"
+    RUBY
+  end
+
+  test "a replica's name is no path" do
+    ["../x", "a/b", "", "a.b", "x" * 121, nil].each do |name|
+      assert_raises(ArgumentError, name.inspect) { Dev::Replica.new(folder: "/tmp", name: name, schema: "", synced_tables: []) }
+    end
+  end
+
+  test "the watcher says what was saved, added and removed, and nothing a bundler or an editor leaves" do
+    Dir.mktmpdir do |root|
+      %w[app/screens app/views/notes app/models app/widgets app/assets/builds].each { |folder| FileUtils.mkdir_p(File.join(root, folder)) }
+      write = ->(path, text) { File.write(File.join(root, path), text) }
+      write.("app/screens/a_screen.rb", "1")
+      write.("app/models/b.rb", "1")
+      said = nil
+      watcher = Dev::Watcher.new(root) { |paths| said = paths.map { |path| path.delete_prefix("#{root}/") }.sort }
+      watcher.instance_variable_set(:@seen, watcher.send(:look))
+
+      watcher.check
+      assert_nil said
+      write.("app/screens/a_screen.rb", "22")
+      write.("app/views/notes/index.html.erb", "1")
+      write.("app/widgets/c.rb", "1")
+      File.delete(File.join(root, "app/models/b.rb"))
+      write.("app/assets/builds/x.css", "1")
+      write.("app/screens/.a_screen.rb.swp", "1")
+      write.("app/screens/4913", "1")
+      watcher.check
+
+      assert_equal %w[app/models/b.rb app/screens/a_screen.rb app/views/notes/index.html.erb app/widgets/c.rb], said
+    end
+  end
+
+  test "a job that fails is not the next one's failure" do
+    runner = Dev::Runner.new
+    assert_raises(RuntimeError) { runner.wait { raise "no" } }
+    capture_io { runner.run { raise "no" }; assert_equal 3, runner.wait { 3 } }
+  ensure
+    runner&.stop
+  end
+
+  test "a phone that does not answer for the network is one with none" do
+    heard = Queue.new
+    server = Dev::Server.new(patience: 0.05, call: ->(_input, network, &answer) { Thread.new { heard << network.call("GET x"); answer.call({ "ok" => true }) } })
+    server.start
+    uri = URI(server.url)
+    reply = Net::HTTP.start(uri.host, uri.port) { |http| http.post("/call", "{}", { "Content-Type" => "application/json", Dev::HEADER => "1", Dev::KEY_HEADER => server.key }) }
+
+    assert_equal "GET x", JSON.parse(reply.body)["wants"]
+    assert_equal "0\n", heard.pop(timeout: 5)
+  ensure
+    server&.stop
+  end
+
+  test "parity names each place two trees differ" do
+    tree = ->(text, *children) { { "kind" => "stack", "text" => text, "props" => { "a" => "1" }, "children" => children } }
+    leaf = { "kind" => "text", "text" => "x", "props" => {}, "children" => [] }
+
+    assert_empty Dev::Parity.differences(tree.("t", leaf), tree.("t", leaf))
+    assert_equal ["screen text: \"t\" under CRuby, \"u\" compiled", "screen > text[0] text: \"x\" under CRuby, \"y\" compiled", "screen > text[1]: only under CRuby"],
+      Dev::Parity.differences(tree.("t", leaf, leaf), tree.("u", leaf.merge("text" => "y")))
+    assert_equal ["screen props.a: \"1\" under CRuby, nil compiled"], Dev::Parity.differences(tree.("t"), tree.("t").merge("props" => {}))
+    assert_match(/raised/, Dev::Parity.differences("raised No", tree.("t")).first)
+  end
+
+  test "parity says when there is no library" do
+    Dir.mktmpdir do |root|
+      error = assert_raises(Dev::Parity::Unready) { Dev::Parity.run(root: root) }
+      assert_includes error.message, "bin/rails instant_record:native"
+    end
+  end
+
+  test "the command starts a server only where none answers, and ends both with the first that ends" do
+    Dir.mktmpdir do |root|
+      listener = TCPServer.new("127.0.0.1", 0)
+      out = StringIO.new
+      answered = Thread.new { loop { peer = listener.accept; peer.gets; peer.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); peer.close } }
+      Dev::Command.new(root: root, port: listener.addr[1], out: out, input: StringIO.new, server: ["false"], engine: ["true"]).run
+      assert_includes out.string, "Using the Rails server"
+      answered.kill
+      port = listener.addr[1]
+      listener.close
+
+      mark = File.join(root, "ended")
+      server = [RbConfig.ruby, "-e", "trap('TERM') { File.write('#{mark}', '1'); exit }; sleep"]
+      status = Dev::Command.new(root: root, port: port, out: out, input: StringIO.new, server: server, engine: [RbConfig.ruby, "-e", "sleep 1; exit 3"]).run
+
+      assert_equal 1, status
+      assert_includes out.string, "The development engine stopped."
+      assert File.exist?(mark)
+    end
+  end
+
+  test "an engine whose process is gone is no engine, and reset wants it stopped" do
+    Dir.mktmpdir do |root|
+      Dev.announce(root, url: "http://127.0.0.1:1", key: "k")
+      assert_equal "k", Dev.running(root)["key"]
+      assert_raises(ArgumentError) { Dev::Command.reset(root) }
+      Dev.withdraw(root)
+      assert_nil Dev.running(root)
+
+      gone = Process.wait(spawn("true"))
+      Dev.prepare(root)
+      File.open(Dev.key_file(root), "w", 0o600) { |file| file.write(JSON.generate(url: "x", key: "k", pid: gone)) }
+      assert_nil Dev.running(root)
+      assert_nil Dev::Command.switch(root, offline: true)
+      File.write(File.join(Dev.replicas(root), "a.sqlite3"), "")
+      assert_equal 1, Dev::Command.reset(root)
+    end
+  end
+
+  test "a generated app uses it in a debug build alone" do
+    Dir[File.expand_path("../lib/generators/instant_record/ios/templates/*App.swift.tt", __dir__)].each do |file|
+      text = File.read(file)
+      assert_includes text, "#if DEBUG\n        let engine: Engine = DevelopmentEngine(", file
+      assert_not_includes text.gsub(/#if DEBUG.*?#else/m, ""), "DevelopmentEngine", file
+    end
+    sources = Dir[File.expand_path("../native/ios/InstantRecordNative/Sources/**/*.swift", __dir__)]
+    sources.each do |file|
+      outside = File.read(file).gsub(/^ *#if DEBUG.*?^ *#endif/m, "")
+      outside = "" if File.read(file).start_with?("#if DEBUG")
+      assert_no_match(/Development(Engine|Trouble|\.offline)|developmentTrouble|\.developing/, outside, file)
+    end
+  end
+end

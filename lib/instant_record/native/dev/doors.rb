@@ -19,7 +19,7 @@ module InstantRecord
         # Why a request is refused, or nil. `headers` are by lower-case name.
         def refusal(headers)
           return "This answers a program on this Mac, by a loopback name." unless HOST.match?(headers["host"].to_s)
-          odd = headers.keys.find { |name| TELLTALES.include?(name) || name.start_with?("sec-", "x-forwarded") }
+          odd, = headers.find { |name, value| !value.to_s.empty? && (TELLTALES.include?(name) || name.start_with?("sec-", "x-forwarded")) }
           return "This answers no web page and no proxy (#{odd})." if odd
           return "A request carries #{HEADER}." if headers[HEADER.downcase].to_s.empty?
 

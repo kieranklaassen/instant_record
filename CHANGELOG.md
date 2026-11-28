@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Edit a Ruby screen and see it at once, with the local database left in.** `bin/rails instant_record:dev` runs an app's screens, models and device pages under CRuby on the Mac, over a SQLite replica for each simulator. A debug build uses it when it answers and draws again at each save; `instant_record:dev:offline` simulates no network, and `instant_record:dev:parity` compares each screen with the compiled library (`docs/ios/getting-started.md`). Generated apps no longer use `HTTPEngine`, which stays for those that do.
 - **Over-the-air releases of pages drawn on the device.** `instant_record:release` signs the WebAssembly site; an app with `Releases` takes it, verifies every file, tries it in a hidden web view and uses it with or without a network (`docs/ios/updates.md`).
 - **Kinds of app.** `--standalone` for an app with no server. The styles and scripts of device pages are carried in the app. 34 more Ruby elements, and SwiftUI's modifiers on any of them with `styled`. Two panes on iPad, Mac and iPhone Duo.
 - **The device, by name, from Ruby, pages and SwiftUI.** `Capabilities` calls sound, speech, haptics, location, Face ID, keychain, local notifications and more as `native:haptics.play`, `InstantRecord.call("haptics.play")` or `capabilities.call`. What asks the person is added by group, and any other API with `capabilities.add`.

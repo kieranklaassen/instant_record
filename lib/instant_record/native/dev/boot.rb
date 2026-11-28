@@ -42,6 +42,11 @@ module InstantRecord
         module_function
 
         def run
+          Engine.new(Rails.application, prepare).run
+        end
+
+        # The app, booted as the client. Gives its root.
+        def prepare
           app = Rails.application
           root = app.root.to_s
           abort "The development engine runs in a local environment, and this is #{Rails.env}." unless Rails.env.local?
@@ -55,7 +60,7 @@ module InstantRecord
           check_connections
           ActionController::Base.allow_forgery_protection = false if defined?(ActionController::Base)
           ActionMailer::Base.perform_deliveries = false if defined?(ActionMailer::Base)
-          Engine.new(app, root).run
+          root
         end
 
         def become_client(app, folder)
@@ -83,6 +88,44 @@ module InstantRecord
         end
       end
 
+      # What a compiled app would hold, its models and the pages it draws, and
+      # how its code is read again.
+      class Plan
+        def initialize(app, root, say: ->(line) { warn line })
+          @app = app
+          @root = root
+          @say = say
+        end
+
+        def runtime(folder:) = Runtime.new(root: @root, folder: folder, models: -> { made[:models] }, routes: -> { made[:routes] }, reload: method(:reload))
+
+        private
+
+        def made
+          @made ||= begin
+            settings = @app.config.instant_record
+            manifest = InstantRecord::Compiler.manifest(root: @root, island: settings.island, overrides: settings.include, native: true, migration_paths: @app.config.paths["db/migrate"].existent)
+            { models: InstantRecord::Compiler::EntryBuilder.app_models(manifest: manifest, models: discovered),
+              routes: manifest.local_routes.map { |route| "#{route["method"]} #{route["path"]}" }.uniq }
+          rescue InstantRecord::Compiler::BuildError => error
+            @say.call("A build of this app would stop: #{error.message.lines.first&.strip}")
+            { models: discovered, routes: [] }
+          end
+        end
+
+        # Not what was synced before this reload, whose classes are gone.
+        def discovered = InstantRecord::Host.discover_syncable_models.map(&:name).uniq.sort
+
+        def reload(paths)
+          # Which models sync, and which pages are local, may be another's now.
+          @made = nil if paths.any? { |path| path.include?("/app/models/") || path.include?("/app/controllers/") || !path.include?("/app/") }
+          InstantRecord.sync
+          @app.reloaders.each(&:execute)
+          @app.reloader.reload!
+          ActionView::LookupContext::DetailsKey.clear if defined?(ActionView::LookupContext)
+        end
+      end
+
       # Puts the parts together, and says in the terminal what happens.
       class Engine
         def initialize(app, root)
@@ -92,7 +135,7 @@ module InstantRecord
           @redraws = {}
           @count = 0
           @lock = Mutex.new
-          @runtime = Runtime.new(root: root, folder: File.realpath(Dev.replicas(root)), models: -> { plan[:models] }, routes: -> { plan[:routes] }, reload: method(:reload))
+          @runtime = Plan.new(app, root, say: method(:say)).runtime(folder: File.realpath(Dev.replicas(root)))
           @server = Server.new(call: method(:call), drawn: method(:drawn))
           @watcher = Watcher.new(root) { |paths| saved(paths) }
         end
@@ -123,31 +166,6 @@ module InstantRecord
           # The next good save puts it right.
           say "The app does not load: #{@runtime.describe(error)}"
           @runtime.broken(error)
-        end
-
-        # What a compiled app would hold: its models, and the pages it draws.
-        def plan
-          @plan ||= begin
-            settings = @app.config.instant_record
-            manifest = InstantRecord::Compiler.manifest(root: @root, island: settings.island, overrides: settings.include, native: true, migration_paths: @app.config.paths["db/migrate"].existent)
-            { models: InstantRecord::Compiler::EntryBuilder.app_models(manifest: manifest, models: discovered),
-              routes: manifest.local_routes.map { |route| "#{route["method"]} #{route["path"]}" }.uniq }
-          rescue InstantRecord::Compiler::BuildError => error
-            say "A build of this app would stop: #{error.message.lines.first&.strip}"
-            { models: discovered, routes: [] }
-          end
-        end
-
-        # Not what was synced before this reload, whose classes are gone.
-        def discovered = InstantRecord::Host.discover_syncable_models.map(&:name).uniq.sort
-
-        def reload(paths)
-          # Which models sync, and which pages are local, may be another's now.
-          @plan = nil if paths.any? { |path| path.include?("/app/models/") || path.include?("/config/routes") || path.include?("/app/controllers/") || !path.include?("/app/") }
-          InstantRecord.sync
-          @app.reloaders.each(&:execute)
-          @app.reloader.reload!
-          ActionView::LookupContext::DetailsKey.clear if defined?(ActionView::LookupContext)
         end
 
         def call(input, network, &answer)

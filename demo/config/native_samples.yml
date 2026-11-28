@@ -1,0 +1,10 @@
+# What each screen is opened with by bin/rails instant_record:dev:parity.
+mailbox:
+  - { member: maya, inbox: support }
+  - { member: maya, inbox: support, filter: unread }
+  - { member: maya, inbox: elsewhere }
+thread:
+  - { member: maya, inbox: support, thread: "<%= MailEntry.where(kind: "message", mailbox_id: "support").order(:created_at, :id).last&.id %>" }
+  - { member: maya, inbox: support, thread: none }
+feedback:
+  - { member: maya, inbox: support }

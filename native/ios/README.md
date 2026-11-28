@@ -291,23 +291,20 @@ out by then waits in that file until it is opened again.
 ## Developing: no rebuild after an edit
 
 ```sh
-xcrun simctl launch booted dev.instantrecord.Inbox -server http://localhost:3000 -dev YES
+cd demo && bin/rails instant_record:dev
 ```
 
-In this mode the phone asks Rails for each screen and sends it each tap, so
-an edit to a screen's Ruby shows after a pull. The same screen classes run
-on the server. There is no database on the phone and nothing works offline.
+A debug build of the Inbox then uses the development engine: its screens,
+models and sync under CRuby on the Mac, over a database of its own, drawn
+again at each save ([getting started](../../docs/ios/getting-started.md#while-developing)).
+`-dev NO` keeps the library.
 
-Turn it on in the app's development environment:
-
-```ruby
-config.instant_record.native_dev = true
-```
-
-The endpoints run a screen's actions as whoever the params name. They answer
-404 unless that setting is on, the environment is local, and the request
-comes from this machine with a JSON content type, and they send no CORS
-headers, so a web page open in the developer's browser cannot reach them.
+The mode before it, `HTTPEngine` with `config.instant_record.native_dev = true`,
+asks Rails for each screen and has no database. Apps generated earlier use it
+with `-dev YES`. Its endpoints run a screen's actions as whoever the params
+name. They answer 404 unless that setting is on, the environment is local, and
+the request comes from this machine with a JSON content type, and they send no
+CORS headers, so a web page open in the developer's browser cannot reach them.
 
 ## The token
 
@@ -345,4 +342,4 @@ screen, generated, built and launched twice.
 Not signed or run on a phone. No Android renderer, no sign-in screen. A tab bar
 comes with a hybrid app ([docs/ios](../../docs/ios/README.md)), which was run in
 the iPhone 17 simulator on iOS 27.2 against a Rails app with Turbo, in
-an earlier form of its helpers, with its Ruby screens asked of Rails (`-dev`) and not compiled. In the development mode there is no paging and no event stream.
+an earlier form of its helpers, with its Ruby screens asked of Rails (`-dev`) and not compiled.
