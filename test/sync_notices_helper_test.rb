@@ -125,4 +125,9 @@ class SyncNoticesHelperTest < Minitest::Test
       refute_includes html, "<form"
     end
   end
+
+  # Spinel refuses the call in a view, and form_with brings the token itself.
+  def test_the_partial_asks_for_no_token_by_hand
+    refute_includes File.read(File.expand_path("../app/views/instant_record/write_statuses/_write_status.html.erb", __dir__)), "protect_against_forgery?"
+  end
 end
