@@ -17,8 +17,8 @@ module Proof
 
     def do(request)
       case request
-      when "server-down" then @server.down
-      when "server-up" then @server.up
+      when "server-down" then @server&.down
+      when "server-up" then @server&.up
       when /\Aholds (.+)\z/ then name = $1; eventually("the server never held #{name}") { products.any? { |one| one["name"] == name } }
       when "release none" then FileUtils.rm_rf(File.join(@app, "public/native_release"))
       when /\Arelease (two|broken|foreign)\z/ then publish($1)

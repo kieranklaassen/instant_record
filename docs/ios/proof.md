@@ -2,7 +2,7 @@
 
 Written by `bundle exec rake native:prove` from `native/ios/proof/results.json`. Do not edit it. Each line is the last run of one check, and a check that has not run says so. [How to run them](../../native/ios/proof/README.md).
 
-31 passed, 0 failed, 17 did not run. A commit with a `+` had changes that were not committed.
+35 passed, 0 failed, 13 did not run. A commit with a `+` had changes that were not committed.
 
 Nothing here ran on a real iPhone unless a line names one. A check that passed was seen in that place, on that commit, and no more than that.
 
@@ -119,7 +119,7 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| A row is written and is there after a kill | iPhone |  |  |  | not run: never run |
-| A forms words are kept | iPhone |  |  |  | not run: never run |
-| It speaks of no server | iPhone |  |  |  | not run: never run |
-| A model that is not syncable keeps no outbox | iPhone |  |  |  | not run: never run |
+| A row is written and is there after a kill | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | 2ba7655+ | pass |
+| A forms words are kept | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | 2ba7655+ | pass |
+| It speaks of no server | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | 2ba7655+ | pass |
+| A model that is not syncable keeps no outbox | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | 2ba7655+ | pass: 2 rows written, 0 in instant_record_outbox |

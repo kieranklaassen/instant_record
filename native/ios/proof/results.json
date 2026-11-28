@@ -278,5 +278,42 @@
     "commit": "4acc8ce+",
     "state": "pass",
     "note": "its first page was asked for; nothing was tapped"
+  },
+  {
+    "scenario": "standalone",
+    "check": "testAFormsWordsAreKept",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "2ba7655+",
+    "state": "pass"
+  },
+  {
+    "scenario": "standalone",
+    "check": "testAModelThatIsNotSyncableKeepsNoOutbox",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "2ba7655+",
+    "state": "pass",
+    "note": "2 rows written, 0 in instant_record_outbox"
+  },
+  {
+    "scenario": "standalone",
+    "check": "testARowIsWrittenAndIsThereAfterAKill",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "2ba7655+",
+    "state": "pass"
+  },
+  {
+    "scenario": "standalone",
+    "check": "testItSpeaksOfNoServer",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "2ba7655+",
+    "state": "pass"
   }
 ]
