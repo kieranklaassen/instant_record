@@ -426,6 +426,7 @@ ActiveSupport.on_load(:active_record) do
   require "instant_record/outbox_mutation"
   require "instant_record/sync_notice"
   require "instant_record/write_status"
+  require "instant_record/write_status_part"
   require "instant_record/client"
   require "instant_record/branch"
   InstantRecord::Host.load_branch_store

@@ -35,17 +35,9 @@ module InstantRecord
     def instant_record_write_status(status, amend: [], settled: false, mount_path: nil, return_to: nil)
       base = (mount_path || instant_record_mount_path).to_s.sub(%r{/+\z}, "")
       back = return_to || (respond_to?(:request) && request ? request.fullpath : "/")
-      fields = status.actions.include?("amend") ? amend.map { |name| name.to_s }.select { |name| status.wrote.key?(name) } : []
+      part = InstantRecord::WriteStatusPart.new(status, amend, settled, "#{base}/sync_notices/writes", back)
 
-      render partial: "instant_record/write_statuses/write_status", locals: {
-        status: status,
-        shown: status.held? || status.waiting? || status.returned? || (settled && status.settled?),
-        at: InstantRecord::WriteStatus.stamp(status.at).to_s,
-        release_at: InstantRecord::WriteStatus.stamp(status.release_at).to_s,
-        amendable: fields,
-        base_path: "#{base}/sync_notices/writes",
-        return_to: back
-      }
+      render partial: "instant_record/write_statuses/write_status", locals: { write_status: part }
     end
 
     def instant_record_notice_diff(notice)

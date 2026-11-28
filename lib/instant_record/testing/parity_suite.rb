@@ -454,6 +454,27 @@ module InstantRecord
         converge_all!(clients, rounds: 2)
         snaps = assert_converged!(clients, label: "write_status_from_waiting_to_settled")
         assert_equal!(Array.new(clients.size, %w[allowed done]), snaps.values.first[:tables]["Issue"].map { |row| row.values_at("title", "state") }, "standing: one write carried both edits")
+        assert_returned_edit_is_drawn!(clients, ids)
+      end
+
+      # A refused edit keeps its row, so the page has a place to draw it. The CRuby
+      # client answers with a page of its own.
+      def assert_returned_edit_is_drawn!(clients, ids)
+        clients.each do |rt, client|
+          client.request("POST", "/todo/issues/#{ids[rt]}", body: URI.encode_www_form("_method" => "patch", "done" => "0"))
+          client.notices("action" => "write_amend", "type" => "Issue", "id" => ids[rt], "overrides" => { "title" => "reject me" })
+          client.sync(ENDPOINT)
+          assert_equal!("returned", write_status(client, ids[rt])["state"], "standing [#{rt}]: refused edit")
+          unless rt == :cruby
+            page = client.request("GET", "/todo")[:body]
+            ['data-write-state="returned"', "not allowed by the server", "reject me</textarea>", "writes/amend", "writes/retry", "writes/let_go"].each do |part|
+              assert_true!(page.include?(part), "standing [#{rt}]: the page must draw #{part}")
+            end
+          end
+          done = client.notices("action" => "write_let_go", "type" => "Issue", "id" => ids[rt])["statuses"].first
+          assert_equal!("settled", done["state"], "standing [#{rt}]: let go")
+          assert_true!(!client.request("GET", "/todo")[:body].include?("data-write-state"), "standing [#{rt}]: nothing left to draw")
+        end
       end
 
       def write_status(client, id)

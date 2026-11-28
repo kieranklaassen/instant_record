@@ -28,6 +28,7 @@ module InstantRecord
         lib/instant_record/hlc.rb
         lib/instant_record/sync_notice.rb
         lib/instant_record/write_status.rb
+        lib/instant_record/write_status_part.rb
         lib/instant_record/sync_window.rb
         lib/instant_record/client.rb
         lib/instant_record/client/rebaser.rb
