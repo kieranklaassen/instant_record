@@ -63,7 +63,7 @@ ARCHIVE=instant_record-try.tar.gz bin/rails instant_record:try
 SITE=path/to/a/compiled/site bin/rails instant_record:try
 ```
 
-`SHA256` holds a local archive to a digest, `PORT` picks a port and `OPEN=0` opens no browser. What is written stays in that browser, as the sync address answers 503. The pinned download it would use with neither is a placeholder: **no archive is published**, and the task says so. In a checkout `rake try` opens `compiled/web/dist`, and `rake try:archive` packs it. Build it with `SYNC_ENDPOINT=/instant_record`.
+`SHA256` holds a local archive to a digest, `PORT` picks a port and `OPEN=0` opens no browser. What is written stays in that browser, as nothing answers the sync address. The pinned download it would use with neither is a placeholder: **no archive is published**, and the task says so. In a checkout `rake try` opens `compiled/web/dist`, and `rake try:archive` packs it. Build it with `SYNC_ENDPOINT=/instant_record`.
 
 ## Build and serve
 

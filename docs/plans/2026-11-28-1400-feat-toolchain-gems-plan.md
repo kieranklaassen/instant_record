@@ -63,7 +63,7 @@ Roundhouse and Spinel are built from source checkouts. Nothing says which build 
 - KTD5. **The generated `toolchain.env` would shadow the gem.** The install generator therefore stops writing it. A file counts as absent only when every tool it names still lies under the example's `/path/to/a/working/folder`, or it names none. A file that `INSTANT_RECORD_TOOLCHAIN` names must exist.
 - KTD6. **No dependency from `instant_record` on the toolchain gem.** It is unpublished, and a server that does not compile should not install 50 MB. It is one Gemfile line in a group. A lockfile that lists another platform has to resolve too, so a `ruby` platform gem with no files goes with the platform gems and is refused by name (R4).
 - KTD7. **Paths are scrubbed with `PathScrubber`, then signed again.** Roundhouse holds 225 paths under the build user's home. On macOS the changed binary gets an ad hoc signature. The toolchain folder is scrubbed too, and `packages/*/build` is left out. The build fails when a packed file still holds either path. `/opt/homebrew` in Spinel's OpenSSL flags is not a person's path and stays. Binaries built under home names of different length differ; the same binaries give the same digest.
-- KTD8. **The try server is the standard library's `TCPServer`.** Nothing else is sure to be installed. It binds 127.0.0.1, answers only GET and HEAD for a local Host, and answers the sync path with 503. The archive is a tar of regular files, read with `Gem::Package::TarReader`; any other entry or a path that leaves the folder is refused.
+- KTD8. **The try server is the standard library's `TCPServer`.** Nothing else is sure to be installed. It binds 127.0.0.1, answers only GET and HEAD for a local Host, and closes the sync path with no answer: a first build answered 503, and the sync client gives up a write after three of those. The archive is a tar of regular files, read with `Gem::Package::TarReader`; any other entry or a path that leaves the folder is refused.
 - KTD9. **An env-file toolchain is identified by the tools it names.** Its digest is over Spinel's `bin/spinel`, `bin/spin`, `lib`, `builtins` and packages, Roundhouse, `sqlite3.c`, the SDK's version file and the node modules' lock. What is absent is recorded as absent, since a native build has no SDK. It says what compiled, and is not comparable to a gem's digest; the source says which it is.
 - KTD10. **Versions.** The toolchain gem has its own version, `0.1.0`, since its parts change on their own days. `toolchain.json` records the commits of Spinel and Roundhouse and the versions of the SDK, SQLite and Vite.
 
@@ -132,7 +132,7 @@ flowchart TB
 ### U6. try
 
 - **Goal:** R9. **Files:** `lib/instant_record/try.rb`, `lib/instant_record/try/server.rb`, `Rakefile`, `test/try_test.rb`.
-- **Test scenarios:** folder, archive, wrong digest, unpublished download, traversal in URL and archive, foreign Host, compressed copies, page fallback, sync path 503, HEAD, busy port.
+- **Test scenarios:** folder, archive, wrong digest, unpublished download, traversal in URL and archive, foreign Host, compressed copies, page fallback, sync path unanswered, HEAD, busy port.
 
 ### U7. Documents
 

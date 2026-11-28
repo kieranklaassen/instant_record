@@ -19,7 +19,7 @@ module InstantRecord
         ".wasm" => "application/wasm", ".json" => "application/json", ".svg" => "image/svg+xml", ".png" => "image/png",
         ".jpg" => "image/jpeg", ".webp" => "image/webp", ".ico" => "image/x-icon", ".woff2" => "font/woff2", ".txt" => "text/plain"
       }.freeze
-      REASONS = { 200 => "OK", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 503 => "Service Unavailable" }.freeze
+      REASONS = { 200 => "OK", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed" }.freeze
 
       attr_reader :port
 
@@ -67,6 +67,8 @@ module InstantRecord
       def serve(client)
         method, target, headers = Timeout.timeout(SECONDS) { read_request(client) }
         status, type, body, path = answer(method, target, headers)
+        return unless status
+
         size = path ? File.size(path) : body.bytesize
         client.write("HTTP/1.1 #{status} #{REASONS.fetch(status)}\r\nContent-Type: #{type}\r\nContent-Length: #{size}\r\n" \
           "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
@@ -106,7 +108,10 @@ module InstantRecord
         return plain(403, "This server is for 127.0.0.1") unless headers["host"].to_s.match?(/\A(127\.0\.0\.1|localhost)(:\d+)?\z/)
 
         path = URI.decode_uri_component(target.split("?", 2).first)
-        return plain(503, "No Rails server is behind this demo") if path == SYNC || path.start_with?("#{SYNC}/")
+        # Closed with no answer, as where no server is. The sync client gives up a
+        # write after three answers of 5xx, and keeps it while nothing answers.
+        return if path == SYNC || path.start_with?("#{SYNC}/")
+
         return plain(405, "GET and HEAD only") unless %w[GET HEAD].include?(method)
 
         # A page's address has no extension. The service worker asks for it without naming a type.

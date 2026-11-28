@@ -82,10 +82,11 @@ class TryTest < ActiveSupport::TestCase
     assert_equal "", Net::HTTP.start("127.0.0.1", @server.port) { |http| http.head("/app-1.wasm") }.body.to_s
   end
 
-  test "sync has no server, other methods and other hosts are refused, and no path leaves the folder" do
+  test "sync is not answered, other methods and other hosts are refused, and no path leaves the folder" do
     serve
-    assert_equal "503", get("/instant_record/bootstrap").code
-    assert_equal "503", Net::HTTP.post(URI("#{@server.url}instant_record/mutations"), "{}").code
+    assert_equal "", raw("/instant_record/bootstrap")
+    assert_equal "", raw("/instant_record")
+    assert_raises(EOFError) { Net::HTTP.post(URI("#{@server.url}instant_record/mutations"), "{}") }
     assert_equal "405", Net::HTTP.post(URI("#{@server.url}index.html"), "{}").code
     assert_equal "403", get("/index.html", "Host" => "evil.example").code
     File.symlink(File.join(@dir, "secret.txt"), File.join(@site, "assets/out"))
