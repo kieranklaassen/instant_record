@@ -1,6 +1,6 @@
 // Deterministic `.irtrace` flight-recorder replayer in Node AppHost.
 // Invoked directly via `node compiled/web/src/replay.js <trace.irtrace> --wasm <app.wasm>`
-// or via `bin/rails instant_record:replay <trace.irtrace>`.
+// or via `bundle exec rake instant_record:replay -- <trace.irtrace> [--wasm <app.wasm>]`.
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";

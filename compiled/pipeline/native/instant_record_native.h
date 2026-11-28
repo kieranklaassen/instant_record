@@ -20,8 +20,9 @@ void ir_set_exchange(ir_exchange_fn exchange, void *context);
 int ir_boot(const char *database_path);
 
 /* Close the database and work in the file at `database_path` from here on,
-   creating it and its tables when it is new. A database syncs with one
-   address, so an app that changes account opens that account's file. Writes
+   creating it and its tables when it is new. A host
+   that keeps each account's data apart gives each its own file and opens
+   that one when the account changes. Writes
    still queued in the file that is closed stay in it and go out when it is
    opened again and synced. Returns 0 when the file is open. */
 int ir_open(const char *database_path);

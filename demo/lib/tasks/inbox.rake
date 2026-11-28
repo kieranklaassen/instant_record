@@ -1,5 +1,6 @@
-# The Inbox demo is the one page with a build step: Vite writes its React
-# bundle to app/assets/builds/inbox.js, which Propshaft then serves.
+# The Inbox demo and the todo list at /inertia have a build step: Vite writes
+# their React bundles, inbox.js and todos.js, to app/assets/builds, which
+# Propshaft then serves. inbox:build builds both.
 namespace :inbox do
   desc "Build the Inbox demo's React bundle"
   task :build do
