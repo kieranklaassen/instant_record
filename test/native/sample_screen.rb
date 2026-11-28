@@ -77,6 +77,8 @@ class LettersScreen < InstantRecord::Native::Screen
         web_link "Site", url: "https://example.com"
         layers { shape_view "circle", color: "red", width: "40", height: "40" }
         gradient "red blue", height: "20"
+        gradient "red blue", style: "elliptical", height: "20"
+        glass_group { text("Glass").styled("glass") }
         clock_text
         countdown "2026-12-01T00:00:00Z"
         data_table { table_line { text "A" } }
@@ -100,6 +102,10 @@ class LettersScreen < InstantRecord::Native::Screen
         signature_pad "sign"
         settings_form { secure_field "pin" }
         copy_button "Copy", "text"
+        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set")
+        field("mail").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send").styled("dismiss-keyboard", "interactively")
+        button("Save", action: "save").styled("shortcut", "s")
+        scroll { text "Last" }.styled("anchor", "bottom").styled("subtitle", "3 letters")
         toggle "seen", label: "Seen", on: true, action: "seen"
         slider "size", value: "0.5"
         stepper "count", label: "Count", value: "2", max: "9"
@@ -149,6 +155,7 @@ class LettersScreen < InstantRecord::Native::Screen
       end
       toolbar do
         button "New", action: "compose", image: "square.and.pencil"
+        edit_button position: "leading"
         button "Boxes", image: "person.crop.circle", position: "leading" do
           item "Here", link: "letters", params: place
           item "Inbox", replace: "letters", params: { "box" => "inbox" }, image: "inbox", selected: param("box") == "inbox"

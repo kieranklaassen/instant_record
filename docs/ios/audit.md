@@ -1,12 +1,12 @@
 # What iOS offers, and how you reach it
 
-An audit of the iOS 27.2 SDK (314 framework entries) and of common iOS design patterns, against this package.
+How common iOS design patterns are reached from this package, and why. Every View type, modifier and framework of the SDK, with how each is reached, is in [coverage](coverage.md), which `bundle exec rake native:audit` writes from the installed SDK and `native/ios/coverage.yml`.
 
-- **Built in**: use it from Ruby or a page now.
+- **Built in**: use it from Ruby or a page now. Coverage calls it covered.
 - **Add**: a few lines with `capabilities.add`. It answers with values.
 - **View**: a SwiftUI view you register. It draws.
 - **Target**: needs an extension target of its own. The generator writes none yet.
-- **Entitlement**: as Add or View, and Apple must grant it.
+- **Entitlement**: as Add or View, and the app must carry an entitlement, which Apple grants for some only when asked.
 
 ## Design patterns
 
@@ -22,49 +22,20 @@ An audit of the iOS 27.2 SDK (314 framework entries) and of common iOS design pa
 | Charts: bar, line, area, point, pie | Built in |
 | Maps with pins | Built in |
 | Picture, video, share sheet | Built in |
-| Alerts and confirmations | Built in, from a page's `confirm` |
+| Confirmations | Built in, from `confirm` in a Ruby screen or a page |
+| Alerts | Built in, from a page |
 | Offline, errors, retry, conflicts | Built in |
 | Dark mode, Dynamic Type, VoiceOver labels | Built in |
-| Search field, context menu, drag and drop, full-screen cover, popover, detents | View |
-| Split view, inspector, multiple windows | View |
+| Search field in the screen, context menu, popover, dragging out | Built in |
+| Two panes side by side | Built in |
+| Search in the bar, dropping in, full-screen cover, a Ruby sheet's detents | View |
+| Split navigation, inspector, multiple windows | View |
 | Hero and zoom transitions, custom animation | View |
 | Onboarding tips | View (TipKit) |
 
 ## Frameworks
 
-| Area | Framework | How |
-|---|---|---|
-| Sound | AVFoundation playing, speaking, recording | Built in |
-| | MusicKit, MediaPlayer, ShazamKit, CoreMIDI, AudioUnit, PHASE | Add |
-| | Speech recognition, SoundAnalysis | Add |
-| Sight | Video | Built in |
-| | Camera, PhotosUI, VisionKit, PDFKit, QuickLook, PencilKit, PaperKit | View |
-| | Vision, CoreImage, ImageIO | Add |
-| 3D | USDZ models (SceneKit) | Built in |
-| | RealityKit, ARKit, RoomPlan, SpriteKit, MetalKit | View |
-| Place | Location, once | Built in |
-| | Following location, geofences, CoreMotion, NearbyInteraction | Add |
-| | WeatherKit | Entitlement |
-| People | Face ID, keychain | Built in |
-| | Contacts, EventKit, MessageUI | Add or View |
-| | Sign in with Apple, passkeys (AuthenticationServices) | Entitlement |
-| | HealthKit, HomeKit, FamilyControls, FinanceKit | Entitlement |
-| Notice | Local notifications | Built in |
-| | Push | Entitlement |
-| | AlarmKit | Add |
-| Money | StoreKit | Add or View |
-| | PassKit | Entitlement |
-| Thinking | FoundationModels, CoreML, NaturalLanguage, Translation | Add |
-| Nearby | CoreBluetooth, MultipeerConnectivity, Network | Add |
-| | CoreNFC, CarPlay, NetworkExtension | Entitlement |
-| Games | GameController, GameKit | Add |
-| System | Haptics, clipboard, battery, torch, network | Built in |
-| | CoreSpotlight, BackgroundTasks | Add, with setup at launch |
-| | AppIntents (Siri, Shortcuts) | Swift in the app, read at build time |
-| Outside the app | WidgetKit, ActivityKit | Target |
-| | Share, keyboard, Safari, notification and file extensions, App Clips, watch | Target |
-
-Others in the SDK follow the same rule: what answers is Add, what draws is View, what runs outside the app is Target. Underscored entries are overlays of two frameworks and have no use alone.
+[Coverage](coverage.md#frameworks) has each by name. They follow one rule: what answers is Add, what draws is View, what runs outside the app is Target. Underscored entries are overlays of two frameworks and have no use alone.
 
 ## Widgets
 

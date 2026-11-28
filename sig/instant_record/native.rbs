@@ -59,6 +59,7 @@ module InstantRecord
       def skeleton: (?lines: String) -> InstantRecord::Native::Node
       def signature_pad: (String name, ?height: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def copy_button: (String label, String value) -> InstantRecord::Native::Node
+      def edit_button: (?position: String) -> InstantRecord::Native::Node
       def toggle: (String name, ?label: String, ?on: bool, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def slider: (String name, ?label: String, ?value: String, ?min: String, ?max: String, ?step: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def stepper: (String name, ?label: String, ?value: String, ?min: String, ?max: String, ?step: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node

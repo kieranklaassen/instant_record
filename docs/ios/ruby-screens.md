@@ -49,6 +49,8 @@ end
 | `confirm`, `popover`, `context_menu` with `held_content` and `held_menu`, `reorderable` | asking, showing, holding, dragging |
 | `empty_state`, `notice_banner`, `skeleton`, `chip`, `avatar_image`, `qr_code`, `audio_player`, `clock_text`, `countdown`, `labeled_value`, `web_link` | small ready-made parts |
 | `group_box`, `settings_form`, `control_group`, `layers`, `data_table` with `table_line`, `two_panes`, `first_that_fits`, `shape_view`, `gradient` | more arrangements |
+| `glass_group` | things `styled("glass")`, drawn as one piece of glass from iOS 26 |
+| `edit_button` | in a toolbar, the system's Edit for `reorderable` rows |
 | `swift` | one of your [SwiftUI views](swiftui-views.md) |
 | `web` | one of your [Rails pages](rails-pages.md), in the room that is left: beside a list, not in one |
 
@@ -64,6 +66,31 @@ chart style: "line" do
   days.each { |day| point day.name, day.total.to_s }
 end
 ```
+
+## Modifiers
+
+Any element takes SwiftUI's modifiers by `styled`, in order. [Coverage](coverage.md#modifiers) has them all.
+
+```ruby
+field("mail", label: "Email").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send")
+text("Total").styled("font-width", "condensed").styled("type-size", "xxLarge")
+button("Save", action: "save").styled("shortcut", "s")
+scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
+```
+
+| Name | Value |
+|---|---|
+| `content-type` | `name`, `username`, `password`, `new-password`, `code`, `email`, `phone`, `url`, `organization`, `address`, `city`, `postcode`, `country` |
+| `autocorrect` | `false` |
+| `submit` | `done`, `go`, `send`, `join`, `route`, `search`, `next`, `continue` |
+| `shortcut` | one character, pressed with Command, or `return` or `escape` |
+| `line-spacing` | points |
+| `font-width` | `compressed`, `condensed`, `expanded` |
+| `type-size` | the largest the text may grow: `small` to `xxxLarge`, `accessibility1` to `accessibility3` |
+| `anchor` | where what scrolls starts: `top`, `bottom`, `leading`, `trailing` |
+| `dismiss-keyboard` | `interactively`, `immediately`, `never` |
+| `draggable` | the text a drag carries |
+| `subtitle` | on `navigation`, the words under its title, from iOS 26 |
 
 ## Where a link goes
 

@@ -7,6 +7,8 @@
 - **The device, by name, from Ruby, pages and SwiftUI.** `Capabilities` calls sound, speech, haptics, location, Face ID, keychain, local notifications and more as `native:haptics.play`, `InstantRecord.call("haptics.play")` or `capabilities.call`. What asks the person is added by group, and any other API with `capabilities.add`.
 - **Controls, charts, maps, video and 3D in Ruby screens**, 24 new methods (`docs/ios/ruby-screens.md`).
 - **iPad and Mac.** A generated app runs on iPad, and one with no compiled Ruby on the Mac. An audit of the iOS SDK is in `docs/ios/audit.md`.
+- **What of the iOS SDK is covered, by name.** `rake native:audit` holds the installed SDK against `native/ios/coverage.yml` and writes `docs/ios/coverage.md`. `rake "native:audit[check]"` fails on a symbol with no place.
+- **More for Ruby screens:** `glass_group`, `edit_button`, elliptical gradients, and `styled` names `content-type`, `autocorrect`, `submit`, `shortcut`, `line-spacing`, `font-width`, `type-size`, `anchor`, `dismiss-keyboard`, `draggable` and `subtitle`. `scroll` now has the targets `styled("snap")` snaps to.
 - **The compiler runs on Ruby 3.3 again.** The reachability tracer called `MatchData#bytebegin`, which is Ruby 3.4's; the gem supports 3.3.
 - **Hybrid iOS apps: Rails pages with native tabs, bars, buttons and menus.** `bin/rails generate instant_record:ios Shop --hybrid` writes the app and `config/native.yml`; pages use InstantRecord's own helpers (`native_bar`, `native_tabs`). In an app with compiled Rails its pages are drawn on the device and work offline; others come from the server and change with a deploy. Ruby screens, SwiftUI views and Rails pages mix in one app (`docs/ios`).
 
