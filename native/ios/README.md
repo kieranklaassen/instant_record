@@ -13,7 +13,7 @@ dependencies: it runs that library, decodes each screen's JSON and draws it.
 ## Your own app
 
 In a Rails app that uses InstantRecord, with screens in `app/screens` and the
-toolchain file `compiled/README.md` describes:
+toolchain `compiled/README.md` describes:
 
 ```sh
 bin/rails generate instant_record:ios Shop --screen catalog

@@ -10,14 +10,10 @@ class InstallGeneratorTest < Rails::Generators::TestCase
   setup { self.destination_root = Dir.mktmpdir("install-generator") }
   teardown { FileUtils.remove_entry(destination_root) }
 
-  test "writes toolchain config and starter initializer with clear next steps" do
+  test "writes a starter initializer, no toolchain config that would hide the toolchain gem, and clear next steps" do
     output = run_generator
 
-    assert_file "config/instant_record_toolchain.env" do |content|
-      assert_match(/SPINEL_HOME=/, content)
-      assert_match(/ROUNDHOUSE_BIN=/, content)
-      assert_match(/WEB_NODE_MODULES=/, content)
-    end
+    assert_no_file "config/instant_record_toolchain.env"
 
     assert_file "config/initializers/instant_record.rb" do |content|
       assert Prism.parse(content).success?, "initializer should be valid Ruby"
@@ -26,6 +22,7 @@ class InstallGeneratorTest < Rails::Generators::TestCase
       assert_match(/file_store/, content)
     end
 
+    assert_includes output, "bin/rails instant_record:setup"
     assert_includes output, "bin/rails db:migrate"
     assert_includes output, "bin/rails instant_record:doctor"
     assert_includes output, "bin/rails instant_record:compile"

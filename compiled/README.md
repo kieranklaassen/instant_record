@@ -9,24 +9,67 @@ to the Rails sync endpoint. This backend uses an experimental compiler toolchain
 
 ## Install the toolchain
 
-Use Ruby 3.3+, Node and npm, a C toolchain, and the following build inputs:
+Use Ruby 3.3+, Node and npm, and a C toolchain (Xcode's on a Mac). The compilers are a gem:
+
+```ruby
+# Gemfile
+gem "instant_record-toolchain", "0.1.0", require: false, group: :development
+```
+
+```sh
+bundle install
+bin/rails instant_record:setup    # checks it, and fetches the WASI SDK once
+bin/rails instant_record:doctor   # version, source and digest, and every file of the gem
+```
+
+**It is not on rubygems.org yet.** Until it is, give `setup` a gem file, or tools you built, which it packs into one:
+
+```sh
+bin/rails instant_record:setup GEM=instant_record-toolchain-0.1.0-arm64-darwin.gem
+bin/rails instant_record:setup FROM=path/to/toolchain.env
+```
+
+A gem installed so is found without a line in the Gemfile.
+
+The gem (50 MB for arm64 macOS, the one platform built so far) holds Spinel, Roundhouse, SQLite's amalgamation and the packages of the web build. `instant_record` is pinned to its version and digest (`lib/instant_record/compiler/toolchain_lock.json`) and refuses another. The digest of a gem you packed from your own tools is not the pinned one: `INSTANT_RECORD_TOOLCHAIN_DIGEST=<digest>` accepts exactly that one.
+
+The WASI SDK is its project's own release archive, 180 MB, held to its SHA-256 and unpacked in part into `~/.cache/instant_record` (or `$XDG_CACHE_HOME/instant_record`). A browser build fetches it when it is not there; a native build never does. `INSTANT_RECORD_TOOLCHAIN_MIRROR` names a folder or https URL that holds the archive by its file name, and `INSTANT_RECORD_TOOLCHAIN_OFFLINE=1` forbids the network.
+
+The compiled site's `instant_record.manifest.json` says what built it, under `toolchain`: source, version and digest. A site built by another toolchain is out of date and is built again. [toolchain/LICENSES.md](../toolchain/LICENSES.md) has the licences.
+
+A Gemfile line for a platform with no toolchain gem still has to resolve when a lockfile lists that platform, for example a Linux server. A gem of no platform, `rake toolchain:empty_gem`, is published beside the others for that. It holds no tools and is refused when asked for them.
+
+### Your own tools
+
+A `toolchain.env` replaces the gem. The one that counts is, in order: the file `INSTANT_RECORD_TOOLCHAIN` names, `config/instant_record_toolchain.env` (in this repository `compiled/toolchain.env`) with a tool filled in, then the gem. Copy `compiled/toolchain.env.example` and fill in absolute paths to:
 
 - [Spinel](https://github.com/matz/spinel) at `7c56323d2`, including its WASI runtime and bundled packages. Build it with `make` and `make wasm-rt`.
 - [Roundhouse](https://github.com/rubys/roundhouse) at `b937108ce`. Build the release binary with `cargo build --release`.
 - [WASI SDK](https://github.com/WebAssembly/wasi-sdk) 34 and the SQLite 3.54.1 [amalgamation](https://www.sqlite.org/download.html).
-- The npm dependencies pinned in the gem’s `compiled/web/package-lock.json`. Binaryen’s `wasm-opt` is optional.
+- The npm dependencies pinned in the gem's `compiled/web/package-lock.json`: copy `package.json` and `package-lock.json` to a folder, run `npm ci` there and set `WEB_NODE_MODULES` to its `node_modules`. Binaryen's `wasm-opt` is optional.
+- `CACHE`, a writable folder for build products.
 
-Copy the example configuration (or run `bin/rails generate instant_record:install`) and install the JavaScript dependencies in your app:
+`RAILS_GEMS` is optional in consumer apps using Bundler: `turbo-rails` and `stimulus-rails` assets are resolved from `Gem.loaded_specs`. `PLAYWRIGHT_NODE_MODULES` is only needed for this repository's benchmarks.
+
+### Make the gem
 
 ```sh
-gem_dir="$(bundle show instant_record)"
-mkdir -p tmp/instant_record/js config
-cp "$gem_dir"/compiled/web/package*.json tmp/instant_record/js/
-npm ci --prefix tmp/instant_record/js
-bin/rails generate instant_record:install
+bundle exec rake toolchain:gem FROM=path/to/toolchain.env   # pkg/toolchain/*.gem, for this machine's platform
+bundle exec rake toolchain:pin                              # writes its digest to toolchain_lock.json
 ```
 
-Fill in absolute paths in `config/instant_record_toolchain.env`. Set `WEB_NODE_MODULES` to the directory created by `npm ci` (`tmp/instant_record/js/node_modules`) and `CACHE` to a writable build cache. `RAILS_GEMS` is optional in consumer apps using Bundler — `turbo-rails` and `stimulus-rails` assets are resolved from `Gem.loaded_specs` automatically. `PLAYWRIGHT_NODE_MODULES` is only needed for this repository's benchmarks. Point `INSTANT_RECORD_TOOLCHAIN` at another config if desired.
+The same tools give the same digest. Paths of the machine that built them are overwritten, and the build fails if one is left. A new set of tools needs a new version (`ToolchainPackage::VERSION` and the gemspec). For another platform run both there. `ruby toolchain/crate_licenses.rb` writes the licences of Roundhouse's crates again.
+
+## Try a demo first
+
+`bin/rails instant_record:try` (or the command `instant_record_try`) opens a prebuilt demo in a browser, from this machine only, with no toolchain, no Rails server and no network:
+
+```sh
+ARCHIVE=instant_record-try.tar.gz bin/rails instant_record:try
+SITE=path/to/a/compiled/site bin/rails instant_record:try
+```
+
+`SHA256` holds a local archive to a digest, `PORT` picks a port and `OPEN=0` opens no browser. What is written stays in that browser, as the sync address answers 503. The pinned download it would use with neither is a placeholder: **no archive is published**, and the task says so. In a checkout `rake try` opens `compiled/web/dist`, and `rake try:archive` packs it. Build it with `SYNC_ENDPOINT=/instant_record`.
 
 ## Build and serve
 
@@ -121,7 +164,7 @@ schemas require an app-specific migration strategy. A fresh app needs no baselin
 
 ## Demo and compatibility
 
-From this repository, copy the config to `compiled/toolchain.env` and run:
+From this repository, with the toolchain gem or a `compiled/toolchain.env`, run:
 
 ```sh
 bundle exec rake compile   # or: ruby compiled/pipeline/build.rb
