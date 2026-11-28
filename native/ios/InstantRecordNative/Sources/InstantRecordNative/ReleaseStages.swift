@@ -77,6 +77,7 @@ extension Releases {
         // What it recalls is kept before the list is, and is not taken back by
         // a later list that leaves it out.
         remember(list.recalled)
+        try? FileManager.default.removeItem(at: askedFile)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try envelope.write(to: stagesFile, options: .atomic)
         return list
@@ -88,7 +89,10 @@ extension Releases {
         guard channel != nil else { return (try await fetch(source.appending(path: "release.json")), nil) }
         let list = try await read()
         let least = max(built, current()?.list.number ?? 0), left = refused()
-        let newer = list.releases.filter { $0.number > least && !list.recalled.contains($0.number) }
+        // Also of one that was left: its records are newer than an older
+        // release can read. It may itself be taken again, if not recalled.
+        let reached = number("highest") ?? 0
+        let newer = list.releases.filter { $0.number > least && $0.number >= reached && !list.recalled.contains($0.number) }
         guard !newer.isEmpty else { throw Trouble.old }
         let able = newer.filter { $0.requires <= Self.version }
         guard !able.isEmpty else { throw Trouble.needsNewerApp }
@@ -116,11 +120,20 @@ extension Releases {
         return refused().contains(now) ? .recalled : .stay
     }
 
-    /// When a list was first asked for in vain.
+    /// The highest that was ever in use here.
+    func reached(_ number: Int) {
+        guard number > self.number("highest") ?? 0 else { return }
+        try? Data(String(number).utf8).write(to: folder.appending(path: "highest"), options: .atomic)
+    }
+
+    private var askedFile: URL { folder.appending(path: "asked-\(channel ?? "")") }
+
+    /// When this channel's list was first asked for in vain.
     private func asked() -> Int {
-        if let first = number("asked") { return first }
-        try? Data(String(time(nil)).utf8).write(to: folder.appending(path: "asked"), options: .atomic)
-        return time(nil)
+        let now = time(nil)
+        if let first = number(askedFile.lastPathComponent), first <= now { return first }
+        try? Data(String(now).utf8).write(to: askedFile, options: .atomic)
+        return now
     }
 
     private func remember(_ recalled: [Int]) {
@@ -135,7 +148,9 @@ extension Releases {
     /// in use: a page on show may ask for them.
     func stepBack() {
         guard let now = number("current"), refused().contains(now) else { return }
-        let before = number("previous").flatMap { $0 != now && !refused().contains($0) && (try? kept($0)) != nil ? $0 : nil }
+        reached(now)
+        // Nor one the app's own library is newer than.
+        let before = number("previous").flatMap { $0 != now && $0 > built && !refused().contains($0) && (try? kept($0)) != nil ? $0 : nil }
         try? FileManager.default.removeItem(at: folder.appending(path: "previous"))
         if let before {
             try? Data("0".utf8).write(to: folder.appending(path: "opening"), options: .atomic)
@@ -153,6 +168,7 @@ extension Releases {
             note(now, .left, "recalled")
             return stepBack()
         }
+        reached(now)
         // The one before is as old. A list in date may offer either again.
         note(now, .left, "stale")
         for name in ["current", "previous", "opening"] { try? FileManager.default.removeItem(at: folder.appending(path: name)) }
@@ -160,26 +176,29 @@ extension Releases {
 }
 
 extension HybridSite {
-    /// Ask whether the release in use may be used, and leave it if not. What
-    /// waits in it is sent first, if it can be: it would wait in the web view's
-    /// storage until a release is in use again.
+    /// Ask whether the release in use may be used, and leave it if not. That is
+    /// written down first: the app may be put away. What waits in the release
+    /// is then sent, if it can be. It would wait in the web view's storage
+    /// until a release is in use again.
     func heed(_ releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void, within seconds: TimeInterval = 20) async {
+        await settled()
         guard let local, !heeding else { return }
         heeding = true
         defer { heeding = false }
         let word = await releases.check()
         guard word != .stay, let release = await releases.current() else { return }
+        await releases.leave(word)
+        // After a change of account pages are the library's already, and what
+        // waits in the release is another's.
+        guard local.release?.list.number == release.list.number else { return }
         let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
         _ = await ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: data).drained(path: path, within: seconds)
-        // Another took its place meanwhile.
-        guard await releases.current()?.list.number == release.list.number else { return }
-        await releases.leave(word)
+        guard local.release?.list.number == release.list.number else { return }
         let now = await releases.current()
         opening = now == nil ? nil : releases
         turn(to: now, before: release.folder)
-        if now == nil {
-            await local.learn()
-            tellRoutes()
-        }
+        if now == nil { await local.learn() }
+        // A page of the one left could no longer speak to the server.
+        tellRoutes(reloading: true)
     }
 }

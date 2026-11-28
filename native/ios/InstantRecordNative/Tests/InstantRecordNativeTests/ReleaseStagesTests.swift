@@ -327,6 +327,83 @@ final class ReleaseStagesTests: XCTestCase {
         XCTAssertEqual(word, .stale)
     }
 
+    func testARefusedReleaseFallsBackToNeitherARecalledOneNorOneOlderThanTheLibrary() async throws {
+        try publish(2, 3)
+        for built in [0, 2] {
+            folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            let first = try releases()
+            try list(1, [(2, 100)])
+            _ = try await takeAndUse(first)
+            try list(2, [(3, 100)])
+            _ = try await takeAndUse(first)
+            let now = try releases(built: built)
+            if built == 0 {
+                try list(3, [(3, 100)], recalled: [2])
+                let word = await now.check()
+                XCTAssertEqual(word, .stay)
+            }
+            await now.refuse(3)
+            let used = await self.now(now)
+            XCTAssertNil(used)
+        }
+    }
+
+    func testOneRecalledWhileItIsTriedIsNotUsedAndAnOlderOneIsNotTaken() async throws {
+        try publish(2, 3)
+        let releases = try releases()
+        try list(1, [(3, 100)])
+        _ = try await releases.take()
+        try list(2, [(2, 100)], recalled: [3])
+        _ = try await releases.read()
+        let said = await trouble { try await releases.use(3) }
+        XCTAssertEqual(said, .refused)
+        // Never in use here, so the one before may be.
+        let used = try await takeAndUse(releases)
+        XCTAssertEqual(used, 2)
+        try publish(4)
+        try list(3, [(4, 100)])
+        _ = try await takeAndUse(releases)
+        await releases.retire()
+        try list(4, [(2, 100)])
+        let older = await trouble { _ = try await releases.take() }
+        XCTAssertEqual(older, .old)
+    }
+
+    func testWhatWasAskedInVainIsOneChannelsAndForgottenOnceAnswered() async throws {
+        try publish(2)
+        let stable = try releases()
+        served.files["release.json"] = served.files["lists/2.json"]
+        _ = try await takeAndUse(try releases(channel: nil))
+        _ = await stable.check()
+        served.time += 91 * 86_400
+        var word = await (try releases(channel: "beta")).check()
+        XCTAssertEqual(word, .stay)
+        try list(1, [(2, 100)])
+        word = await stable.check()
+        XCTAssertEqual(word, .stay)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appending(path: "asked-stable").path))
+    }
+
+    /// What a server does that answers and does not give a list is an answer.
+    func testAnAnswerThatCannotBeUsedIsNoPhoneWithNoNetwork() async throws {
+        for answer in ["HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n{", "HTTP/1.1 302 Found\r\nLocation: /channels/stable.json\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 503 No\r\nContent-Length: 0\r\n\r\n"] {
+            let server = try AnsweringServer(answer)
+            defer { server.stop() }
+            do {
+                _ = try await ReleaseFetch.get(URL(string: "http://127.0.0.1:\(server.port)/channels/stable.json")!)
+                XCTFail(answer)
+            } catch { XCTAssertTrue(error is Releases.Trouble, "\(answer): \(error)") }
+        }
+        let whole = try AnsweringServer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        defer { whole.stop() }
+        let read = try await ReleaseFetch.get(URL(string: "http://127.0.0.1:\(whole.port)/channels/stable.json")!)
+        XCTAssertEqual(read, Data("{}".utf8))
+        do {
+            _ = try await ReleaseFetch.get(URL(string: "http://127.0.0.1:1/channels/stable.json")!)
+            XCTFail("no server")
+        } catch { XCTAssertTrue(error is URLError, "\(error)") }
+    }
+
     @MainActor func testARecalledReleaseIsLeftByTheSiteAndPagesAreTheOnesBefore() async throws {
         try publish(2, 3)
         let releases = try releases()
@@ -394,4 +471,40 @@ final class ReleaseStagesTests: XCTestCase {
         XCTAssertTrue(sent.requests.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appending(path: "outcomes.json").path))
     }
+}
+
+/// Says one thing to whoever asks, and hangs up.
+private final class AnsweringServer: @unchecked Sendable {
+    let port: UInt16
+    private let listening: Int32
+
+    init(_ answer: String) throws {
+        let listening = socket(AF_INET, SOCK_STREAM, 0)
+        self.listening = listening
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let port = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { at -> Bool in bind(listening, at, length) == 0 && listen(listening, 64) == 0 && getsockname(listening, at, &length) == 0 }
+        } ? UInt16(bigEndian: address.sin_port) : 0
+        guard port != 0 else { throw URLError(.cannotConnectToHost) }
+        self.port = port
+        Thread.detachNewThread {
+            while true {
+                let asking = accept(listening, nil, nil)
+                guard asking >= 0 else { return }
+                var room = [UInt8](repeating: 0, count: 4096)
+                _ = recv(asking, &room, room.count, 0)
+                var off: Int32 = 1
+                setsockopt(asking, SOL_SOCKET, SO_NOSIGPIPE, &off, socklen_t(MemoryLayout<Int32>.size))
+                let bytes = Array(answer.utf8)
+                _ = send(asking, bytes, bytes.count, 0)
+                shutdown(asking, SHUT_WR)
+                close(asking)
+            }
+        }
+    }
+
+    func stop() { close(listening) }
 }

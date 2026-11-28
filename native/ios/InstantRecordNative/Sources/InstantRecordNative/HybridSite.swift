@@ -115,7 +115,12 @@ public final class HybridSite {
     }
 
     /// Say again which addresses the device draws.
-    func tellRoutes() { tabs.forEach { $0.tab?.tellRoutes() } }
+    func tellRoutes(reloading: Bool = false) {
+        tabs.compactMap(\.tab).forEach { tab in
+            tab.tellRoutes()
+            if reloading, tab.web.url?.scheme == LocalPages.scheme { tab.reload() }
+        }
+    }
 
     private struct Held { weak var tab: HybridTab? }
     private var tabs: [Held] = []

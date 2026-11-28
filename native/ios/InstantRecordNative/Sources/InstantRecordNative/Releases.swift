@@ -47,12 +47,7 @@ public actor Releases {
     /// - outcomes: where to say how a release went (ReleaseOutcomes). Nothing
     ///   is said without one.
     public init?(source: URL, key: String, built: Int = 0, channel: String? = nil, outcomes: URL? = nil, folder: URL = URL.applicationSupportDirectory.appending(path: "instant-record-releases")) {
-        self.init(source: source, key: key, built: built, channel: channel, outcomes: outcomes, folder: folder) { url in
-            // A copy kept on the way would hide what is new.
-            let (data, response) = try await URLSession.shared.data(for: URLRequest(url: url, cachePolicy: url.pathExtension == "json" ? .reloadIgnoringLocalAndRemoteCacheData : .useProtocolCachePolicy))
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Trouble.unreachable }
-            return data
-        }
+        self.init(source: source, key: key, built: built, channel: channel, outcomes: outcomes, folder: folder, fetch: ReleaseFetch.get)
     }
 
     init?(source: URL, key: String, built: Int, channel: String? = nil, outcomes: URL? = nil, folder: URL, now: @escaping @Sendable () -> Date = { Date() }, fetch: @escaping @Sendable (URL) async throws -> Data) {
@@ -91,7 +86,7 @@ public actor Releases {
     /// The release to open with at launch. One that was never seen to open
     /// is given three launches, and then left for the one before.
     public func start() -> (folder: URL, list: List)? {
-        stepBack()
+        if let now = number("current"), refused().contains(now) { leave(.recalled) }
         guard let now = current() else { return nil }
         guard let tries = number("opening") else { return now }
         guard tries >= 3 else {
@@ -153,6 +148,9 @@ public actor Releases {
     /// Use one that was tried and opened.
     public func use(_ number: Int) throws {
         _ = try kept(number)
+        // A list read meanwhile may have recalled it.
+        guard !refused().contains(number) else { throw Trouble.refused }
+        reached(number)
         let before = self.number("current")
         if let before, before != number { try Data(String(before).utf8).write(to: folder.appending(path: "previous"), options: .atomic) }
         try Data("0".utf8).write(to: folder.appending(path: "opening"), options: .atomic)
@@ -165,15 +163,7 @@ public actor Releases {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let all = refused().union([number]).sorted().map(String.init).joined(separator: "\n")
         try? Data(all.utf8).write(to: refusals, options: .atomic)
-        if self.number("current") == number {
-            opened()
-            if let before = self.number("previous"), before != number, (try? kept(before)) != nil {
-                try? Data(String(before).utf8).write(to: pointer, options: .atomic)
-            } else {
-                try? FileManager.default.removeItem(at: pointer)
-            }
-            try? FileManager.default.removeItem(at: folder.appending(path: "previous"))
-        }
+        stepBack()
         try? FileManager.default.removeItem(at: place(number))
     }
 
