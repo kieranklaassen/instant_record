@@ -234,6 +234,10 @@ module InstantRecord
           migration_plan: emitted[:plan],
           shell_fingerprint: emitted[:shell_fingerprint]
         )
+        pages = File.join(@workspace, ".build-native/Pages")
+        FileUtils.rm_rf(pages)
+        FileUtils.mkdir_p(pages)
+        wasm_build.write_assets(pages, emitted)
         @out.puts "wrote main_native.rb with screens: #{screens.empty? ? 'none' : screens.join(', ')}"
         emitted[:tree]
       end

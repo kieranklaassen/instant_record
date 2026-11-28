@@ -395,4 +395,17 @@ class NativeScreenTest < ActiveSupport::TestCase
     assert_equal({ "latitude" => "1", "longitude" => "2" }, map["children"].first["props"])
     assert_equal "native:haptics.play", button["action"]
   end
+
+  test "the app draws every element Ruby has" do
+    ruby = File.read(File.expand_path("../lib/instant_record/native/screen.rb", __dir__))
+    swift = Dir[File.expand_path("../native/ios/InstantRecordNative/Sources/InstantRecordNative/*.swift", __dir__)].sum("") { |file| File.read(file) }
+    kinds = ruby.scan(/(?:add|control)\("([a-z-]+)"/).flatten.uniq
+    assert_operator kinds.size, :>, 70
+    assert_empty kinds.reject { |kind| swift.include?(%("#{kind}")) }
+  end
+
+  test "styles keep their order, and a value's line breaks do not make another" do
+    node = InstantRecord::Native::Node.new("text").styled("bold").styled("label", "a\nb").styled("padding", "4")
+    assert_equal "bold\nlabel a b\npadding 4", node.props["with"]
+  end
 end

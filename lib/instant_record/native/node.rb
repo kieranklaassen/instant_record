@@ -44,6 +44,18 @@ module InstantRecord
         @props[name] = value if value.length > 0
       end
 
+      # One of SwiftUI's modifiers, in the order they are given:
+      #
+      #   text("Hello").styled("font", "title2").styled("padding", "12")
+      #
+      # docs/ios/coverage.md lists them. One the app does not know does nothing.
+      def styled(name, value = "")
+        line = value.length > 0 ? name + " " + value.gsub("\n", " ") : name
+        had = @props.fetch("with", "")
+        @props["with"] = had.length > 0 ? had + "\n" + line : line
+        self
+      end
+
       # Written by hand so the compiled app and CRuby produce the same bytes.
       # Not `to_json`: JSON.generate calls that with an argument, and the
       # compiled app's runtime gives every object one of its own.

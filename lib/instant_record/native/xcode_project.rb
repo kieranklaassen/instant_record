@@ -23,13 +23,16 @@ module InstantRecord
     # packages the app links, each product's name with its path from
     # `folder`: `packages: { "Feedback" => "../../feedback" }`. With no
     # `libraries` the app holds no compiled Ruby: its pages come from a server.
+    # `pages` is a folder whose files the app carries as `Pages`: the styles
+    # and scripts of pages drawn on the device.
     class XcodeProject
-      def initialize(folder:, name:, bundle_id:, package:, headers: nil, libraries: nil, packages: {})
+      def initialize(folder:, name:, bundle_id:, package:, headers: nil, libraries: nil, packages: {}, pages: nil)
         @folder = Pathname(folder)
         @name = name
         @bundle_id = bundle_id
         @packages = [["InstantRecordNative", package]] + packages.to_a
         raise ArgumentError, "Give headers: and libraries: together" if headers.nil? != libraries.nil?
+        @pages = pages
         @headers = headers
         @libraries = libraries
       end
@@ -55,6 +58,7 @@ module InstantRecord
           container_item_proxy_section,
           file_references_section(app, others, tests),
           frameworks_build_phase_section,
+          *resources_build_phase_section,
           groups_section(app, others, tests),
           native_targets_section,
           project_section,
@@ -116,7 +120,7 @@ module InstantRecord
         app_product test_product proxy dependency package package_product package_build
         project_configurations app_configurations test_configurations
         project_debug project_release app_debug app_release test_debug test_release
-        file other build test_file test_build].freeze
+        file other build test_file test_build resources pages_file pages_build].freeze
       KIND_INDEX = KINDS.each_with_index.to_h.freeze
 
       PROJECT_DEBUG_SETTINGS = [
@@ -163,7 +167,8 @@ module InstantRecord
         pbxproj_section("PBXBuildFile", [
           build_file_entries(app, :build, :file),
           build_file_entries(tests, :test_build, :test_file),
-          each_package { |product, _, n| package_build_file_entry(product, n) }
+          each_package { |product, _, n| package_build_file_entry(product, n) },
+          *("\t\t#{id(:pages_build)} /* Pages in Resources */ = {isa = PBXBuildFile; fileRef = #{id(:pages_file)} /* Pages */; };" if @pages)
         ].join("\n"))
       end
 
@@ -194,6 +199,7 @@ module InstantRecord
           file_reference_entries(app, :file) { "sourcecode.swift" },
           file_reference_entries(others, :other) { |file| file.end_with?(".h") ? "sourcecode.c.h" : "text.plist.xml" },
           file_reference_entries(tests, :test_file) { "sourcecode.swift" },
+          *(pages_reference if @pages),
           product_reference(:app_product, "#{@name}.app", "wrapper.application"),
           product_reference(:test_product, "#{@name}UITests.xctest", "wrapper.cfbundle")
         ].join("\n"))
@@ -226,10 +232,30 @@ module InstantRecord
         PBX
       end
 
+      def pages_reference
+        "\t\t#{id(:pages_file)} /* Pages */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Pages; path = \"#{@pages}\"; sourceTree = SOURCE_ROOT; };"
+      end
+
+      def resources_build_phase_section
+        return [] unless @pages
+
+        [pbxproj_section("PBXResourcesBuildPhase", pbx_object(<<~PBX))]
+          #{id(:resources)} /* Resources */ = {
+          	isa = PBXResourcesBuildPhase;
+          	buildActionMask = 2147483647;
+          	files = (
+          		#{id(:pages_build)} /* Pages in Resources */,
+          	);
+          	runOnlyForDeploymentPostprocessing = 0;
+          };
+        PBX
+      end
+
       def groups_section(app, others, tests)
         pbxproj_section("PBXGroup", [
           group(:root_group, children: [
             group_child(id(:app_group), @name),
+            *(group_child(id(:pages_file), "Pages") if @pages),
             group_child(id(:test_group), "#{@name}UITests"),
             group_child(id(:products_group), "Products")
           ]),
@@ -283,7 +309,7 @@ module InstantRecord
           	buildConfigurationList = #{id(:app_configurations)} /* Build configuration list for PBXNativeTarget "#{@name}" */;
           	buildPhases = (
           		#{id(:app_sources)} /* Sources */,
-          		#{id(:frameworks)} /* Frameworks */,
+          		#{id(:frameworks)} /* Frameworks */,#{"\n\t\t#{id(:resources)} /* Resources */," if @pages}
           	);
           	buildRules = (
           	);

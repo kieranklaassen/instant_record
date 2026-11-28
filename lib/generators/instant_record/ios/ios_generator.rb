@@ -23,12 +23,15 @@ module InstantRecord
       argument :app_name, type: :string, banner: "Name"
       class_option :screen, type: :string, desc: "The first screen, as app/screens names it (catalog for CatalogScreen)"
       class_option :hybrid, type: :boolean, default: false, desc: "Tabs and pages that Rails serves, with native bars"
+      class_option :standalone, type: :boolean, default: false, desc: "An app with no server: its data is the phone's alone (with --screen)"
       class_option :server, type: :string, default: "http://localhost:3000", desc: "Where the Rails app answers"
       class_option :bundle_id, type: :string, desc: "The app's bundle identifier (com.example.<Name>)"
 
       def check_name
         raise Thor::Error, "Name the app with letters and digits, starting with a capital: Shop" unless app_name.match?(/\A[A-Z][A-Za-z0-9]*\z/)
         raise Thor::Error, "Give --screen NAME for an app of Ruby screens, --hybrid for one of Rails pages, or both" unless compiled? || hybrid?
+        raise Thor::Error, "A --standalone app is drawn by its own Ruby: give --screen NAME" if standalone? && !compiled?
+        raise Thor::Error, "A --standalone app has no server, and a --hybrid one asks one for its tabs. Choose one" if standalone? && hybrid?
       end
 
       # The app's own file is the developer's once written: it holds their
@@ -81,6 +84,7 @@ module InstantRecord
 
       private
 
+      def standalone? = options[:standalone]
       def hybrid? = options[:hybrid]
       def compiled? = options[:screen].present?
 
@@ -91,6 +95,13 @@ module InstantRecord
       end
 
       def folder = "native/ios/#{app_name}"
+
+      # Xcode wants the folder there before the first build fills it.
+      def pages_folder(from)
+        folder = Pathname(destination_root).realpath.join("tmp/instant_record/compiled/.build-native/Pages")
+        FileUtils.mkdir_p(folder)
+        from.(folder)
+      end
 
       def mount_path = Rails.application.config.instant_record.mount_path || InstantRecord::DEFAULT_MOUNT_PATH
 
@@ -103,7 +114,8 @@ module InstantRecord
           folder: here, name: app_name, bundle_id: options[:bundle_id] || "com.example.#{app_name}",
           package: from.(gem_root.join("native/ios/InstantRecordNative")),
           headers: (from.(gem_root.join("compiled/pipeline/native")) if compiled?),
-          libraries: (from.(Pathname(destination_root).realpath.join("tmp/instant_record/compiled/.build-native")) if compiled?)
+          libraries: (from.(Pathname(destination_root).realpath.join("tmp/instant_record/compiled/.build-native")) if compiled?),
+          pages: (pages_folder(from) if compiled? && hybrid?)
         )
       end
     end

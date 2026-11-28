@@ -63,6 +63,30 @@ namespace :instant_record do
     abort e.message
   end
 
+  release_key = -> { ENV.fetch("INSTANT_RECORD_RELEASE_KEY") { Rails.root.join("config/native_release.key").to_s } }
+
+  desc "Make the key that signs over-the-air releases (config/native_release.key, not for git) and print its public half"
+  task release_key: :environment do
+    require "instant_record/native/release"
+    path = release_key.call
+    puts InstantRecord::Native::Release.write_key(path)
+    puts "Keep #{path} out of git, and give the line above to Releases(source:key:) in the app."
+  rescue ArgumentError => e
+    abort e.message
+  end
+
+  desc "Sign the compiled browser site as a release for installed apps, in public/native_release"
+  task release: :environment do
+    require "instant_record/native/release"
+    key = release_key.call
+    abort "No key at #{key}. Run bin/rails instant_record:release_key." unless File.file?(key)
+    site = ENV.fetch("SITE") { Rails.root.join("tmp/instant_record/compiled/web/dist").to_s }
+    made = InstantRecord::Native::Release.new(site: site, out: Rails.root.join("public/native_release"), key: File.read(key)).write
+    puts "Release #{made[:number]}: #{made[:files]} files, #{made[:bytes]} bytes. Deploy public/native_release."
+  rescue ArgumentError => e
+    abort e.message
+  end
+
   desc "Build the compiled browser site"
   task build: :compile
 

@@ -1,0 +1,256 @@
+{
+  "symbols": [
+    {
+      "kind": {
+        "identifier": "swift.struct"
+      },
+      "identifier": {
+        "precise": "b"
+      },
+      "pathComponents": [
+        "Button"
+      ],
+      "accessLevel": "public",
+      "availability": [
+        {
+          "domain": "macOS",
+          "deprecated": {
+            "major": 14
+          }
+        },
+        {
+          "domain": "iOS",
+          "introduced": {
+            "major": 13
+          }
+        }
+      ]
+    },
+    {
+      "kind": {
+        "identifier": "swift.struct"
+      },
+      "identifier": {
+        "precise": "bl"
+      },
+      "pathComponents": [
+        "ButtonStyleConfiguration",
+        "Label"
+      ],
+      "accessLevel": "public"
+    },
+    {
+      "kind": {
+        "identifier": "swift.struct"
+      },
+      "identifier": {
+        "precise": "nv"
+      },
+      "pathComponents": [
+        "NavigationView"
+      ],
+      "accessLevel": "public",
+      "availability": [
+        {
+          "domain": "iOS",
+          "introduced": {
+            "major": 13
+          },
+          "deprecated": {
+            "major": 100000,
+            "minor": 0
+          }
+        }
+      ]
+    },
+    {
+      "kind": {
+        "identifier": "swift.struct"
+      },
+      "identifier": {
+        "precise": "h"
+      },
+      "pathComponents": [
+        "_Hidden"
+      ],
+      "accessLevel": "public"
+    },
+    {
+      "kind": {
+        "identifier": "swift.struct"
+      },
+      "identifier": {
+        "precise": "p"
+      },
+      "pathComponents": [
+        "Plain"
+      ],
+      "accessLevel": "public"
+    },
+    {
+      "kind": {
+        "identifier": "swift.struct"
+      },
+      "identifier": {
+        "precise": "i"
+      },
+      "pathComponents": [
+        "Inside"
+      ],
+      "accessLevel": "internal"
+    },
+    {
+      "kind": {
+        "identifier": "swift.method"
+      },
+      "identifier": {
+        "precise": "m1"
+      },
+      "pathComponents": [
+        "View",
+        "padding(_:)"
+      ],
+      "accessLevel": "public"
+    },
+    {
+      "kind": {
+        "identifier": "swift.method"
+      },
+      "identifier": {
+        "precise": "m2"
+      },
+      "pathComponents": [
+        "View",
+        "padding(_:_:)"
+      ],
+      "accessLevel": "public",
+      "availability": [
+        {
+          "domain": "iOS",
+          "introduced": {
+            "major": 13
+          },
+          "deprecated": {
+            "major": 100000,
+            "minor": 0
+          }
+        }
+      ]
+    },
+    {
+      "kind": {
+        "identifier": "swift.method"
+      },
+      "identifier": {
+        "precise": "m3"
+      },
+      "pathComponents": [
+        "View",
+        "glassEffect(_:in:)"
+      ],
+      "accessLevel": "public"
+    },
+    {
+      "kind": {
+        "identifier": "swift.method"
+      },
+      "identifier": {
+        "precise": "m4"
+      },
+      "pathComponents": [
+        "View",
+        "accentColor(_:)"
+      ],
+      "accessLevel": "public",
+      "availability": [
+        {
+          "domain": "iOS",
+          "introduced": {
+            "major": 13
+          },
+          "deprecated": {
+            "major": 100000,
+            "minor": 0
+          }
+        }
+      ]
+    },
+    {
+      "kind": {
+        "identifier": "swift.method"
+      },
+      "identifier": {
+        "precise": "m5"
+      },
+      "pathComponents": [
+        "View",
+        "gone()"
+      ],
+      "accessLevel": "public",
+      "availability": [
+        {
+          "domain": "iOS",
+          "isUnconditionallyUnavailable": true
+        }
+      ]
+    },
+    {
+      "kind": {
+        "identifier": "swift.property"
+      },
+      "identifier": {
+        "precise": "m6"
+      },
+      "pathComponents": [
+        "View",
+        "body"
+      ],
+      "accessLevel": "public"
+    },
+    {
+      "kind": {
+        "identifier": "swift.method"
+      },
+      "identifier": {
+        "precise": "m7"
+      },
+      "pathComponents": [
+        "Text",
+        "kern(_:)"
+      ],
+      "accessLevel": "public"
+    }
+  ],
+  "relationships": [
+    {
+      "kind": "conformsTo",
+      "source": "b",
+      "target": "s:7SwiftUI4ViewP"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "bl",
+      "target": "s:7SwiftUI4ViewP"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "nv",
+      "target": "s:7SwiftUI4ViewP"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "h",
+      "target": "s:7SwiftUI4ViewP"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "i",
+      "target": "s:7SwiftUI4ViewP"
+    },
+    {
+      "kind": "conformsTo",
+      "source": "p",
+      "target": "s:SH"
+    }
+  ]
+}

@@ -93,6 +93,8 @@ public final class AppHost: ObservableObject {
     public var drawsPages: Bool { engine.syncs }
     /// The screen the app was made with, whatever has since replaced it.
     let home: String
+    /// Which account's database is the first screen's, and what its requests carry.
+    var accountHeaders: [String: String] { store(root).headers }
 
     /// The SwiftUI views a screen can ask for by name.
     public let views: Screens
@@ -103,6 +105,7 @@ public final class AppHost: ObservableObject {
     private let download: (String) -> (status: Int, data: Data)?
     private let shellFingerprint: String
     private let follows: Bool
+    private let syncsWithServer: Bool
     private let leaveWithin: TimeInterval
     private let thread = EngineThread()
     private let network = DispatchQueue(label: "instant-record-network", attributes: .concurrent)
@@ -121,11 +124,12 @@ public final class AppHost: ObservableObject {
 
     /// `store` says where the first screen's data lives. It is asked again
     /// when a menu item puts another screen in the first one's place.
+    /// `syncs` is false for an app with no server: its data is the phone's.
     /// `follows` is whether it follows the server's events while in front.
     /// `leaveWithin` is how long writes waiting in a database may hold up
     /// leaving it. `exchange` stands in for the network in tests.
     public init(engine: Engine, root: Route, views: Screens = Screens(), store: @escaping (Route) -> Store,
-                transport: Transport = Transport(), follows: Bool = true, leaveWithin: TimeInterval = 1, exchange: ((String) -> String)? = nil,
+                transport: Transport = Transport(), follows: Bool = true, syncs: Bool = true, leaveWithin: TimeInterval = 1, exchange: ((String) -> String)? = nil,
                 download: ((String) -> (status: Int, data: Data)?)? = nil, shellFingerprint: String = "",
                 pace: SyncSchedule.Pace = SyncSchedule.Pace(), clock: Timekeeper = MainClock(), reachability: Reachability = NetworkPath()) {
         self.engine = engine
@@ -134,7 +138,8 @@ public final class AppHost: ObservableObject {
         self.views = views
         self.store = store
         self.transport = transport
-        self.follows = follows
+        self.follows = follows && syncs
+        syncsWithServer = syncs
         self.leaveWithin = leaveWithin
         self.exchange = exchange ?? transport.exchange
         self.download = download ?? transport.download
@@ -159,7 +164,7 @@ public final class AppHost: ObservableObject {
             }
             if self.engine.boot(database: store.database) { self.open = store } else { self.report() }
             let pos = self.engine.syncs ? self.position() : [:]
-            let first = self.engine.syncs && pos["bootstrap"] == "needed"
+            let first = self.engine.syncs && self.syncsWithServer && pos["bootstrap"] == "needed"
             DispatchQueue.main.async { self.fetchingFirst = first }
             self.loadNoticesIfNeeded(from: pos)
             self.draw()
@@ -295,7 +300,7 @@ public final class AppHost: ObservableObject {
                     self.report()
                 }
             }
-            guard let leaving, self.pending() > 0 else { return change() }
+            guard self.syncsWithServer, let leaving, self.pending() > 0 else { return change() }
             self.run(leaving) { _ in change() }
             self.network.asyncAfter(deadline: .now() + self.leaveWithin) { self.thread.run(change) }
         }
@@ -304,7 +309,7 @@ public final class AppHost: ObservableObject {
     /// Fetch the page a `more` element stands for and hand it to the app,
     /// which keeps it and says whether more lies below.
     public func loadMore(_ key: String, query: String) {
-        guard paging[key] != .loading else { return }
+        guard syncsWithServer, paging[key] != .loading else { return }
         paging[key] = .loading
         thread.run {
             guard let store = self.open else { return self.paged(key, failed: true) }
@@ -395,10 +400,10 @@ public final class AppHost: ObservableObject {
     // The schedule starts a pass on the main thread.
     private func pass() {
         thread.run {
-            guard let store = self.open, self.engine.syncs else {
+            guard let store = self.open, self.engine.syncs, self.syncsWithServer else {
                 // Nothing can sync. Say the pass ended, or the schedule
                 // would wait for it and never start another.
-                return self.ended(ok: self.engine.syncs == false, pending: 0, offline: false, error: nil, nextRelease: nil)
+                return self.ended(ok: self.engine.syncs == false || !self.syncsWithServer, pending: 0, offline: false, error: nil, nextRelease: nil)
             }
             self.run(store) { outcome in
                 self.ended(ok: outcome.ok, pending: outcome.pending, offline: outcome.offline, error: outcome.error, nextRelease: outcome.nextRelease)
@@ -640,7 +645,7 @@ public final class AppHost: ObservableObject {
     private func arrive(at route: Route) {
         let drawn = engine.call("render", route.input()).flatMap { try? Node(json: $0) }
         let pos = engine.syncs ? position() : [:]
-        let first = engine.syncs && pos["bootstrap"] == "needed"
+        let first = engine.syncs && syncsWithServer && pos["bootstrap"] == "needed"
         loadNoticesIfNeeded(from: pos)
         DispatchQueue.main.async {
             self.root = route

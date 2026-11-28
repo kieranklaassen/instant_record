@@ -11,12 +11,12 @@ What the compiled app has no route for comes from your server, and a link from e
 | | Drawn on the device | Drawn by the server |
 |---|---|---|
 | Offline | yes | no |
-| A change ships with | an App Store build | a deploy |
+| A change ships with | an App Store build, or a [release](updates.md) | a deploy |
 | Which | the compiled routes (`local_first`) | all others |
 
-The two do not mix for one address: a page in the compiled app is the compiled one until the next build. Keep what you want to change by deploy out of `local_first`.
+The two do not mix for one address: a page in the compiled app is the compiled one until the next build or [release](updates.md). Keep what you want to change by deploy out of `local_first`.
 
-Stylesheets and scripts come from a `Pages` folder in the app, if it has one. Others are fetched once and kept, so add the folder for a first launch with no network: the generator does not yet.
+Stylesheets and scripts are in the app: the build gathers them in a `Pages` folder the project carries. Others are fetched once and kept.
 
 ## Native parts
 

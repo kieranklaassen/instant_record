@@ -89,6 +89,23 @@ class IosGeneratorTest < Rails::Generators::TestCase
     assert_file "native/ios/Shop/Shop/ShopApp.swift", %r{mount: "/instant_record"}
   end
 
+  test "a standalone app does not sync, and needs its own Ruby" do
+    run_generator %w[Shop --screen mailbox --standalone]
+    assert_file "native/ios/Shop/Shop/ShopApp.swift", /, syncs: false\)/
+
+    output = capture(:stderr) { run_generator %w[Other --hybrid --standalone] }
+    assert_match "--screen", output
+    assert_no_file "native/ios/Other"
+  end
+
+  test "an app that draws pages carries their styles" do
+    run_generator %w[Shop --hybrid --screen mailbox]
+    assert_file "native/ios/Shop/Shop.xcodeproj/project.pbxproj", %r{lastKnownFileType = folder; name = Pages; path = ".*\.build-native/Pages"}
+    assert_file "native/ios/Shop/Shop/ShopApp.swift" do |app|
+      assert_no_match(/syncs: false/, app)
+    end
+  end
+
   test "an app of neither kind is refused, and nothing is written" do
     output = capture(:stderr) { run_generator %w[Shop] }
 

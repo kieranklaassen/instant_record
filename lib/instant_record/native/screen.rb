@@ -511,6 +511,261 @@ module InstantRecord
         inside(node) { yield }
       end
 
+      # -- More controls and presentations.
+
+      def secure_field(name, label: "")
+        control("secure", name, label, "", "", Node.strings)
+      end
+
+      def text_editor(name, label: "", value: "", height: "")
+        node = control("editor", name, label, value, "", Node.strings)
+        node.set("height", height)
+        node
+      end
+
+      # What is typed is performed when it is sent.
+      def search_field(name, label: "Search", value: "", action: "", args: Node.strings)
+        control("search", name, label, value, action, args)
+      end
+
+      # Held down, `held_content` shows the buttons of `held_menu`.
+      def context_menu
+        inside(add("context")) { yield }
+      end
+
+      def held_content
+        inside(add("content")) { yield }
+      end
+
+      def held_menu
+        inside(add("menu")) { yield }
+      end
+
+      # A button that asks first.
+      def confirm(label, title:, yes:, action:, args: Node.strings, note: "", role: "")
+        node = add("confirm")
+        act(node, label, action, args, role)
+        node.set("title", title)
+        node.set("yes", yes)
+        node.set("note", note)
+        node
+      end
+
+      def popover(label, image: "")
+        node = add("popover")
+        node.text = label
+        node.set("image", image)
+        inside(node) { yield }
+      end
+
+      # What stands where there is nothing yet.
+      def empty_state(title, image:, note: "")
+        node = add("empty")
+        node.text = title
+        node.set("image", image)
+        node.set("note", note)
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      def group_box(title = "")
+        node = add("group")
+        node.text = title
+        inside(node) { yield }
+      end
+
+      def labeled_value(label, value)
+        node = add("labeled")
+        node.text = label
+        node.set("value", value)
+        node
+      end
+
+      def web_link(label, url:)
+        node = add("web-link")
+        node.text = label
+        node.set("url", url)
+        node
+      end
+
+      # One over the other.
+      def layers(align: "")
+        node = add("layers")
+        node.set("align", align)
+        inside(node) { yield }
+      end
+
+      # "rectangle", "rounded", "circle", "capsule" or "ellipse".
+      def shape_view(style = "rectangle", color: "tint", width: "", height: "")
+        node = add("shape")
+        node.set("style", style)
+        node.set("color", color)
+        node.set("width", width)
+        node.set("height", height)
+        node
+      end
+
+      # `colors` is their names with spaces between. "linear", "radial",
+      # "elliptical" or "angular".
+      def gradient(colors, style: "linear", height: "")
+        node = add("gradient")
+        node.set("colors", colors)
+        node.set("style", style)
+        node.set("height", height)
+        node
+      end
+
+      def clock_text
+        add("clock")
+      end
+
+      # To a moment, as ISO 8601.
+      def countdown(to)
+        node = add("countdown")
+        node.set("value", to)
+        node
+      end
+
+      # Rows of `table_line`s. With `head: true` the first is their titles.
+      def data_table(head: true)
+        node = add("table")
+        node.set("head", "true") if head
+        inside(node) { yield }
+      end
+
+      def table_line
+        inside(add("line")) { yield }
+      end
+
+      # Several days, as "2026-11-28,2026-11-29".
+      def days_picker(name, label: "", value: "", action: "", args: Node.strings)
+        control("days", name, label, value, action, args)
+      end
+
+      def paste_button(name, action: "", args: Node.strings)
+        control("paste", name, "", "", action, args)
+      end
+
+      # In a list: its rows take another order under a finger. `args` then
+      # hold "order", the rows' ids with commas between. Give each row an id.
+      def reorderable(action:, args: Node.strings)
+        node = add("reorder")
+        node.action = action
+        node.args = args
+        inside(node) { yield }
+      end
+
+      # Two panes where there is room: an iPad, a Mac, an open iPhone Duo.
+      # The block holds a `first_pane` and a `second_pane`.
+      def two_panes
+        inside(add("split")) { yield }
+      end
+
+      def first_pane
+        inside(add("primary")) { yield }
+      end
+
+      def second_pane
+        inside(add("secondary")) { yield }
+      end
+
+      # The first of its children that fits.
+      def first_that_fits
+        inside(add("fit")) { yield }
+      end
+
+      def control_group
+        inside(add("controls")) { yield }
+      end
+
+      # Outside a list: fields and controls in the system's form.
+      def settings_form
+        inside(add("form")) { yield }
+      end
+
+      # A photo the person picks, as base64 JPEG of at most 1024 points a side.
+      def photo_picker(name, label: "Choose a photo", action: "", args: Node.strings)
+        control("photo", name, label, "", action, args)
+      end
+
+      def qr_code(text, width: "160")
+        node = add("code")
+        node.text = text
+        node.set("width", width)
+        node
+      end
+
+      def audio_player(label, url:)
+        node = add("audio")
+        node.text = label
+        node.set("url", url)
+        node
+      end
+
+      # One to five stars.
+      def star_rating(name, label: "", value: "0", action: "", args: Node.strings)
+        control("rating", name, label, value, action, args)
+      end
+
+      # A round picture, or the initials of `name`.
+      def avatar_image(name, url: "", width: "40")
+        node = add("avatar")
+        node.text = name
+        node.set("url", url)
+        node.set("width", width)
+        node
+      end
+
+      def chip(label, action: "", args: Node.strings, selected: false)
+        node = add("chip")
+        act(node, label, action, args, "")
+        node.set("selected", "true") if selected
+        node
+      end
+
+      def notice_banner(text, image: "info.circle", color: "tint")
+        node = add("banner")
+        node.text = text
+        node.set("image", image)
+        node.set("color", color)
+        node
+      end
+
+      # Grey lines where text is on its way.
+      def skeleton(lines: "3")
+        node = add("skeleton")
+        node.set("lines", lines)
+        node
+      end
+
+      # What a finger draws, as an SVG path.
+      def signature_pad(name, height: "160", action: "", args: Node.strings)
+        node = control("signature", name, "", "", action, args)
+        node.set("height", height)
+        node
+      end
+
+      def copy_button(label, value)
+        node = add("copy")
+        node.text = label
+        node.set("value", value)
+        node
+      end
+
+      # Side by side, what is `styled("glass")` in it is drawn as one piece
+      # of glass that parts and meets. Before iOS 26, a plain row.
+      def glass_group
+        inside(add("glass")) { yield }
+      end
+
+      # In a toolbar: the system's Edit, which shows the handles of a list's
+      # `reorderable` rows. `position` is as for a button.
+      def edit_button(position: "")
+        node = add("edit")
+        node.set("position", position)
+        node
+      end
+
       private
 
       def control(kind, name, label, value, action, args)

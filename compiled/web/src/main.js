@@ -525,6 +525,7 @@ async function openApp() {
     if (result.reads) window.__spinel.reads = result.reads;
     marks.firstResponse = performance.now();
     marks.firstRequestMs = result.ms;
+    marks.firstStatus = result.status;
     if (finalPath !== location.pathname + location.search) history.replaceState(null, "", finalPath);
     // Hand the document to the app's own page: its importmap, Turbo and Stimulus take over from here.
     document.open();

@@ -233,6 +233,15 @@ struct NodeView: View {
     @Environment(\.opens) private var opens
 
     var body: some View {
+        // Most elements carry none, and a list of many rows is spared the wrapping.
+        if node.prop("with").isEmpty {
+            drawn
+        } else {
+            drawn.modifier(Modified(list: Modified.parse(node.prop("with"))) { host.perform($0, args: node.args, on: route) })
+        }
+    }
+
+    @ViewBuilder private var drawn: some View {
         switch node.kind {
         case "screen", "navigation": page
         case "list": list
@@ -249,6 +258,7 @@ struct NodeView: View {
         case "more": more
         case "swift": swift
         case "web": web
+        case let kind where MoreElementView.kinds.contains(kind): MoreElementView(node: node, route: route, host: host)
         case let kind where ElementView.kinds.contains(kind): ElementView(node: node, route: route, host: host)
         default: EmptyView()
         }
@@ -278,7 +288,7 @@ struct NodeView: View {
         let fields = under.filter { $0.kind == "field" }
         let blank = !fields.isEmpty && fields.allSatisfy { shown($0).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         return Group {
-            if content.allSatisfy({ ["list", "navigation", "swift", "web", "scroll"].contains($0.node.kind) }) {
+            if content.allSatisfy({ ["list", "navigation", "swift", "web", "scroll", "split", "form", "empty"].contains($0.node.kind) }) {
                 each(content)
             } else {
                 VStack(alignment: .leading, spacing: 8) { each(content) }

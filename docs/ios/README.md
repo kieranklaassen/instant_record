@@ -14,13 +14,17 @@ There are three ways to put a Rails app on an iPhone with InstantRecord. They mi
 
 Start with Rails pages when you want to ship often. Write a Ruby screen where a list must open at once and work offline. Write SwiftUI where a view needs gestures, animation or a device feature. [Mixing the three](mixing.md) explains how each opens the others.
 
+[Kinds of app](kinds.md): all native or mixed, with a server or without.
+
 1. [Getting started](getting-started.md): from a Rails app to a running simulator
-2. [Ruby screens](ruby-screens.md): the Ruby DSL
+2. [Ruby screens](ruby-screens.md): the Ruby DSL, and [styles on anything](elements.md)
 3. [SwiftUI views](swiftui-views.md): props and actions, typed
 4. [Rails pages](rails-pages.md): native tabs, bars, buttons and menus from HTML
 5. [Mixing the three](mixing.md): tabs, links and embedding
 6. [The device](capabilities.md): sound, haptics, location and any other API
-7. [iPhone, iPad and Mac](platforms.md)
-8. [Audit](audit.md): all of iOS, and how you reach each part
+7. [iPhone, iPad, Mac and iPhone Duo](platforms.md)
+8. [Updates without an app build](updates.md)
+9. [Audit](audit.md): iOS's patterns, and how you reach each
+10. [Coverage](coverage.md): every view, modifier and framework of the SDK, and what covers it
 
 [native/ios/README.md](../../native/ios/README.md) is the reference for the renderer, themes, sync and the Inbox demo.
