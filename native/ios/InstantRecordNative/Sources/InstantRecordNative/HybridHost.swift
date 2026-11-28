@@ -40,6 +40,7 @@ public final class HybridHost: ObservableObject {
     /// The release last taken over the air, or why one was not.
     @Published public private(set) var update: Result<Int, Error>?
     private var reading = false
+    private var releasing = false
 
     /// - app: the compiled app, started. A tab that names its first screen is
     ///   drawn by it.
@@ -92,9 +93,16 @@ public final class HybridHost: ObservableObject {
     public func front() {
         Task {
             await refresh()
-            guard let releases else { return }
+        }
+        // Not after the config: a server that never ends it would end this.
+        Task {
+            guard let releases, !releasing else { return }
+            releasing = true
+            defer { releasing = false }
+            await site.heed(releases, mount: mount, prepare: prepare)
             await site.retire(releases, mount: mount, prepare: prepare)
             update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app] in app?.status.pending ?? 0 })
+            await releases.tell()
         }
     }
 
