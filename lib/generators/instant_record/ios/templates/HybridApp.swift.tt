@@ -33,7 +33,7 @@ struct <%= app_name %>App: App {
         let engine: Engine = defaults.bool(forKey: "dev") ? HTTPEngine(server: address + "<%= mount_path %>") : LibraryEngine()
         let app = AppHost(engine: engine, root: Route("<%= options[:screen] %>"), views: views, store: { _ in
             AppHost.Store(database: folder.appending(path: "app.sqlite3").path, endpoint: address + "<%= mount_path %>")
-        })
+        }<% if standalone? %>, syncs: false<% end %>)
         app.start()
         _host = StateObject(wrappedValue: HybridHost(server: server, mount: "<%= mount_path %>", app: app, screens: rubyScreens, capabilities: capabilities))
 <% else -%>

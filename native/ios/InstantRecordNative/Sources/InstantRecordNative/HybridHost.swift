@@ -105,6 +105,8 @@ public final class HybridHost: ObservableObject {
         let kept = Set(shown.compactMap(\.page).map(ObjectIdentifier.init))
         for page in dropped where !kept.contains(ObjectIdentifier(page)) { app?.visited([], in: ObjectIdentifier(page)) }
         if !shown.contains(where: { $0.id == selected }) { selected = shown[entry ?? 0].id }
-        for tab in shown where tab.tab.eager { tab.page?.load() }
+        // The one on show now, so that it is drawn by the time it is seen, and
+        // those that ask for it.
+        for tab in shown where tab.tab.eager || tab.id == selected { tab.page?.load() }
     }
 }

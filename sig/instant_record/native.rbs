@@ -16,6 +16,7 @@ module InstantRecord
       attr_accessor link_params: Hash[String, String]
       attr_accessor args: Hash[String, String]
       def self.strings: () -> Hash[String, String]
+      def styled: (String name, ?String value) -> InstantRecord::Native::Node
       def set: (String name, String value) -> nil
       def json: () -> String
       def write: (String out) -> String
@@ -33,6 +34,31 @@ module InstantRecord
       def field: (String name, ?label: String, ?value: String, ?multiline: bool) -> InstantRecord::Native::Node
       def web: (String path) -> InstantRecord::Native::Node
       def more: (String key, query: String) -> InstantRecord::Native::Node
+      def secure_field: (String name, ?label: String) -> InstantRecord::Native::Node
+      def text_editor: (String name, ?label: String, ?value: String, ?height: String) -> InstantRecord::Native::Node
+      def search_field: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
+      def confirm: (String label, title: String, yes: String, action: String, ?args: Hash[String, String], ?note: String, ?role: String) -> InstantRecord::Native::Node
+      def popover: (String label, ?image: String) -> InstantRecord::Native::Node
+      def empty_state: (String title, image: String, ?note: String) -> InstantRecord::Native::Node
+      def labeled_value: (String label, String value) -> InstantRecord::Native::Node
+      def web_link: (String label, url: String) -> InstantRecord::Native::Node
+      def shape_view: (?String style, ?color: String, ?width: String, ?height: String) -> InstantRecord::Native::Node
+      def gradient: (String colors, ?style: String, ?height: String) -> InstantRecord::Native::Node
+      def countdown: (String to) -> InstantRecord::Native::Node
+      def data_table: (?head: bool) -> InstantRecord::Native::Node
+      def days_picker: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
+      def paste_button: (String name, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
+      def reorderable: (action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
+      def photo_picker: (String name, ?label: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
+      def qr_code: (String text, ?width: String) -> InstantRecord::Native::Node
+      def audio_player: (String label, url: String) -> InstantRecord::Native::Node
+      def star_rating: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
+      def avatar_image: (String name, ?url: String, ?width: String) -> InstantRecord::Native::Node
+      def chip: (String label, ?action: String, ?args: Hash[String, String], ?selected: bool) -> InstantRecord::Native::Node
+      def notice_banner: (String text, ?image: String, ?color: String) -> InstantRecord::Native::Node
+      def skeleton: (?lines: String) -> InstantRecord::Native::Node
+      def signature_pad: (String name, ?height: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
+      def copy_button: (String label, String value) -> InstantRecord::Native::Node
       def toggle: (String name, ?label: String, ?on: bool, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def slider: (String name, ?label: String, ?value: String, ?min: String, ?max: String, ?step: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def stepper: (String name, ?label: String, ?value: String, ?min: String, ?max: String, ?step: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node

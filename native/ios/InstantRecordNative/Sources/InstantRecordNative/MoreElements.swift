@@ -1,0 +1,315 @@
+import CoreImage.CIFilterBuiltins
+import PhotosUI
+import SwiftUI
+
+/// Elements that bring a presentation, a gesture or a picker with them.
+struct MoreElementView: View {
+    static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "popover", "empty", "group", "labeled", "web-link", "layers",
+                                     "shape", "gradient", "clock", "table", "days", "paste", "reorder", "split", "fit", "controls", "form",
+                                     "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy"]
+    let node: Node
+    let route: Route
+    @ObservedObject var host: AppHost
+    @Environment(\.theme) private var theme
+    @Environment(\.openURL) private var openURL
+
+    private var value: String { host.typed[route]?[node.prop("name")] ?? node.prop("value") }
+    private var text: Binding<String> { Binding(get: { value }, set: { host.typed[route, default: [:]][node.prop("name")] = $0 }) }
+    private func put(_ value: String) {
+        text.wrappedValue = value
+        if !node.action.isEmpty { act() }
+    }
+    private func act() { if !node.action.isEmpty { host.perform(node.action, args: node.args, on: route) } }
+    private func amount(_ name: String) -> Double { Double(node.prop(name)).flatMap { $0.isFinite ? $0 : nil } ?? 0 }
+    private var children: some View { ForEach(node.keyed) { NodeView(node: $0.node, route: route, host: host) } }
+    private func named(_ kind: String) -> [Node.Keyed] { Node.keyed(node.children(of: kind).flatMap(\.children)) }
+    private func part(_ kind: String) -> some View { ForEach(named(kind)) { NodeView(node: $0.node, route: route, host: host) } }
+    private func color(_ text: String) -> Color { Modified.color(text, theme: theme) ?? theme.tint }
+
+    var body: some View {
+        switch node.kind {
+        case "secure": SecureField(node.text, text: text).textFieldStyle(.roundedBorder).accessibilityIdentifier(node.prop("name"))
+        case "editor": TextEditor(text: text).frame(minHeight: max(60, amount("height"))).accessibilityIdentifier(node.prop("name")).accessibilityLabel(node.text)
+        case "search":
+            HStack {
+                Image(systemName: "magnifyingglass").foregroundStyle(theme.muted).accessibilityHidden(true)
+                TextField(node.text, text: text).onSubmit(act).submitLabel(.search).accessibilityIdentifier(node.prop("name"))
+                if !value.isEmpty { Button { put("") } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(theme.muted).accessibilityLabel("Clear") }
+            }
+            .padding(10)
+            .background(theme.fill ?? .gray.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        case "context": part("content").contextMenu { part("menu") }
+        case "confirm": Confirm(node: node, act: act)
+        case "popover": Popover(label: node.text, image: node.prop("image")) { children }
+        case "empty":
+            ContentUnavailableView { Label(node.text, systemImage: Icons.symbol(node.prop("image"))) } description: { Text(node.prop("note")) } actions: { children }
+        case "group": GroupBox(node.text) { VStack(alignment: .leading, spacing: 8) { children }.frame(maxWidth: .infinity, alignment: .leading) }
+        case "labeled": LabeledContent(node.text) { if node.children.isEmpty { Text(node.prop("value")) } else { children } }
+        case "web-link": if let url = URL(string: node.prop("url"))?.web { Link(node.text, destination: url) }
+        case "layers": ZStack(alignment: node.prop("align") == "bottom" ? .bottom : node.prop("align") == "top" ? .top : .center) { children }
+        case "shape": shape.frame(width: side("width"), height: side("height"))
+        case "gradient": gradient.frame(height: side("height"))
+        case "clock":
+            TimelineView(.periodic(from: .now, by: 1)) { Text($0.date, style: .time).monospacedDigit() }
+        case "countdown": if let end = Moment.date(node.prop("value")) { Text(timerInterval: Date.now...max(end, .now), countsDown: true).monospacedDigit() }
+        case "table": table
+        case "days": Days(name: node.text, value: value, put: put)
+        case "paste": PasteButton(payloadType: String.self) { words in DispatchQueue.main.async { put(words.joined(separator: "\n")) } }
+        case "reorder": Reorder(node: node, route: route, host: host)
+        case "split": Split { part("primary") } secondary: { part("secondary") }
+        case "fit": ViewThatFits { children }
+        case "controls": ControlGroup { children }
+        case "form": Form { children }.formStyle(.grouped)
+        case "photo": Photo(label: node.text, put: put)
+        case "code": Code(text: node.text).frame(width: side("width") ?? 160, height: side("width") ?? 160).accessibilityLabel("Code")
+        case "audio": AudioBar(node: node, host: host)
+        case "rating":
+            HStack(spacing: 4) {
+                ForEach(1..<6) { star in
+                    Button { put(String(star)) } label: { Image(systemName: star <= (Int(value) ?? 0) ? "star.fill" : "star") }.buttonStyle(.plain)
+                }
+            }
+            .foregroundStyle(.yellow)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(node.text.isEmpty ? "Rating" : node.text)
+            .accessibilityValue("\(value.isEmpty ? "0" : value) of 5")
+            .accessibilityAdjustableAction { way in put(String(min(5, max(1, (Int(value) ?? 0) + (way == .increment ? 1 : -1))))) }
+        case "avatar": avatar
+        case "chip":
+            Button(action: act) { Text(node.text).font(.subheadline).padding(.horizontal, 12).padding(.vertical, 6) }
+                .buttonStyle(.plain)
+                .background(node.prop("selected") == "true" ? theme.tint : theme.fill ?? .gray.opacity(0.15), in: Capsule())
+                .foregroundStyle(node.prop("selected") == "true" ? Color.white : theme.ink)
+                .accessibilityAddTraits(node.prop("selected") == "true" ? .isSelected : [])
+        case "banner":
+            Label(node.text, systemImage: Icons.symbol(node.prop("image")))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+                .background(color(node.prop("color")).opacity(0.15), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        case "skeleton": VStack(alignment: .leading) { ForEach(0..<min(20, max(1, Int(amount("lines")))), id: \.self) { _ in Text("Loading this line of text") } }.redacted(reason: .placeholder)
+        case "signature": Signature(put: put).frame(height: side("height") ?? 160)
+        case "copy":
+            Button { Task { try? await host.capabilities?.call("clipboard.write", ["text": node.prop("value")]) } } label: { Label(node.text, systemImage: "doc.on.doc") }
+        default: EmptyView()
+        }
+    }
+
+    private func side(_ name: String) -> CGFloat? { amount(name) > 0 ? amount(name) : nil }
+
+    @ViewBuilder private var shape: some View {
+        let fill = color(node.prop("color"))
+        switch node.prop("style") {
+        case "circle": Circle().fill(fill)
+        case "capsule": Capsule().fill(fill)
+        case "ellipse": Ellipse().fill(fill)
+        case "rounded": RoundedRectangle(cornerRadius: 16, style: .continuous).fill(fill)
+        default: Rectangle().fill(fill)
+        }
+    }
+
+    @ViewBuilder private var gradient: some View {
+        let colors = node.prop("colors").split(separator: " ").map { color(String($0)) }
+        switch node.prop("style") {
+        case "radial": RadialGradient(colors: colors, center: .center, startRadius: 0, endRadius: 200)
+        case "angular": AngularGradient(colors: colors, center: .center)
+        default: LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+    }
+
+    private var table: some View {
+        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+            ForEach(Array(node.children(of: "line").enumerated()), id: \.offset) { n, line in
+                GridRow {
+                    ForEach(Node.keyed(line.children)) { NodeView(node: $0.node, route: route, host: host).fontWeight(n == 0 && node.prop("head") == "true" ? .semibold : nil) }
+                }
+                if n == 0, node.prop("head") == "true" { Divider() }
+            }
+        }
+    }
+
+    private var avatar: some View {
+        let size = side("width") ?? 40
+        let initials = node.text.split(separator: " ").prefix(2).compactMap(\.first).map(String.init).joined()
+        return AsyncImage(url: URL(string: node.prop("url"), relativeTo: host.site?.server)?.absoluteURL.web) { $0.resizable().scaledToFill() } placeholder: {
+            Text(initials).font(.system(size: size * 0.4, weight: .semibold)).frame(maxWidth: .infinity, maxHeight: .infinity).background(theme.tint.opacity(0.18))
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .accessibilityLabel(node.text)
+    }
+}
+
+private struct Confirm: View {
+    let node: Node
+    let act: () -> Void
+    @State private var asking = false
+    var body: some View {
+        let role: ButtonRole? = node.prop("role") == "destructive" ? .destructive : nil
+        Button(role: role) { asking = true } label: { Text(node.text) }
+            .confirmationDialog(node.prop("title"), isPresented: $asking, titleVisibility: .visible) {
+                Button(node.prop("yes"), role: role, action: act)
+            } message: { if !node.prop("note").isEmpty { Text(node.prop("note")) } }
+    }
+}
+
+private struct Popover<Inside: View>: View {
+    let label: String
+    let image: String
+    @ViewBuilder let inside: () -> Inside
+    @State private var open = false
+    var body: some View {
+        Button { open = true } label: { if image.isEmpty { Text(label) } else { Label(label, systemImage: Icons.symbol(image)) } }
+            .popover(isPresented: $open) { VStack(alignment: .leading, spacing: 10) { inside() }.padding().presentationCompactAdaptation(.popover) }
+    }
+}
+
+/// Two panes where there is room for two: an iPad, a Mac, an open iPhone
+/// Duo, whose fold they keep clear of. One over the other on a phone.
+struct Split<Primary: View, Secondary: View>: View {
+    @ViewBuilder let primary: () -> Primary
+    @ViewBuilder let secondary: () -> Secondary
+    @Environment(\.horizontalSizeClass) private var width
+
+    var body: some View {
+        if #available(iOS 27.1, macOS 27.1, *) {
+            ArrangementView { pane(primary) } secondary: { pane(secondary) }
+        } else if width == .regular {
+            HStack(spacing: 0) {
+                pane(primary)
+                Divider()
+                pane(secondary)
+            }
+        } else {
+            VStack(spacing: 0) {
+                pane(primary)
+                pane(secondary)
+            }
+        }
+    }
+
+    private func pane<Inside: View>(_ inside: () -> Inside) -> some View {
+        VStack(alignment: .leading, spacing: 8) { inside() }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+private struct Days: View {
+    let name: String
+    let value: String
+    let put: (String) -> Void
+    var body: some View {
+        #if os(iOS)
+        MultiDatePicker(name, selection: Binding(
+            get: { Set(value.split(separator: ",").compactMap { Day.date(String($0)) }.map { Calendar.current.dateComponents([.calendar, .era, .year, .month, .day], from: $0) }) },
+            set: { put($0.compactMap { Calendar.current.date(from: $0) }.sorted().map { Day.written($0) }.joined(separator: ",")) }))
+        #else
+        Text(value)
+        #endif
+    }
+}
+
+/// Rows that a finger puts in another order. Ruby hears the ids as they are.
+private struct Reorder: View {
+    let node: Node
+    let route: Route
+    @ObservedObject var host: AppHost
+    @State private var order: [String] = []
+
+    var body: some View {
+        let rows = Dictionary(node.children.map { ($0.id, $0) }) { first, _ in first }
+        let given = node.children.map(\.id)
+        ForEach(order.isEmpty || Set(order) != Set(given) ? given : order, id: \.self) { id in
+            if let row = rows[id] { NodeView(node: row, route: route, host: host) }
+        }
+        .onMove { from, to in
+            var now = order.isEmpty || Set(order) != Set(given) ? given : order
+            now.move(fromOffsets: from, toOffset: to)
+            order = now
+            host.perform(node.action, args: node.args.merging(["order": now.joined(separator: ",")]) { _, new in new }, on: route)
+        }
+        .onChange(of: given) { order = [] }
+    }
+}
+
+/// One photo, as a small JPEG in base64, which is what a value can hold. A
+/// large file is sync_file's.
+private struct Photo: View {
+    let label: String
+    let put: (String) -> Void
+    @State private var chosen: PhotosPickerItem?
+    var body: some View {
+        PhotosPicker(selection: $chosen, matching: .images) { Label(label, systemImage: "photo.on.rectangle") }
+            .onChange(of: chosen) { _, item in
+                Task {
+                    guard let data = try? await item?.loadTransferable(type: Data.self), let small = Picture.small(data) else { return }
+                    put(small.base64EncodedString())
+                }
+            }
+    }
+}
+
+enum Picture {
+    /// At most `side` points a side.
+    static func small(_ data: Data, side: CGFloat = 1024) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: side] as CFDictionary) else { return nil }
+        let out = NSMutableData()
+        guard let file = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(file, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        return CGImageDestinationFinalize(file) ? out as Data : nil
+    }
+}
+
+private struct Code: View {
+    let text: String
+    var body: some View {
+        if let image = Self.image(text) { Image(decorative: image, scale: 1).interpolation(.none).resizable().scaledToFit() }
+    }
+
+    static func image(_ text: String) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        return filter.outputImage.flatMap { CIContext().createCGImage($0, from: $0.extent) }
+    }
+}
+
+private struct AudioBar: View {
+    let node: Node
+    let host: AppHost
+    @State private var playing = false
+    var body: some View {
+        Button {
+            let url = URL(string: node.prop("url"), relativeTo: host.site?.server)?.absoluteString ?? ""
+            let start = !playing
+            playing = start
+            Task {
+                do { try await host.capabilities?.call(start ? "audio.play" : "audio.stop", ["url": url]) } catch { playing = false }
+            }
+        } label: { Label(node.text, systemImage: playing ? "stop.circle.fill" : "play.circle.fill").font(.title3) }
+    }
+}
+
+/// What a finger draws, as an SVG path.
+private struct Signature: View {
+    let put: (String) -> Void
+    @State private var lines: [[CGPoint]] = []
+    var body: some View {
+        Canvas { context, _ in
+            for line in lines {
+                var path = Path()
+                path.addLines(line)
+                context.stroke(path, with: .foreground, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+            }
+        }
+        .background(.gray.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { touch in
+                if touch.translation == .zero || lines.isEmpty { lines.append([touch.location]) } else { lines[lines.count - 1].append(touch.location) }
+            }
+            .onEnded { _ in put(Self.svg(lines)) })
+        .accessibilityLabel("Signature")
+    }
+
+    static func svg(_ lines: [[CGPoint]]) -> String {
+        lines.map { line in line.enumerated().map { "\($0 == 0 ? "M" : "L")\(Int($1.x)) \(Int($1.y))" }.joined(separator: " ") }.joined(separator: " ")
+    }
+}

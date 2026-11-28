@@ -62,6 +62,44 @@ class LettersScreen < InstantRecord::Native::Screen
         end
         more "older:letters", query: "type=Letter&before_id=" + @box.letters.last.id unless @box.letters.empty?
         web "/letters/summary"
+        text("Styled").styled("font", "title2").styled("padding", "12").styled("glass")
+        secure_field "pass", label: "Password"
+        text_editor "notes", height: "90"
+        search_field "q", action: "find"
+        context_menu do
+          held_content { text "Hold me" }
+          held_menu { button "Copy", action: "copy" }
+        end
+        confirm "Delete", title: "Sure?", yes: "Delete", action: "gone", role: "destructive"
+        popover("More", image: "info") { text "Inside" }
+        empty_state("None", image: "inbox") { button "Add", action: "add" }
+        group_box("Box") { labeled_value "Size", "3" }
+        web_link "Site", url: "https://example.com"
+        layers { shape_view "circle", color: "red", width: "40", height: "40" }
+        gradient "red blue", height: "20"
+        clock_text
+        countdown "2026-12-01T00:00:00Z"
+        data_table { table_line { text "A" } }
+        days_picker "days"
+        paste_button "pasted"
+        reorderable(action: "sort") { row(id: "r1") { text "Row" } }
+        two_panes do
+          first_pane { text "Left" }
+          second_pane { text "Right" }
+        end
+        first_that_fits { text "Wide" }
+        control_group { button "One", action: "one" }
+        photo_picker "photo"
+        qr_code "https://example.com"
+        audio_player "Song", url: "/a.mp3"
+        star_rating "stars", value: "3"
+        avatar_image "Ada Lovelace"
+        chip "New", selected: true
+        notice_banner "Heads up"
+        skeleton
+        signature_pad "sign"
+        settings_form { secure_field "pin" }
+        copy_button "Copy", "text"
         toggle "seen", label: "Seen", on: true, action: "seen"
         slider "size", value: "0.5"
         stepper "count", label: "Count", value: "2", max: "9"

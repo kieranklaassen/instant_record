@@ -881,6 +881,13 @@ module InstantRecord
         FileUtils.cp(final_wasm, File.join(dist, "app-#{wasm_digest}.wasm"))
       end
 
+      # What pages link beside themselves, for a host that serves no site.
+      public def write_assets(dir, emitted)
+        stage_site_assets(dir, emitted[:app], emitted[:emit])
+        public_dir = File.join(@source_root, "public")
+        Dir.glob(File.join(public_dir, "*.{png,svg,ico,jpg,webp}")).each { |file| FileUtils.cp(file, dir) }
+      end
+
       def stage_site_assets(dist, app, emit)
         assets = File.join(dist, "assets")
         FileUtils.mkdir_p(File.join(assets, "controllers"))

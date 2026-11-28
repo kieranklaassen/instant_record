@@ -172,7 +172,11 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         guard let bundled, path.count > 1 else { return nil }
         let file = bundled.appending(path: String(path.dropFirst())).standardizedFileURL
         // A path with .. in it names nothing outside.
-        guard file.path.hasPrefix(bundled.standardizedFileURL.path + "/"), let data = try? Data(contentsOf: file) else { return nil }
+        guard file.path.hasPrefix(bundled.standardizedFileURL.path + "/") else { return nil }
+        if let data = try? Data(contentsOf: file) { return File(data: data, type: File.type(path)) }
+        // A page names base-1a2b3c4d5e.css, and the build keeps base.css.
+        let plain = file.path.replacingOccurrences(of: #"-[0-9a-f]{8,64}(\.\w+)$"#, with: "$1", options: .regularExpression)
+        guard plain != file.path, let data = FileManager.default.contents(atPath: plain) else { return nil }
         return File(data: data, type: File.type(path))
     }
 
