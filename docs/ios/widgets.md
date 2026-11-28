@@ -17,7 +17,7 @@ bin/rails generate instant_record:ios Shop --screen catalog --widgets stock,orde
 bin/rails "instant_record:native[iphonesimulator]"
 ```
 
-Sizes follow a colon: `--widgets stock:small+accessoryCircular,orders`. Without them a widget is small, medium and large. The sizes are `small`, `medium`, `large`, `extraLarge`, `accessoryCircular`, `accessoryRectangular` and `accessoryInline`, the last three on the lock screen. Run the generator again, with all its options and `--force`, after adding one. In an app made before its widgets, add one line to `ShopApp.swift`, before `host.start()`:
+Sizes follow a colon: `--widgets stock:small+accessoryCircular,orders`. Without them a widget is small, medium and large. The sizes are `small`, `medium`, `large`, `extraLarge`, `accessoryCircular`, `accessoryRectangular` and `accessoryInline`, the last three on the lock screen. Run the generator again, with all its options and `--force`, after adding one. In an app made before its widgets, add one line to `ShopApp.swift`, before `host.start()` (`app.widgets` and `app.start()` in a hybrid app with Ruby screens):
 
 ```swift
 host.widgets = appWidgets
