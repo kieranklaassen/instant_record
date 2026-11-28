@@ -56,15 +56,15 @@ Roundhouse and Spinel are built from source checkouts. Nothing says which build 
 
 ### Key Technical Decisions
 
-- KTD1. **Files in the gem, used in place.** Spinel finds `lib`, `packages` and `builtins` beside its own binary, verified by running a copy elsewhere. `toolchain.json` in the gem lists every file with SHA-256, size and mode; symlinks are listed with their target. The toolchain's digest is the SHA-256 of that list and the pinned downloads, so a file that changes changes the digest. Files not listed (Vite's `.vite-temp`) are ignored.
+- KTD1. **Files in the gem, used in place.** Spinel finds `lib`, `packages` and `builtins` beside its own binary, verified by running a copy elsewhere. `toolchain.json` in the gem lists every file with SHA-256, size and whether it is executable (a umask changes the rest of a mode). The digest is the SHA-256 of that packed list and the pinned downloads. A build checks each listed file's size and executable bit, and hashes `spinel`, `spin` and `roundhouse`; the doctor hashes every file. The gem holds no symlink, which RubyGems warns about: `.bin/vite` is a small file that imports Vite. Files not listed (Vite's `.vite-temp`) are ignored.
 - KTD2. **`instant_record` pins the digest.** `lib/instant_record/compiler/toolchain_lock.json` holds the version and one digest per platform. `rake toolchain:pin` writes it. A gem that does not match is refused. A locally built gem is accepted only by pinning it, or with `INSTANT_RECORD_TOOLCHAIN_DIGEST`, which names the one digest to accept instead.
 - KTD3. **The WASI SDK is its project's own release archive.** GitHub's release API gives the digests. Measured: 180 MB as released for arm64 macOS; the needed part is 68 MB compressed, the rest of the gem about 50 MB. RubyGems' size limit was not verified. Only the needed members are unpacked.
 - KTD4. **Fetched when first needed.** `Toolchain#fetch("WASI_SDK")` fetches for a gem toolchain. `self[]`, which the doctor uses, does not. Native builds never fetch. `INSTANT_RECORD_TOOLCHAIN_OFFLINE=1` forbids it; `INSTANT_RECORD_TOOLCHAIN_MIRROR` names a folder or URL that holds the archive by file name.
-- KTD5. **The generated `toolchain.env` would shadow the gem.** The install generator therefore stops writing it. An example file left unfilled (`TOOLS=/path/to/a/working/folder`) or with no assignment counts as absent. A file that `INSTANT_RECORD_TOOLCHAIN` names must exist.
-- KTD6. **No dependency from `instant_record` on the toolchain gem.** It is unpublished, and a server that does not compile should not install 50 MB. It is one Gemfile line in a group.
-- KTD7. **Paths are scrubbed with `PathScrubber`, then signed again.** Roundhouse holds 225 paths under the build user's home. On macOS the changed binary gets an ad hoc signature. The build fails when a packed file still holds the home directory.
+- KTD5. **The generated `toolchain.env` would shadow the gem.** The install generator therefore stops writing it. A file counts as absent only when every tool it names still lies under the example's `/path/to/a/working/folder`, or it names none. A file that `INSTANT_RECORD_TOOLCHAIN` names must exist.
+- KTD6. **No dependency from `instant_record` on the toolchain gem.** It is unpublished, and a server that does not compile should not install 50 MB. It is one Gemfile line in a group. A lockfile that lists another platform has to resolve too, so a `ruby` platform gem with no files goes with the platform gems and is refused by name (R4).
+- KTD7. **Paths are scrubbed with `PathScrubber`, then signed again.** Roundhouse holds 225 paths under the build user's home. On macOS the changed binary gets an ad hoc signature. The toolchain folder is scrubbed too, and `packages/*/build` is left out. The build fails when a packed file still holds either path. `/opt/homebrew` in Spinel's OpenSSL flags is not a person's path and stays. Binaries built under home names of different length differ; the same binaries give the same digest.
 - KTD8. **The try server is the standard library's `TCPServer`.** Nothing else is sure to be installed. It binds 127.0.0.1, answers only GET and HEAD for a local Host, and answers the sync path with 503. The archive is a tar of regular files, read with `Gem::Package::TarReader`; any other entry or a path that leaves the folder is refused.
-- KTD9. **An env-file toolchain is identified by the tools it names.** Its digest is over the compiler binaries, Spinel's runtime, `sqlite3.c` and the WASI SDK's version file. It says what compiled, and is not comparable to a gem's digest; the source says which it is.
+- KTD9. **An env-file toolchain is identified by the tools it names.** Its digest is over Spinel's `bin/spinel`, `bin/spin`, `lib`, `builtins` and packages, Roundhouse, `sqlite3.c`, the SDK's version file and the node modules' lock. What is absent is recorded as absent, since a native build has no SDK. It says what compiled, and is not comparable to a gem's digest; the source says which it is.
 - KTD10. **Versions.** The toolchain gem has its own version, `0.1.0`, since its parts change on their own days. `toolchain.json` records the commits of Spinel and Roundhouse and the versions of the SDK, SQLite and Vite.
 
 ### High-Level Technical Design
@@ -83,6 +83,11 @@ flowchart TB
   P -->|yes| G["gem toolchain"]
   G --> F["fetch WASI_SDK: cache, else pinned download"]
 ```
+
+- KTD11. **`resolve` raises and `find` does not.** Compile, native, mcp and doctor resolve. Replay and the parity tests find, and take a `Toolchain` or a path.
+- KTD12. **Cached objects follow the toolchain.** The gem's `CACHE` is a folder per digest, so `libsqlite3.a` of one toolchain is never linked by another. For env files the key gains `sqlite3.c`'s digest and the SDK version.
+- KTD13. **Spinel's packed members:** `bin/spinel`, `bin/spin`, `bin/spinel_rbs_extract`, `lib`, `packages` without `build`, `builtins`, `Makefile`, licences. The iOS build reads `Makefile` and the C sources.
+- KTD14. **`try` is in the gem**, as a task and as `exe/instant_record_try`, since a person who tries it may have no app.
 
 ### Assumptions
 
@@ -118,7 +123,7 @@ flowchart TB
 
 - **Goal:** Folder in, gem out, twice the same digest. **Requirements:** R1, R10.
 - **Files:** `toolchain/instant_record-toolchain.gemspec`, `toolchain/lib/…`, `toolchain/LICENSES.md`, `toolchain/licenses/`, `lib/instant_record/compiler/toolchain_package.rb`, `Rakefile`, `test/toolchain_package_test.rb`.
-- **Test scenarios:** a fake folder packs; missing tool named; a home path is scrubbed or refused; the digest is the same from two folders at different paths; licences present; a relative symlink kept, one that leaves refused.
+- **Test scenarios:** a fake folder packs; missing tool named; a home path is scrubbed or refused; the digest is the same from two folders at different paths; licences present; no symlink packed.
 
 ### U5. setup
 
@@ -135,13 +140,17 @@ flowchart TB
 
 ### U8. Proof
 
-- AE1 by hand, in a temporary directory, the compile under the lock.
+- AE1 by hand, in a temporary directory, the compile under the lock; then the iOS simulator library and a lockfile with `x86_64-linux`.
 
 ## Verification Contract
 
 - `bundle exec rake test`; `gem build` without warnings for both gemspecs.
 - Demo `bin/rails test`, since a generator changes.
 - AE1 as written, then the compiled demo opened in a browser through `try` with no network.
+
+## Plan review
+
+One combined coherence, feasibility and scope reviewer (lite, no cross-model pass). Ten findings, all taken into KTD1, KTD5, KTD6, KTD7, KTD9 and KTD11 to KTD14.
 
 ## Definition of Done
 
