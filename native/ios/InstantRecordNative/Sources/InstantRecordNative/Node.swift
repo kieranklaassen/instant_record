@@ -15,10 +15,6 @@ public struct Node: Decodable, Equatable {
     public let props: [String: String]
     public let children: [Node]
 
-    public init(json: String) throws {
-        self = try JSONDecoder().decode(Node.self, from: Data(json.utf8))
-    }
-
     public func prop(_ name: String) -> String { props[name] ?? "" }
     public func children(of kind: String) -> [Node] { children.filter { $0.kind == kind } }
 
@@ -34,6 +30,13 @@ public struct Node: Decodable, Equatable {
         public let key: String
         public let node: Node
         public var id: String { key }
+    }
+}
+
+// Not in the struct, so that it keeps the init Swift gives it.
+extension Node {
+    public init(json: String) throws {
+        self = try JSONDecoder().decode(Node.self, from: Data(json.utf8))
     }
 }
 

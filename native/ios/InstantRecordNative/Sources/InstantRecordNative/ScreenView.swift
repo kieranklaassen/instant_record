@@ -39,8 +39,9 @@ public struct AppView: View {
                 // A first screen put in another's place starts afresh.
                 ScreenView(route: host.root, host: host, first: true, waiting: waiting)
                     .id(host.root)
-                    .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views) }
+                    .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views).modifier(ZoomArrival(route: $0)) }
             }
+            .modifier(ZoomStack())
         }
         .background { theme.page?.ignoresSafeArea() }
         .sheet(isPresented: Binding(get: { host.sheet != nil }, set: { if !$0 { host.sheet = nil } })) {
@@ -164,7 +165,8 @@ struct SheetView: View {
     }
 
     private var stack: some View {
-        NavigationStack(path: $path) { place(route).navigationDestination(for: Route.self) { place($0) } }
+        NavigationStack(path: $path) { place(route).navigationDestination(for: Route.self) { place($0).modifier(ZoomArrival(route: $0)) } }
+            .modifier(ZoomStack())
     }
 
     private func place(_ route: Route) -> some View {
@@ -204,6 +206,10 @@ struct ScreenView: View {
     let waiting: String
     @ObservedObject private var watched: AppHost
     @Environment(\.theme) private var theme
+    // The host forgets a screen as it begins to leave, and it is seen until
+    // it has left.
+    private final class Last { var at: (route: Route, node: Node)? }
+    @State private var last = Last()
 
     init(route: Route, host: AppHost, first: Bool, waiting: String = "Loading") {
         self.route = route
@@ -220,11 +226,16 @@ struct ScreenView: View {
                 .foregroundStyle(theme.muted)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background { theme.page?.ignoresSafeArea() }
-        } else if let screen = host.screens[route] {
-            NodeView(node: screen, route: route, host: host, first: first)
+        } else if let screen = drawn {
+            NodeView(node: screen, route: route, host: host, first: first).modifier(MotionScreen())
         } else {
             Color.clear
         }
+    }
+
+    private var drawn: Node? {
+        if let now = host.screens[route] { last.at = (route, now) }
+        return last.at.flatMap { $0.route == route ? $0.node : nil }
     }
 }
 
@@ -241,6 +252,8 @@ struct NodeView: View {
     /// True for what sits beside fields that are all blank: there is
     /// nothing to send yet.
     var idle = false
+    /// The styles of an element this one stands for, which draws them.
+    var styled = ""
     @Environment(\.theme) private var theme
     @Environment(\.opens) private var opens
 
@@ -249,7 +262,12 @@ struct NodeView: View {
         if node.prop("with").isEmpty {
             drawn
         } else {
-            drawn.modifier(Modified(list: Modified.parse(node.prop("with"))) { host.perform($0, args: node.args, on: route) })
+            let list = Modified.parse(node.prop("with"))
+            if list.contains(where: { Motion.names.contains($0.name) }) {
+                drawn.modifier(Moving(list: list, node: node, route: route, host: host))
+            } else {
+                drawn.modifier(Modified(list: list, act: { host.perform($0, args: node.args, on: route) }, node: node))
+            }
         }
     }
 
@@ -272,6 +290,7 @@ struct NodeView: View {
         case "web": web
         case let kind where MoreElementView.kinds.contains(kind): MoreElementView(node: node, route: route, host: host)
         case let kind where ElementView.kinds.contains(kind): ElementView(node: node, route: route, host: host)
+        case let kind where LocalElementView.kinds.contains(kind): LocalElementView(node: node, route: route, host: host)
         default: EmptyView()
         }
     }
@@ -286,7 +305,7 @@ struct NodeView: View {
 
     // What a style names is left to it: of two, SwiftUI takes the inner.
     private var text: some View {
-        let named = Set(Modified.parse(node.prop("with")).map(\.name))
+        let named = Modified.named(styled.isEmpty ? node.prop("with") : styled)
         var words = Text(node.text)
         if !named.contains("font") { words = words.font(font) }
         if !named.contains("design") { words = words.fontDesign(face) }
@@ -389,12 +408,16 @@ struct NodeView: View {
     // An icon by what it means, called that aloud. One the table does not
     // know is decoration.
     @ViewBuilder private var image: some View {
-        let picture = Image(systemName: Icons.symbol(node.text)).imageScale(.small).foregroundStyle(tone)
+        let picture = toned(Image(systemName: Icons.symbol(node.text)).imageScale(.small))
         if Icons.spoken(node.text).isEmpty {
             picture.accessibilityHidden(true)
         } else {
             picture.accessibilityLabel(Icons.spoken(node.text))
         }
+    }
+
+    @ViewBuilder private func toned(_ picture: some View) -> some View {
+        if Modified.named(node.prop("with")).contains("color") { picture } else { picture.foregroundStyle(tone) }
     }
 
     #if os(iOS)

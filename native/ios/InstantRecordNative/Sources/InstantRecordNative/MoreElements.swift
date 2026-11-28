@@ -13,10 +13,10 @@ struct MoreElementView: View {
     @Environment(\.theme) private var theme
     @Environment(\.openURL) private var openURL
 
-    private var value: String { host.typed[route]?[node.prop("name")] ?? node.prop("value") }
-    private var text: Binding<String> { Binding(get: { value }, set: { host.typed[route, default: [:]][node.prop("name")] = $0 }) }
+    private var value: String { host.held(node, on: route, usual: node.prop("value")) }
+    private var text: Binding<String> { Binding(get: { host.typed[route]?[node.prop("name")] ?? node.prop("value") }, set: { host.typed[route, default: [:]][node.prop("name")] = $0 }) }
     private func put(_ value: String) {
-        text.wrappedValue = value
+        host.hold(value, node, on: route)
         if !node.action.isEmpty { act() }
     }
     private func act() { if !node.action.isEmpty { host.perform(node.action, args: node.args, on: route) } }
@@ -34,7 +34,7 @@ struct MoreElementView: View {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(theme.muted).accessibilityHidden(true)
                 TextField(node.text, text: text).onSubmit(act).submitLabel(.search).accessibilityIdentifier(node.prop("name"))
-                if !value.isEmpty { Button { put("") } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(theme.muted).accessibilityLabel("Clear") }
+                if !text.wrappedValue.isEmpty { Button { text.wrappedValue = ""; act() } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(theme.muted).accessibilityLabel("Clear") }
             }
             .padding(10)
             .background(theme.fill ?? .gray.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))

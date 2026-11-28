@@ -30,7 +30,10 @@ How common iOS design patterns are reached from this package, and why. Every Vie
 | Two panes side by side | Built in |
 | Search in the bar, dropping in, full-screen cover, a Ruby sheet's detents | View |
 | Split navigation, inspector, multiple windows | View |
-| Hero and zoom transitions, custom animation | View |
+| Matched and zoom transitions, springs, phases, key frames, scroll effects, haptics | Built in: [motion](motion.md) |
+| Drag, swipe away, hold, pinch, turn, reorder outside a list | Built in |
+| State that lives in the view | Built in |
+| Shaders, custom layouts, text renderers | View |
 | Onboarding tips | View (TipKit) |
 
 ## Frameworks

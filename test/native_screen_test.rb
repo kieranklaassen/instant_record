@@ -1,4 +1,5 @@
 require "test_helper"
+require "instant_record/native/vocabulary"
 
 class NativeScreenTest < ActiveSupport::TestCase
   Letter = Struct.new(:id, :from, :subject)
@@ -402,6 +403,53 @@ class NativeScreenTest < ActiveSupport::TestCase
     kinds = ruby.scan(/(?:add|control)\("([a-z-]+)"/).flatten.uniq
     assert_operator kinds.size, :>, 70
     assert_empty kinds.reject { |kind| swift.include?(%("#{kind}")) }
+  end
+
+  test "a gesture is one line of the styles, with an action and args of its own" do
+    node = InstantRecord::Native::Node.new("card")
+    same = node.on_swipe_away("skip", edge: "leading", args: { "id" => "a\"\n1" }, label: "Skip").on_swipe_away("keep", edge: "trailing")
+
+    assert_same node, same
+    lines = node.props.fetch("with").split("\n")
+    assert_equal 2, lines.size
+    skip, keep = lines.map { |line| JSON.parse(line.delete_prefix("gesture ")) }
+    assert_equal ["swipe", "skip", "Skip", { "id" => "a\"\n1" }, { "edge" => "leading", "threshold" => "110" }], skip.values_at("kind", "action", "text", "args", "props")
+    assert_equal ["keep", {}], keep.values_at("action", "args")
+    assert_equal "", node.action
+  end
+
+  test "every gesture is one the vocabulary knows" do
+    node = InstantRecord::Native::Node.new("card")
+    node.on_drag("a").on_swipe_away("a", edge: "top").on_hold("a").on_pinch("a").on_turn("a").on_taps("a").on_pull("a")
+    kinds = node.props.fetch("with").split("\n").map { |line| JSON.parse(line.delete_prefix("gesture "))["kind"] }
+    assert_equal InstantRecord::Native::Vocabulary::GESTURES, kinds
+  end
+
+  test "a pull takes the place of the list's own" do
+    node = InstantRecord::Native::Node.new("list")
+    node.set("refresh", "true")
+    assert_equal "", node.on_pull("more").props.fetch("refresh", "")
+  end
+
+  test "an element with no motion is written as it always was" do
+    assert_equal '{"kind":"text","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[]}', InstantRecord::Native::Node.new("text").json
+  end
+
+  test "locals are declared on the screen, in no child of it" do
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        list { local_value "note", "two\nwords" }
+        local_value "open"
+      end
+    end
+    tree = JSON.parse(screen.new.json)
+    assert_equal({ "local" => "note two words\nopen " }, tree["props"])
+    assert_equal [["list", []]], tree["children"].map { |child| child.values_at("kind", "children") }
+  end
+
+  test "a local is written by an action" do
+    screen = InstantRecord::Native::Screen.new
+    assert_equal ["local:set tab a b", "local:toggle open", "local:step page -1 0 4"], [screen.local_set("tab", "a b"), screen.local_toggle("open"), screen.local_step("page", "-1", "0", "4")]
   end
 
   test "styles keep their order, and a value's line breaks do not make another" do

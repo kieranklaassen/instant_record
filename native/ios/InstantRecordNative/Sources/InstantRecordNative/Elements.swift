@@ -40,7 +40,12 @@ struct ElementView: View {
             }
         case "grid":
             LazyVGrid(columns: [GridItem(.adaptive(minimum: max(40, amount("width"))), spacing: 12)], spacing: 12) { children }
-        case "disclosure": DisclosureGroup(node.text) { children }
+        case "disclosure":
+            if node.prop("name").isEmpty {
+                DisclosureGroup(node.text) { children }
+            } else {
+                DisclosureGroup(node.text, isExpanded: Binding(get: { host.local(node.prop("name"), on: route) == "true" }, set: { host.write($0 ? "true" : "false", to: node.prop("name"), on: route) })) { children }
+            }
         case "label": Label(node.text, systemImage: Icons.symbol(node.prop("image")))
         case "picture":
             AsyncImage(url: url) { $0.resizable().scaledToFit() } placeholder: { theme.fill ?? Color.gray.opacity(0.15) }
@@ -65,10 +70,10 @@ struct ElementView: View {
         ForEach(node.keyed) { NodeView(node: $0.node, route: route, host: host) }
     }
 
-    private var value: String { host.typed[route]?[node.prop("name")] ?? node.prop("value") }
+    private var value: String { host.held(node, on: route, usual: node.prop("value")) }
 
     private func put(_ value: String) {
-        host.typed[route, default: [:]][node.prop("name")] = value
+        host.hold(value, node, on: route)
         if !node.action.isEmpty { host.perform(node.action, args: node.args, on: route) }
     }
 

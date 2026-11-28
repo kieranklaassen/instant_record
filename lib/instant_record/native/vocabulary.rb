@@ -1,0 +1,296 @@
+module InstantRecord
+  module Native
+    # Every name `styled` takes and what its value may be. The tests, the
+    # table in docs/ios/elements.md and `rake native:audit` read it, and in
+    # development it says when a name or a value is not one of these.
+    #
+    # The phone never holds this file. An app that does not know a name
+    # ignores it, so that newer Ruby is drawn by an older app.
+    module Vocabulary
+      # `words` are those Swift looks for, and `usual` the one that stands for
+      # its default. `optional` is true where the value may be left out.
+      Style = Struct.new(:name, :group, :kind, :words, :usual, :optional, :says, keyword_init: true)
+
+      GROUPS = ["Text", "Room", "Look", "Behaviour", "Motion", "Lists", "Spoken", "Typing", "Other"].freeze
+
+      COLORS = %w[tint ink primary muted secondary accent surface page fill red orange yellow green mint teal cyan blue indigo purple pink brown gray white black clear].freeze
+      PLACES = %w[leading trailing top bottom topLeading topTrailing bottomLeading bottomTrailing].freeze
+      CURVES = %w[spring bouncy snappy smooth ease-in ease-out ease-in-out linear].freeze
+      EFFECTS = %w[fade scale blur top bottom leading trailing].freeze
+      FRAMES = %w[scale opacity rotate x y blur].freeze
+      GESTURES = %w[drag swipe hold pinch turn taps pull].freeze
+      # What a style is while `when` does not hold. One that is not here
+      # needs an `else`.
+      RESTS = {
+        "opacity" => "1", "zoom" => "1", "offset-x" => "0", "offset-y" => "0", "rotate" => "0", "rotate-3d" => "0", "blur" => "0",
+        "saturation" => "1", "contrast" => "1", "brightness" => "0", "grayscale" => "0", "hue" => "0", "padding" => "0", "corner" => "0"
+      }.freeze
+      # What else `when` may swap, given an `else`.
+      SWAPPED = %w[color background tint font weight width height border].freeze
+
+      KINDS = {
+        none: "no value",
+        flag: "nothing, `true` or `false`",
+        number: "a number",
+        whole: "a whole number",
+        text: "words",
+        action: "an action's name",
+        color: "a colour",
+        colors: "colours with spaces between",
+        curve: "`default`, `#{CURVES.join("`, `")}`, then seconds, bounce and `delay` with seconds",
+        effects: "one or more of `#{EFFECTS.join("`, `")}`, or `none`",
+        stagger: "its place, counted from 0, then the seconds between two",
+        matched: "a name, and `follow` on all but one of those that share it",
+        phases: "phases with `;` between, each a list of `#{FRAMES.join("`, `")}` with a number",
+        frames: "frames with `;` between, each its seconds and a list as for `phases`",
+        shown: "a local's name, then the value it must have, or `!` and one it must not",
+        when: "a local's name, its value, a style and its value, and `else` with another",
+        key: "one character, pressed with Command, or `return` or `escape`",
+        gesture: "written by the `on_` methods",
+        words: "one of"
+      }.freeze
+
+      module_function
+
+      def all = STYLES.values
+      def names = STYLES.keys
+
+      # What is wrong with a style, as a sentence, or nil.
+      def problem(name, value = "")
+        style = STYLES[name]
+        return unknown(name) unless style
+        return nil if value.empty? && style.optional
+        if style.kind == :when
+          said = when_trouble(value)
+          return said && "styled(\"when\") was given #{value.inspect}: #{said}."
+        end
+        return nil if fits?(style, value)
+
+        given = value.empty? ? "was given nothing" : "was given #{value.inspect}"
+        "styled(#{name.inspect}) #{given}. It takes #{takes(style)}."
+      end
+
+      # As docs/ios/elements.md says it.
+      def takes(style)
+        said = style.kind == :words ? (style.words + [style.usual].compact).map { |word| "`#{word}`" }.join(", ") : KINDS.fetch(style.kind)
+        style.optional && !%i[none flag].include?(style.kind) ? "#{said}, or nothing" : said
+      end
+
+      def unknown(name)
+        near = DidYouMean::SpellChecker.new(dictionary: names).correct(name).first if defined?(DidYouMean::SpellChecker)
+        "styled(#{name.inspect}) is no style this version knows.#{near ? " Did you mean #{near.inspect}?" : ""}"
+      end
+
+      def fits?(style, value)
+        case style.kind
+        when :none then value.empty?
+        when :flag then %w[true false].include?(value)
+        when :number then number?(value)
+        when :whole then value.match?(/\A\d+\z/)
+        when :text then !value.empty?
+        when :action then value.match?(/\A\S.*\z/)
+        when :color then color?(value)
+        when :colors then value.split.any? && value.split.all? { |one| color?(one) }
+        when :words then (style.words + [style.usual].compact).include?(value)
+        when :curve then curve?(value)
+        when :effects then value == "none" || (value.split.any? && (value.split - EFFECTS).empty?)
+        when :stagger then value.split.size.between?(1, 2) && value.split.all? { |one| number?(one) && one.to_f >= 0 }
+        when :matched then value.match?(/\A\S+( follow)?\z/)
+        when :phases then value.split(";").size > 1 && value.split(";").all? { |one| frame?(one.split) }
+        when :frames then value.split(";").any? && value.split(";").all? { |one| seconds?(one.split.first) && frame?(one.split.drop(1)) }
+        when :shown then value.match?(/\A\S+( \S.*)?\z/)
+        when :gesture then gesture?(value)
+        when :key then value.length == 1 || %w[return escape].include?(value)
+        end
+      end
+
+      # "liked true zoom 1.3 else 1"
+      def when_trouble(value)
+        local, held, name, rest = value.split(" ", 4)
+        return "it takes #{KINDS.fetch(:when)}" unless local && held && name
+
+        on, off = rest.to_s.split(" else ", 2)
+        return "#{name} is not a style that can be swapped" unless RESTS.key?(name) || SWAPPED.include?(name)
+        return "#{name} needs an else" if off.nil? && !RESTS.key?(name)
+
+        [on, off].compact.each { |one| said = problem(name, one.to_s) and return said.delete_suffix(".") }
+        nil
+      end
+
+      # Ruby's Float takes "1_000" and " 1", which Swift's Double does not.
+      def number?(text) = text.match?(/\A-?(\d+(\.\d*)?|\.\d+)(e[-+]?\d+)?\z/)
+      def seconds?(text) = number?(text.to_s) && text.to_f >= 0
+      def color?(text) = COLORS.include?(text) || text.match?(/\A#\h{6}\z/)
+
+      def curve?(value)
+        words, delay = value.split(/ ?\bdelay /, 2)
+        return false if value.match?(/\bdelay\z/) || (delay && !seconds?(delay))
+
+        name, *amounts = words.to_s.split
+        (name.nil? || (CURVES + ["default"]).include?(name)) && amounts.size <= 2 && amounts.all? { |one| number?(one) }
+      end
+
+      def frame?(words)
+        words.any? && words.size.even? && words.each_slice(2).all? { |name, amount| FRAMES.include?(name) && number?(amount) }
+      end
+
+      def gesture?(value)
+        require "json"
+        gesture = JSON.parse(value)
+        GESTURES.include?(gesture["kind"]) && ways?(gesture["kind"], gesture["props"] || {})
+      rescue JSON::ParserError, TypeError
+        false
+      end
+
+      def ways?(kind, given)
+        return %w[horizontal vertical any].include?(given.fetch("axis", "any")) if kind == "drag"
+
+        kind != "swipe" || %w[leading trailing top bottom].include?(given["edge"])
+      end
+
+      # The table in docs/ios/elements.md.
+      def table
+        out = +""
+        GROUPS.each do |group|
+          out << "### #{group}\n\n| Name | Value |\n|---|---|\n"
+          all.select { |style| style.group == group }.each { |style| out << "| `#{style.name}` | #{style.says ? "#{style.says}: " : ""}#{takes(style)} |\n" }
+          out << "\n"
+        end
+        out.chomp
+      end
+
+      # Told of each mistake once. Set by the engine in development and test.
+      def watch(&teller)
+        @teller = teller
+        @told = {}
+        @looked = {}
+        Node.prepend(Watched) unless Node < Watched
+      end
+
+      def unwatch = @teller = nil
+
+      def tell(name, value)
+        return unless @teller
+
+        # A value may be another for every row: no more than so many are told,
+        # and what was looked at once is not looked at again on each draw.
+        key = "#{name} #{value}"
+        return if @told.size >= 500 || @looked.key?(key)
+
+        @looked.clear if @looked.size >= 5000
+        @looked[key] = true
+        said = problem(name.to_s, value.to_s)
+        return if said.nil? || @told.key?(said)
+
+        @told[said] = true
+        @teller.call(said, caller_locations(2, 1)&.first)
+      end
+
+      # What development puts over Node. The compiled Node has none of it.
+      module Watched
+        def styled(name, value = "")
+          Vocabulary.tell(name, value)
+          super
+        end
+      end
+
+      STYLES = begin
+        found = {}
+        add = lambda do |group, kind, list, words: nil, usual: nil, optional: false, says: nil|
+          list.split.each do |name|
+            found[name] = Style.new(name: name, group: group, kind: kind, words: words.to_s.split, usual: usual, optional: optional || %i[none flag].include?(kind), says: says).freeze
+          end
+        end
+
+        add.call "Text", :words, "font", words: "largeTitle title title2 title3 headline subheadline body callout footnote caption caption2"
+        add.call "Text", :words, "weight", words: "ultraLight thin light regular medium semibold bold heavy black"
+        add.call "Text", :words, "design", words: "serif rounded monospaced", usual: "default"
+        add.call "Text", :flag, "bold italic underline strike"
+        add.call "Text", :whole, "lines", says: "at most so many"
+        add.call "Text", :words, "align", words: "leading trailing", usual: "center"
+        add.call "Text", :number, "tracking line-spacing"
+        add.call "Text", :words, "case", words: "upper lower"
+        add.call "Text", :none, "monospaced selectable"
+        add.call "Text", :number, "scale", says: "the smallest it may shrink to"
+        add.call "Text", :words, "truncate", words: "head middle", usual: "tail"
+        add.call "Text", :words, "font-width", words: "compressed condensed expanded", usual: "standard"
+        add.call "Text", :words, "type-size", words: "small medium large xLarge xxLarge xxxLarge accessibility1 accessibility2 accessibility3", says: "the largest the text may grow"
+
+        add.call "Room", :number, "padding padding-x padding-y padding-top padding-bottom", optional: true
+        add.call "Room", :number, "width height max-width"
+        add.call "Room", :words, "fill fill-width fill-height", words: PLACES.join(" "), usual: "center", optional: true
+        add.call "Room", :none, "fixed"
+        add.call "Room", :number, "ratio offset-x offset-y priority z"
+
+        add.call "Look", :color, "color background"
+        add.call "Look", :color, "tint border", optional: true
+        add.call "Look", :number, "corner shadow blur", optional: true
+        add.call "Look", :number, "opacity"
+        add.call "Look", :none, "glass material"
+        add.call "Look", :words, "clip", words: "capsule circle", optional: true
+        add.call "Look", :number, "saturation contrast brightness"
+        add.call "Look", :number, "grayscale", optional: true
+        add.call "Look", :number, "hue"
+        add.call "Look", :none, "invert"
+        add.call "Look", :words, "blend", words: "multiply screen overlay", usual: "normal"
+        add.call "Look", :colors, "gradient"
+        add.call "Look", :number, "rotate rotate-3d zoom"
+        add.call "Look", :words, "rendering", words: "hierarchical palette multicolor", usual: "monochrome"
+
+        add.call "Behaviour", :action, "tap long-press"
+        add.call "Behaviour", :words, "button", words: "prominent bordered plain glass glass-prominent", usual: "borderless"
+        add.call "Behaviour", :words, "size", words: "mini small large extraLarge", usual: "regular"
+        add.call "Behaviour", :flag, "disabled hidden"
+        add.call "Behaviour", :words, "keyboard", words: "email number decimal phone url", usual: "default"
+        add.call "Behaviour", :text, "help"
+        add.call "Behaviour", :flag, "touches", says: "whether a finger reaches it"
+        add.call "Behaviour", :gesture, "gesture"
+
+        add.call "Motion", :curve, "animate", optional: true
+        add.call "Motion", :effects, "enter leave", says: "as it is put in or taken out"
+        add.call "Motion", :effects, "appear", says: "the first time it is on show"
+        add.call "Motion", :stagger, "stagger"
+        add.call "Motion", :words, "content", words: "fade number number-down interpolate", usual: "none", says: "how what it says changes"
+        add.call "Motion", :none, "number"
+        add.call "Motion", :matched, "matched"
+        add.call "Motion", :words, "opens", words: "zoom", says: "on a row, from iOS 18"
+        add.call "Motion", :effects, "scroll-effect"
+        add.call "Motion", :number, "parallax", says: "points it lags as it scrolls by"
+        add.call "Motion", :phases, "phases"
+        add.call "Motion", :frames, "keyframes", says: "each time `trigger` changes"
+        add.call "Motion", :frames, "keyframes-loop"
+        add.call "Motion", :words, "symbol", words: "pulse variable bounce wiggle rotate breathe", says: "without end"
+        add.call "Motion", :words, "symbol-change", words: "pulse variable bounce wiggle rotate breathe", says: "each time `trigger` changes"
+        add.call "Motion", :words, "haptic", words: "success warning error selection impact light heavy increase decrease alignment", says: "each time `trigger` changes"
+        add.call "Motion", :text, "trigger", optional: true, says: "or `$` and a local's name"
+        add.call "Motion", :shown, "shown"
+        add.call "Motion", :when, "when"
+        add.call "Motion", :text, "glass-id", says: "in a `glass_group`, from iOS 26"
+
+        add.call "Lists", :words, "separator", words: "hidden", usual: "visible"
+        add.call "Lists", :color, "row-background"
+        add.call "Lists", :number, "insets"
+        add.call "Lists", :words, "list", words: "plain sidebar grouped inset"
+        add.call "Lists", :words, "indicators", words: "hidden", usual: "automatic"
+        add.call "Lists", :none, "snap"
+        add.call "Lists", :words, "labels", words: "hidden", usual: "visible"
+        add.call "Lists", :text, "badge", optional: true
+
+        add.call "Spoken", :text, "label hint value id", optional: true
+        add.call "Spoken", :none, "heading decorative"
+
+        add.call "Typing", :words, "content-type", words: "name username password new-password code email phone url organization address city postcode country"
+        add.call "Typing", :flag, "autocorrect"
+        add.call "Typing", :words, "submit", words: "done go send join route search next continue", usual: "return"
+        add.call "Typing", :words, "dismiss-keyboard", words: "immediately never", usual: "interactively", optional: true
+        add.call "Typing", :key, "shortcut"
+
+        add.call "Other", :words, "anchor", words: "top bottom leading trailing", usual: "center"
+        add.call "Other", :text, "draggable subtitle"
+        add.call "Other", :words, "scheme", words: "dark", usual: "light"
+        add.call "Other", :none, "safe redacted private"
+        found.freeze
+      end
+    end
+  end
+end

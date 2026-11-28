@@ -1,0 +1,94 @@
+require "test_helper"
+require "instant_record/native/vocabulary"
+require "instant_record/native/sdk_audit"
+require "open3"
+require "rbconfig"
+
+class NativeVocabularyTest < ActiveSupport::TestCase
+  Vocabulary = InstantRecord::Native::Vocabulary
+  ROOT = File.expand_path("..", __dir__)
+  SWIFT = "native/ios/InstantRecordNative/Sources/InstantRecordNative"
+
+  # Other tests draw screens, and this process keeps the watch.
+  teardown { Vocabulary.unwatch }
+
+  GOOD = {
+    flag: ["", "true", "false"], number: %w[12 -3 0.5 .5 1.0e-05], whole: %w[0 3], text: ["two words"], action: ["archive"], color: ["tint", "#A1b2C3"], colors: ["red #000000"],
+    curve: ["spring", "spring 0.4 0.2 delay 0.1", "ease-in 1", "default", "delay 1"], effects: ["fade", "fade bottom", "none"], stagger: ["3", "3 0.08"], matched: ["hero", "hero follow"],
+    phases: ["scale 1; scale 1.1 opacity 0.8"], frames: ["0.1 scale 1.3; 0.2 scale 1"], shown: ["open", "tab 2", "tab !2"],
+    when: ["liked true zoom 1.3", "liked true zoom 1.3 else 0.9", "tab 1 color tint else muted"], gesture: ['{"kind":"drag"}', '{"kind":"swipe","props":{"edge":"top"}}'], key: %w[s return], none: [""]
+  }.freeze
+  BAD = {
+    flag: ["yes"], number: ["", "12pt", "1_000", "nan", "."], whole: ["-1", "1.5"], text: [""], action: [""], color: ["", "reddish", "#12345"], colors: ["", "red reddish"],
+    curve: ["wobble", "spring fast", "spring 1 2 3", "spring delay", "spring delay -1"], effects: ["spin", "fade none"], stagger: ["x", "-1", "1 2 3"], matched: ["", "hero leads"],
+    phases: ["scale 1", "scale; scale 1", "size 1; size 2"], frames: ["scale 1", "0.1", "-1 scale 2"], shown: [""],
+    when: ["", "liked true", "liked true zoom big", "liked true zoom 1 else big", "tab 1 color tint", "liked true font", "liked true shadow 3", "liked true gesture {}"], gesture: ["{}", "not json", "[1]", '{"kind":"swipe","props":{"edge":"left"}}', '{"kind":"drag","props":{"axis":"x"}}'], key: ["", "abc"], none: ["x"]
+  }.freeze
+
+  test "every kind of value has a good one and a bad one, and every style a kind" do
+    assert_equal Vocabulary::KINDS.keys.sort, (GOOD.keys + [:words]).sort
+    Vocabulary.all.each do |style|
+      good, bad = style.kind == :words ? [style.words + [style.usual].compact, ["?", ""]] : [GOOD, BAD].map { |by| by.fetch(style.kind) }
+      bad -= [""] if style.optional
+      good.each { |value| assert_nil Vocabulary.problem(style.name, value), "#{style.name} #{value}" }
+      bad.each { |value| assert Vocabulary.problem(style.name, value), "#{style.name} #{value.inspect}" }
+      assert_nil Vocabulary.problem(style.name) if style.optional
+      assert_includes Vocabulary::GROUPS, style.group
+    end
+  end
+
+  test "a mistake is said in a sentence" do
+    assert_equal 'styled("opacty") is no style this version knows. Did you mean "opacity"?', Vocabulary.problem("opacty")
+    assert_equal 'styled("opacity") was given "half". It takes a number.', Vocabulary.problem("opacity", "half")
+    assert_equal 'styled("opacity") was given nothing. It takes a number.', Vocabulary.problem("opacity")
+    assert_equal 'styled("when") was given "tab 1 color tint": color needs an else.', Vocabulary.problem("when", "tab 1 color tint")
+  end
+
+  test "the table and the Swift hold the same names" do
+    assert_empty InstantRecord::Native::SdkAudit::Sources.new(ROOT).vocabulary
+  end
+
+  test "every word is one the Swift looks for" do
+    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,Motion,Gestures}.swift")].map { |path| File.read(path) }.join
+    words = Vocabulary.all.flat_map { |style| style.words.map { |word| [style.name, word] } }
+    words += { "a colour" => Vocabulary::COLORS, "a curve" => Vocabulary::CURVES, "an effect" => Vocabulary::EFFECTS, "a frame" => Vocabulary::FRAMES, "a gesture" => Vocabulary::GESTURES, "when" => Vocabulary::SWAPPED }.flat_map { |name, list| list.map { |word| [name, word] } }
+    assert_empty words.reject { |_, word| swift.include?("\"#{word}\"") }
+    Vocabulary::RESTS.each { |name, rest| assert_includes swift, "\"#{name}\": \"#{rest}\"" }
+  end
+
+  test "every style in the gem and its sample is one it knows" do
+    found = %w[lib/instant_record/native/widget_kit.rb test/native/sample_screen.rb].flat_map do |path|
+      File.read(File.join(ROOT, path)).scan(/styled\("([^"]*)"(?:, "([^"]*)")?\)/).map { |name, value| [path, name, value.to_s] }
+    end
+    assert_operator found.size, :>, 40
+    assert_empty found.filter_map { |_, name, value| Vocabulary.problem(name, value) }
+  end
+
+  test "a mistake is told once, with its line, and the style is kept" do
+    told = []
+    Vocabulary.watch { |said, at| told << [said, at.lineno] }
+    node = nil
+    2.times { node = InstantRecord::Native::Node.new("text").styled("bolt").styled("bold") }
+    line = __LINE__ - 1
+
+    assert_equal 1, told.size
+    assert_match(/styled\("bolt"\)/, told[0][0])
+    assert_equal line, told[0][1]
+    assert_equal "bolt\nbold", node.props["with"]
+  end
+
+  test "a gesture is told nothing of" do
+    told = []
+    Vocabulary.watch { |said, _| told << said }
+    InstantRecord::Native::Node.new("card").on_drag("a").on_hold("b")
+    assert_empty told
+  end
+
+  # The compiled Node is the file as it stands, with no check and no table.
+  test "what the phone compiles holds no vocabulary" do
+    code = 'require "./lib/instant_record/native/node"; InstantRecord::Native::Node.new("text").styled("bolt"); print defined?(InstantRecord::Native::Vocabulary).inspect'
+    out, status = Open3.capture2e(RbConfig.ruby, "-e", code, chdir: ROOT)
+    assert status.success?, out
+    assert_equal "nil", out
+  end
+end

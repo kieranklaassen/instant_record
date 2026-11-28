@@ -48,6 +48,30 @@ class NativeSdkAuditTest < ActiveSupport::TestCase
     refute_includes styled, "largeTitle"
   end
 
+  test "a gesture is claimed by its method" do
+    assert_empty coverage("modifiers" => { "covered" => { "gesture" => "gesture on_drag" } }).problems(ROOT)
+    assert_equal ["modifiers: gesture is covered by gesture styled, which is not in the sources"],
+                 coverage("modifiers" => { "covered" => { "gesture" => "gesture styled" } }).problems(ROOT)
+  end
+
+  test "the table of styles is the one it writes, and check says when it is not" do
+    assert_includes File.read(File.join(ROOT, Audit::STYLES_PAGE)), Audit.styles_table, "run rake native:audit"
+    in_a_copy do |root|
+      FileUtils.mkdir_p(File.join(root, "docs/ios"))
+      Audit::PARTS.values_at("styled", "motion").each do |path|
+        FileUtils.mkdir_p(File.join(root, File.dirname(path)))
+        FileUtils.cp(File.join(ROOT, path), File.join(root, path))
+      end
+      page = File.join(root, Audit::STYLES_PAGE)
+      File.write(page, "Before\n#{Audit::STYLES_FROM}\nold\n#{Audit::STYLES_TO}\nAfter\n")
+      assert_equal ["docs/ios/elements.md is out of date: run rake native:audit"], Audit.styles(root, true)
+      assert_empty Audit.styles(root, false)
+      assert_equal "Before\n#{Audit.styles_table}\nAfter\n", File.read(page)
+      File.write(page, "no marks")
+      assert_equal ["docs/ios/elements.md has lost the marks its table stands between"], Audit.styles(root, false)
+    end
+  end
+
   test "what is called covered must be used by the renderer" do
     found = coverage("modifiers" => { "covered" => { "searchable" => "search_field" } }).problems(ROOT)
     assert_equal ["modifiers: searchable is called covered, and no Swift source of the renderer uses it"], found
@@ -64,9 +88,12 @@ class NativeSdkAuditTest < ActiveSupport::TestCase
     assert_equal Audit::Page.write(coverage), File.read(File.join(ROOT, Audit::PAGE)), "run rake native:audit"
   end
 
+  # What stands for no modifier of its own.
+  UNMATCHED = %w[appear stagger trigger shown when gesture].freeze
+
   test "every styled name is in the checked in file" do
     text = File.read(File.join(ROOT, Audit::COVERAGE))
-    missing = Audit::Sources.new(ROOT).names("styled").uniq.reject { |name| text.match?(/styled #{Regexp.escape(name)}(?![\w-])/) }
+    missing = (Audit::Sources.new(ROOT).names("styled").uniq - UNMATCHED).reject { |name| text.match?(/styled #{Regexp.escape(name)}(?![\w-])/) }
     assert_empty missing
   end
 
