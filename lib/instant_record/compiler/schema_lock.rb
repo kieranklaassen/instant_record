@@ -91,7 +91,7 @@ module InstantRecord
         :model_index,
         :last_outbox_create,
         :last_sync_meta_create,
-        :seed_cache,
+        :seed_templates,
         :context,
         keyword_init: true
       )
@@ -322,7 +322,7 @@ module InstantRecord
           baseline_sql = Array(lock["baseline_schema_sql"])
           context = SqlContext.new
           step_classifications = versions.map { |entry| classify_statements(entry["statements"]) }
-          last_opaque_index = step_classifications.rindex { |stmts| stmts.any? { |kind, _| kind == :opaque } } || -1
+          last_opaque_index = step_classifications.rindex { |classified| opaque?(classified) } || -1
 
           head_schema, snapshots = check_fresh_head_schema(report, baseline_sql, versions, step_classifications, context)
           return if head_schema.nil? || versions.empty?
@@ -336,7 +336,7 @@ module InstantRecord
             model_index: model_index,
             last_outbox_create: last_matching_step_index(versions, OUTBOX_TABLE_PATTERN),
             last_sync_meta_create: last_matching_step_index(versions, SYNC_METADATA_TABLE_PATTERN),
-            seed_cache: { templates: {}, rows: {} },
+            seed_templates: {}.compare_by_identity,
             context: context
           )
 
@@ -346,7 +346,6 @@ module InstantRecord
             starting_points << {
               version: lock["baseline"],
               schema_sql: baseline_sql,
-              remaining_count: versions.size,
               start_idx: -1,
               snapshot: snapshots[:baseline]
             }
@@ -355,7 +354,6 @@ module InstantRecord
             starting_points << {
               version: entry["version"],
               schema_sql: Array(entry["schema_sql"]),
-              remaining_count: versions.size - idx - 1,
               start_idx: idx,
               snapshot: snapshots[idx]
             }
@@ -372,53 +370,32 @@ module InstantRecord
         # Reference HEAD schema built cleanly from start -> HEAD.
         def check_fresh_head_schema(report, baseline_sql, versions, step_classifications, context)
           snapshots = {}
-          capture_snapshots = !versions.empty?
           head_schema = with_sqlite do |db|
-            current_infos = {}
-            current_col_sets = {}
-            supports_serialize = db.respond_to?(:serialize) && db.respond_to?(:deserialize)
-            data_free = baseline_sql.all? { |sql| schema_only_ddl?(classify_statement(sql)) }
+            # Only bytes without rows can start a replay; an unclassified statement may insert some.
+            # A baseline must be schema DDL alone, so an UPDATE there rules them out too.
+            restorable = db.respond_to?(:serialize) && db.respond_to?(:deserialize)
+            latest = nil
 
+            baseline_classified = classify_statements(baseline_sql)
+            restorable &&= baseline_classified.none? { |kind, _| kind == :opaque || kind == :update }
             baseline_sql.each { |sql| execute_sql(db, sql) }
-            if capture_snapshots && !baseline_sql.empty?
-              snapshots[:baseline] = capture_full_snapshot(
-                db,
-                current_infos,
-                current_col_sets,
-                context,
-                capture_bytes: supports_serialize && data_free
-              )
+            unless baseline_sql.empty? || versions.empty?
+              latest = snapshots[:baseline] = capture_snapshot(db, baseline_classified, nil, context, capture_bytes: restorable)
             end
 
             versions.each_with_index do |entry, idx|
               statements = entry["statements"]
               apply_version_transactionally!(db, entry["version"], statements)
-              next unless capture_snapshots
-
               classified = step_classifications[idx]
-              data_free = false if classified.any? { |kind, _| kind == :opaque }
-
-              if statements.empty? && idx > 0
-                snapshots[idx] = snapshots[idx - 1]
-              elsif statements.empty? && !baseline_sql.empty?
-                snapshots[idx] = snapshots[:baseline]
-              else
-                snapshots[idx] = capture_step_snapshot(
-                  db,
-                  classified,
-                  current_infos,
-                  current_col_sets,
-                  context,
-                  capture_bytes: supports_serialize && data_free
-                )
+              restorable &&= !opaque?(classified)
+              unless statements.empty? && latest
+                latest = capture_snapshot(db, classified, latest, context, capture_bytes: restorable)
               end
+              snapshots[idx] = latest
             end
+
             verify_integrity!(db, context)
-            if capture_snapshots && !versions.empty?
-              snapshots[versions.size - 1][:col_sets]
-            else
-              introspect_tables(db, context)
-            end
+            latest ? latest[:col_sets] : introspect_tables(db, context)
           end
           add_check(report, "fresh HEAD schema", :ok, "#{head_schema.size} table(s), PRAGMA integrity_check ok")
           [head_schema, snapshots]
@@ -427,79 +404,58 @@ module InstantRecord
           [nil, nil]
         end
 
-        def capture_full_snapshot(db, current_infos, current_col_sets, context, capture_bytes:)
+        # Carries the columns of untouched tables over from the previous snapshot.
+        # Unclassified statements can change any table, so all are read again.
+        def capture_snapshot(db, classified, previous, context, capture_bytes:)
           schema_sql, tables, has_other_objects = read_master_snapshot(db, context)
-          refresh_all_table_infos!(db, tables, current_infos, current_col_sets, context)
-          {
-            schema_sql: schema_sql,
-            tables: tables,
-            has_other_objects: has_other_objects,
-            table_infos: current_infos.dup,
-            col_sets: current_col_sets.dup,
-            bytes: (capture_bytes && !has_other_objects) ? db.serialize : nil
-          }
-        end
-
-        def capture_step_snapshot(db, classified, current_infos, current_col_sets, context, capture_bytes:)
-          schema_sql, tables, has_other_objects = read_master_snapshot(db, context)
-          if classified.any? { |kind, _| kind == :opaque }
-            refresh_all_table_infos!(db, tables, current_infos, current_col_sets, context)
-          else
-            touched = Set.new
-            classified.each do |kind, tbl|
-              touched << tbl if kind == :create_table || kind == :alter_add
+          table_infos = {}
+          col_sets = {}
+          changed_tables = tables
+          unless opaque?(classified)
+            if previous
+              table_infos = previous[:table_infos].dup
+              col_sets = previous[:col_sets].dup
             end
-            unless touched.empty?
-              tables.each do |table|
-                next unless touched.include?(table.downcase)
-
-                info = table_info(db, table, context)
-                current_infos[table] = info
-                current_col_sets[table] = info.to_set { |_cid, name| name.to_s }
-              end
-            end
+            touched = tables_with_changed_columns(classified)
+            changed_tables = tables.select { |table| touched.include?(table.downcase) }
           end
+          changed_tables.each do |table|
+            table_infos[table] = table_info(db, table, context)
+            col_sets[table] = column_names(table_infos[table])
+          end
+
           {
             schema_sql: schema_sql,
             tables: tables,
-            has_other_objects: has_other_objects,
-            table_infos: current_infos.dup,
-            col_sets: current_col_sets.dup,
+            table_infos: table_infos,
+            col_sets: col_sets,
             bytes: (capture_bytes && !has_other_objects) ? db.serialize : nil
           }
         end
 
-        def schema_only_ddl?(classified)
-          kind = classified[0]
-          kind == :create_table || kind == :create_index || kind == :alter_add
+        def opaque?(classified)
+          classified.any? { |kind, _| kind == :opaque }
         end
 
-        def compute_required_tables(populated_tables, step_classifications, start_idx)
+        def tables_with_changed_columns(classified)
+          classified.filter_map { |kind, table| table if kind == :create_table || kind == :alter_add }.to_set
+        end
+
+        def column_names(table_info)
+          table_info.to_set { |_cid, name| name.to_s }
+        end
+
+        def steps_touching(populated_tables, step_indexes, step_classifications)
           required = populated_tables.dup
-          range = (start_idx + 1)...step_classifications.size
           loop do
-            grew = false
-            range.each do |step_idx|
-              classified = step_classifications[step_idx]
-              next unless classified.any? { |_, tbl| required.include?(tbl) }
-
-              classified.each do |_, tbl|
-                grew = true if required.add?(tbl)
-              end
+            size = required.size
+            step_indexes.each do |idx|
+              classified = step_classifications[idx]
+              required.merge(classified.map(&:last)) if classified.any? { |_, table| required.include?(table) }
             end
-            break unless grew
+            break if required.size == size
           end
-          required
-        end
-
-        def refresh_all_table_infos!(db, tables, current_infos, current_col_sets, context)
-          current_infos.clear
-          current_col_sets.clear
-          tables.each do |table|
-            info = table_info(db, table, context)
-            current_infos[table] = info
-            current_col_sets[table] = info.to_set { |_cid, name| name.to_s }
-          end
+          step_indexes.select { |idx| step_classifications[idx].any? { |_, table| required.include?(table) } }
         end
 
         def read_master_snapshot(db, context)
@@ -547,92 +503,75 @@ module InstantRecord
         def check_replay(report, start, plan)
           name = "replay #{start[:version]}"
           preserved = replay_to_head!(start, plan)
+          remaining = plan.versions.size - start[:start_idx] - 1
           add_check(report, name, :ok,
-            "#{start[:remaining_count]} step(s) -> #{plan.head_version}, #{preserved} pending outbox row(s) preserved & compatible")
+            "#{remaining} step(s) -> #{plan.head_version}, #{preserved} pending outbox row(s) preserved & compatible")
         rescue StandardError => e
           add_check(report, name, :error, e.message)
         end
 
         def replay_to_head!(start, plan)
           from_version = start[:version]
-          start_idx = start[:start_idx]
-          snapshot = start[:snapshot]
-          exact_snapshot = snapshot && snapshot[:bytes] && !snapshot[:has_other_objects] && start[:schema_sql] == snapshot[:schema_sql]
-          can_prune = exact_snapshot && plan.last_opaque_index <= start_idx
           context = plan.context
+          snapshot = start[:snapshot] if start[:snapshot][:bytes] && start[:schema_sql] == start[:snapshot][:schema_sql]
+          # With every later statement classified, steps that touch no populated table can be skipped.
+          pruned = snapshot && plan.last_opaque_index <= start[:start_idx]
 
           with_sqlite do |db|
-            if exact_snapshot
-              db.deserialize(snapshot[:bytes])
-              current_tables = ensure_gem_tables_from_snapshot!(
-                db,
-                snapshot[:tables],
-                start_idx,
-                plan.last_outbox_create,
-                plan.last_sync_meta_create
-              )
-              seeded_ids, populated_tables = seed_rows_and_outbox!(
-                db,
-                from_version,
-                plan.model_index,
-                context,
-                existing_tables: current_tables,
-                cached_table_infos: snapshot[:table_infos],
-                seed_cache: plan.seed_cache
-              )
-            else
-              start[:schema_sql].each { |sql| execute_sql(db, sql) }
-              ensure_gem_tables!(db, start_idx, plan.last_outbox_create, plan.last_sync_meta_create, context)
-              seeded_ids, populated_tables = seed_rows_and_outbox!(db, from_version, plan.model_index, context, seed_cache: plan.seed_cache)
+            tables = snapshot ? restore_snapshot!(db, snapshot, start, plan) : build_schema!(db, start, plan)
+            seeded_ids, populated_tables = seed_rows_and_outbox!(db, from_version, plan, tables, snapshot && snapshot[:table_infos])
+
+            step_indexes = ((start[:start_idx] + 1)...plan.versions.size).to_a
+            step_indexes = steps_touching(populated_tables, step_indexes, plan.step_classifications) if pruned
+            step_indexes.each do |idx|
+              step = plan.versions[idx]
+              apply_version_transactionally!(db, step["version"], step["statements"])
             end
 
-            if can_prune
-              required_tables = compute_required_tables(populated_tables, plan.step_classifications, start_idx)
-              mutated_tables = Set.new
-
-              ((start_idx + 1)...plan.versions.size).each do |step_idx|
-                classified = plan.step_classifications[step_idx]
-                next unless classified.any? { |_, tbl| required_tables.include?(tbl) }
-
-                step = plan.versions[step_idx]
-                apply_version_transactionally!(db, step["version"], step["statements"])
-                classified.each do |kind, tbl|
-                  mutated_tables << tbl if kind == :create_table || kind == :alter_add
-                end
+            verify_integrity!(db, context)
+            has_outbox = pruned ? tables.include?("instant_record_outbox") : table_exists?(db, "instant_record_outbox", context)
+            surviving = has_outbox ? read_outbox_rows(db, context) : []
+            parsed_changes = verify_outbox_survival!(from_version, seeded_ids, surviving)
+            upgraded_schema =
+              if pruned
+                pruned_schema(db, snapshot, populated_tables, step_indexes, plan)
+              else
+                introspect_tables(db, context)
               end
-
-              verify_integrity!(db, context)
-              surviving = current_tables.include?("instant_record_outbox") ? read_outbox_rows(db, context) : []
-              parsed_changes = verify_outbox_survival!(from_version, seeded_ids, surviving)
-
-              upgraded_schema = {}
-              plan.head_schema.each_key do |table|
-                down = table.downcase
-                upgraded_schema[table] =
-                  if mutated_tables.include?(down)
-                    table_info(db, table, context).to_set { |_cid, name| name.to_s }
-                  elsif populated_tables.include?(down)
-                    snapshot[:col_sets][table]
-                  else
-                    plan.head_schema[table]
-                  end
-              end
-              verify_schema_parity!(from_version, plan.head_schema, upgraded_schema)
-            else
-              ((start_idx + 1)...plan.versions.size).each do |step_idx|
-                step = plan.versions[step_idx]
-                apply_version_transactionally!(db, step["version"], step["statements"])
-              end
-
-              verify_integrity!(db, context)
-              surviving = table_exists?(db, "instant_record_outbox", context) ? read_outbox_rows(db, context) : []
-              parsed_changes = verify_outbox_survival!(from_version, seeded_ids, surviving)
-              verify_schema_parity!(from_version, plan.head_schema, introspect_tables(db, context))
-            end
-
+            verify_schema_parity!(from_version, plan.head_schema, upgraded_schema)
             verify_outbox_compatibility!(from_version, plan.head_version, surviving, parsed_changes, plan.head_schema, plan.model_index)
 
             seeded_ids.size
+          end
+        end
+
+        def restore_snapshot!(db, snapshot, start, plan)
+          db.deserialize(snapshot[:bytes])
+          ensure_gem_tables_from_snapshot!(db, snapshot[:tables], start[:start_idx], plan.last_outbox_create, plan.last_sync_meta_create)
+        end
+
+        def build_schema!(db, start, plan)
+          start[:schema_sql].each { |sql| execute_sql(db, sql) }
+          ensure_gem_tables!(db, start[:start_idx], plan.last_outbox_create, plan.last_sync_meta_create, plan.context)
+          table_names(db, plan.context)
+        end
+
+        # The columns at HEAD of a pruned replay. Only altered tables need reading;
+        # one that is neither populated nor altered counts as HEAD has it.
+        def pruned_schema(db, snapshot, populated_tables, step_indexes, plan)
+          altered = tables_with_changed_columns(step_indexes.flat_map { |idx| plan.step_classifications[idx] })
+
+          plan.head_schema.to_h do |table, head_columns|
+            name = table.downcase
+            columns =
+              if altered.include?(name)
+                column_names(table_info(db, table, plan.context))
+              elsif populated_tables.include?(name)
+                snapshot[:col_sets][table]
+              else
+                head_columns
+              end
+            [table, columns]
           end
         end
 
@@ -673,7 +612,7 @@ module InstantRecord
 
         def introspect_tables(db, context = nil)
           table_names(db, context).each_with_object({}) do |table, map|
-            map[table] = table_info(db, table, context).to_set { |_cid, name| name.to_s }
+            map[table] = column_names(table_info(db, table, context))
           end
         end
 
@@ -759,10 +698,10 @@ module InstantRecord
           raise "SQLite PRAGMA integrity_check failed: #{result.join(', ')}" unless result == ["ok"]
         end
 
-        def seed_rows_and_outbox!(db, version, model_index, context, existing_tables: nil, cached_table_infos: nil, seed_cache: nil)
-          existing_tables ||= table_names(db, context)
-          has_sync_meta = existing_tables.include?("instant_record_sync_metadata")
-          has_outbox = existing_tables.include?("instant_record_outbox")
+        def seed_rows_and_outbox!(db, version, plan, tables, table_infos)
+          context = plan.context
+          has_sync_meta = tables.include?("instant_record_sync_metadata")
+          has_outbox = tables.include?("instant_record_outbox")
 
           seeded_ids = []
           populated_tables = Set.new
@@ -778,21 +717,21 @@ module InstantRecord
               populated_tables << "instant_record_sync_metadata"
             end
 
-            cache = cached_table_infos ? seed_cache : nil
+            templates = table_infos ? plan.seed_templates : {}.compare_by_identity # Columns read here are never seen again.
 
-            existing_tables.each_with_index do |table, idx|
+            tables.each_with_index do |table, idx|
               next if INTERNAL_TABLE_SET.include?(table)
 
-              columns = cached_table_infos ? cached_table_infos[table] : table_info(db, table, context)
+              columns = table_infos ? table_infos[table] : table_info(db, table, context)
               next if columns.nil? || columns.empty?
 
-              template = seed_template_for(table, columns, cache)
-              values, id_val, changes_json = seed_row_for(template, table, idx, cache)
+              template = templates[columns] ||= build_seed_template(table, columns)
+              values, id_val, changes_json = seed_row_for(template, table, idx)
               db.execute(template[:insert_sql], values)
               populated_tables << table.downcase
               next unless has_outbox
 
-              record_type = resolve_record_type(table, model_index)
+              record_type = resolve_record_type(table, plan.model_index)
               record_id = (id_val || "rec-#{version}-#{idx}").to_s
               mutation_id = "replay-#{version}-#{table}-create"
 
@@ -816,12 +755,7 @@ module InstantRecord
           [seeded_ids, populated_tables]
         end
 
-        def seed_template_for(table, columns, seed_cache)
-          cache_key = columns.object_id
-          if seed_cache && (cached = seed_cache[:templates][cache_key]) && cached[:table] == table
-            return cached
-          end
-
+        def build_seed_template(table, columns)
           specs = []
           quoted_cols = []
           columns.each_with_index do |(_cid, raw_name, raw_type, _notnull, dflt, raw_pk), col_idx|
@@ -859,23 +793,16 @@ module InstantRecord
           end
 
           placeholders = Array.new(specs.size, "?").join(", ")
-          template = {
-            table: table,
-            key: cache_key,
+          {
             specs: specs,
+            rows: {},
             insert_sql: "INSERT INTO #{quote_table_name(table)} (#{quoted_cols.join(', ')}) VALUES (#{placeholders})"
           }
-          seed_cache[:templates][cache_key] = template if seed_cache
-          template
         end
 
-        def seed_row_for(template, table, idx, seed_cache)
-          if seed_cache
-            row_key = [template[:key], idx]
-            if (cached = seed_cache[:rows][row_key])
-              return cached
-            end
-          end
+        def seed_row_for(template, table, idx)
+          cached = template[:rows][idx]
+          return cached if cached
 
           specs = template[:specs]
           values = Array.new(specs.size)
@@ -895,9 +822,7 @@ module InstantRecord
             changes[name] = val unless name == "sync_state"
           end
 
-          result = [values, id_val, JSON.generate(changes)]
-          seed_cache[:rows][[template[:key], idx]] = result if seed_cache
-          result
+          template[:rows][idx] = [values, id_val, JSON.generate(changes)]
         end
 
         def read_outbox_rows(db, context)

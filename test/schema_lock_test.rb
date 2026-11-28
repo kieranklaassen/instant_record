@@ -655,6 +655,83 @@ class SchemaLockTest < ActiveSupport::TestCase
     end
   end
 
+  test "replay pruning follows a chain of tables back through earlier steps" do
+    v4 = 20261120000004
+    in_app do |dir|
+      {
+        V2 => ["create_c", "create_table(:c, id: :string)"],
+        V3 => ["create_b", "create_table(:b, id: :string); add_column :c, :b_id, :string"],
+        v4 => ["link_notes", "add_column :b, :note_id, :string; add_column :notes, :b_id, :string"]
+      }.each do |version, (slug, change)|
+        add_ruby_migration(dir, version, slug, "class #{slug.camelize} < ActiveRecord::Migration[8.1]\n  def change\n    #{change}\n  end\nend\n")
+      end
+      InstantRecord::Compiler.lock_schema(root: dir)
+      report = InstantRecord::Compiler.verify_schema(root: dir)
+      assert report.ok?, report.to_s
+    end
+  end
+
+  test "a table altered under another letter case keeps its columns in the HEAD schema" do
+    in_app do |dir|
+      add_sql_migration(dir, V2, 'CREATE TABLE "Tags" ("id" varchar NOT NULL PRIMARY KEY)')
+      add_sql_migration(dir, V3, 'ALTER TABLE "tags" ADD "label" varchar')
+      InstantRecord::Compiler.lock_schema(root: dir)
+      edit_lock(dir) { |lock| lock["versions"][1]["schema_sql"].map! { |sql| sql.sub("Tags", "Other") } }
+      report = InstantRecord::Compiler.verify_schema(root: dir)
+      assert_equal "2 table(s), PRAGMA integrity_check ok", report.checks.find { |check| check.name == "fresh HEAD schema" }.detail
+      assert_equal :ok, replay(report, V1).status
+      assert_equal :error, replay(report, V2).status
+    end
+  end
+
+  test "tables with the same columns are each seeded" do
+    in_app do |dir|
+      add_ruby_migration(dir, V2, "create_twins", <<~RUBY)
+        class CreateTwins < ActiveRecord::Migration[8.1]
+          def change
+            create_table(:left_twins, id: :string) { |t| t.string :label }
+            create_table(:right_twins, id: :string) { |t| t.string :label }
+          end
+        end
+      RUBY
+      add_sql_migration(dir, V3, 'UPDATE "right_twins" SET "id" = NULL')
+      InstantRecord::Compiler.lock_schema(root: dir)
+      report = InstantRecord::Compiler.verify_schema(root: dir)
+      assert_equal :ok, replay(report, V1).status
+      assert_match(/NOT NULL constraint failed: right_twins.id/, replay(report, V2).detail)
+    end
+  end
+
+  test "rows inserted by the baseline schema SQL do not leak into later starting points" do
+    in_app do |dir|
+      add_sql_migration(dir, V2, 'ALTER TABLE "notes" ADD "label" varchar')
+      InstantRecord::Compiler.lock_schema(root: dir, baseline: V1)
+      edit_lock(dir) do |lock|
+        3.times do |idx|
+          lock["baseline_schema_sql"] << "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('seed-notes-#{idx}', 't', '', '')"
+        end
+      end
+      report = InstantRecord::Compiler.verify_schema(root: dir, baseline: V1)
+      assert_match(/UNIQUE constraint failed: notes.id/, replay(report, V1).detail)
+      assert_equal :ok, replay(report, V2).status
+    end
+  end
+
+  test "a baseline that updates rows is replayed from schema SQL" do
+    in_app do |dir|
+      add_sql_migration(dir, V2, 'ALTER TABLE "notes" ADD "label" varchar')
+      InstantRecord::Compiler.lock_schema(root: dir, baseline: V1)
+      # Only a rebuilt schema tells a gem table under another letter case from a missing one.
+      outbox = InstantRecord::Compiler::SchemaLock::OUTBOX_TABLE_DDL.sub("IF NOT EXISTS ", "").sub("instant_record_outbox", "Instant_Record_Outbox")
+      edit_lock(dir) do |lock|
+        lock["baseline_schema_sql"].unshift(outbox) << "UPDATE notes SET title = title"
+        lock["versions"][0]["schema_sql"].unshift(outbox)
+      end
+      report = InstantRecord::Compiler.verify_schema(root: dir, baseline: V1)
+      assert_match(/ 0 pending outbox row\(s\)/, replay(report, V2).detail)
+    end
+  end
+
   test "snapshot reuse does not leak rows inserted by earlier migrations" do
     in_app do |dir|
       add_sql_migration(dir, V2, <<~SQL)
