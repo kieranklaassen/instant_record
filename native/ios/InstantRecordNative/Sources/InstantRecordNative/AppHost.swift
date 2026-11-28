@@ -122,8 +122,6 @@ public final class AppHost: ObservableObject {
     private var prepared: [String: String]?
     private var unanswered = false
     private var widgetsDue = false
-    // Whether what the widgets show is another account's.
-    private var widgetsAfresh = false
     private var keptWidgets: Widgets?
 
     /// `store` says where the first screen's data lives. It is asked again
@@ -190,7 +188,15 @@ public final class AppHost: ObservableObject {
         inFront = on
         follow()
         // iOS may stop the app before they are due.
-        if !on { drawWidgets() }
+        if !on {
+            drawWidgets()
+            // iOS lets the app finish that before it is put away.
+            #if os(iOS)
+            ProcessInfo.processInfo.performExpiringActivity(withReason: "Drawing widgets") { [thread] expired in
+                if !expired { thread.wait() }
+            }
+            #endif
+        }
     }
 
     /// A pull on a list: sync now, and return when that pass has ended and
@@ -215,6 +221,7 @@ public final class AppHost: ObservableObject {
         let mergedValues = values.isEmpty ? fieldValues : fieldValues.merging(values) { _, explicit in explicit }
         thread.run {
             let performed = self.act(action, args, mergedValues, on: route)
+            if performed, !self.engine.syncs { self.widgetsChanged() }
             self.draw()
             // What was typed is forgotten once it has been handed over, unless
             // more was typed since.
@@ -262,7 +269,7 @@ public final class AppHost: ObservableObject {
     /// happens, for a URL that names none this app lets links open.
     @MainActor @discardableResult
     public func open(_ url: URL) -> Bool {
-        guard let widgets, let route = DeepLink.route(url, scheme: widgets.scheme, screens: widgets.opens.union([home]), views: views, server: site?.server) else { return false }
+        guard let widgets, let route = DeepLink.route(url, scheme: widgets.scheme, opens: widgets.opens.union([home]), views: views, server: site?.server) else { return false }
         go(to: route)
         return true
     }
@@ -274,7 +281,21 @@ public final class AppHost: ObservableObject {
         guard path.last != route else { return }
         // Emptied first, so that the one pushed is told it opened.
         path = []
+        linked = route
         path.append(route)
+    }
+
+    // A place a link opened is told so: a stranger may have written it.
+    private var linked: Route?
+    func comesByLink(_ route: Route) { linked = route }
+
+    /// The person signed out: nothing of theirs is left on the widgets, and
+    /// nothing that was about to be drawn is.
+    public func clearWidgets() {
+        thread.run {
+            self.widgetsDue = false
+            self.widgets?.forget()
+        }
     }
 
     /// Draw the widgets that wait to be drawn, and do not wait longer.
@@ -283,9 +304,8 @@ public final class AppHost: ObservableObject {
     }
 
     // On the engine's thread, as the next two are. Many changes are one drawing.
-    private func widgetsChanged(afresh: Bool = false) {
+    private func widgetsChanged() {
         guard let widgets else { return }
-        widgetsAfresh = widgetsAfresh || afresh
         guard !widgetsDue else { return }
         widgetsDue = true
         DispatchQueue.main.asyncAfter(deadline: .now() + widgets.wait) { [weak self] in self?.drawWidgets() }
@@ -293,10 +313,9 @@ public final class AppHost: ObservableObject {
 
     private func drawDueWidgets() {
         guard widgetsDue, let widgets else { return }
-        let afresh = widgetsAfresh
         widgetsDue = false
-        widgetsAfresh = false
-        widgets.draw(afresh: afresh) { engine.call("render", $0.input()) }
+        // A server that does not answer is not asked for each.
+        widgets.draw(owner: open?.database ?? "", steadfast: engine.syncs) { engine.call("render", $0.input()) }
     }
 
     /// What the device can do, for this app's screens and pages.
@@ -440,7 +459,9 @@ public final class AppHost: ObservableObject {
 
     private func tellOpened(_ route: Route) {
         guard route.isScreen else { return }
-        thread.run { self.act("open", [:], [:], on: route) }
+        let args = linked == route ? ["from": "link"] : [:]
+        linked = nil
+        thread.run { self.act("open", args, [:], on: route) }
         // Opening may write, as marking a message read does.
         schedule.request()
     }
@@ -704,7 +725,13 @@ public final class AppHost: ObservableObject {
         let pos = engine.syncs ? position() : [:]
         let first = engine.syncs && syncsWithServer && pos["bootstrap"] == "needed"
         loadNoticesIfNeeded(from: pos)
-        if another { widgetsChanged(afresh: true) }
+        if another {
+            // What another account's widgets showed goes at once.
+            widgetsDue = false
+            widgets?.forget()
+            widgets?.snapshots.give(to: open?.database ?? "")
+            widgetsChanged()
+        }
         DispatchQueue.main.async {
             self.root = route
             self.switched?()
@@ -757,7 +784,7 @@ public final class AppHost: ObservableObject {
         let recordsChanged = engine.notice().hasPrefix("records_changed")
         if recordsChanged { DispatchQueue.main.async { self.changed?() } }
         // An engine that keeps nothing on the phone does not say.
-        if recordsChanged || !engine.syncs { widgetsChanged() }
+        if recordsChanged { widgetsChanged() }
         let routes = lock.withLock { visible }
         var drawn: [Route: Node] = [:]
         var problem: String?

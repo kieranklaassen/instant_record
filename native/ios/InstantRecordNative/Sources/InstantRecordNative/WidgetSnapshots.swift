@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import OSLog
 import WidgetKit
@@ -39,7 +40,8 @@ public struct Widgets {
     /// The app's own URL scheme.
     public let scheme: String
     public let kinds: [String: [WidgetSize]]
-    /// The Ruby screens a tap may open.
+    /// What a tap, or anyone's link, may open: Ruby screens by name,
+    /// "swift:Name", and "page:/path" for an address and those under it.
     public let opens: Set<String>
     /// Changes that come within this many seconds are drawn as one.
     public let wait: TimeInterval
@@ -61,20 +63,34 @@ public struct Widgets {
     }
 
     /// Draw every widget with `render`, which answers with a screen's JSON or
-    /// nil, and tell iOS of those that changed. `afresh` forgets what was
-    /// there first: it was another account's.
-    func draw(afresh: Bool, render: (Route) -> String?) {
+    /// nil, and tell iOS of those that changed. What was kept for another
+    /// `owner`, an account's database, is forgotten first. `steadfast` goes on
+    /// past a widget that cannot be drawn.
+    func draw(owner: String, steadfast: Bool = true, render: (Route) -> String?) {
         guard snapshots.available else { return }
-        if afresh { snapshots.clear() }
+        let afresh = !snapshots.belongs(to: owner)
+        if afresh {
+            snapshots.clear()
+            snapshots.give(to: owner)
+        }
         for (name, sizes) in kinds.sorted(by: { $0.key < $1.key }) {
             var changed = afresh
             for size in sizes {
                 let drawn = render(Route(name + "_widget", ["family": size.rawValue]))
-                if drawn == nil { Self.log.error("The widget \(name, privacy: .public) could not be drawn") }
+                if drawn == nil {
+                    Self.log.error("The widget \(name, privacy: .public) could not be drawn")
+                    if !steadfast { return }
+                }
                 if let drawn, snapshots.write(drawn, widget: name, size: size) == .changed { changed = true }
             }
             if changed { reload(name) }
         }
+    }
+
+    /// Nothing is kept, and iOS is told to show none of it.
+    func forget() {
+        snapshots.clear()
+        kinds.keys.sorted().forEach(reload)
     }
 
     static let log = Logger(subsystem: "InstantRecordNative", category: "widgets")
@@ -131,8 +147,20 @@ public struct WidgetSnapshots {
         return Self.screen(data)
     }
 
-    /// Forgets every snapshot, as when the person signs out.
-    public func clear() {
+    private var owner: URL? { folder?.appending(path: "owner") }
+    private static func mark(_ owner: String) -> Data { Data(SHA256.hash(data: Data(owner.utf8)).map { String(format: "%02x", $0) }.joined().utf8) }
+
+    func belongs(to name: String) -> Bool { owner.flatMap { try? Data(contentsOf: $0) } == Self.mark(name) }
+
+    func give(to name: String) {
+        guard let folder, let owner else { return }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? Self.mark(name).write(to: owner, options: .atomic)
+    }
+
+    /// Forgets every snapshot. `AppHost.clearWidgets` also has iOS stop
+    /// showing them.
+    func clear() {
         if let folder { try? FileManager.default.removeItem(at: folder) }
     }
 

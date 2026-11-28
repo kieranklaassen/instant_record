@@ -6,4 +6,4 @@ let appWidgets = Widgets(group: "<%= widget_group %>", scheme: "<%= widget_schem
 <% widgets.each do |name, sizes| -%>
     "<%= name %>": <%= swift_sizes(sizes) %>,
 <% end -%>
-]<% if compiled? %>, opens: rubyScreens<% end %>)
+], opens: widgetLinks)

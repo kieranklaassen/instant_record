@@ -23,6 +23,8 @@ Sizes follow a colon: `--widgets stock:small+accessoryCircular,orders`. Without 
 host.widgets = appWidgets
 ```
 
+It leaves the entitlements Xcode keeps and your `WidgetLinks.swift` as they are. If the app had an entitlements file before, add the App Group in Xcode.
+
 An app can have 80 widgets.
 
 ## How it works
@@ -32,7 +34,7 @@ A widget is drawn by another process, with about 30 MB, no Ruby and no database.
 - Changes within two seconds are drawn as one, and when the app leaves the front.
 - iOS is told only when the JSON is another than it was, because it limits how often a widget is drawn again.
 - A widget shows what the app last drew. While the app is not running nothing changes, apart from `countdown` and `count_up`, which iOS keeps going.
-- A widget that raises, or is over 128 KB, keeps its last good snapshot and is written to the log. Another account's database empties them all. After signing out, call `appWidgets.snapshots.clear()`.
+- A widget that raises, or is over 128 KB, keeps its last good snapshot and is written to the log. Another account's database empties them all. After signing out, call `host.clearWidgets()` (`app.clearWidgets()` in a hybrid app).
 - Snapshots can be read while the phone is locked, as the lock screen needs. Mark what should not be seen there with `.styled("private")`.
 - A hybrid app with no Ruby screens has nothing to draw its widgets. It can write a snapshot itself: `appWidgets.snapshots.write(json, widget: "stock", size: .small)`.
 
@@ -99,11 +101,13 @@ A widget is not told who is looking: it has no params but its size. What it need
 
 It travels as a URL of the app's own scheme, its bundle identifier in lower case: `com.example.shop://open?to=product&p.id=7`. Any app or page can open such a URL, so the app checks it:
 
-- a Ruby screen must be in `RubyScreens.swift`, the screens in `app/screens` that are not widgets
-- a view must be registered
-- a page must be an address of your own server
+List what it may open in `WidgetLinks.swift`, which is yours. It starts empty, and a tap then opens the app at its first screen:
 
-Anything else is ignored. A link opens a place and cannot perform an action. The screen hears of it as `perform("open", {}, {})`, so do nothing there that a stranger's link should not do.
+```swift
+let widgetLinks: Set<String> = ["product", "swift:MapView", "page:/orders"]
+```
+
+`page:/orders` is that page of your server and those under it. Anything not listed is ignored. A link opens a place and names no action. The screen hears of it as `perform("open", { "from" => "link" }, {})`, so change nothing there that a stranger's link should not.
 
 ## On a device
 

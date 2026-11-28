@@ -581,8 +581,9 @@ enum Moment {
     }
 }
 
-private struct Lines: View {
-    let words: Text
+/// A text of at most so many lines, and of any other as what is around it says.
+struct Lines<Words: View>: View {
+    let words: Words
     let lines: Int?
     var body: some View { if let lines { words.lineLimit(lines) } else { words } }
 }

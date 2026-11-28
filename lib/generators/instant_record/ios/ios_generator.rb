@@ -70,8 +70,22 @@ module InstantRecord
         template "AppWidgets.swift.tt", "#{folder}/#{app_name}/AppWidgets.swift"
         template "Widgets.swift.tt", "#{folder}/#{extension}/#{extension}.swift"
         copy_file "Widgets.plist", "#{folder}/#{extension}/Info.plist"
-        template "entitlements.tt", "#{folder}/#{app_name}/#{app_name}.entitlements"
-        template "entitlements.tt", "#{folder}/#{extension}/#{extension}.entitlements"
+        # Xcode writes the app's other capabilities in the first, and the
+        # developer what links may open in the last.
+        unless mine?("#{folder}/#{app_name}/#{app_name}.entitlements")
+          template "entitlements.tt", "#{folder}/#{app_name}/#{app_name}.entitlements"
+        end
+        unless mine?("#{folder}/#{extension}/#{extension}.entitlements")
+          template "entitlements.tt", "#{folder}/#{extension}/#{extension}.entitlements"
+        end
+        return if mine?("#{folder}/#{app_name}/WidgetLinks.swift")
+
+        create_file "#{folder}/#{app_name}/WidgetLinks.swift", <<~SWIFT
+          /// What a widget's tap, or anyone's link to this app, may open beside its
+          /// first screen: a Ruby screen ("product"), a view ("swift:MapView"), or a
+          /// page and those under it ("page:/orders"). Yours to edit.
+          let widgetLinks: Set<String> = []
+        SWIFT
       end
 
       def write_config
@@ -107,6 +121,7 @@ module InstantRecord
 
       private
 
+      def mine?(path) = File.exist?(File.join(destination_root, path))
       def standalone? = options[:standalone]
       def hybrid? = options[:hybrid]
       def compiled? = options[:screen].present?

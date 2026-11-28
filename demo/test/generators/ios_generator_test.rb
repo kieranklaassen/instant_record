@@ -106,6 +106,18 @@ class IosGeneratorTest < Rails::Generators::TestCase
     end
   end
 
+  test "run again, widgets leave the entitlements and links a developer changed" do
+    run_generator %w[Shop --hybrid --widgets stock]
+    folder = File.join(destination_root, "native/ios/Shop/Shop")
+    File.write(File.join(folder, "Shop.entitlements"), "mine")
+    File.write(File.join(folder, "WidgetLinks.swift"), "// mine")
+    run_generator %w[Shop --hybrid --widgets stock,orders --force]
+
+    assert_file "native/ios/Shop/Shop/Shop.entitlements", "mine"
+    assert_file "native/ios/Shop/Shop/WidgetLinks.swift", "// mine"
+    assert_file "native/ios/Shop/Shop/AppWidgets.swift", /orders/
+  end
+
   test "an app of neither kind is refused, and nothing is written" do
     output = capture(:stderr) { run_generator %w[Shop] }
 
@@ -137,7 +149,7 @@ class IosGeneratorTest < Rails::Generators::TestCase
       assert_match 'group: "group.com.acme.Shop", scheme: "com.acme.shop"', app
       assert_match '"stock": [.small, .medium, .large],', app
       assert_match '"open_orders": [.small, .accessoryInline],', app
-      assert_match "opens: rubyScreens", app
+      assert_match "opens: widgetLinks", app
     end
     assert_file "native/ios/Shop/Shop/RubyScreens.swift", /"catalog"/
     assert_file "native/ios/Shop/ShopWidgets/ShopWidgets.swift" do |widgets|

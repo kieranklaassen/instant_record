@@ -61,7 +61,7 @@ final class WidgetTests: XCTestCase {
         XCTAssertNil(none.read(widget: "stock", size: .small))
         none.clear()
         Widgets(snapshots: none, scheme: "s", kinds: ["stock": [.small]], opens: [], wait: 0) { _ in XCTFail("reloaded") }
-            .draw(afresh: true) { _ in XCTFail("drawn with nowhere to put it"); return nil }
+            .draw(owner: "a") { _ in XCTFail("drawn with nowhere to put it"); return nil }
     }
 
     func testANameThatIsAPathIsRefused() {
@@ -83,7 +83,7 @@ final class WidgetTests: XCTestCase {
     private let engine = FakeEngine()
     private var reloaded: [String] = []
 
-    private func widgets(wait: TimeInterval = 60, kinds: [String: [WidgetSize]] = ["stock": [.small, .accessoryInline]], opens: Set<String> = ["thread"]) -> Widgets {
+    private func widgets(wait: TimeInterval = 60, kinds: [String: [WidgetSize]] = ["stock": [.small, .accessoryInline]], opens: Set<String> = ["thread", "page:/orders"]) -> Widgets {
         Widgets(snapshots: WidgetSnapshots(folder: folder), scheme: "com.example.shop", kinds: kinds, opens: opens, wait: wait) { self.reloaded.append($0) }
     }
 
@@ -170,8 +170,9 @@ final class WidgetTests: XCTestCase {
 
     func testAWidgetThatCannotBeDrawnKeepsTheLastOneAndOthersAreDrawn() {
         let widgets = widgets(kinds: ["broken": [.small], "stock": [.small]])
+        widgets.snapshots.give(to: "a")
         widgets.snapshots.write(screen, widget: "broken", size: .small)
-        widgets.draw(afresh: false) { $0.screen == "stock_widget" ? self.screen : nil }
+        widgets.draw(owner: "a") { $0.screen == "stock_widget" ? self.screen : nil }
         XCTAssertNotNil(widgets.snapshots.read(widget: "broken", size: .small))
         XCTAssertNotNil(widgets.snapshots.read(widget: "stock", size: .small))
         XCTAssertEqual(reloaded, ["stock"])
@@ -209,13 +210,13 @@ final class WidgetTests: XCTestCase {
 
     private let server = URL(string: "https://app.test")!
     private func route(_ url: String, server: URL? = URL(string: "https://app.test")) -> Route? {
-        URL(string: url).flatMap { DeepLink.route($0, scheme: "com.example.shop", screens: ["product"], views: views, server: server) }
+        URL(string: url).flatMap { DeepLink.route($0, scheme: "com.example.shop", opens: ["product", "swift:MapView", "page:/orders", "page:/a", "page:/x"], views: views, server: server) }
     }
 
     func testARouteComesBackFromItsOwnLink() {
         for given in [Route("product"), Route("product", ["id": "7", "to": "a&b=c+d #é/\"?%41"]), .view("MapView", ["at": "1,2"]), .page("/orders/1?a=b&c=d"), .page("/")] {
             let url = DeepLink.url(given, scheme: "com.example.shop")
-            XCTAssertEqual(url.flatMap { DeepLink.route($0, scheme: "COM.example.shop", screens: ["product"], views: views, server: server) }, given)
+            XCTAssertEqual(url.flatMap { DeepLink.route($0, scheme: "COM.example.shop", opens: ["product", "swift:MapView", "swift:Map", "page:/orders", "page:/"], views: views, server: server) }, given)
         }
         XCTAssertNil(DeepLink.url(Route(""), scheme: "s"))
         XCTAssertNil(DeepLink.url(Route("product"), scheme: ""))
@@ -235,7 +236,36 @@ final class WidgetTests: XCTestCase {
         ] { XCTAssertNil(route(url), url) }
         XCTAssertEqual(route(own + "product&p.id=7"), Route("product", ["id": "7"]))
         XCTAssertNil(route(own + "page:/orders", server: nil), "an app with no server opened a page")
-        XCTAssertNil(DeepLink.route(URL(string: "://open?to=product") ?? server, scheme: "", screens: ["product"], views: views, server: nil))
+        XCTAssertNil(DeepLink.route(URL(string: "://open?to=product") ?? server, scheme: "", opens: ["product", "swift:MapView", "swift:Map", "page:/orders", "page:/"], views: views, server: nil))
+    }
+
+    func testOnlyWhatIsListedIsOpened() {
+        for url in ["page:/ordersx", "page:/orders/../account", "page:/orders/%252e%252e/account", "page:/account", "swift:Other"] { XCTAssertNil(route("com.example.shop://open?to=" + url), url) }
+        XCTAssertEqual(route("com.example.shop://open?to=page:/orders/1"), .page("/orders/1"))
+        XCTAssertNil(DeepLink.route(URL(string: "com.example.shop://open?to=swift:MapView")!, scheme: "com.example.shop", opens: [], views: views, server: server))
+    }
+
+    func testSigningOutLeavesNothingAndDrawsNothingThatWaited() {
+        let host = host(widgets())
+        host.drawWidgets()
+        host.settle()
+        XCTAssertNotNil(widgets().snapshots.read(widget: "stock", size: .small))
+        reloaded = []
+        host.perform("tap", on: Route("mailbox"))
+        host.clearWidgets()
+        host.drawWidgets()
+        host.settle()
+        XCTAssertNil(widgets().snapshots.read(widget: "stock", size: .small))
+        XCTAssertEqual(reloaded, ["stock"])
+    }
+
+    func testAnotherAccountsFilesFromALaunchThatWasKilledAreNotKept() {
+        let widgets = widgets()
+        widgets.snapshots.give(to: "another")
+        widgets.snapshots.write(screen, widget: "stock", size: .small)
+        widgets.draw(owner: "mine") { _ in nil }
+        XCTAssertNil(widgets.snapshots.read(widget: "stock", size: .small))
+        XCTAssertEqual(reloaded, ["stock"])
     }
 
     @MainActor func testALinkOpensItsScreenOverTheFirstAndTellsIt() {
@@ -249,7 +279,7 @@ final class WidgetTests: XCTestCase {
         host.settle()
         XCTAssertEqual(host.path, [Route("thread", ["id": "m2"])])
         XCTAssertNil(host.sheet)
-        XCTAssertTrue(engine.calls.contains("action thread id=m2 open"))
+        XCTAssertTrue(engine.calls.contains("action thread id=m2 open from=link"))
 
         XCTAssertTrue(host.open(URL(string: "com.example.shop://open?to=mailbox")!))
         XCTAssertEqual(host.path, [])

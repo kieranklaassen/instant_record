@@ -35,7 +35,7 @@ struct WidgetNodeView: View {
         case "stack":
             if node.prop("axis") == "horizontal" { HStack(alignment: .center, spacing: 6) { children } } else { VStack(alignment: .leading, spacing: 3) { children } }
         case "spacer": Spacer(minLength: 0)
-        case "text": Text(node.text).modifier(Said(node: node)).lineLimit(Int(node.prop("lines")))
+        case "text": Lines(words: Text(node.text).modifier(Said(node: node)), lines: Int(node.prop("lines")))
         case "date": date
         case "image": Image(systemName: Icons.symbol(node.text)).modifier(Said(node: node)).accessibilityHidden(Icons.spoken(node.text).isEmpty).accessibilityLabel(Icons.spoken(node.text))
         case "label": Label(node.text, systemImage: Icons.symbol(node.prop("image")))
@@ -193,8 +193,9 @@ private struct Said: ViewModifier {
     @Environment(\.theme) private var theme
 
     func body(content: Content) -> some View {
-        let font = Modified.font(node.prop("style"))
-        let tone: Color? = ["secondary": theme.muted, "accent": theme.tint][node.prop("tone")]
+        let named = Set(Modified.parse(node.prop("with")).map(\.name))
+        let font = named.contains("font") ? nil : Modified.font(node.prop("style"))
+        let tone: Color? = named.contains("color") ? nil : ["secondary": theme.muted, "accent": theme.tint][node.prop("tone")]
         if let font, let tone { content.font(font).foregroundStyle(tone) } else if let font { content.font(font) } else if let tone { content.foregroundStyle(tone) } else { content }
     }
 }
