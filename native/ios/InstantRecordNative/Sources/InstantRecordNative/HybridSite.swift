@@ -38,23 +38,33 @@ public final class HybridSite {
             self?.tabs.forEach { $0.tab?.tellRoutes() }
         }
         guard let app else { return }
+        self.app = app
         app.switched = { [weak self] in
             self?.local?.forget()
-            // A release's records are the account's it was taken for.
-            self?.turn(to: nil)
+            // Records of a release's own are the account's it was taken for.
+            if self?.local?.shares != true { self?.turn(to: nil) }
             Task { await self?.local?.learn() }
             self?.tabs.forEach { $0.tab?.accountChanged() }
         }
         app.changed = { [weak self] in self?.tabs.forEach { $0.tab?.recordsChanged() } }
+        // The page that wrote has drawn what it wrote.
+        app.shared = { [weak self] writer in self?.tabs.forEach { if $0.tab?.web !== writer { $0.tab?.recordsChanged() } } }
     }
 
+    private weak var app: AppHost?
     private var taking = false
     private var opening: Releases?
 
     /// The release in use at launch, watched until a page of it has opened.
     func start(with releases: Releases) async {
         guard let release = await releases.start() else { return }
-        turn(to: release, before: await releases.previous())
+        let shares = await app?.shares(release.list) ?? false
+        // Its records are in the phone's database, whose schema is no longer
+        // its own: the library draws, and they are all there.
+        if !shares, await releases.sharers().contains(release.list.number) { return }
+        // Nothing of it is left behind, so the library may take over at once.
+        if shares, await releases.caughtUp() { return await releases.retire() }
+        turn(to: release, before: await releases.previous(), shares: shares)
         opening = releases
     }
 
@@ -69,6 +79,12 @@ public final class HybridSite {
     /// the release, and draw with the library from the next launch.
     func retire(_ releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void) async {
         guard let release = await releases.current(), await releases.caughtUp() else { return }
+        // One with no database of its own has nothing to send.
+        if await releases.sharers().contains(release.list.number), local?.release == nil || local?.shares == true {
+            await releases.retire()
+            if local?.shares == true { turn(to: nil) }
+            return
+        }
         let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: data)
         let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
         if await trial.drained(path: path) { await releases.retire() }
@@ -88,9 +104,14 @@ public final class HybridSite {
         defer { taking = false }
         do {
             let release = try await releases.take()
-            let first = local.release == nil
-            let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: first ? data : .nonPersistent())
+            let shares = await app?.shares(release.list) ?? false
+            // It would open on an empty database of its own.
+            let first = !shares && (local.release == nil || local.shares)
             let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
+            let copy = shares ? await app?.trial() : nil
+            guard !shares || copy != nil else { return .failure(Releases.Trouble.untried) }
+            defer { copy?.done() }
+            let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: first ? data : .nonPersistent(), lender: copy?.lender)
             switch await trial.run(path: path, synced: synced && first) {
             case .opened: break
             case .untried: return .failure(Releases.Trouble.untried)
@@ -99,16 +120,20 @@ public final class HybridSite {
                 return .failure(Releases.Trouble.refused)
             }
             guard !first || waiting() == 0 else { return .failure(Releases.Trouble.old) }
-            try await releases.use(release.list.number)
-            turn(to: release, before: await releases.previous())
+            // What waits in the own database of the one in use is sent before it is left.
+            if shares, let now = local.release, !local.shares {
+                guard await ReleaseTrial(release: now, server: server, mount: mount, prepare: prepare, data: data).drained(path: path) else { return .failure(Releases.Trouble.untried) }
+            }
+            try await releases.use(release.list.number, shares: shares)
+            turn(to: release, before: await releases.previous(), shares: shares)
             opening = releases
             return .success(release.list.number)
         } catch { return .failure(error) }
     }
 
     /// Use a release from the next page on. A page on show is left as it is.
-    func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil) {
-        local?.turn(to: release, before: before)
+    func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil, shares: Bool = false) {
+        local?.turn(to: release, before: before, shares: shares)
         tabs.forEach { $0.tab?.tellRoutes() }
     }
 

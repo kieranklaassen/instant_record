@@ -242,6 +242,8 @@ window.__spinel = {
   lastFault: null,
   circuit: circuitState,
   notifications,
+  // The app around this page changed the records it shares with it.
+  changed: () => { if (marks.rendered) recordsChanged(null); },
   resetCircuit: () => call("instant_record.reset_circuit"),
   trace: traceApi,
 };

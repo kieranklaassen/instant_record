@@ -10,10 +10,12 @@ final class ReleaseTrial {
 
     /// `data` is the app's own store the first time, so that the records it
     /// fetches are there to be used. A later release is tried in a store of
-    /// its own, since the one in use holds the database open.
-    init(release: (folder: URL, list: Releases.List), server: URL, mount: String, prepare: @escaping (inout URLRequest) -> Void, data: WKWebsiteDataStore) {
+    /// its own, since the one in use holds the database open. One that shares
+    /// the phone's database is lent a copy of it.
+    init(release: (folder: URL, list: Releases.List), server: URL, mount: String, prepare: @escaping (inout URLRequest) -> Void, data: WKWebsiteDataStore, lender: DatabaseLender? = nil) {
         pages = LocalPages(app: nil, server: server, mount: mount, prepare: prepare, bundled: nil)
-        pages.turn(to: release)
+        pages.lender = lender
+        pages.turn(to: release, shares: lender != nil)
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = data
         configuration.applicationNameForUserAgent = HybridTab.agent

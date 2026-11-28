@@ -18,12 +18,18 @@ public actor Releases {
         public let requires: Int
         public let routes: [String]
         public let files: [String: String]
+        /// How the release keeps records, and its schema. One that says what
+        /// the app's library also says uses the phone's database, and any
+        /// other keeps one of its own.
+        public var database: String?
     }
 
     public enum Trouble: Error, Equatable { case signature, list, file(String), old, needsNewerApp, refused, unreachable, tooLarge, untried }
 
     /// What releases may ask of this package.
     public static let version = 1
+    /// How records are kept in a database that a release shares.
+    static let database = 1
     static let most = 200_000_000
 
     private let source: URL
@@ -134,8 +140,12 @@ public actor Releases {
     }
 
     /// Use one that was tried and opened.
-    public func use(_ number: Int) throws {
+    public func use(_ number: Int, shares: Bool = false) throws {
         _ = try kept(number)
+        if shares {
+            let all = sharers().union([number]).sorted().map(String.init).joined(separator: "\n")
+            try Data(all.utf8).write(to: folder.appending(path: "shares"), options: .atomic)
+        }
         let before = self.number("current")
         if let before, before != number { try Data(String(before).utf8).write(to: folder.appending(path: "previous"), options: .atomic) }
         try Data("0".utf8).write(to: folder.appending(path: "opening"), options: .atomic)
@@ -160,8 +170,13 @@ public actor Releases {
         try? FileManager.default.removeItem(at: place(number))
     }
 
-    private func refused() -> Set<Int> {
-        Set(((try? String(contentsOf: refusals, encoding: .utf8)) ?? "").split(separator: "\n").compactMap { Int($0) })
+    private func refused() -> Set<Int> { numbers(refusals) }
+
+    /// Those that used the phone's database, and have none of their own.
+    func sharers() -> Set<Int> { numbers(folder.appending(path: "shares")) }
+
+    private func numbers(_ file: URL) -> Set<Int> {
+        Set(((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n").compactMap { Int($0) })
     }
 
     // The signature is checked each time: the files lie where a backup or a

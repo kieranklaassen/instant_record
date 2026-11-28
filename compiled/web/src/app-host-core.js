@@ -59,7 +59,7 @@ export function createAppHostClass({ WASI, File, OpenFile, Directory, PreopenDir
 
   return class AppHost {
     // exchange(method, url, body, headers) -> { status, body }, synchronous.
-    constructor(module, { exchange, env = {}, onFault = null, onEvents = null, onSuccess = null, recorder = null, clock = () => Date.now() } = {}) {
+    constructor(module, { exchange, env = {}, onFault = null, onEvents = null, onSuccess = null, recorder = null, clock = () => Date.now(), shared = null } = {}) {
       this.module = module;
       this.exchange = exchange;
       this.onFault = onFault;
@@ -74,7 +74,9 @@ export function createAppHostClass({ WASI, File, OpenFile, Directory, PreopenDir
         SECRET_KEY_BASE: randomHex(64),
         ...env,
       };
-      this.storage = new Directory(new Map());
+      // A database that another SQLite writes too, leased for each call (shared-database.js).
+      this.lease = shared?.handle || null;
+      this.storage = new Directory(shared ? shared.contents() : new Map());
       this.inFile = new File(new Uint8Array());
       this.outFile = new File(new Uint8Array());
       this.requestFile = new File(new Uint8Array());
@@ -87,6 +89,7 @@ export function createAppHostClass({ WASI, File, OpenFile, Directory, PreopenDir
         ["response", new ResponseFile(this)],
         ["notify", this.notifyFile],
         ["events", this.eventsFile],
+        ...(shared ? [["shared", new File(encoder.encode("1"))]] : []),
       ]));
       this.root = new Map([
         ["storage", this.storage],
@@ -117,6 +120,7 @@ export function createAppHostClass({ WASI, File, OpenFile, Directory, PreopenDir
     databaseBytes() {
       const file = this.storage.contents.get("development.sqlite3");
       if (!file) return null;
+      if (this.lease && !this.lease.leased) return this.leased(() => file.readAll());
       if (typeof file.readAll === "function") return file.readAll();
       return file.data ?? null;
     }
@@ -191,6 +195,11 @@ export function createAppHostClass({ WASI, File, OpenFile, Directory, PreopenDir
     // has placed any saved SQLite file into /storage).
     ensureBooted() {
       if (this.instance) return;
+      if (this.lease && !this.lease.leased) {
+        this.leased(() => this.ensureBooted());
+        if (this.poisoned) throw new WasmFaultError(this.lastFault);
+        return;
+      }
       if (this.poisoned) {
         throw new WasmFaultError(
           this.lastFault ||
@@ -240,7 +249,55 @@ export function createAppHostClass({ WASI, File, OpenFile, Directory, PreopenDir
       this.instance = instance;
     }
 
+    // Run with the shared database leased, and hand over what was written.
+    leased(work) {
+      this.lease.begin();
+      let done = false;
+      try {
+        const result = work();
+        done = !this.poisoned;
+        return result;
+      } finally {
+        if (done) this.handOver();
+        else this.lease.drop();
+      }
+    }
+
+    // What SQLite here has in memory is so only when the phone has taken it.
+    handOver() {
+      let why = null;
+      try {
+        if (!this.lease.end(this.storage.contents.open)) why = "A transaction was left open.";
+      } catch (error) {
+        why = error?.message || String(error);
+        this.lease.drop();
+      }
+      if (!why) return;
+      this.poisoned = true;
+      this.lastFault = buildFault({ exportName: "database", exit: `database: ${why}`, errors: this.errors?.slice() || [], trapped: false, fatal: false, at: this.clock() });
+    }
+
+    // The call of a page whose database is shared, within a lease of its own.
     call(exportName, inputBytes) {
+      if (!this.lease || this.lease.leased || this.poisoned) return this.perform(exportName, inputBytes);
+      let result;
+      try {
+        result = this.leased(() => this.perform(exportName, inputBytes));
+      } catch (error) {
+        const fault = error?.fault || buildFault({ exportName, exit: `database: ${error?.message || String(error)}`, errors: [], trapped: false, fatal: false, at: this.clock() });
+        this.lastFault = fault;
+        if (!error?.fault) this.onFault?.(fault);
+        return { exit: fault.exit, out: new Uint8Array(), errors: [], events: [], trapped: false, fault };
+      }
+      if (this.poisoned && !result.fault) {
+        // It ran, and the phone did not take what it wrote.
+        this.onFault?.(this.lastFault);
+        return { ...result, exit: this.lastFault.exit, out: new Uint8Array(), fault: this.lastFault };
+      }
+      return result;
+    }
+
+    perform(exportName, inputBytes) {
       const payload = inputBytes instanceof Uint8Array ? inputBytes : new Uint8Array(inputBytes || 0);
       this.errors = [];
       this.exchangeRecords = [];
@@ -276,9 +333,11 @@ export function createAppHostClass({ WASI, File, OpenFile, Directory, PreopenDir
       try {
         exit = this.instance.exports[exportName]();
       } catch (error) {
-        trapped = true;
+        // The phone's database went away under it, which is no fault of the module's.
+        const lost = error?.name === "LostLease";
+        trapped = !lost;
         this.poisoned = true;
-        exit = `trap: ${error?.message || String(error)}`;
+        exit = `${lost ? "database" : "trap"}: ${error?.message || String(error)}`;
         stack = error?.stack || null;
       }
 

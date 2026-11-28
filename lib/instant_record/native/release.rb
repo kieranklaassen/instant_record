@@ -16,6 +16,10 @@ module InstantRecord
     # A release's number only rises: an app takes a higher one than it has.
     class Release
       LIST = "release.json"
+      # How a release keeps records in the phone's database (Releases.database
+      # in the Swift package). One more for a change an app's library would
+      # not understand.
+      DATABASE = 1
       # Not the device's: a site's copies for browsers, and its tools.
       LEFT_OUT = %w[.br .gz .map].freeze
 
@@ -46,7 +50,7 @@ module InstantRecord
         raise ArgumentError, "No compiled site at #{@site}" unless File.file?(File.join(@site, "index.html"))
 
         files = site_files
-        list = JSON.generate("number" => @number, "requires" => @requires, "routes" => routes, "files" => files)
+        list = JSON.generate({ "number" => @number, "requires" => @requires, "routes" => routes, "files" => files, "database" => database }.compact)
         FileUtils.mkdir_p(@out)
         files.each { |path, digest| copy(path, digest) }
         # The list and its signature in one file, so that neither is ever
@@ -68,6 +72,13 @@ module InstantRecord
         return [] unless File.file?(manifest)
 
         (JSON.parse(File.read(manifest))["local_routes"] || []).map { |route| "#{(route["method"] || "GET").upcase} #{route["path"].to_s.sub(/\(.*\)\z/, "")}" }.uniq
+      end
+
+      # None for a site built before it could use the phone's database.
+      def database
+        built = File.join(@site, "instant-record-release.json")
+        schema = File.file?(built) ? JSON.parse(File.read(built))["schema"].to_s : ""
+        schema.empty? ? nil : "#{DATABASE}-#{schema}"
       end
 
       # By digest, so that a file two releases share is fetched once, and one
