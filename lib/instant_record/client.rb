@@ -314,7 +314,10 @@ module InstantRecord
           next unless window
 
           applying_remote do
-            evicted = true if evict_model_window(model, window)
+            if evict_model_window(model, window)
+              evicted = true
+              WriteStatus.forget_missing(model)
+            end
           end
         end
         unlisted_changes if evicted
@@ -448,6 +451,18 @@ module InstantRecord
         adaptive && adaptive.positive? ? [configured, adaptive].min : configured
       end
 
+      # The writes set aside after server errors, read by their keys alone: this
+      # is asked for every screen that shows how its writes stand.
+      def quarantined_entries
+        entries = []
+        SyncMetadata.where("key >= :from AND key < :to", from: QUARANTINE_PREFIX, to: QUARANTINE_PREFIX.chop + ";").each do |entry|
+          entries << JSON.parse(entry.value)
+        rescue JSON::ParserError
+          next
+        end
+        entries
+      end
+
       def quarantined_mutations
         entries = []
         SyncMetadata.all.each do |entry|
@@ -535,6 +550,7 @@ module InstantRecord
           if entry.key == "cursor" || entry.key == "identity" || entry.key == DRAIN_BATCH_LIMIT_KEY ||
               entry.key.start_with?(HISTORY_KEY_PREFIX) ||
               types.any? { |type| entry.key.start_with?("#{HLC::ROW_PREFIX}#{type}:") } ||
+              types.any? { |type| entry.key.start_with?("#{WriteStatus::SETTLED_PREFIX}#{type}:") } ||
               (entry.key.start_with?(RETRY_PREFIX) && destroyed_ids.include?(entry.key[RETRY_PREFIX.length..]))
             entry.destroy
           elsif entry.key.start_with?(QUARANTINE_PREFIX)
@@ -1003,6 +1019,7 @@ module InstantRecord
           notice = nil
           OutboxMutation.transaction do
             SyncMetadata.delete("#{RETRY_PREFIX}#{mutation.id}")
+            WriteStatus.settle(mutation) if result["status"] == "applied" && !result["skipped"]
             if mutation.mutator?
               changed_visible = applying_remote do
                 HLC.receive(result["hlc"]) if HLC.valid?(result["hlc"])
@@ -1047,7 +1064,10 @@ module InstantRecord
               reconciled = true if changed_visible
             end
           end
-          announce_notice(notice) if notice
+          if notice
+            announce_notice(notice)
+            tell_returned(mutation.returned_records)
+          end
           resolved += 1
         end
         [resolved, reconciled]
@@ -1142,6 +1162,7 @@ module InstantRecord
           status: status,
           attempts: attempts,
           error: reason)
+        tell_returned(mutation.returned_records)
         changed_visible
       end
 
@@ -1775,7 +1796,10 @@ module InstantRecord
             record.save!(validate: false)
           end
           note_record_change(record, was_new ? "create" : "update", changed_columns: changed_cols) if record_delta
-          announce_notice(quarantined) if quarantined
+          if quarantined
+            announce_notice(quarantined)
+            tell_returned([{ "type" => model.name, "id" => record.id }])
+          end
         elsif data_changed
           record.save!(validate: false)
           note_record_change(record, was_new ? "create" : "update", changed_columns: changed_cols) if record_delta
@@ -1823,6 +1847,31 @@ module InstantRecord
           record_id: notice.record_id,
           operation: notice.operation,
           reason: notice.reason)
+      end
+
+      # Each record a returned write was on hears of it, where its model asked to
+      # (on_returned_write). What the app does there must not stop the sync.
+      def tell_returned(entries)
+        entries.each do |entry|
+          type = entry["type"].to_s
+          model = InstantRecord.synced_model(type)
+          next unless model
+
+          handler = model.instant_record_returned_write_handler
+          next unless handler
+
+          # A write the app makes here is the device's own, also where this is
+          # told amid the server's changes.
+          previous = @applying_remote
+          @applying_remote = false
+          begin
+            handler.call(WriteStatus.find(type, entry["id"].to_s))
+          rescue StandardError => e
+            warn "[instant_record] on_returned_write of #{type} failed: #{e.message}"
+          ensure
+            @applying_remote = previous
+          end
+        end
       end
 
       def log_failure(phase, error)

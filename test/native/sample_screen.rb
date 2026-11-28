@@ -98,6 +98,7 @@ class LettersScreen < InstantRecord::Native::Screen
         avatar_image "Ada Lovelace"
         chip "New", selected: true
         notice_banner "Heads up"
+        write_standing({ "state" => "returned", "type" => "Letter", "id" => "a1", "reason" => "Too \"long\"", "wrote:subject" => "Night" }, amend: "subject")
         skeleton
         signature_pad "sign"
         settings_form { secure_field "pin" }

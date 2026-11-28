@@ -45,6 +45,7 @@ module Todo
 
     def load_list
       @issues = issues_scope.order(created_at: :desc)
+      @write_statuses = InstantRecord.write_statuses(@issues)
       @pending_count = InstantRecord.browser? ? InstantRecord.pending_count : 0
     end
 

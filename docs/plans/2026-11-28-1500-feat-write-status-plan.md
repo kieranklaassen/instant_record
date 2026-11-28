@@ -60,15 +60,15 @@ Notices, the quarantine, the delay line and `sync_state` each hold a piece. None
 ### Key Technical Decisions
 
 - KTD1. `InstantRecord::WriteStatus` in `lib/instant_record/write_status.rb` is computed, not stored. Sources: newest outbox row of the record (and `mutator` rows that touched it), active `SyncNotice` rows (and mutator notices that touched it), `quarantined:` metadata, the settled mark. Order: anything queued, then anything returned, then settled, then none. A newer queued write outranks an older returned one, whose count stays in `returned`; once nothing is queued the returned one shows again (R6).
-- KTD2. On an accepted result `Client` sets `SyncMetadata` `settled:<Type>:<id>` to the moment this device heard. One short row per record this device wrote. It goes with the record when destroyed, evicted from its window, or reset with its identity. No migration.
+- KTD2. On an accepted result `Client` sets `SyncMetadata` `settled:<Type>:<id>` to the moment this device heard. A skipped (overwritten) result sets none, and an accepted destroy removes the mark instead. One short row per record this device wrote. It goes with the record when destroyed, evicted from its window, or reset with its identity. No migration.
 - KTD3. A 5xx-quarantined write is read from its ledger as `returned`, kind `failed`. Acting on it first turns the entry into a `SyncNotice`, so retry and dismissal have one path and the ledger's own API is unchanged.
 - KTD4. `retry!` and `amend!` on several returned writes of one record send one write: their changes merged oldest first, as a create when one of them is a create, with the overrides last. The others are dismissed. `SyncNotice#retry!` does the write. It also learns to retry a mutator, which it raised on.
-- KTD5. `amend!` on a held write changes that outbox row in the same transaction as the record, through `Syncable`'s ordinary callbacks; a `waiting` one queues another write behind it, because the first may be in flight.
-- KTD6. The `notices` bridge carries the new actions (`write_statuses`, `write_amend`, `write_retry`, `write_let_go`). No new export, header or shim. `SyncNoticesController` and the worker's form route get `sync_notices/records/:type/:id/...`.
+- KTD5. `amend!` on a held write saves the record with the held mutation named on it. `Syncable#record_outbox_mutation` then merges the saved changes into that outbox row with a new clock, keeps its `release_at` and `rollback_payload`, and inserts no row. A `waiting` one queues another write behind it, because the first may be in flight.
+- KTD6. The `notices` bridge carries the new actions (`write_statuses`, `write_amend`, `write_retry`, `write_let_go`). No new export, header or shim. `SyncNoticesController` and the worker's form route get `sync_notices/records/:type/:id/...`. `write_statuses` is a readonly, idempotent action in the worker. The three writing actions go the way of retry and fork everywhere: `unlisted_changes` and `notify_changed` in the bridge, a saved database and a sync kick in the worker, `schedule.request()` in AppHost.
 - KTD7. A pure acknowledgement stays quiet. Surfaces that show an unsettled status redraw on the `drain` notification (web) or after a pass that pushed (native), and at the moment a hold ends.
 - KTD8. The screen element is `write_standing(facts, amend: "")` and takes `status.facts`, a hash of strings: the phone's compiler types methods by name over the whole app, so the element must not share `write_status`.
 - KTD9. On the server `write_status` is `none` without a query.
-- KTD10. `on_returned_write` runs after the result's transaction, and an error in it is logged and does not stop the sync.
+- KTD10. `on_returned_write` runs at the three places a write comes back: a rejected or skipped result, the 5xx ledger and an inbound conflict. It runs after the transaction of each, and an error in it is logged and does not stop the sync.
 
 ### Assumptions
 
@@ -88,7 +88,7 @@ U1, U2, then U3 to U5 in any order, U6 last.
 - **Requirements:** R1-R7, R9, R10; AE1-AE5.
 - **Files:** `lib/instant_record/write_status.rb` (new), `lib/instant_record/client.rb`, `lib/instant_record/syncable.rb`, `lib/instant_record/sync_notice.rb`, `lib/instant_record.rb`, `lib/instant_record/compiler/gem_vendor.rb`, `test/write_status_test.rb` (new).
 - **Approach:** KTD1-KTD5, KTD9, KTD10.
-- **Test Scenarios:** each state; long offline spell; several queued; returned after `forget_database` and reconnect; 5xx ledger; mutator; held amend and let go; query count for 2 and 200; mark removed on destroy, eviction and reset; callback once, and an error in it.
+- **Test Scenarios:** each state; long offline spell; several queued; returned after `forget_database` and reconnect; 5xx ledger; mutator; held amend and let go; query count for 2 and 200; mark removed on destroy, eviction and reset; callback once at each of the three places, and an error in it; an accepted destroy leaves no mark.
 - **Verification:** `bundle exec rake test`.
 
 ### U2. Bridge and parity

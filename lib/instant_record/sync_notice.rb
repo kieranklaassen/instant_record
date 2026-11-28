@@ -126,6 +126,10 @@ module InstantRecord
         when "destroy"
           record = model.find_by(id: record_id)
           record.destroy! if record
+        when "mutator"
+          attempted = self.class.normalize_hash(attempted_changes)
+          args = self.class.normalize_hash(attempted["args"]).merge(self.class.normalize_hash(overrides))
+          InstantRecord.mutate(attempted["mutator"].to_s, args)
         else
           raise ArgumentError, "Unknown operation: #{operation}"
         end

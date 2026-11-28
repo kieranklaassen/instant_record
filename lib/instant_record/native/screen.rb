@@ -731,6 +731,22 @@ module InstantRecord
         node
       end
 
+      # How a write stands, beside the record it was made on, and what can be
+      # done about it:
+      #
+      #   write_standing note.write_status.facts, amend: "title body"
+      #
+      # `amend` names the columns a person may change, with spaces between. A
+      # settled write is not shown without `settled: true`. The buttons are the
+      # app's own: `perform` hears nothing of them, and the screen is drawn again.
+      def write_standing(facts, amend: "", settled: false)
+        node = add("write")
+        node.args = facts
+        node.set("amend", amend)
+        node.set("settled", "true") if settled
+        node
+      end
+
       # Grey lines where text is on its way.
       def skeleton(lines: "3")
         node = add("skeleton")

@@ -24,6 +24,30 @@ module InstantRecord
       }
     end
 
+    # How one write stands, drawn beside its record:
+    #
+    #   <% statuses = InstantRecord.write_statuses(@notes) %>
+    #   <%= instant_record_write_status(statuses[note.id], amend: ["title"]) %>
+    #
+    # `amend` names the columns a person may change; only those that were
+    # written are offered. A settled write is not shown without `settled: true`.
+    # The server has no writes of its own, so there it shows nothing.
+    def instant_record_write_status(status, amend: [], settled: false, mount_path: nil, return_to: nil)
+      base = (mount_path || instant_record_mount_path).to_s.sub(%r{/+\z}, "")
+      back = return_to || (respond_to?(:request) && request ? request.fullpath : "/")
+      fields = status.actions.include?("amend") ? amend.map { |name| name.to_s }.select { |name| status.wrote.key?(name) } : []
+
+      render partial: "instant_record/write_statuses/write_status", locals: {
+        status: status,
+        shown: status.held? || status.waiting? || status.returned? || (settled && status.settled?),
+        at: InstantRecord::WriteStatus.stamp(status.at).to_s,
+        release_at: InstantRecord::WriteStatus.stamp(status.release_at).to_s,
+        amendable: fields,
+        base_path: "#{base}/sync_notices/writes",
+        return_to: back
+      }
+    end
+
     def instant_record_notice_diff(notice)
       notice.respond_to?(:field_diffs) ? notice.field_diffs : []
     end

@@ -125,6 +125,10 @@ module InstantRecord
           clean_rpc("history", client.id, key: key.to_s, response: response.to_s)["history"]
         end
 
+        def execute_notices(client, input)
+          clean_rpc("notices", client.id, input: input)["notices"]
+        end
+
         def execute_local_write(client, model:, operation:, id:, attributes:)
           skew = @network.policy(client.id).clock_skew.to_f
           res = clean_rpc(
