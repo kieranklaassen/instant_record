@@ -148,7 +148,13 @@ class ToolchainPackageTest < ActiveSupport::TestCase
       assert_includes message, "FROM="
       out = StringIO.new
       Setup.new(files: [tools("home/someone/tools")], out: out).run
-      assert_match(/\AReady: .*toolchain.env, digest \h{64}/, out.string)
+      assert_match(/^Ready.*toolchain.env, digest \h{64}/, out.string)
+      File.delete(File.join(File.dirname(tools("home/someone/bare")), "wasi/VERSION"))
+      bare = "#{@dir}/bare.env"
+      File.write(bare, File.read("#{@dir}/home/someone/bare/toolchain.env").lines.grep_v(/WASI_SDK|WEB_NODE/).join)
+      out = StringIO.new
+      Setup.new(files: [bare], out: out).run
+      assert_match(/A browser build also needs:.*wasi clang.*Ready for native builds:/m, out.string)
     end
   end
 

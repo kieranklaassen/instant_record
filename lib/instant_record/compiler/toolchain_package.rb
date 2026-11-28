@@ -71,7 +71,10 @@ module InstantRecord
       def build
         FileUtils.rm_rf(@stage)
         FileUtils.mkdir_p(@stage)
-        %w[instant_record-toolchain.gemspec README.md LICENSES.md].each { |name| copy(File.join(SOURCE, name), name) }
+        # Not named .gemspec in the repository: Bundler would offer it, empty, to
+        # whoever names this checkout by path or git.
+        copy(File.join(SOURCE, "gemspec.txt"), "instant_record-toolchain.gemspec")
+        %w[README.md LICENSES.md].each { |name| copy(File.join(SOURCE, name), name) }
         FileUtils.cp_r(File.join(SOURCE, "licenses"), @stage)
         pack_tools if @toolchain
 
@@ -245,13 +248,15 @@ module InstantRecord
         nil
       end
 
+      # What a link inside it points to is not taken. The folder may be one.
       def each_file(root)
+        root = File.realpath(root)
         Find.find(root).sort.each do |path|
           yield path.delete_prefix("#{root}/"), path if File.file?(path) && !File.symlink?(path)
         end
       end
 
-      # A link is followed; modes are only what a build needs of them.
+      # Modes are only what a build needs of them.
       def copy(from, rel)
         raise BuildError, "#{from} is missing: the toolchain cannot be packed." unless File.file?(from)
 

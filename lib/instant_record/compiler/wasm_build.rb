@@ -200,6 +200,7 @@ module InstantRecord
       # single-threaded tree with its Wasm reactor entry.
       def emit_tree(native: false)
         @toolchain.check!
+        refuse_other_web_modules unless native
         FileUtils.mkdir_p(@build_dir)
         app = File.join(@build_dir, "app-src")
         emit = File.join(@build_dir, "emit")
@@ -824,9 +825,16 @@ module InstantRecord
             raise BuildError, "WEB_NODE_MODULES is missing (#{configured || 'unset'}). Install the web dependencies from compiled/web/package.json with `npm ci` and set WEB_NODE_MODULES in #{@toolchain.path}."
           end
           File.symlink(configured, modules)
-        elsif @toolchain.own_web_modules?
-          raise BuildError, "#{modules} would be used in place of the toolchain's packages, which the build is named by. Remove it."
         end
+        refuse_other_web_modules
+      end
+
+      # Before the minutes a compile takes, and again when they are used.
+      def refuse_other_web_modules
+        modules = File.join(@workspace, "web/node_modules")
+        return if !@toolchain.own_web_modules? || File.symlink?(modules) || !File.exist?(modules)
+
+        raise BuildError, "#{modules} would be used in place of the toolchain's packages, which the build is named by. Remove it."
       end
 
       def repoint_node_modules_symlink(modules, configured)
@@ -949,10 +957,26 @@ module InstantRecord
         HOTWIRE_ASSETS.each do |name|
           FileUtils.cp(found[name], assets) if found[name]
         end
+        absent = HOTWIRE_ASSETS.reject { |name| File.file?(File.join(assets, name)) }.find { |name| importmap.match?(/^\s*pin\b.*["']#{Regexp.escape(name)}["']/) }
+        return unless absent
+
+        raise BuildError, "config/importmap.rb pins #{absent}, and it was not found. Install #{HOTWIRE_GEMS.map { |name| [name, locked_version(name)].compact.join(' ') }.join(' and ')}, or set RAILS_GEMS in a toolchain.env."
       end
 
       def hotwire_asset_roots
-        [@toolchain["RAILS_GEMS"], *HOTWIRE_GEMS.map { |name| Gem.loaded_specs[name]&.full_gem_path }].compact
+        # This repository's bundle has neither gem, and the demo's lockfile has both.
+        gems = HOTWIRE_GEMS.map { |name| Gem.loaded_specs[name]&.full_gem_path || Toolchain.installed_gem(name, locked_version(name)) }
+        [@toolchain["RAILS_GEMS"], *gems].compact
+      end
+
+      def importmap
+        file = File.join(@source_root, "config/importmap.rb")
+        File.file?(file) ? File.read(file) : ""
+      end
+
+      def locked_version(name)
+        lockfile = File.join(@source_root, "Gemfile.lock")
+        File.read(lockfile)[/^    #{Regexp.escape(name)} \(([^)]+)\)$/, 1] if File.file?(lockfile)
       end
 
       def collect_matching_assets(root, names, found)

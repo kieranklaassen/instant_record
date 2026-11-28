@@ -24,7 +24,14 @@ module InstantRecord
     # site: a folder. archive: a local file, held to sha256 where one is given.
     # With neither, the pinned download.
     def run(site: ENV["SITE"], archive: ENV["ARCHIVE"], sha256: ENV["SHA256"], port: ENV.fetch("PORT", Server::PORT).to_i, open: ENV["OPEN"] != "0", out: $stdout)
-      server = Server.new(root: folder(site: site, archive: archive, sha256: sha256), port: port)
+      raise Error, "PORT is from 0 to 65535, not #{port}" unless (0..65_535).cover?(port)
+
+      root = folder(site: site, archive: archive, sha256: sha256)
+      server = begin
+        Server.new(root: root, port: port)
+      rescue SystemCallError => e
+        raise Error, "Port #{port} could not be opened: #{e.message}. Name another with PORT="
+      end
       out.puts "The demo is at #{server.url} (no server behind it: what you write stays in this browser). Ctrl-C stops it."
       out.flush
       browse(server.url) if open
@@ -65,6 +72,9 @@ module InstantRecord
         gzip.finish
       end
       out
+    rescue Gem::Package::TooLongFileName => e
+      FileUtils.rm_f(out)
+      raise Error, "#{site} holds a name too long for an archive: #{e.message}"
     end
 
     # Regular files inside the folder, and nothing else.
@@ -73,7 +83,7 @@ module InstantRecord
         Gem::Package::TarReader.new(gzip).each do |entry|
           next if entry.directory?
 
-          target = File.expand_path(entry.full_name, folder)
+          target = File.expand_path("./#{entry.full_name}", folder)
           unless entry.file? && target.start_with?("#{File.expand_path(folder)}/")
             raise Error, "#{archive} holds #{entry.full_name.inspect}, which is not a file of a site. Nothing was kept."
           end
@@ -83,7 +93,7 @@ module InstantRecord
         end
       end
       site_folder(folder)
-    rescue Zlib::Error, Gem::Package::TarInvalidError => e
+    rescue Zlib::Error, Gem::Package::Error, EOFError, ArgumentError => e
       raise Error, "#{archive} is not a whole archive: #{e.message}"
     end
 

@@ -72,6 +72,21 @@ class TryTest < ActiveSupport::TestCase
     end
   end
 
+  test "a tar that ends early, a name like a home and a port that is none are said" do
+    whole = Try.pack(site: @site, out: File.join(@dir, "one.tar.gz"))
+    tar = Zlib::GzipReader.open(whole, &:read)
+    cut = File.join(@dir, "cut.tar.gz")
+    Zlib::GzipWriter.open(cut) { |gzip| gzip.write(tar[0, 700]) }
+    Zlib::GzipWriter.open(home = File.join(@dir, "home.tar.gz")) do |gzip|
+      Gem::Package::TarWriter.new(gzip) { |out| out.add_file_simple("~nouser/x", 0o644, 1) { |entry| entry.write("x") } }
+    end
+    [cut, home].each { |archive| assert_raises(Try::Error) { Try.folder(archive: archive) } }
+    [-1, 70_000].each { |port| assert_raises(Try::Error) { Try.run(site: @site, port: port, open: false) } }
+    long = File.join(@site, "x" * 150)
+    File.write(long, "x")
+    assert_raises(Try::Error) { Try.pack(site: @site, out: File.join(@dir, "long.tar.gz")) }
+  end
+
   test "files come with their type, a page gets the shell, and a missing file does not" do
     serve
     wasm = get("/app-1.wasm")

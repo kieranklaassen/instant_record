@@ -35,7 +35,7 @@ class GemspecTest < ActiveSupport::TestCase
       lib/instant_record/compiler/toolchain_lock.json
       lib/tasks/instant_record_toolchain.rake
       exe/instant_record_try
-      toolchain/instant_record-toolchain.gemspec
+      toolchain/gemspec.txt
       toolchain/LICENSES.md
       frontend/index.js
       frontend/files.js

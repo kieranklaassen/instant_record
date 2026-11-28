@@ -52,7 +52,7 @@ bundle exec rake toolchain:gem FROM=path/to/toolchain.env   # pkg/toolchain/*.ge
 bundle exec rake toolchain:pin                              # writes its digest to toolchain_lock.json
 ```
 
-The same tools give the same digest. Paths of the machine that built them are overwritten, and the build fails if one is left. A new set of tools needs a new version (`ToolchainPackage::VERSION` and the gemspec). For another platform run both there. `ruby toolchain/crate_licenses.rb` writes the licences of Roundhouse's crates again.
+The same tools give the same digest. Paths of the machine that built them are overwritten, and the build fails if one is left. A new set of tools needs a new version (`ToolchainPackage::VERSION` and `toolchain/gemspec.txt`). For another platform run both there. `ruby toolchain/crate_licenses.rb` writes the licences of Roundhouse's crates again.
 
 ## Try a demo first
 

@@ -38,7 +38,9 @@ module InstantRecord
 
         toolchain.fetch_downloads
         @out.puts "The gem is installed, and not used while #{toolchain.path} is there." if (@gem_file || @from) && !toolchain.is_a?(ToolchainGem)
-        @out.puts "Ready: #{toolchain.describe}, digest #{toolchain.identity['digest']}"
+        browser = toolchain.doctor(target: :wasm).checks.reject(&:ok?)
+        @out.puts "A browser build also needs:", browser.map { |check| "  #{check.name}: #{check.detail}" } if browser.any?
+        @out.puts "Ready#{' for native builds' if browser.any?}: #{toolchain.describe}, digest #{toolchain.identity['digest']}"
         toolchain
       end
 

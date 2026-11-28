@@ -53,6 +53,14 @@ module InstantRecord
 
       class Missing < BuildError; end
 
+      # A gem's folder where RubyGems has it, in the bundle or not. Of a given
+      # version, or the newest.
+      def self.installed_gem(name, version = nil)
+        dirs = Gem.path.flat_map { |path| Dir.glob(File.join(path, "gems", "#{name}-#{version || '[0-9]*'}")) }
+        dirs.select { |dir| Gem::Version.correct?(File.basename(dir).delete_prefix("#{name}-")) }
+            .max_by { |dir| Gem::Version.new(File.basename(dir).delete_prefix("#{name}-")) }
+      end
+
       ENV_NAME = "INSTANT_RECORD_TOOLCHAIN".freeze
       PLACEHOLDER = "/path/to/a/working/folder".freeze
       TOOL_KEYS = %w[SPINEL_HOME ROUNDHOUSE_BIN WASI_SDK SQLITE_SRC WEB_NODE_MODULES CACHE].freeze
@@ -332,6 +340,9 @@ module InstantRecord
       def check_web_modules(web_dir)
         configured = optional_path("WEB_NODE_MODULES")
         local = web_dir && File.join(web_dir, "node_modules")
+        if own_web_modules? && local && File.directory?(local) && !File.symlink?(local)
+          return Check.new(name: "WEB_NODE_MODULES", status: :fail, detail: "#{local} would be used in place of the toolchain's packages. Remove it")
+        end
         if configured && File.directory?(configured)
           Check.new(name: "WEB_NODE_MODULES", status: :ok, detail: configured)
         elsif local && File.directory?(local)
@@ -347,8 +358,10 @@ module InstantRecord
           Check.new(name: "RAILS_GEMS", status: :ok, detail: configured)
         elsif %w[turbo-rails stimulus-rails].all? { |gem_name| Gem.loaded_specs.key?(gem_name) }
           Check.new(name: "RAILS_GEMS", status: :ok, detail: "resolved from Gem.loaded_specs")
+        elsif %w[turbo-rails stimulus-rails].all? { |gem_name| self.class.installed_gem(gem_name) }
+          Check.new(name: "RAILS_GEMS", status: :ok, detail: "installed gems")
         else
-          Check.new(name: "RAILS_GEMS", status: :missing, detail: "missing directory: #{configured || 'RAILS_GEMS'}")
+          Check.new(name: "RAILS_GEMS", status: :missing, detail: configured ? "missing directory: #{configured}" : "gem install turbo-rails stimulus-rails, or set RAILS_GEMS")
         end
       end
 

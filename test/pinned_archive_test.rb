@@ -57,6 +57,12 @@ class PinnedArchiveTest < ActiveSupport::TestCase
     assert_match(/can be written by others/, assert_raises(PinnedArchive::Error) { local.ensure! }.message)
   end
 
+  test "nor is what others may have put there used" do
+    local.ensure!
+    File.chmod(0o777, @root)
+    assert_raises(PinnedArchive::Error) { local.ensure! }
+  end
+
   test "a file named by path is read whatever the mirror says, and whatever its name holds" do
     ENV["INSTANT_RECORD_TOOLCHAIN_MIRROR"] = "http://example.invalid"
     odd = File.join(@dir, "a [b]?#%.tar.gz")

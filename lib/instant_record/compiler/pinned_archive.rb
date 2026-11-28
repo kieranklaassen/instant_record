@@ -58,9 +58,10 @@ module InstantRecord
 
       # The unpacked folder.
       def ensure!
+        # Also of one that is there: its marker is no secret.
+        private_root
         return path if present?
 
-        private_root
         File.open(File.join(@root, ".#{File.basename(path)}.lock"), "a") do |lock|
           lock.flock(File::LOCK_EX)
           install unless present?
@@ -79,7 +80,7 @@ module InstantRecord
         FileUtils.mkdir_p(File.dirname(@root))
         FileUtils.mkdir_p(@root, mode: 0o700)
         stat = File.stat(@root)
-        return if stat.owned? && (stat.mode & 0o022).zero?
+        return if (stat.owned? || stat.uid.zero?) && (stat.mode & 0o022).zero?
 
         raise Error, "#{@root} belongs to another user or can be written by others: tools are not kept there. Remove it, or set XDG_CACHE_HOME."
       end
