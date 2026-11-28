@@ -11,14 +11,14 @@ module InstantRecord
       # have the key and are no web page (Doors).
       #
       #   POST /call    {"session", "entry", "input"}   one entry point
-      #   POST /answer  {"call", "answer"}              what the network said
+      #   POST /answer  {"call", "number", "answer"}    what the network said
       #   GET  /events                                  kept open: redraws, offline
       #   POST /drawn   {"redraw"}                      a redraw is on the screen
       #   POST /switch  {"offline"}                     simulate no network
       #
       # A call is answered {"ok", "out", "notice", "reads"}, or {"ok": false,
       # "error"}, or, when the app asks for the network within it,
-      # {"call", "wants"}: the same is then waited for at /answer. The app
+      # {"call", "number", "wants"}: the same is then waited for at /answer. The app
       # makes every request itself, so what it fetched is what it is given.
       class Server
         LIMIT = 64 * 1024 * 1024
@@ -29,7 +29,7 @@ module InstantRecord
         REASONS = { 200 => "OK", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 413 => "Content Too Large", 415 => "Unsupported Media Type" }.freeze
 
         # What was asked for, and the queues its two sides meet at.
-        Call = Struct.new(:id, :said, :heard)
+        Call = Struct.new(:id, :said, :heard, :number, :gone)
 
         attr_reader :key, :offline
 
@@ -148,28 +148,38 @@ module InstantRecord
         end
 
         def begin_call(input)
-          call = Call.new(SecureRandom.hex(16), Queue.new, Queue.new)
+          call = Call.new(SecureRandom.hex(16), Queue.new, Queue.new, 0, false)
           @lock.synchronize { @calls[call.id] = call }
-          network = lambda do |request|
-            call.said << { "call" => call.id, "wants" => request }
-            call.heard.pop(timeout: @patience) || "0\n"
+          network = ->(request) { ask(call, request) }
+          @call.call(input, network) do |answer|
+            @lock.synchronize { @calls.delete(call.id) }
+            call.said << answer
           end
-          @call.call(input, network) { |answer| call.said << answer }
-          await(call)
+          call.said.pop
         end
 
         def continue(input)
           call = @lock.synchronize { @calls[input["call"].to_s] }
           return { "ok" => false, "error" => "That call has ended." } unless call
 
-          call.heard << input["answer"].to_s
-          await(call)
+          call.heard << [input["number"].to_i, input["answer"].to_s]
+          call.said.pop
         end
 
-        def await(call)
-          said = call.said.pop
-          @lock.synchronize { @calls.delete(call.id) } unless said.key?("wants")
-          said
+        # An answer that comes too late is not the next question's, and a
+        # phone that missed one is not waited for again.
+        def ask(call, request)
+          return "0\n" if call.gone
+
+          call.number += 1
+          call.said << { "call" => call.id, "number" => call.number, "wants" => request }
+          until_then = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @patience
+          while (left = until_then - Process.clock_gettime(Process::CLOCK_MONOTONIC)).positive?
+            number, answer = call.heard.pop(timeout: left)
+            return answer if number == call.number
+          end
+          call.gone = true
+          "0\n"
         end
 
         def listen(peer)
@@ -190,7 +200,12 @@ module InstantRecord
         end
 
         def write(peer, status, body)
-          text = JSON.generate(body)
+          text =
+            begin
+              JSON.generate(body)
+            rescue JSON::GeneratorError => error
+              JSON.generate("ok" => false, "error" => "What came of it is not text: #{error.message.scrub}")
+            end
           peer.write("HTTP/1.1 #{status} #{REASONS[status]}\r\nContent-Type: application/json\r\nContent-Length: #{text.bytesize}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n#{text}")
           true
         end

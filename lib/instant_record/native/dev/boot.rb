@@ -15,28 +15,72 @@ module InstantRecord
         UNNEEDED = %w[ActionDispatch::HostAuthorization ActionDispatch::SSL ActionDispatch::Reloader ActionDispatch::ShowExceptions
           ActionDispatch::DebugExceptions ActionDispatch::Static ActiveRecord::Migration::CheckPending WebConsole::Middleware].freeze
 
-        # No connection of this process may be the server's: a model that
-        # connects by itself is refused what is not a file in the engine's folder.
+        # No connection of this process may be the server's. A model that
+        # connects by itself is given an empty file. What Active Record itself
+        # is connected to is the replica that is open, in every role, also
+        # after a class that says `connects_to` was loaded again.
         module OnlyReplicas
-          def self.folder = @folder
+          class << self
+            attr_reader :folder
 
-          def self.in(folder)
-            @folder = File.realpath(folder)
-            ActiveRecord::ConnectionAdapters::ConnectionHandler.prepend(self)
+            def in(folder)
+              @folder = File.realpath(folder)
+              @roles = {}
+              ActiveRecord::ConnectionAdapters::ConnectionHandler.prepend(self)
+            end
+
+            def ours?(config)
+              config.adapter == "sqlite3" && File.expand_path(config.database.to_s).start_with?("#{folder}/")
+            end
+
+            def check(config)
+              abort "The development engine holds only its own SQLite files, and something is connected to #{config.adapter} #{config.database}." unless ours?(config)
+            end
+
+            # Open a file, for everything that asks Active Record::Base.
+            def open(path)
+              @current = path
+              ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: path)
+              (@roles.keys - [[ActiveRecord::Base.current_role, ActiveRecord::Base.current_shard]]).each do |role, shard|
+                ActiveRecord::Base.connection_handler.establish_connection(file(path), owner_name: ActiveRecord::Base, role: role, shard: shard)
+              end
+            end
+
+            # A schema is read into a file that nobody works in yet.
+            def building(path)
+              before, @current = @current, path
+              ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: path)
+              yield
+            ensure
+              @current = before
+              ActiveRecord::Base.remove_connection
+            end
+
+            def for(config, owner, role, shard)
+              if owner.to_s == "ActiveRecord::Base" || (owner.respond_to?(:primary_class?) && owner.primary_class?)
+                @roles[[role, shard]] = true if role && shard
+                return @current ? file(@current) : config
+              end
+              ours?(ActiveRecord::Base.configurations.resolve(config)) ? config : file(File.join(folder, "none", "elsewhere.sqlite3"))
+            rescue ActiveRecord::AdapterNotSpecified, ArgumentError
+              file(File.join(folder, "none", "elsewhere.sqlite3"))
+            end
+
+            private
+
+            def file(path) = { adapter: "sqlite3", database: path }
           end
 
-          def self.check(config)
-            path = File.expand_path(config.database.to_s)
-            inside = path.start_with?("#{folder}/") && !path.include?("..")
-            return if config.adapter == "sqlite3" && inside
-
-            raise ActiveRecord::AdapterNotSpecified, "The development engine holds only its own SQLite files, and something connects to #{config.adapter} #{config.database}"
+          def establish_connection(config, owner_name: ActiveRecord::Base, role: nil, shard: nil, **options)
+            places = { role: role, shard: shard }.compact
+            super(OnlyReplicas.for(config, owner_name, role || ActiveRecord::Base.current_role, shard || ActiveRecord::Base.current_shard), owner_name: owner_name, **places, **options)
           end
+        end
 
-          def establish_connection(config, **options)
-            OnlyReplicas.check(ActiveRecord::Base.configurations.resolve(config))
-            super
-          end
+        # A job that client code asks for would be the server's to run, and a
+        # compiled app has none.
+        module NoJobs
+          def enqueue(*) = false
         end
 
         module_function
@@ -59,15 +103,24 @@ module InstantRecord
           require "instant_record/compiler"
           check_connections
           ActionController::Base.allow_forgery_protection = false if defined?(ActionController::Base)
-          ActionMailer::Base.perform_deliveries = false if defined?(ActionMailer::Base)
+          keep_to_itself
           root
         end
 
+        # Mail, jobs, caches and cables of a server's reach others.
+        def keep_to_itself
+          ActionMailer::Base.perform_deliveries = false if defined?(ActionMailer::Base)
+          ActiveJob::Base.prepend(NoJobs) if defined?(ActiveJob::Base)
+          Rails.cache = ActiveSupport::Cache::MemoryStore.new
+          ActionCable.server.config.cable = { "adapter" => "async" } if defined?(ActionCable) && ActionCable.respond_to?(:server)
+        end
+
         def become_client(app, folder)
+          folder = File.realpath(folder)
+          # A configuration may ask for an address that goes next.
+          safe = { Rails.env => replaced(app, folder) }
           ENV.delete_if { |name, _| name == "DATABASE_URL" || name.end_with?("_DATABASE_URL") }
           InstantRecord::Host.define_singleton_method(:browser?) { true }
-          folder = File.realpath(folder)
-          safe = { Rails.env => replaced(app, folder) }
           app.config.define_singleton_method(:database_configuration) { safe }
           app.config.paths["log"] = "log/instant_record_dev.log"
           UNNEEDED.each { |name| app.config.middleware.delete(name.safe_constantize) if name.safe_constantize }
@@ -76,7 +129,13 @@ module InstantRecord
 
         # Every database the app names, as an empty file here.
         def replaced(app, folder)
-          named = app.config.database_configuration[Rails.env]
+          named =
+            begin
+              app.config.database_configuration[Rails.env]
+            rescue StandardError
+              # Only the names were wanted.
+              nil
+            end
           names = named.is_a?(Hash) && named.values.any? && named.values.all?(Hash) ? named.keys : ["primary"]
           FileUtils.mkdir_p(File.join(folder, "none"), mode: 0o700)
           names.to_h { |name| [name, { "adapter" => "sqlite3", "database" => File.join(folder, "none", "#{name.to_s.gsub(/\W/, "_")}.sqlite3") }] }
@@ -106,10 +165,11 @@ module InstantRecord
             settings = @app.config.instant_record
             manifest = InstantRecord::Compiler.manifest(root: @root, island: settings.island, overrides: settings.include, native: true, migration_paths: @app.config.paths["db/migrate"].existent)
             { models: InstantRecord::Compiler::EntryBuilder.app_models(manifest: manifest, models: discovered),
-              routes: manifest.local_routes.map { |route| "#{route["method"]} #{route["path"]}" }.uniq }
+              routes: @routes = manifest.local_routes.map { |route| "#{route["method"]} #{route["path"]}" }.uniq }
           rescue InstantRecord::Compiler::BuildError => error
             @say.call("A build of this app would stop: #{error.message.lines.first&.strip}")
-            { models: discovered, routes: [] }
+            # The pages on show are still this app's.
+            { models: discovered, routes: @routes || [] }
           end
         end
 
@@ -151,9 +211,14 @@ module InstantRecord
           at_exit { Dev.withdraw(@root) }
           %w[TERM INT].each { |signal| trap(signal) { exit } }
           say "The development engine is ready. Open the debug app, then save a file in app/."
-          # What this was started by is gone, so this goes too.
-          parent = Process.ppid
+          # What this was started by is gone, so this goes too, and the
+          # server that went with it.
+          parent = ENV.fetch("INSTANT_RECORD_DEV_PARENT", Process.ppid).to_i
           sleep 1 while Process.ppid == parent
+          server = ENV["INSTANT_RECORD_DEV_SERVER"].to_i
+          Process.kill("-TERM", server) if server > 1
+        rescue Errno::ESRCH, Errno::EPERM
+          nil
         end
 
         private
@@ -174,7 +239,7 @@ module InstantRecord
             said = @app.executor.wrap { @runtime.call(id, entry, input["input"].to_s, &network) }
             # It is printed, so it is one line of plain words.
             say "#{input["label"].to_s.gsub(/[^[:print:]]/, "")[0, 80]} connected." if entry == "boot" && said.ok
-            answer.call({ "ok" => said.ok, "out" => said.out, "notice" => said.notice, "reads" => said.reads, "error" => said.error })
+            answer.call({ "ok" => said.ok, "out" => said.out, "notice" => said.notice, "reads" => said.reads, "error" => said.error, "offline" => @server.offline })
           rescue Exception => error # rubocop:disable Lint/RescueException -- the phone waits for an answer
             answer.call({ "ok" => false, "error" => "#{error.class}: #{error.message}" })
             raise
@@ -183,6 +248,8 @@ module InstantRecord
 
         def saved(paths)
           at = paths.filter_map { |path| File.mtime(path) if File.exist?(path) }.max || Time.now
+          # A screen that never ends is what this save may put right.
+          @runner.interrupt
           @runner.run do
             whole = @app.executor.wrap { @runtime.changes(paths) }
             names = paths.map { |path| path.delete_prefix("#{@root}/") }

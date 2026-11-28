@@ -48,7 +48,9 @@ public final class DevelopmentEngine: Engine {
         var notice: String?
         var reads: String?
         var error: String?
+        var offline: Bool?
         var call: String?
+        var number: Int?
         var wants: String?
     }
 
@@ -115,6 +117,7 @@ public final class DevelopmentEngine: Engine {
             }
             link = nil
         }
+        if looks { NSLog("[instant_record] The compiled library draws this app: no development engine answered for %@.", server) }
         return library.boot(database: database)
     }
 
@@ -151,6 +154,8 @@ public final class DevelopmentEngine: Engine {
         guard case .answered(200, let data)? = send(["session": session, "entry": "boot", "input": Self.replica(of: database), "label": "\(name) on \(device)"]),
               let answer = try? JSONDecoder().decode(Answer.self, from: data) else { return false }
         problem = answer.error ?? ""
+        // Before anything is sent.
+        if let offline = answer.offline { Development.offline = offline }
         // One that is there, and whose app does not load yet, is there.
         return answer.ok == true || !problem.isEmpty
     }
@@ -166,9 +171,11 @@ public final class DevelopmentEngine: Engine {
         last = Answer()
         let body: [String: Any] = ["session": session, "entry": entry, "input": input]
         guard var sent = send(body) else { return nil }
+        var began = false
         // The app wants the network in the middle of the call.
         while case .answered(200, let data) = sent, let part = try? JSONDecoder().decode(Answer.self, from: data), let call = part.call, let wants = part.wants {
-            guard let next = send(["call": call, "answer": exchange(wants)], to: "/answer") else { return nil }
+            guard let next = send(["call": call, "number": part.number ?? 0, "answer": exchange(wants)], to: "/answer") else { return nil }
+            began = true
             sent = next
         }
         switch sent {
@@ -181,9 +188,9 @@ public final class DevelopmentEngine: Engine {
             last = answer
             problem = answer.error ?? ""
             return answer.ok == true ? answer : nil
-        case .refused, .answered(403, _):
+        case .refused where !began, .answered(403, _) where !began:
             return restarted(entry, input, again)
-        case .lost, .answered:
+        case .lost, .refused, .answered:
             if Self.repeatable(entry, input) { return restarted(entry, input, again) }
             problem = Self.gone
             return nil
@@ -221,37 +228,43 @@ public final class DevelopmentEngine: Engine {
     private func listen() {
         listener = Task.detached { [weak self] in
             var was = true
-            while !Task.isCancelled {
-                guard let self, let link = self.link else { return }
-                await self.follow(link) { news in
+            while !Task.isCancelled, let link = self?.link {
+                await Self.follow(link) { news in
                     if !was {
                         was = true
-                        self.heard(.redraw(0))
+                        self?.heard(.redraw(0))
                     }
-                    self.heard(news)
+                    self?.heard(news)
                 }
                 if Task.isCancelled { return }
                 if was {
                     was = false
-                    self.heard(.lost)
+                    self?.heard(.lost)
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if let found = self.find(self.server) { self.link = found }
+                await self?.findAgain()
             }
         }
     }
 
-    private func follow(_ link: Link, _ tell: (News) -> Void) async {
+    private func findAgain() async {
+        let (find, server) = (find, server)
+        // It waits, and tasks have few threads.
+        let found = await withCheckedContinuation { done in DispatchQueue.global().async { done.resume(returning: find(server)) } }
+        if let found { link = found }
+    }
+
+    private static func follow(_ link: Link, _ tell: (News) -> Void) async {
         guard let url = URL(string: link.url + "/events") else { return }
         var request = URLRequest(url: url)
         // It says something every few seconds.
         request.timeoutInterval = 20
-        Self.sign(&request, link)
-        guard let (bytes, response) = try? await Self.session.bytes(for: request), (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+        sign(&request, link)
+        guard let (bytes, response) = try? await session.bytes(for: request), (response as? HTTPURLResponse)?.statusCode == 200 else { return }
         do {
             for try await line in bytes.lines {
                 if Task.isCancelled { return }
-                if let news = Self.news(line) { tell(news) }
+                if let news = news(line) { tell(news) }
             }
         } catch {}
     }
@@ -283,7 +296,8 @@ public final class DevelopmentEngine: Engine {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = json([:])
-        request.timeoutInterval = 5
+        // A Rails that has just been started loads at its first request.
+        request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "X-Instant-Record-Development")
         guard case .answered(200, let data) = send(request),
@@ -312,6 +326,13 @@ public final class DevelopmentEngine: Engine {
         let name = UUID().uuidString
         _ = name.withCString { setxattr(database, marker, $0, strlen($0), 0, 0) }
         return "\(device)-\(name)"
+    }
+
+    /// The file that stands in a database's place has its name too.
+    static func carry(from old: String, to new: String) {
+        var room = [UInt8](repeating: 0, count: 64)
+        let size = getxattr(old, marker, &room, room.count, 0, 0)
+        if size > 0 { setxattr(new, marker, room, size, 0, 0) }
     }
 
     // MARK: sending

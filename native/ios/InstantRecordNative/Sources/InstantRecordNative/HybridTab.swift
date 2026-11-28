@@ -145,27 +145,43 @@ public final class HybridTab: NSObject, ObservableObject {
     }
 
     #if DEBUG
-    /// The Ruby that draws this page was saved. What is typed is put back.
+    /// The Ruby that draws this page was saved. A page that cannot be drawn
+    /// now is left as it is, with what is typed, which is put back in one
+    /// that can.
     func redrawn() {
-        guard web.url?.scheme == LocalPages.scheme, site.local?.release == nil else { return }
+        guard let url = web.url, url.scheme == LocalPages.scheme, let local = site.local, local.release == nil else { return }
         tellRoutes()
-        run("""
-        const fields = () => [...document.querySelectorAll("input, textarea, select")].filter(field => !["hidden", "file", "password"].includes(field.type))
-        const name = (field, n) => field.id ? "#" + field.id : (field.name || "") + ":" + n
-        const said = fields().map((field, n) => ({ name: name(field, n), value: field.value, checked: field.checked,
-          changed: field.type === "checkbox" || field.type === "radio" ? field.checked !== field.defaultChecked :
-            field.options ? [...field.options].some(option => option.selected !== option.defaultSelected) : field.value !== field.defaultValue })).filter(field => field.changed)
-        const at = document.activeElement && fields().includes(document.activeElement) ? name(document.activeElement, fields().indexOf(document.activeElement)) : null
-        const back = () => fields().forEach((field, n) => {
-          const was = said.find(one => one.name === name(field, n))
-          if (was) { field.value = was.value; field.checked = was.checked }
-          if (at === name(field, n)) field.focus({ preventScroll: true })
-        })
-        if (window.Turbo?.visit) {
-          addEventListener("turbo:load", back, { once: true })
-          window.Turbo.visit(location.href, { action: "replace" })
-        } else if (!said.length && !at) location.reload()
-        """)
+        Task {
+            guard await local.answer(URLRequest(url: url)).status < 500, web.url == url else { return }
+            run("""
+            const at = location.href
+            const fields = () => [...document.querySelectorAll("input, textarea, select")].filter(field => !["hidden", "file", "password"].includes(field.type))
+            const name = (field, n) => field.id ? "#" + field.id : (field.name || "") + ":" + n
+            const chosen = field => field.options ? [...field.options].filter(option => option.selected).map(option => option.value) : null
+            const said = fields().map((field, n) => ({ name: name(field, n), value: field.value, checked: field.checked, chosen: chosen(field),
+              changed: field.type === "checkbox" || field.type === "radio" ? field.checked !== field.defaultChecked :
+                field.options ? [...field.options].some(option => option.selected !== option.defaultSelected) : field.value !== field.defaultValue })).filter(field => field.changed)
+            const inside = fields().indexOf(document.activeElement)
+            const focused = inside < 0 ? null : name(document.activeElement, inside)
+            const back = () => {
+              if (location.href !== at) return
+              fields().forEach((field, n) => {
+                const was = said.find(one => one.name === name(field, n))
+                if (was) {
+                  if (field.options) [...field.options].forEach(option => { option.selected = was.chosen.includes(option.value) })
+                  else field.value = was.value
+                  field.checked = was.checked
+                }
+                if (focused === name(field, n)) field.focus({ preventScroll: true })
+              })
+            }
+            if (window.Turbo?.visit) {
+              addEventListener("turbo:load", back, { once: true })
+              setTimeout(() => removeEventListener("turbo:load", back), 3000)
+              window.Turbo.visit(at, { action: "replace" })
+            } else if (!said.length && !focused) location.reload()
+            """)
+        }
     }
     #endif
 

@@ -94,7 +94,7 @@ module InstantRecord
         def run
           FileUtils.rm_rf(@folder)
           FileUtils.mkdir_p(@folder, mode: 0o700)
-          source = @database || Dir[File.join(Dev.replicas(@root), "*.sqlite3")].max_by { |path| File.mtime(path) }
+          source = @database || Dir[File.join(Dev.replicas(@root), "*.sqlite3")].max_by { |path| [path, "#{path}-wal"].filter_map { |file| File.mtime(file) if File.exist?(file) }.max }
           raise Unready, "No database at #{source}" if @database && !File.file?(@database)
 
           @out.puts source ? "Rows from #{source}" : "No replica yet, so every screen is drawn with no rows. Open the app with bin/rails instant_record:dev first, or give DATABASE=."

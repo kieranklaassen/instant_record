@@ -56,7 +56,7 @@ module InstantRecord
             # as one that was closed does until its stream ends.
             start("The Rails server", [{ "RAILS_MAX_THREADS" => ENV.fetch("RAILS_MAX_THREADS", "16") }, *@server])
           end
-          start("The development engine", @engine)
+          start("The development engine", [{ "INSTANT_RECORD_DEV_PARENT" => Process.pid.to_s, "INSTANT_RECORD_DEV_SERVER" => @children.keys.first.to_s }, *@engine])
           @out.puts "[native] Type o and Return to simulate being offline, and again to be online. Control-C stops."
           keys
           watch
@@ -83,8 +83,10 @@ module InstantRecord
         end
 
         def stop
-          @children.each_key { |pid| signal("TERM", pid) }
           deadline = Time.now + 5
+          # Asked again, it does not wait.
+          %w[INT TERM HUP].each { |name| trap(name) { deadline = Time.now - 1 } }
+          @children.each_key { |pid| signal("TERM", pid) }
           until @children.empty?
             @children.delete_if { |pid, _| ended?(pid) }
             break if @children.empty?
@@ -92,6 +94,8 @@ module InstantRecord
             @children.each_key { |pid| signal("KILL", pid) } if Time.now > deadline
             sleep 0.05
           end
+        ensure
+          %w[INT TERM HUP].each { |name| trap(name, "DEFAULT") }
         end
 
         def ended?(pid)

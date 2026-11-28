@@ -32,6 +32,8 @@ module InstantRecord
             status, headers, body = Rails.application.call(env)
             text = +""
             body.each { |part| text << part.to_s.dup.force_encoding(Encoding::UTF_8) }
+            raise ArgumentError, "A page drawn on the device is text in UTF-8, and #{env["PATH_INFO"]} is not." unless text.valid_encoding?
+
             head = +"#{status}\n"
             headers.each do |name, value|
               Array(value).flat_map { |line| line.to_s.split("\n") }.each { |line| head << "#{name}: #{line}\n" }

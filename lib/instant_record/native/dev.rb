@@ -22,6 +22,7 @@ module InstantRecord
       class << self
         def folder(root) = File.join(root.to_s, "tmp/instant_record/dev")
         def key_file(root) = File.join(folder(root), "engine.json")
+        def lock_file(root) = File.join(folder(root), "engine.lock")
         def replicas(root) = File.join(folder(root), "replicas")
 
         # A folder nobody else on this Mac can look into.
@@ -34,17 +35,23 @@ module InstantRecord
         # can read this developer's files.
         def announce(root, url:, key:)
           prepare(root)
+          # Held for as long as this process lives, and let go however it ends.
+          lock = File.open(lock_file(root), File::RDWR | File::CREAT, 0o600)
+          raise ArgumentError, "The development engine already runs for this app." unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+
+          (@locks ||= {})[root.to_s] = lock
           path = key_file(root)
           FileUtils.rm_f(path)
           File.open(path, File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
-            file.write(JSON.generate("url" => url, "key" => key, "pid" => Process.pid))
+            file.write(JSON.generate("url" => url, "key" => key))
           end
           path
         end
 
         def withdraw(root)
-          path = key_file(root)
-          FileUtils.rm_f(path) if running(root)&.fetch("pid") == Process.pid
+          lock = @locks&.delete(root.to_s) or return
+          FileUtils.rm_f(key_file(root))
+          lock.close
         end
 
         # The engine now running for this app, or nil. A file that others can
@@ -54,10 +61,10 @@ module InstantRecord
           stat = File.stat(path)
           return unless stat.file? && stat.owned? && (stat.mode & 0o077).zero?
 
-          state = JSON.parse(File.read(path))
-          Process.kill(0, Integer(state.fetch("pid")))
-          state
-        rescue SystemCallError, JSON::ParserError, KeyError, TypeError, ArgumentError
+          held = File.open(lock_file(root)) { |lock| !lock.flock(File::LOCK_SH | File::LOCK_NB) }
+          state = JSON.parse(File.read(path)) if held
+          state if state.is_a?(Hash) && state["url"].is_a?(String) && state["key"].is_a?(String)
+        rescue SystemCallError, JSON::ParserError
           nil
         end
       end

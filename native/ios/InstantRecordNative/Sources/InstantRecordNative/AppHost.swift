@@ -61,7 +61,10 @@ public final class AppHost: ObservableObject {
     @Published public private(set) var paging: [String: Paging] = [:]
     #if DEBUG
     /// What is wrong with the Ruby that is being written (DevelopmentEngine).
-    @Published public private(set) var trouble: String?
+    public var trouble: String? { screenTrouble ?? pageTrouble }
+    @Published private var screenTrouble: String?
+    // A page's, which the next page that can be drawn takes away.
+    @Published private var pageTrouble: String?
     /// Told when what draws pages was saved.
     var redrawn: (() -> Void)?
     var developing: Bool { (engine as? DevelopmentEngine)?.developing ?? false }
@@ -249,8 +252,9 @@ public final class AppHost: ObservableObject {
     var switched: (() -> Void)?
 
     /// The pages the library draws, "VERB /path/:param" a line.
-    func routes() async -> String {
-        await withCheckedContinuation { done in thread.run { done.resume(returning: self.engine.call("routes", "") ?? "") } }
+    /// Nil when the app could not say.
+    func routes() async -> String? {
+        await withCheckedContinuation { done in thread.run { done.resume(returning: self.engine.call("routes", "")) } }
     }
 
     /// One request through the app's own router, controllers and views.
@@ -260,6 +264,12 @@ public final class AppHost: ObservableObject {
             thread.run {
                 let text = self.engine.call("request", request)
                 if text == nil { self.report() } else if !reading { self.draw() }
+                #if DEBUG
+                if self.developing {
+                    let trouble = text == nil ? self.engine.error() : nil
+                    DispatchQueue.main.async { self.pageTrouble = trouble }
+                }
+                #endif
                 done.resume(returning: text)
             }
         }
@@ -456,18 +466,20 @@ public final class AppHost: ObservableObject {
                 self.follow()
                 self.schedule.reachable()
             case .lost:
-                self.trouble = DevelopmentEngine.gone
+                self.screenTrouble = DevelopmentEngine.gone
             case .redraw(let number):
-                // What a tap met with may be what was just put right.
+                // What a tap or a pass met with may be what was just put right.
                 self.status.error = ""
+                self.status.syncError = ""
                 self.undrawn = false
+                self.pageTrouble = nil
                 self.thread.run {
                     self.draw()
                     self.widgetsChanged()
                     // What was drawn is published on the main queue by now,
                     // and is on the screen a frame or two later.
                     DispatchQueue.main.async {
-                        self.redrawn?()
+                        if self.screenTrouble == nil { self.redrawn?() }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 30) { (self.engine as? DevelopmentEngine)?.drew(number) }
                     }
                 }
@@ -730,6 +742,9 @@ public final class AppHost: ObservableObject {
                 }
             }
             try fm.moveItem(atPath: staged, toPath: target)
+            #if DEBUG
+            if hadTarget { DevelopmentEngine.carry(from: backup, to: target) }
+            #endif
             guard engine.open(database: target) else {
                 try? fm.removeItem(atPath: target)
                 if hadTarget { try? fm.moveItem(atPath: backup, toPath: target) }
@@ -853,7 +868,7 @@ public final class AppHost: ObservableObject {
             }
             #if DEBUG
             if self.developing {
-                if self.trouble != problem { self.trouble = problem }
+                if self.screenTrouble != problem { self.screenTrouble = problem }
                 return
             }
             #endif

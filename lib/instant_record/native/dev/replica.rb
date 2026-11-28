@@ -1,5 +1,6 @@
 require "digest"
 require "fileutils"
+require "prism"
 require "sqlite3"
 require "active_record"
 require "active_record/connection_adapters/sqlite3_adapter"
@@ -25,15 +26,18 @@ module InstantRecord
         TYPES = (ActiveRecord::ConnectionAdapters::SQLite3Adapter::NATIVE_DATABASE_TYPES.keys.map(&:to_s) + %w[bigint timestamp numeric virtual]).freeze
         FOREIGN_KEY = /^\s*add_foreign_key\s+["'](\w+)["'],\s*["'](\w+)["'].*\n?/
 
+        CAST = /::[a-z_]+(?:\s+varying)?(?:\[\])?/
+
         attr_reader :path
 
-        def initialize(folder:, name:, schema:, synced_tables:)
+        def initialize(folder:, name:, schema:, synced_tables:, say: ->(line) { warn line })
           # It becomes a file's name.
           raise ArgumentError, "Not a replica's name: #{name.inspect}" unless NAME.match?(name.to_s)
 
           @path = File.join(folder, "#{name}.sqlite3")
           @schema = schema
           @synced_tables = synced_tables
+          @say = say
         end
 
         # Make the file as the schema now has it. Active Record is connected
@@ -75,9 +79,11 @@ module InstantRecord
           when /\A(\s*t\.)(\w+)(\s+".*)\z/m
             lead, type, rest = $1, $2, $3
             type = "json" if type == "jsonb" || type == "hstore" || rest.include?("array: true")
+            type = "datetime" if type == "timestamptz"
             type = "string" unless TYPES.include?(type)
-            rest = rest.gsub(/,\s*(?:array: true|enum_type: "[^"]*"|comment: "(?:[^"\\]|\\.)*")/, "")
+            rest = rest.gsub(/,\s*(?:array: true|unsigned: true|auto_increment: true|size: :\w+|enum_type: "[^"]*"|collation: "[^"]*"|comment: "(?:[^"\\]|\\.)*")/, "")
             rest = rest.sub(/,\s*default: -> \{\s*"(?!CURRENT_TIMESTAMP)[^}]*\}/, "")
+            rest = rest.gsub(CAST, "") if type == "virtual"
             "#{lead}#{type}#{rest}"
           else
             line
@@ -85,10 +91,10 @@ module InstantRecord
         end
 
         def self.sqlite_index(line)
-          return if line.match?(/using: :(?:gin|gist|brin|spgist|hash)\b/) && !line.include?("unique: true")
+          return if line.match?(/using: :(?:gin|gist|brin|spgist|hash)\b|type: :(?:fulltext|spatial)\b/) && !line.include?("unique: true")
 
-          line.gsub(/,\s*(?:using: :\w+|opclass: (?::\w+|\{[^}]*\})|include: \[[^\]]*\]|nulls_not_distinct: \w+|comment: "[^"]*")/, "")
-            .gsub(/::[a-z_]+(?:\s+varying)?(?:\[\])?/, "")
+          line.gsub(/,\s*(?:using: :\w+|opclass: (?::\w+|\{[^}]*\})|length: (?:\d+|\{[^}]*\})|include: \[[^\]]*\]|nulls_not_distinct: \w+|comment: "[^"]*")/, "")
+            .gsub(CAST, "")
         end
 
         private
@@ -100,13 +106,14 @@ module InstantRecord
         end
 
         def build(file, text, wanted)
-          ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: file)
-          connection = ActiveRecord::Base.connection
-          # A schema says `force: :cascade`. It is read into nothing but this new file.
-          unless connection.adapter_name == "SQLite" && File.expand_path(connection.pool.db_config.database) == File.expand_path(file)
-            raise Unreadable, "Active Record is not connected to #{file}"
+          Boot::OnlyReplicas.building(file) do
+            connection = ActiveRecord::Base.connection
+            # It is read into nothing but this new file.
+            unless connection.adapter_name == "SQLite" && File.expand_path(connection.pool.db_config.database) == File.expand_path(file)
+              raise Unreadable, "Active Record is not connected to #{file}"
+            end
+            statements(text).each { |line, statement| run_statement(line, statement) }
           end
-          ActiveRecord::Migration.suppress_messages { eval(text, TOPLEVEL_BINDING.dup, @schema, 1) } # rubocop:disable Security/Eval
           version = text[/define\(version: ([\d_]+)/, 1].to_s.delete("_")
           raw(file) do |db|
             raise Unreadable, "db/schema.rb has no table instant_record_sync_metadata. Run bin/rails db:migrate." unless tables(db).include?("instant_record_sync_metadata")
@@ -116,10 +123,36 @@ module InstantRecord
             # does not run old migrations on it (EntryBuilder::DATABASE).
             put(db, "schema_version", version.rjust(20, "0"))
           end
-        rescue ActiveRecord::StatementInvalid, NoMethodError, ArgumentError, SyntaxError => error
-          raise Unreadable, "db/schema.rb could not be read for SQLite: #{error.message.lines.first&.strip}"
-        ensure
-          ActiveRecord::Base.remove_connection
+        end
+
+        # The schema's statements, each with the line it begins at, an index
+        # within a table as one of its own.
+        def statements(text)
+          parsed = Prism.parse(text)
+          raise Unreadable, "db/schema.rb does not parse: #{parsed.errors.first.message}" unless parsed.success?
+
+          define = parsed.value.statements.body.find { |node| node.is_a?(Prism::CallNode) && node.name == :define }
+          raise Unreadable, "db/schema.rb defines no schema." unless define&.block.is_a?(Prism::BlockNode)
+
+          Array(define.block.body&.body).flat_map do |node|
+            source = node.slice
+            table = source[/\Acreate_table "([^"]+)"/, 1]
+            indexes = []
+            source = source.gsub(/^\s*t\.index (.*)\n/) { indexes << %(add_index "#{table}", #{$1}) and "" } if table
+            [source, *indexes].map { |statement| [node.location.start_line, statement] }
+          end
+        end
+
+        # What this app syncs, and the gem's own tables, must be there. The
+        # rest is the server's, and may be what SQLite has no word for.
+        def run_statement(line, statement)
+          ActiveRecord::Migration.suppress_messages { ActiveRecord::Schema.define { eval(statement, binding, "db/schema.rb", line) } } # rubocop:disable Security/Eval
+        rescue ActiveRecord::StatementInvalid, NoMethodError, ArgumentError, NotImplementedError => error
+          table = statement[/\Acreate_table "([^"]+)"/, 1]
+          why = "db/schema.rb:#{line} is not for SQLite: #{error.message.lines.first&.strip}"
+          raise Unreadable, why if table && (@synced_tables.include?(table) || table.start_with?("instant_record_"))
+
+          @say.call("#{why}. It is left out.")
         end
 
         def replace(building, wanted)
@@ -130,7 +163,10 @@ module InstantRecord
             db.execute("ATTACH DATABASE ? AS before", [@path])
             db.transaction do
               db.execute("DELETE FROM instant_record_sync_metadata")
-              (tables(db) & tables(db, "before") - KEPT_BY_RAILS).each { |table| copy(db, table) }
+              filled = (tables(db) & tables(db, "before") - KEPT_BY_RAILS).map { |table| copy(db, table) }
+              # A column was filled with nothing in particular. The server has
+              # the rows as they are.
+              db.execute("DELETE FROM instant_record_sync_metadata WHERE key = 'cursor'") if filled.any?
               stamps.each { |key, value| put(db, key, value) }
             end
           end
@@ -141,12 +177,27 @@ module InstantRecord
           raise Unreadable, "The replica could not take the new schema, and was left as it was: #{error.message}. Run bin/rails instant_record:dev:reset to begin with an empty one."
         end
 
+        # True when a column that must hold something had nothing to take.
         def copy(db, table)
-          names = %w[main before].map { |schema| db.execute("PRAGMA #{schema}.table_info(#{quote(table)})").map { |row| row[1] } }
-          shared = (names[0] & names[1]).map { |name| quote(name) }.join(", ")
-          return if shared.empty?
+          now, before = %w[main before].map { |schema| db.execute("PRAGMA #{schema}.table_info(#{quote(table)})") }
+          had = before.map { |column| column[1] }
+          shared, added = now.partition { |column| had.include?(column[1]) }
+          return false if shared.empty?
 
-          db.execute("INSERT INTO main.#{quote(table)} (#{shared}) SELECT #{shared} FROM before.#{quote(table)}")
+          bare = added.select { |column| column[3] == 1 && column[4].nil? && column[5] == 0 }
+          names = (shared + bare).map { |column| quote(column[1]) }.join(", ")
+          values = (shared.map { |column| quote(column[1]) } + bare.map { |column| nothing(column[2]) }).join(", ")
+          db.execute("INSERT INTO main.#{quote(table)} (#{names}) SELECT #{values} FROM before.#{quote(table)}")
+          bare.any? && db.changes > 0
+        end
+
+        def nothing(type)
+          case type.to_s.downcase
+          when /int|bool|dec|num|float|real|double/ then "0"
+          when /time|date/ then "'1970-01-01 00:00:00'"
+          when /json/ then "'{}'"
+          else "''"
+          end
         end
 
         def put(db, key, value)
@@ -155,7 +206,8 @@ module InstantRecord
         end
 
         def tables(db, schema = "main")
-          db.execute("SELECT name FROM #{schema}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql NOT LIKE 'CREATE VIRTUAL%'").flatten
+          # A search index's own tables are no one's to copy.
+          db.execute("SELECT name FROM pragma_table_list WHERE schema = ? AND type = 'table' AND name NOT LIKE 'sqlite_%'", [schema]).flatten
         end
 
         def quote(name) = %("#{name.gsub('"', '""')}")

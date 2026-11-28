@@ -85,9 +85,10 @@ class NativeDevEngineTest < ActiveSupport::TestCase
       end
     RUBY
     "db/schema.rb" => SCHEMA,
-    "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\nend\n",
+    "app/models/application_record.rb" => "class ApplicationRecord < ActiveRecord::Base\n  primary_abstract_class\n  connects_to database: { writing: :primary, reading: :other }\nend\n",
     "app/models/note.rb" => "class Note < ApplicationRecord\n  include InstantRecord::Syncable\n  validates :title, presence: true\nend\n",
-    "app/models/elsewhere.rb" => "class Elsewhere < ApplicationRecord\n  self.abstract_class = true\n  connects_to database: { writing: :other }\nend\nclass Elsewhere::Row < Elsewhere\n  self.table_name = 'server_rows'\nend\n",
+    "app/models/elsewhere.rb" => "class Elsewhere < ActiveRecord::Base\n  self.abstract_class = true\n  connects_to database: { writing: :other }\nend\nclass Elsewhere::Row < Elsewhere\n  self.table_name = 'server_rows'\nend\n",
+    "app/models/warehouse.rb" => "class Warehouse < ActiveRecord::Base\n  establish_connection 'postgresql://127.0.0.1:9/none'\nend\n",
     "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::Base\n  protect_from_forgery with: :exception\nend\n",
     "app/controllers/notes_controller.rb" => <<~RUBY,
       class NotesController < ApplicationController
@@ -99,6 +100,11 @@ class NativeDevEngineTest < ActiveSupport::TestCase
       end
     RUBY
     "app/views/notes/index.html.erb" => "<p><%= flash[:notice] %></p><% @notes.each do |note| %><i><%= note.title %></i><% end %>",
+    "app/screens/reading_screen.rb" => <<~RUBY,
+      class ReadingScreen < InstantRecord::Native::Screen
+        def body = text(ActiveRecord::Base.connected_to(role: :reading) { Note.count }.to_s)
+      end
+    RUBY
     "app/screens/list_screen.rb" => <<~RUBY
       class ListScreen < InstantRecord::Native::Screen
         def body
@@ -112,7 +118,7 @@ class NativeDevEngineTest < ActiveSupport::TestCase
           when "add" then Note.create!(title: values.fetch("title", ""))
           when "rename" then Note.find(args["id"]).update!(title: values["title"])
           when "elsewhere" then Elsewhere::Row.create!(name: "x")
-          when "url" then Class.new(ActiveRecord::Base) { def self.name = "U" }.establish_connection("postgresql://127.0.0.1:9/none")
+          when "warehouse" then Warehouse.connection.execute("SELECT * FROM notes")
           when "held" then InstantRecord.hold_for(600) { Note.create!(title: "held") }
           end
         end
@@ -188,7 +194,7 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     said = JSON.parse(@app.post("/call", { session: phone, entry: entry, input: input }).body)
     while said["wants"]
       answer = yield said["wants"]
-      said = JSON.parse(@app.post("/answer", { call: said["call"], answer: answer }).body)
+      said = JSON.parse(@app.post("/answer", { call: said["call"], number: said["number"], answer: answer }).body)
     end
     said
   end
@@ -310,8 +316,9 @@ class NativeDevEngineTest < ActiveSupport::TestCase
   test "the server's database is neither read nor written, by whatever road" do
     ready
     assert_not act("elsewhere")["ok"]
-    assert_includes act("url")["error"], "holds only its own SQLite files"
+    assert_includes act("warehouse")["error"], "no such table"
     assert_equal ["Tea"], texts
+    assert_includes call("render", '{"screen":"reading"}')["out"], '"text":"1"', "the reading role is the replica too"
 
     assert @app.untouched?
   end
@@ -374,6 +381,12 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     assert_match(/\ASyntaxError: .*\napp\/screens\/list_screen.rb:\d+\z/m, call("render", '{"screen":"list"}')["error"])
     assert_equal "1", position["pending"], "sync goes on with what was there"
 
+    view = File.join(@app.root, "app/views/notes/index.html.erb")
+    File.write(view, FILES["app/views/notes/index.html.erb"] + " ")
+    news.pop(timeout: 10)
+    assert_match(/\ASyntaxError/, call("render", '{"screen":"list"}')["error"], "another file's save is not this one's")
+    assert_equal "1", position["pending"]
+
     File.write(file, good.sub("def body", "nonsense\ndef body"))
     news.pop(timeout: 10)
     assert_match(/\ANameError: .*nonsense.*\napp\/screens\/list_screen.rb:2\z/m, call("render", '{"screen":"list"}')["error"])
@@ -396,11 +409,13 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     act("held")
     news = listen
     file = File.join(@app.root, "db/schema.rb")
-    File.write(file, SCHEMA.sub("2026_11_28_000001", "2026_11_28_000002").sub('t.string "owner_id"', %(t.string "owner_id"\n    t.string "colour", default: "red")))
+    changed = SCHEMA.sub("2026_11_28_000001", "2026_11_28_000002").sub(%q(t.string "owner_id"), %(t.string "owner_id"\n    t.string "colour", default: "red"\n    t.integer "size", null: false))
+    File.write(file, changed.sub("add_foreign_key", %{create_table "odd", force: :cascade do |t|\n    t.virtual "x", type: :string, as: "no_such(1", stored: true\n  end\n  create_view "v", sql_definition: "x"\n  add_foreign_key}))
     news.pop(timeout: 10)
 
     assert_equal %w[Queued Tea held], texts
-    assert_equal %w[1 1 7], position.values_at("pending", "held", "cursor")
+    assert_equal %w[1 1 needed], position.values_at("pending", "held", "bootstrap"), "a column nothing fills is the server's to fill"
+    assert_includes @app.log, "It is left out."
     db = SQLite3::Database.new(File.join(InstantRecord::Native::Dev.replicas(@app.root), "#{@name}.sqlite3"))
     assert_equal "red", db.get_first_value("SELECT colour FROM notes LIMIT 1")
     assert_equal "00000020261128000002", db.get_first_value("SELECT value FROM instant_record_sync_metadata WHERE key = 'schema_version'")

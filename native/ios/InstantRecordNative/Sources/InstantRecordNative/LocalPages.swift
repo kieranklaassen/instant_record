@@ -130,8 +130,8 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     /// Ask the library once which pages it draws.
     func learn() async {
         guard release == nil, let app else { return }
-        let text = await app.routes()
-        guard release == nil else { return }
+        // Those it knew stay, when the app could not say.
+        guard let text = await app.routes(), release == nil else { return }
         routes = LocalRoute.all(text)
     }
 

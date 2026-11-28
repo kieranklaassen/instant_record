@@ -8,6 +8,13 @@ private struct DevelopmentTrouble: View {
     @State private var hidden = ""
 
     var body: some View {
+        // The same mistake made again is said again.
+        VStack(spacing: 0) { card }.onChange(of: host.trouble) { _, now in if now == nil { hidden = "" } }
+    }
+
+    @ViewBuilder private var card: some View {
+        // Never nothing, so that it goes on watching.
+        Color.clear.frame(height: 0)
         if let trouble = host.trouble, trouble != hidden {
             let lines = trouble.components(separatedBy: "\n")
             VStack(alignment: .leading, spacing: 8) {

@@ -1,3 +1,4 @@
+require "instant_record/native/dev/runner"
 require "instant_record/native/dev/replica"
 require "instant_record/native/dev/bridge"
 require "instant_record/native/dev/pages"
@@ -18,7 +19,7 @@ module InstantRecord
 
         # What draws. The others sync, and go on with the classes before.
         DRAWS = %w[render action request].freeze
-        FAILURES = [StandardError, ScriptError, SystemStackError].freeze
+        FAILURES = [StandardError, ScriptError, SystemStackError, Runner::Stuck].freeze
         LOADED = %w[app/models app/screens app/widgets].freeze
         UNKNOWN = "The development engine was started again.".freeze
 
@@ -63,7 +64,7 @@ module InstantRecord
         def changes(saved)
           # With what was saved while something did not parse.
           paths = @waiting = (@waiting | saved)
-          unparsable = saved.filter_map { |path| syntax_error(path) }.first
+          unparsable = paths.filter_map { |path| syntax_error(path) }.first
           if unparsable
             @trouble = unparsable
             # What was already broken stays so.
@@ -154,7 +155,7 @@ module InstantRecord
 
           # The schema may have changed since.
           prepared(File.basename(session.path, ".sqlite3")) unless connect
-          ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: session.path)
+          Boot::OnlyReplicas.open(session.path)
           @connected = session.path
           settle_models
         end

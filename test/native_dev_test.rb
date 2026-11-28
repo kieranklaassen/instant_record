@@ -98,6 +98,19 @@ class NativeDevTest < ActiveSupport::TestCase
     runner&.stop
   end
 
+  test "a job that does not end is stopped by a save, and the next one is not" do
+    runner = Dev::Runner.new(patience: 0.1)
+    stuck = Thread.new { runner.wait { loop { sleep 0.01 } } }
+    stuck.report_on_exception = false
+    sleep 0.3
+    runner.interrupt
+    assert_raises(Dev::Runner::Stuck) { stuck.value }
+    runner.interrupt
+    assert_equal 3, runner.wait { 3 }
+  ensure
+    runner&.stop
+  end
+
   test "a phone that does not answer for the network is one with none" do
     heard = Queue.new
     server = Dev::Server.new(patience: 0.05, call: ->(_input, network, &answer) { Thread.new { heard << network.call("GET x"); answer.call({ "ok" => true }) } })
@@ -154,13 +167,13 @@ class NativeDevTest < ActiveSupport::TestCase
     Dir.mktmpdir do |root|
       Dev.announce(root, url: "http://127.0.0.1:1", key: "k")
       assert_equal "k", Dev.running(root)["key"]
+      assert_raises(ArgumentError) { Dev.announce(root, url: "x", key: "other") }
       assert_raises(ArgumentError) { Dev::Command.reset(root) }
       Dev.withdraw(root)
       assert_nil Dev.running(root)
 
-      gone = Process.wait(spawn("true"))
-      Dev.prepare(root)
-      File.open(Dev.key_file(root), "w", 0o600) { |file| file.write(JSON.generate(url: "x", key: "k", pid: gone)) }
+      # What one that was killed leaves behind.
+      File.open(Dev.key_file(root), "w", 0o600) { |file| file.write(JSON.generate(url: "x", key: "k")) }
       assert_nil Dev.running(root)
       assert_nil Dev::Command.switch(root, offline: true)
       File.write(File.join(Dev.replicas(root), "a.sqlite3"), "")
