@@ -187,7 +187,7 @@ final class SharedReleaseTests: XCTestCase {
         try await Task.sleep(nanoseconds: 300_000_000)
         let kill = NSSelectorFromString("_killWebContentProcessAndResetState")
         if tab.web.responds(to: kill) { tab.web.perform(kill) }
-        site.local?.lender?.revoke()
+        site.local?.lender?.revoke(from: tab.web)
         let after = Date()
         let drawn = await library("GET", "/todo")
         print("IRTIME the library after a killed page", Date().timeIntervalSince(after))

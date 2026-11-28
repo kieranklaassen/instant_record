@@ -98,11 +98,11 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     private func lend(_ task: WKURLSchemeTask, _ id: ObjectIdentifier, to webView: WKWebView) {
         let borrower = Borrower()
         borrowing[id] = borrower
-        let name = String((task.request.url?.path ?? "").dropFirst(DatabaseLender.bridge.count)), lender = lender
+        let lender = lender
         let reply: @Sendable (DatabaseLender.Answer) -> Void = { answer in
             DispatchQueue.main.async {
                 // A page that left as it was given the database does not keep it.
-                if name == "lease", answer.status == 200, !borrower.there { lender?.revoke() }
+                if !borrower.there { lender?.revoke(answer.token) }
                 if self.borrowing[id] === borrower { self.borrowing[id] = nil }
                 guard borrower.there, self.running.remove(id) != nil, let url = task.request.url,
                       let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/octet-stream", "Content-Length": String(answer.body.count), "Cache-Control": "no-store"]) else { return }
@@ -112,6 +112,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
             }
         }
         guard task.request.httpMethod == "POST", Self.own(task.request), let url = task.request.url else { return reply(.init(status: 403)) }
+        let name = String(url.path.dropFirst(DatabaseLender.bridge.count))
         guard let lender, shares || name != "open" else { return reply(name == "open" ? .json(["shared": false]) : .init(status: 404)) }
         if name == "sync" {
             Task {

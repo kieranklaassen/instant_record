@@ -42,7 +42,7 @@ export function synchronousRequest(path, body = null) {
   return { status: request.status, bytes: new Uint8Array(request.response || new ArrayBuffer(0)) };
 }
 
-// Which database this page is to use: { database, first }, or null for one of its own. A
+// Which database this page is to use: its id, or null for one of its own. A
 // host that does not answer is no reason to start a second database.
 export async function sharedDatabase({ protocol = globalThis.location?.protocol, fetchImpl = globalThis.fetch } = {}) {
   if (protocol !== SCHEME) return null;
@@ -51,7 +51,7 @@ export async function sharedDatabase({ protocol = globalThis.location?.protocol,
   if (response.status === 404) return null;
   if (!response.ok) throw new Error("The phone's database could not be opened.");
   const said = await response.json();
-  return said.shared ? said : null;
+  return said.shared ? said.database : null;
 }
 
 const word = (bytes, at) => new DataView(bytes.buffer, bytes.byteOffset).getUint32(at);
@@ -186,7 +186,7 @@ export class SharedHandle {
       const bytes = this.ask(`/read?token=${this.token}&first=${first}&count=${count}`);
       if (bytes.byteLength !== count * this.pageSize) throw new LostLease("The phone's database answered too little.");
       for (let n = 0; n < count; n++) this.keep(first + n, bytes.slice(n * this.pageSize, (n + 1) * this.pageSize));
-      page = this.pages.get(number);
+      page = this.pages.get(number) || bytes.slice((number - first) * this.pageSize, (number - first + 1) * this.pageSize);
     }
     if (number !== 1) return page;
     // As the file would be with no WAL, and changed when anyone else wrote.

@@ -242,6 +242,8 @@ public final class AppHost: ObservableObject {
     /// Told when another database has been opened in this one's place.
     var switched: (() -> Void)?
 
+    /// Told on the main thread when another file was put in the database's place.
+    var replaced: (() -> Void)?
     /// Told on the main thread when a release's page wrote to the database,
     /// with the web view it is in.
     var shared: ((AnyObject?) -> Void)?
@@ -282,7 +284,6 @@ public final class AppHost: ObservableObject {
         var over = false
         let trial = DatabaseLender(run: thread.run, path: { over ? nil : copy }, open: engine.pages)
         return (trial, { [thread] in
-            trial.revoke()
             thread.run {
                 over = true
                 trial.letGo()
@@ -726,6 +727,7 @@ public final class AppHost: ObservableObject {
                 }
                 self.draw()
                 self.widgetsChanged()
+                DispatchQueue.main.async { self.replaced?() }
                 // Hydrated and drawn; schedule an immediate catch-up pass from the shell's cursor.
                 then(Outcome(ok: true, pending: self.pending(), offline: false, outdated: true, error: nil, nextRelease: self.nextRelease()))
             }

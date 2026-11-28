@@ -106,11 +106,16 @@ final class DatabaseLenderTests: XCTestCase {
     }
 
     func testADeadPagesLeaseIsTakenBackAtOnce() {
-        _ = lease(opened())
+        let page = NSObject(), other = NSObject(), id = opened()
+        let token = fields(wait { lender.lease(id, for: page, $0) })["token"] as? String
         let began = Date()
-        lender.revoke()
+        lender.revoke(from: other)
+        lender.revoke("another")
+        lender.revoke(nil)
+        XCTAssertEqual(wait { lender.ask(token ?? "", .read(first: 1, count: 1), $0) }.status, 200)
+        lender.revoke(from: page)
         thread.wait()
-        XCTAssertLessThan(Date().timeIntervalSince(began), 0.2)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 0.25)
         XCTAssertEqual(made[0].rolled, 1)
     }
 
@@ -132,8 +137,14 @@ final class DatabaseLenderTests: XCTestCase {
         XCTAssertEqual(wait { lender.lease(id, $0) }.status, 410)
         let said = fields(wait { lender.open($0) })
         XCTAssertNotEqual(said["database"] as? String, id)
-        XCTAssertEqual(said["first"] as? Bool, false)
         XCTAssertTrue(made[0].closed)
+    }
+
+    func testAFileLetGoOfAndTakenUpAgainIsTheSameDatabase() {
+        let id = opened()
+        thread.run { self.lender.letGo() }
+        XCTAssertFalse(lease(id).isEmpty)
+        XCTAssertEqual(made.count, 2)
     }
 
     func testAFilePutInTheDatabasesPlaceIsAnotherDatabase() throws {

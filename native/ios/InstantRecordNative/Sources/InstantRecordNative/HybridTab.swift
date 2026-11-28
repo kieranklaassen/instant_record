@@ -147,6 +147,11 @@ public final class HybridTab: NSObject, ObservableObject {
         """, ["form": signals?.form ?? false])
     }
 
+    /// The database under a page that shares it is another file.
+    func databaseReplaced() {
+        if site.local?.shares == true, web.url?.scheme == LocalPages.scheme { web.reload() }
+    }
+
     /// What is on show is another account's.
     func accountChanged() {
         path = []
@@ -317,7 +322,7 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         // It may have had the database on loan.
-        site.local?.lender?.revoke()
+        site.local?.lender?.revoke(from: webView)
         reload()
     }
 

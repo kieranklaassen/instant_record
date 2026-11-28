@@ -48,6 +48,7 @@ public final class HybridSite {
         }
         app.changed = { [weak self] in self?.tabs.forEach { $0.tab?.recordsChanged() } }
         // The page that wrote has drawn what it wrote.
+        app.replaced = { [weak self] in self?.tabs.forEach { $0.tab?.databaseReplaced() } }
         app.shared = { [weak self] writer in self?.tabs.forEach { if $0.tab?.web !== writer { $0.tab?.recordsChanged() } } }
     }
 
@@ -58,13 +59,18 @@ public final class HybridSite {
     /// The release in use at launch, watched until a page of it has opened.
     func start(with releases: Releases) async {
         guard let release = await releases.start() else { return }
-        let shares = await app?.shares(release.list) ?? false
-        // Its records are in the phone's database, whose schema is no longer
-        // its own: the library draws, and they are all there.
-        if !shares, await releases.sharers().contains(release.list.number) { return }
-        // Nothing of it is left behind, so the library may take over at once.
-        if shares, await releases.caughtUp() { return await releases.retire() }
-        turn(to: release, before: await releases.previous(), shares: shares)
+        // One goes on as it was taken into use: with the phone's database, or
+        // with one of its own, in which writes may wait.
+        guard await releases.sharers().contains(release.list.number) else {
+            turn(to: release, before: await releases.previous())
+            opening = releases
+            return
+        }
+        // Nothing of it is in a database of its own, so the library may take over at once.
+        if await releases.caughtUp() { return await releases.retire() }
+        // Its schema is no longer the library's, which has its records and draws.
+        guard await app?.shares(release.list) == true else { return await releases.left() }
+        turn(to: release, before: await releases.previous(), shares: true)
         opening = releases
     }
 
@@ -121,11 +127,20 @@ public final class HybridSite {
             }
             guard !first || waiting() == 0 else { return .failure(Releases.Trouble.old) }
             // What waits in the own database of the one in use is sent before it is left.
-            if shares, let now = local.release, !local.shares {
-                guard await ReleaseTrial(release: now, server: server, mount: mount, prepare: prepare, data: data).drained(path: path) else { return .failure(Releases.Trouble.untried) }
+            let own = shares && !local.shares ? local.release : nil
+            func drained() async -> Bool {
+                guard let own else { return true }
+                return await ReleaseTrial(release: own, server: server, mount: mount, prepare: prepare, data: data).drained(path: path)
             }
+            guard await drained() else { return .failure(Releases.Trouble.untried) }
             try await releases.use(release.list.number, shares: shares)
             turn(to: release, before: await releases.previous(), shares: shares)
+            if own != nil {
+                // Its pages would go on writing where nobody looks any more,
+                // and what one wrote until now is sent.
+                tabs.forEach { $0.tab?.databaseReplaced() }
+                _ = await drained()
+            }
             opening = releases
             return .success(release.list.number)
         } catch { return .failure(error) }

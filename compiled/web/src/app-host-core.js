@@ -233,12 +233,13 @@ export function createAppHostClass({ WASI, File, OpenFile, Directory, PreopenDir
         instance.exports.wasm_boot();
       } catch (error) {
         this.poisoned = true;
+        const lost = error?.name === "LostLease";
         const fault = buildFault({
           exportName: "wasm_boot",
-          exit: `trap: ${error?.message || String(error)}`,
+          exit: `${lost ? "database" : "trap"}: ${error?.message || String(error)}`,
           errors: this.errors.slice(),
-          trapped: true,
-          fatal: true,
+          trapped: !lost,
+          fatal: !lost,
           stack: error?.stack || null,
           at: this.clock(),
         });

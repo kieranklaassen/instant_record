@@ -46,8 +46,9 @@ final class ReleaseTrial {
             }
             try? await Task.sleep(nanoseconds: 300_000_000)
         }
-        // It ran, and had no server to speak to. Or the phone was too busy.
-        return started || synced ? .untried : .broken
+        // It ran, and had no server to speak to. Or the phone was too busy,
+        // which a copy of its database on loan may be too.
+        return started || synced || pages.lender != nil ? .untried : .broken
     }
 
     /// Send what waits in a release that is to be left. True when nothing does.
@@ -56,7 +57,7 @@ final class ReleaseTrial {
         web.load(URLRequest(url: LocalPages.local(URL(string: path, relativeTo: LocalPages.root)?.absoluteURL ?? LocalPages.root)))
         let clock = ContinuousClock(), end = clock.now + .seconds(seconds)
         while clock.now < end {
-            if await ask("const pass = await window.__spinel?.call('sync'); return pass && pass.pending === 0 && !pass.failed && !pass.fault && !pass.offline ? 'sent' : ''") == "sent" { return true }
+            if await ask("const pass = await window.__spinel?.call('sync'); return pass && pass.pending === 0 && !pass.held && pass.nextReleaseMs == null && !pass.failed && !pass.fault && !pass.offline ? 'sent' : ''") == "sent" { return true }
             try? await Task.sleep(nanoseconds: 500_000_000)
         }
         return false
@@ -80,6 +81,8 @@ final class ReleaseTrial {
 
     private static let probe = """
     const app = window.__spinel
+    // The copy it was lent was not to be had just then.
+    if (String(app?.lastFault?.exit ?? "").startsWith("database:")) return ""
     if (app?.lastFault) return "broken"
     if (!app?.role || !app.marks?.firstResponse || !document.body?.children.length) return ""
     if ((app.marks.firstStatus ?? 200) !== 200) return "broken"

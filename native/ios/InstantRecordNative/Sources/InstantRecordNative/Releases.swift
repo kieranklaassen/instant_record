@@ -94,6 +94,12 @@ public actor Releases {
         return current()
     }
 
+    /// The release was not opened with after all, which was not one of its tries.
+    func left() {
+        guard let tries = number("opening"), tries > 0 else { return }
+        try? Data(String(tries - 1).utf8).write(to: folder.appending(path: "opening"), options: .atomic)
+    }
+
     /// A page of the release in use was seen to open.
     public func opened() { try? FileManager.default.removeItem(at: folder.appending(path: "opening")) }
 
@@ -160,7 +166,10 @@ public actor Releases {
         try? Data(all.utf8).write(to: refusals, options: .atomic)
         if self.number("current") == number {
             opened()
-            if let before = self.number("previous"), before != number, (try? kept(before)) != nil {
+            // One with a database of its own opens on an old one, or none. The
+            // library has the records of one that shared.
+            let all = sharers()
+            if let before = self.number("previous"), before != number, all.contains(before) || !all.contains(number), (try? kept(before)) != nil {
                 try? Data(String(before).utf8).write(to: pointer, options: .atomic)
             } else {
                 try? FileManager.default.removeItem(at: pointer)

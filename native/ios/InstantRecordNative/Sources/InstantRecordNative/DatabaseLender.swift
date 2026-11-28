@@ -21,6 +21,8 @@ final class DatabaseLender: @unchecked Sendable {
     struct Answer: Equatable {
         var status: Int
         var body = Data()
+        /// Of the lease it gives.
+        var token: String?
         static func json(_ fields: [String: Any]) -> Answer {
             Answer(status: 200, body: (try? JSONSerialization.data(withJSONObject: fields, options: .sortedKeys)) ?? Data())
         }
@@ -40,12 +42,13 @@ final class DatabaseLender: @unchecked Sendable {
     // On the engine's thread.
     private var pages: EnginePages?
     private var opened: (path: String, file: UInt64)?
-    private var first: String?
+    private var known: (path: String, file: UInt64, id: String)?
     private var generation = 0
 
     private let lock = NSCondition()
     private var id: String?
     private var token: String?
+    private weak var holder: AnyObject?
     private var asked: [(ask: Ask, reply: Reply)] = []
 
     /// - run: runs a block on the engine's thread.
@@ -61,12 +64,11 @@ final class DatabaseLender: @unchecked Sendable {
     /// The database on loan now. A page that says another is not answered.
     var database: String? { lock.withLock { id } }
 
-    /// Which database a page is to use, and whether it is the first one that
-    /// was open: another account's would not be.
+    /// Which database a page is to use.
     func open(_ reply: @escaping Reply) {
         run {
             guard self.ensure(), let id = self.database else { return reply(.busy) }
-            reply(.json(["shared": true, "database": id, "first": self.opened?.path == self.first]))
+            reply(.json(["shared": true, "database": id]))
         }
     }
 
@@ -80,8 +82,10 @@ final class DatabaseLender: @unchecked Sendable {
             guard self.ensure(), self.database == database else { return reply(.gone) }
             guard let pages = self.pages, let state = pages.begin() else { return reply(.busy) }
             let token = UUID().uuidString
-            self.lock.withLock { self.token = token }
-            reply(.json(["token": token, "size": state.size, "count": state.count, "version": "\(state.version).\(self.generation)"]))
+            self.lock.withLock { (self.token, self.holder) = (token, client) }
+            var lent = Answer.json(["token": token, "size": state.size, "count": state.count, "version": "\(state.version).\(self.generation)"])
+            lent.token = token
+            reply(lent)
             if self.serve(pages, state) { self.wrote?(client) }
         }
     }
@@ -98,10 +102,19 @@ final class DatabaseLender: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// The process that has a lease is gone.
-    func revoke() {
+    /// Whoever has the lease is gone. Another's is left alone.
+    func revoke(from client: AnyObject) {
         lock.withLock {
+            guard holder === client else { return }
             token = nil
+            lock.signal()
+        }
+    }
+
+    func revoke(_ token: String?) {
+        lock.withLock {
+            guard token != nil, token == self.token else { return }
+            self.token = nil
             lock.signal()
         }
     }
@@ -135,8 +148,9 @@ final class DatabaseLender: @unchecked Sendable {
         guard let fresh = open(now) else { return false }
         pages = fresh
         opened = (now, file)
-        if first == nil { first = now }
-        lock.withLock { id = UUID().uuidString }
+        // The library may have let go of a file and taken it up again.
+        if known?.path != now || known?.file != file { known = (now, file, UUID().uuidString) }
+        lock.withLock { id = known?.id }
         return true
     }
 

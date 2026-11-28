@@ -3,7 +3,7 @@
 // leader-elected visibility-aware SSE change stream, server-directed background history fill,
 // and multi-tab RPC routing.
 import { BranchManager } from "./branch-manager.js";
-import { CircuitBreaker, WasmFaultError } from "./faults.js";
+import { CircuitBreaker, WasmFaultError, isDatabaseExit } from "./faults.js";
 import { FlightRecorder } from "./flight-recorder.js";
 import { advance, fresh, held, query } from "./history-fill.js";
 import { redirectHeaders } from "./http-headers.js";
@@ -117,8 +117,6 @@ export function createWorkerRuntime({
   let snapshotOpened = false;
   // The phone's own database, when this page shares it: its id.
   let sharedId = null;
-  // Whether it is the one the app opened first, as a release's own would be.
-  let sharedFirst = false;
 
   function isLeaderOrStandalone() {
     return coordinator && (coordinator.role === "leader" || coordinator.role === "standalone");
@@ -206,6 +204,13 @@ export function createWorkerRuntime({
   }
 
   function handleHostFault(fault) {
+    // The phone's database was not to be had for this call. Nothing is wrong
+    // with the module, so the next call asks again.
+    if (isDatabaseExit(fault.exit)) {
+      console.warn(`[instant_record] ${fault.exportName}: ${fault.message}`);
+      report({ kind: "fault", path: `${fault.exportName}: ${fault.message}`, status: "failed", exit: fault.exit });
+      return;
+    }
     const { trippedNow, snapshot } = breaker.recordFault(fault);
     console.error(
       `[instant_record] WASM fault in ${fault.exportName} (exit=${fault.exit}, circuit=${snapshot.state}): ${fault.message}`,
@@ -981,7 +986,8 @@ export function createWorkerRuntime({
 
   // Writes still queued in the database a release before this one kept for
   // itself go to the phone's, with the ids they have: the server takes none
-  // twice. A database none were found in is left where it is.
+  // twice. That database is left where it is, and is looked at again once a
+  // release has used it again. What cannot be told for sure is for another time.
   async function carryOver(module, scope) {
     let old = null;
     try {
@@ -994,33 +1000,30 @@ export function createWorkerRuntime({
       // A page of that release may still have it open, and syncs it.
       if (kept.backend === "opfs" && old.mode !== "opfs") return;
       const bytes = old.mode === "opfs" && old.hasDatabase() ? old.readAllBytes() : kept.bytes;
-      const rows = bytes && await ownedByThePerson(module, bytes) ? makeHost(module).extractOutbox(bytes) : [];
-      if (rows.length === 0) {
-        await withFiles("readwrite", async (_get, put) => { put(CARRIED, kept.revision); });
-        return;
+      if (bytes) {
+        const theirs = makeHost(module);
+        theirs.restoreDatabase(bytes, targetSchema);
+        const [before, now] = [theirs.syncState(), host.syncState()];
+        if (before.exit !== 0 || now.exit !== 0) return;
+        // Not another account's, and the server names whose they are. A write
+        // held back to be undone is not carried: it would go out at once.
+        if (before.pending > 0 && (!before.identity || before.identity !== now.identity)) return;
+        if (before.held > 0) return;
+        const rows = before.pending > 0 ? makeHost(module).extractOutbox(bytes) : [];
+        if (rows.length !== before.pending) return;
+        if (rows.length) {
+          host.importOutbox(rows);
+          if (host.poisoned) return;
+          report({ kind: "schema", method: "CARRY", path: "release database", status: `${rows.length} outbox preserved` });
+        }
       }
-      host.importOutbox(rows);
-      if (host.poisoned) return;
-      report({ kind: "schema", method: "CARRY", path: "release database", status: `${rows.length} outbox preserved` });
-      await old.wipe();
-      old = null;
-      await withFiles("readwrite", async (_get, _put, del) => { for (const key of [DATABASE, STORAGE_BACKEND, REVISION, SCHEMA, FILL]) del(key); });
-      emitRecordsChanged(null);
+      await withFiles("readwrite", async (_get, put) => { put(CARRIED, kept.revision); });
       await storage.sync();
     } catch (error) {
-      // Left where it is, for another time.
       console.warn("[instant_record] The release's own database could not be carried over", error);
     } finally {
       old?.close();
     }
-  }
-
-  // Not another account's: synced as whoever the phone's database syncs as.
-  async function ownedByThePerson(module, bytes) {
-    const theirs = makeHost(module);
-    theirs.restoreDatabase(bytes, targetSchema);
-    const [old, now] = [theirs.syncState(), host.syncState()];
-    return old.exit === 0 && now.exit === 0 && sharedFirst && old.identity === now.identity;
   }
 
   async function openLeaderDatabase(module, { context, scope, path, promoted }) {
@@ -1376,7 +1379,9 @@ export function createWorkerRuntime({
       return { ...result, ms: now() - started };
     }
     if (method === "branch.create") {
-      const state = await withDb("readonly", () => branches.fork({
+      // Its bytes and its outbox are of one moment, also where the library may write between.
+      const still = work => (storage?.mode === "shared" ? host.leased(work) : work());
+      const state = await withDb("readonly", () => still(() => branches.fork({
         name: payload?.name,
         mainHost: host,
         schemaVersion: targetSchema,
@@ -1386,7 +1391,7 @@ export function createWorkerRuntime({
           staged.restoreDatabase(bytes, version);
           return staged;
         },
-      }));
+      })));
       report({ kind: "branch", method: "FORK", path: state.name, status: "staged" });
       emitBranchState(state);
       return state;
@@ -1529,9 +1534,7 @@ export function createWorkerRuntime({
     const started = now();
     savedModule = payload.module || await compileWasm(wasmUrl);
     const compiled = now();
-    const shared = await findShared();
-    sharedId = shared?.database || null;
-    sharedFirst = !!shared?.first;
+    sharedId = await findShared();
 
     ensureStreamLeader();
 

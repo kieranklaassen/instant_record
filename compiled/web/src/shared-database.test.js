@@ -167,25 +167,25 @@ test("only a page of the device's own asks, and a host that fails is not taken f
   const answer = (status, body) => ({ protocol: "instant-record:", fetchImpl: async () => new Response(JSON.stringify(body), { status }) });
   assert.equal(await sharedDatabase(answer(404)), null);
   assert.equal(await sharedDatabase(answer(200, { shared: false })), null);
-  assert.equal((await sharedDatabase(answer(200, { shared: true, database: "x" }))).database, "x");
+  assert.equal(await sharedDatabase(answer(200, { shared: true, database: "x" })), "x");
   await assert.rejects(sharedDatabase(answer(503)));
 });
 
 // A runtime whose module is a stand-in: what it was asked, and what it holds.
-function worker({ first = true, identities = ["me", "me"], own = null, importFails = false } = {}) {
+function worker({ held = 0, pending = null, identities = ["me", "me"], own = null, importFails = false } = {}) {
   const log = [];
   const files = new Map(own ? [["storage_backend", "opfs"], ["snapshot_revision", 4]] : []);
   let hosts = 0;
   const made = [];
   class FakeHost {
     constructor(module, options) {
-      Object.assign(this, { module, env: options.env, shared: options.shared, cookies: new Map(), poisoned: false, id: ++hosts });
+      Object.assign(this, { module, options, env: options.env, shared: options.shared, cookies: new Map(), poisoned: false, id: ++hosts });
       made.push(this);
     }
     mountDatabase() {}
     restoreDatabase() { this.old = true; }
     ensureBooted() { log.push("boot"); }
-    syncState() { return { exit: 0, identity: this.old ? identities[0] : identities[1], pending: 0, notices: 0 }; }
+    syncState() { return { exit: 0, identity: this.old ? identities[0] : identities[1], pending: this.old ? pending ?? own.rows.length : 0, held: this.old ? held : 0, notices: 0 }; }
     extractOutbox() { return own.rows; }
     importOutbox(rows) {
       log.push(["import", rows.map(row => row.id)]);
@@ -201,7 +201,7 @@ function worker({ first = true, identities = ["me", "me"], own = null, importFai
     openSnapshot() {},
     withFiles: async (_mode, op) => op(async key => files.get(key), (key, value) => files.set(key, value), key => files.delete(key)),
     openStorage: async () => ({ mode: own ? "opfs" : "indexeddb", hasDatabase: () => true, readAllBytes: () => new Uint8Array(8), close() { log.push("closed"); }, async wipe() { log.push("wiped"); } }),
-    findShared: async () => ({ database: "phone-db", first }),
+    findShared: async () => "phone-db",
     shareStorage: database => ({ mode: "shared", database, fillBudgetBytes: 0, close() {}, async sync() { log.push("sync"); return { pending: 2 }; } }),
     fetchImpl: async (url, options) => {
       fetches.push([url, options.headers]);
@@ -239,23 +239,31 @@ test("a module whose memory the phone did not take is left for a fresh one", asy
   runtime.shutdown();
 });
 
-test("writes queued in a release's own database are carried over with their ids", async () => {
+test("writes queued in a release's own database are carried over once, with their ids", async () => {
   const { log, files, runtime } = worker({ own: { rows: [{ id: "m1" }, { id: "m2" }] } });
   await runtime.boot({ path: "/todo" });
-  assert.deepEqual(log.filter(line => line !== "boot"), [["import", ["m1", "m2"]], "wiped", "sync"]);
-  assert.equal(files.has("storage_backend"), false);
+  assert.deepEqual(log.filter(line => line !== "boot"), [["import", ["m1", "m2"]], "sync", "closed"]);
+  assert.equal(files.get("carried_over"), 4);
+  assert.equal(files.get("storage_backend"), "opfs", "it is left where it is");
   runtime.shutdown();
 });
 
-test("another account's writes, and ones the phone did not take, stay where they are", async () => {
-  for (const options of [{ identities: ["me", "you"] }, { first: false }, { importFails: true }]) {
+test("what is another account's, held back, unnamed, unread or not taken is for another time", async () => {
+  for (const options of [{ identities: ["me", "you"] }, { identities: ["", ""] }, { held: 1 }, { pending: 2 }, { importFails: true }]) {
     const { log, files, runtime } = worker({ own: { rows: [{ id: "m1" }] }, ...options });
     await runtime.boot({ path: "/todo" });
-    assert.equal(log.includes("wiped"), false);
-    assert.equal(files.get("storage_backend"), "opfs");
+    assert.equal(files.has("carried_over"), false, JSON.stringify(options));
     assert.equal(log.some(line => Array.isArray(line)), !!options.importFails);
     runtime.shutdown();
   }
+});
+
+test("a page that cannot have the database now tells the circuit breaker nothing", async () => {
+  const { runtime, made } = worker();
+  await runtime.boot({ path: "/todo" });
+  for (let n = 0; n < 5; n++) made[0].options.onFault({ exportName: "wasm_request", exit: "database: busy", message: "busy" });
+  assert.equal(runtime.breaker.isOpen(), false);
+  runtime.shutdown();
 });
 
 test("the backend reads through a lease, asks the library for a pass and is not wiped", async () => {

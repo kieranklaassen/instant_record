@@ -130,6 +130,32 @@ final class ReleasesTests: XCTestCase {
         XCTAssertEqual(again, .refused)
     }
 
+    func testALaunchTheLibraryDrewIsNoTryOfTheReleases() async throws {
+        let releases = try releases()
+        try publish(2, ["index.html": "two"])
+        _ = try await releases.take()
+        try await releases.use(2, shares: true)
+        for _ in 0..<9 {
+            let now = await releases.start()
+            XCTAssertEqual(now?.list.number, 2)
+            await releases.left()
+        }
+    }
+
+    func testOneThatSharedIsNotLeftForOneWithAnOldDatabaseOfItsOwn() async throws {
+        let releases = try releases()
+        for number in [2, 3] {
+            try publish(number, ["index.html": "\(number)"])
+            _ = try await releases.take()
+            try await releases.use(number, shares: number == 3)
+        }
+        let sharers = await releases.sharers()
+        XCTAssertEqual(sharers, [3])
+        await releases.refuse(3)
+        let now = await releases.current()
+        XCTAssertNil(now, "the library has its records, and draws")
+    }
+
     func testOneTheAppHasCaughtUpWithStaysUntilItIsRetired() async throws {
         try publish(2, ["index.html": "two"])
         let before = try releases()
