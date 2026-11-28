@@ -54,4 +54,57 @@ Run the generator again with the same options and `--force` after adding a Ruby 
 
 ## While developing
 
-A page shows its edit after a pull. Ruby screens do too with `-dev YES`, which asks Rails for each screen. Set `config.instant_record.native_dev = true` in development for that.
+```sh
+bin/rails instant_record:dev
+```
+
+It starts Rails (or uses the server that answers on `PORT`, 3000) and, beside it, the development engine: your Ruby screens, models and device pages under CRuby on the Mac, over a SQLite database of its own for each app on each simulator. Open the debug app. It finds the engine through your server when it launches and uses it in place of the compiled library, with no flag. Without one it uses the library. A release build holds none of it.
+
+Save a file in `app` and what is on show is drawn again, with the screens you pushed and what is typed kept. A mistake is shown over the screen, with its file and line, until the next good save. The terminal says how long each took. In a simulator on an M-series Mac that other work kept busy, a Ruby screen's edit was on the screen in 221 ms (the median of 21, 332 ms at most).
+
+Offline, queued writes, refused writes and notices are the gem's own client code, as in the compiled app. Type `o` and Return to simulate having no network, and again to end it. From another terminal: `bin/rails instant_record:dev:offline` and `instant_record:dev:online`. Pages your server draws in the web view are not cut off.
+
+| | |
+|---|---|
+| `-dev NO` | launch argument: use the library all the same |
+| `bin/rails instant_record:dev:parity` | draw each screen under CRuby and in the compiled library, and list where they differ |
+| `bin/rails instant_record:dev:reset` | empty the engine's databases, with the writes still queued in them |
+
+- The choice is made at launch. The engine's database and the phone's own are two, and each keeps its queued writes until it is opened again.
+- A changed `db/schema.rb` is taken over at once, and the rows stay.
+- A real iPhone uses the library: the engine answers only this Mac.
+- Each simulator that follows your server's events holds one of its threads. The command gives a Puma it starts 16 (`RAILS_MAX_THREADS`).
+- It is for one database. Code that asks another one of yours (`connects_to`) finds empty files there, never your server's data.
+
+An app generated before this: run the generator again for the other files, and in your app's file replace the line that makes the engine.
+
+```swift
+#if DEBUG
+let engine: Engine = DevelopmentEngine(server: server + "/instant_record", library: LibraryEngine())
+#else
+let engine: Engine = LibraryEngine()
+#endif
+```
+
+### Before you ship
+
+CRuby runs Ruby that the compiler refuses or reads otherwise, so compare now and then. Build the library for this Mac, and say what each screen is opened with:
+
+```sh
+bin/rails instant_record:native
+bin/rails instant_record:dev:parity
+```
+
+```yaml
+# config/native_samples.yml, through ERB, with your models
+product:
+  - { id: "<%= Product.first.id %>" }
+```
+
+It takes its rows from the replica last used, or from `DATABASE=`. `SCREEN=product` draws one. A screen that is not listed is drawn with no params, and one that shows the time of day differs.
+
+### Who may ask it
+
+The engine listens on 127.0.0.1 and wants a key, which is in a file only you can read. Your server tells the app where that file is, in a local environment, to a local request, and never what is in it. Both refuse whatever a browser adds to a request and any name but a loopback one, and send no CORS headers: no web page can drive it. Its process has no connection to your server's database.
+
+A page the server draws shows its edit after a pull.

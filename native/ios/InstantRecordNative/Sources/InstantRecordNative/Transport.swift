@@ -31,6 +31,9 @@ public struct Transport {
         let parts = exchange.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
         let line = parts[0].split(separator: " ", maxSplits: 1)
         guard line.count == 2, let url = URL(string: String(line[1])), url.scheme != nil else { return nil }
+        #if DEBUG
+        if Development.offline { return nil }
+        #endif
         var call = URLRequest(url: url)
         call.httpMethod = String(line[0])
         var rest = parts.count > 1 ? String(parts[1]) : ""
@@ -76,6 +79,9 @@ public struct Transport {
     /// and ignores caches so private shells are never reused across callers.
     public func download(_ urlString: String) -> (status: Int, data: Data)? {
         guard let url = URL(string: urlString), url.scheme != nil else { return nil }
+        #if DEBUG
+        if Development.offline { return nil }
+        #endif
         var call = URLRequest(url: url)
         call.httpMethod = "GET"
         call.cachePolicy = .reloadIgnoringLocalCacheData

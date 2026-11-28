@@ -144,6 +144,47 @@ public final class HybridTab: NSObject, ObservableObject {
         """, ["form": signals?.form ?? false])
     }
 
+    #if DEBUG
+    /// The Ruby that draws this page was saved. A page that cannot be drawn
+    /// now is left as it is, with what is typed, which is put back in one
+    /// that can.
+    func redrawn() {
+        guard let url = web.url, url.scheme == LocalPages.scheme, let local = site.local, local.release == nil else { return }
+        tellRoutes()
+        Task {
+            guard await local.answer(URLRequest(url: url)).status < 500, web.url == url else { return }
+            run("""
+            const at = location.href
+            const fields = () => [...document.querySelectorAll("input, textarea, select")].filter(field => !["hidden", "file", "password"].includes(field.type))
+            const name = (field, n) => field.id ? "#" + field.id : (field.name || "") + ":" + n
+            const chosen = field => field.options ? [...field.options].filter(option => option.selected).map(option => option.value) : null
+            const said = fields().map((field, n) => ({ name: name(field, n), value: field.value, checked: field.checked, chosen: chosen(field),
+              changed: field.type === "checkbox" || field.type === "radio" ? field.checked !== field.defaultChecked :
+                field.options ? [...field.options].some(option => option.selected !== option.defaultSelected) : field.value !== field.defaultValue })).filter(field => field.changed)
+            const inside = fields().indexOf(document.activeElement)
+            const focused = inside < 0 ? null : name(document.activeElement, inside)
+            const back = () => {
+              if (location.href !== at) return
+              fields().forEach((field, n) => {
+                const was = said.find(one => one.name === name(field, n))
+                if (was) {
+                  if (field.options) [...field.options].forEach(option => { option.selected = was.chosen.includes(option.value) })
+                  else field.value = was.value
+                  field.checked = was.checked
+                }
+                if (focused === name(field, n)) field.focus({ preventScroll: true })
+              })
+            }
+            if (window.Turbo?.visit) {
+              addEventListener("turbo:load", back, { once: true })
+              setTimeout(() => removeEventListener("turbo:load", back), 3000)
+              window.Turbo.visit(at, { action: "replace" })
+            } else if (!said.length && !focused) location.reload()
+            """)
+        }
+    }
+    #endif
+
     /// What is on show is another account's.
     func accountChanged() {
         path = []

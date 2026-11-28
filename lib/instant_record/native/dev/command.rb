@@ -1,0 +1,138 @@
+require "json"
+require "net/http"
+require "rbconfig"
+require "instant_record/native/dev"
+
+module InstantRecord
+  module Native
+    module Dev
+      # bin/rails instant_record:dev: the Rails server, unless one already
+      # answers, and the development engine beside it. Both end with it.
+      class Command
+        ENGINE = 'require "./config/application"; require "instant_record/native/dev/boot"; InstantRecord::Native::Dev::Boot.run'.freeze
+
+        # Ask the running engine to simulate no network, or to stop doing so.
+        def self.switch(root, offline:)
+          state = Dev.running(root) or return
+          uri = URI("#{state.fetch("url")}/switch")
+          reply = Net::HTTP.start(uri.host, uri.port, open_timeout: 2, read_timeout: 5) do |http|
+            http.post(uri.path, JSON.generate("offline" => offline), "Content-Type" => "application/json", HEADER => "1", KEY_HEADER => state.fetch("key"))
+          end
+          JSON.parse(reply.body) if reply.is_a?(Net::HTTPSuccess)
+        rescue SystemCallError, Net::OpenTimeout, Net::ReadTimeout, EOFError
+          nil
+        end
+
+        def self.reset(root)
+          raise ArgumentError, "Stop bin/rails instant_record:dev first." if Dev.running(root)
+
+          files = Dir[File.join(Dev.replicas(root), "*.sqlite3")]
+          FileUtils.rm_rf(Dev.replicas(root))
+          files.size
+        end
+
+        def initialize(root:, port:, out: $stdout, input: $stdin, server: nil, engine: nil)
+          @root = root.to_s
+          @port = port
+          @out = out
+          @input = input
+          @server = server || [File.join(@root, "bin/rails"), "server", "-p", port.to_s]
+          @engine = engine || [RbConfig.ruby, "-e", ENGINE]
+          @children = {}
+          @offline = false
+        end
+
+        def run
+          raise ArgumentError, "The development engine already runs for this app." if Dev.running(@root)
+
+          @out.sync = true if @out.respond_to?(:sync=)
+          %w[TERM HUP].each { |name| trap(name) { raise Interrupt } }
+          if answers?
+            @out.puts "[native] Using the Rails server on port #{@port}."
+          else
+            @out.puts "[native] Starting the Rails server on port #{@port}."
+            # A server that is told to detach from the terminal reads no keys.
+            # Each app that follows the server's events holds one of its threads,
+            # as one that was closed does until its stream ends.
+            start("The Rails server", [{ "RAILS_MAX_THREADS" => ENV.fetch("RAILS_MAX_THREADS", "16") }, *@server])
+          end
+          start("The development engine", [{ "INSTANT_RECORD_DEV_PARENT" => Process.pid.to_s, "INSTANT_RECORD_DEV_SERVER" => @children.keys.first.to_s }, *@engine])
+          @out.puts "[native] Type o and Return to simulate being offline, and again to be online. Control-C stops."
+          keys
+          watch
+        rescue Interrupt
+          0
+        ensure
+          stop
+        end
+
+        private
+
+        def start(name, command)
+          @children[spawn(*command, chdir: @root, in: File::NULL, pgroup: true)] = name
+        end
+
+        # The first child to end ends the others.
+        def watch
+          pid, status = Process.wait2(-1)
+          until @children.key?(pid)
+            pid, status = Process.wait2(-1)
+          end
+          @out.puts "[native] #{@children.delete(pid)} stopped."
+          status.success? ? 0 : 1
+        end
+
+        def stop
+          deadline = Time.now + 5
+          # Asked again, it does not wait.
+          %w[INT TERM HUP].each { |name| trap(name) { deadline = Time.now - 1 } }
+          @children.each_key { |pid| signal("TERM", pid) }
+          until @children.empty?
+            @children.delete_if { |pid, _| ended?(pid) }
+            break if @children.empty?
+
+            @children.each_key { |pid| signal("KILL", pid) } if Time.now > deadline
+            sleep 0.05
+          end
+        ensure
+          %w[INT TERM HUP].each { |name| trap(name, "DEFAULT") }
+        end
+
+        def ended?(pid)
+          !Process.wait(pid, Process::WNOHANG).nil?
+        rescue Errno::ECHILD
+          true
+        end
+
+        # The whole group: a server may have workers.
+        def signal(name, pid)
+          Process.kill("-#{name}", pid)
+        rescue SystemCallError
+          nil
+        end
+
+        def keys
+          Thread.new do
+            while (line = @input.gets)
+              next unless line.strip == "o"
+
+              reply = self.class.switch(@root, offline: !@offline)
+              @offline = reply["offline"] if reply
+              @out.puts "[native] #{reply ? (@offline ? "Offline: the app has no network." : "Online.") : "The engine is not ready."}"
+            end
+          end
+        end
+
+        # Anything that speaks HTTP on that port is taken for the app's server.
+        def answers?
+          Net::HTTP.start("localhost", @port, open_timeout: 1, read_timeout: 10) { |http| http.head("/") }
+          true
+        rescue SystemCallError, Net::OpenTimeout, EOFError
+          false
+        rescue StandardError
+          true
+        end
+      end
+    end
+  end
+end

@@ -130,8 +130,8 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     /// Ask the library once which pages it draws.
     func learn() async {
         guard release == nil, let app else { return }
-        let text = await app.routes()
-        guard release == nil else { return }
+        // Those it knew stay, when the app could not say.
+        guard let text = await app.routes(), release == nil else { return }
         routes = LocalRoute.all(text)
     }
 
@@ -168,6 +168,11 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         let get = request.httpMethod == nil || request.httpMethod == "GET"
         // A form still open on a page the library drew is the library's to take.
         if let release, get { return await answer(url, from: release) }
+        var bundled = bundled
+        #if DEBUG
+        // A style that was just saved is the server's.
+        if app?.developing == true { bundled = nil }
+        #endif
         if get, let file = bundledFile(url.path, in: bundled) { return file.answer(for: url) }
         if get, isAsset(url.path) { return await asset(url) }
         if routes.isEmpty { await learn() }
