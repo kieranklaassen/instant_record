@@ -211,7 +211,7 @@ module InstantRecord
         emit_roundhouse(app, emit)
 
         shell_fingerprint = InstantRecord::Shell.fingerprint(
-          models: EntryBuilder.app_models(manifest: manifest, models: @models),
+          models: EntryBuilder.app_models(manifest: manifest, models: @models, none: native),
           schema_path: File.join(@source_root, "db/schema.rb")
         )
         build_wasm_tree(
@@ -220,7 +220,8 @@ module InstantRecord
           tree: tree,
           manifest: manifest,
           plan: plan,
-          shell_fingerprint: shell_fingerprint
+          shell_fingerprint: shell_fingerprint,
+          native: native
         )
 
         { app: app, emit: emit, tree: tree, plan: plan, manifest: manifest, shell_fingerprint: shell_fingerprint }
@@ -385,9 +386,10 @@ module InstantRecord
         disable_jemalloc(emit)
       end
 
-      def build_wasm_tree(app:, emit:, tree:, manifest:, plan:, shell_fingerprint:)
+      def build_wasm_tree(app:, emit:, tree:, manifest:, plan:, shell_fingerprint:, native: false)
         clean(tree)
         EntryBuilder.write_wasm_entry(
+          none: native,
           emit_dir: emit,
           demo: @demo,
           manifest: manifest,
