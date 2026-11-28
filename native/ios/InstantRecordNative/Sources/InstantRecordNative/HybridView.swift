@@ -28,6 +28,9 @@ public struct HybridView: View {
             }
         }
         .modifier(Roomy())
+        #if DEBUG
+        .developmentTrouble(host.app)
+        #endif
         .tint(tint)
         .environment(\.theme, theme)
         .onOpenURL { host.open($0) }

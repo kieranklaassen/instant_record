@@ -43,6 +43,9 @@ public struct AppView: View {
             }
         }
         .background { theme.page?.ignoresSafeArea() }
+        #if DEBUG
+        .developmentTrouble(links ? host : nil)
+        #endif
         .sheet(isPresented: Binding(get: { host.sheet != nil }, set: { if !$0 { host.sheet = nil } })) {
             if let route = host.sheet { SheetView(route: route, host: host, site: host.site, views: host.views, theme: theme) }
         }
@@ -154,6 +157,9 @@ struct SheetView: View {
         .tint(theme.tint)
         .environment(\.theme, theme)
         .environment(\.opens, Opens(push: { path.append($0) }, sheet: { over = $0 }, replace: { if path.isEmpty { route = $0 } else { path[path.count - 1] = $0 } }))
+        #if DEBUG
+        .developmentTrouble(host)
+        #endif
         .presentationBackground(theme.page.map(AnyShapeStyle.init) ?? AnyShapeStyle(.background))
         .sheet(isPresented: Binding(get: { over != nil }, set: { if !$0 { over = nil } })) {
             // Erased, because the view is inside itself.

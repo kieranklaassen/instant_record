@@ -59,6 +59,13 @@ public final class AppHost: ObservableObject {
     /// synced has ended: there is nothing to show yet, and that is not "empty".
     @Published public private(set) var fetchingFirst = false
     @Published public private(set) var paging: [String: Paging] = [:]
+    #if DEBUG
+    /// What is wrong with the Ruby that is being written (DevelopmentEngine).
+    @Published public private(set) var trouble: String?
+    /// Told when what draws pages was saved.
+    var redrawn: (() -> Void)?
+    var developing: Bool { (engine as? DevelopmentEngine)?.developing ?? false }
+    #endif
     /// What has been typed into each screen's fields and not yet sent.
     @Published public var typed: [Route: [String: String]] = [:]
     /// The first screen.
@@ -156,6 +163,9 @@ public final class AppHost: ObservableObject {
     /// wait for the network.
     public func start() {
         let store = store(root)
+        #if DEBUG
+        (engine as? DevelopmentEngine)?.heard = { [weak self] in self?.heard($0) }
+        #endif
         thread.run {
             // During a pass the app is answered from what was fetched for it,
             // and anything else is "offline": the network is never asked here.
@@ -429,8 +439,44 @@ public final class AppHost: ObservableObject {
     // held for the one that was left.
     private func follow() {
         stream.stop()
+        #if DEBUG
+        if Development.offline { return }
+        #endif
         if inFront && engine.syncs && follows { stream.start() }
     }
+
+    #if DEBUG
+    // Files were saved, or the developer turned the network off or on.
+    private func heard(_ news: DevelopmentEngine.News) {
+        DispatchQueue.main.async {
+            switch news {
+            case .offline(let on):
+                guard Development.offline != on else { return }
+                Development.offline = on
+                self.follow()
+                self.schedule.reachable()
+            case .lost:
+                self.trouble = DevelopmentEngine.gone
+            case .redraw(let number):
+                // What a tap met with may be what was just put right.
+                self.status.error = ""
+                self.undrawn = false
+                self.thread.run {
+                    self.draw()
+                    self.widgetsChanged()
+                    // What was drawn is published on the main queue by now,
+                    // and is on the screen a frame or two later.
+                    DispatchQueue.main.async {
+                        self.redrawn?()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 30) { (self.engine as? DevelopmentEngine)?.drew(number) }
+                    }
+                }
+                // Other models may sync now.
+                self.schedule.request()
+            }
+        }
+    }
+    #endif
 
     /// Returns when everything asked of the app so far has run and its
     /// results have been published. For tests.
@@ -547,7 +593,12 @@ public final class AppHost: ObservableObject {
         let needsBootstrap = plan["bootstrap"] as? Bool == true
         let planFingerprint = (plan["fingerprint"] as? String) ?? ""
         let fingerprint = planFingerprint.isEmpty ? shellFingerprint : planFingerprint
-        if allowShell, needsBootstrap, push.isEmpty, !fingerprint.isEmpty {
+        var shell = allowShell && needsBootstrap && push.isEmpty && !fingerprint.isEmpty
+        #if DEBUG
+        // It would be a file of the phone's, and the database is on the Mac.
+        if developing { shell = false }
+        #endif
+        if shell {
             return hydrateFromShell(store, fingerprint: fingerprint, then: then)
         }
         let position = position()
@@ -800,6 +851,12 @@ public final class AppHost: ObservableObject {
             for (route, node) in drawn where showing.contains(route) && self.screens[route] != node {
                 self.screens[route] = node
             }
+            #if DEBUG
+            if self.developing {
+                if self.trouble != problem { self.trouble = problem }
+                return
+            }
+            #endif
             if let problem {
                 self.status.error = problem
                 self.undrawn = true

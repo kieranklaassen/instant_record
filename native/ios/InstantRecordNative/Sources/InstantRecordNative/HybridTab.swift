@@ -144,6 +144,31 @@ public final class HybridTab: NSObject, ObservableObject {
         """, ["form": signals?.form ?? false])
     }
 
+    #if DEBUG
+    /// The Ruby that draws this page was saved. What is typed is put back.
+    func redrawn() {
+        guard web.url?.scheme == LocalPages.scheme, site.local?.release == nil else { return }
+        tellRoutes()
+        run("""
+        const fields = () => [...document.querySelectorAll("input, textarea, select")].filter(field => !["hidden", "file", "password"].includes(field.type))
+        const name = (field, n) => field.id ? "#" + field.id : (field.name || "") + ":" + n
+        const said = fields().map((field, n) => ({ name: name(field, n), value: field.value, checked: field.checked,
+          changed: field.type === "checkbox" || field.type === "radio" ? field.checked !== field.defaultChecked :
+            field.options ? [...field.options].some(option => option.selected !== option.defaultSelected) : field.value !== field.defaultValue })).filter(field => field.changed)
+        const at = document.activeElement && fields().includes(document.activeElement) ? name(document.activeElement, fields().indexOf(document.activeElement)) : null
+        const back = () => fields().forEach((field, n) => {
+          const was = said.find(one => one.name === name(field, n))
+          if (was) { field.value = was.value; field.checked = was.checked }
+          if (at === name(field, n)) field.focus({ preventScroll: true })
+        })
+        if (window.Turbo?.visit) {
+          addEventListener("turbo:load", back, { once: true })
+          window.Turbo.visit(location.href, { action: "replace" })
+        } else if (!said.length && !at) location.reload()
+        """)
+    }
+    #endif
+
     /// What is on show is another account's.
     func accountChanged() {
         path = []

@@ -45,6 +45,14 @@ public final class HybridSite {
             Task { await self?.local?.learn() }
             self?.tabs.forEach { $0.tab?.accountChanged() }
         }
+        #if DEBUG
+        app.redrawn = { [weak self] in
+            Task {
+                await self?.local?.learn()
+                self?.tabs.forEach { $0.tab?.redrawn() }
+            }
+        }
+        #endif
         app.changed = { [weak self] in self?.tabs.forEach { $0.tab?.recordsChanged() } }
     }
 

@@ -1,0 +1,197 @@
+require "instant_record/native/dev/replica"
+require "instant_record/native/dev/bridge"
+require "instant_record/native/dev/pages"
+
+module InstantRecord
+  module Native
+    module Dev
+      # The app as one or more phones call it. It is used from one thread, as
+      # the compiled library is: Runner sees to that.
+      #
+      # `changes` reloads what was saved and says whether the app is whole
+      # again. A file that does not parse is found before anything is
+      # unloaded, so sync goes on meanwhile. A class that raises as it loads
+      # leaves nothing to go on with, and every call says so until a good save.
+      class Runtime
+        # One app on one phone, since its launch.
+        Session = Struct.new(:id, :label, :path, :memory, keyword_init: true)
+
+        # What draws. The others sync, and go on with the classes before.
+        DRAWS = %w[render action request].freeze
+        FAILURES = [StandardError, ScriptError, SystemStackError].freeze
+        LOADED = %w[app/models app/screens app/widgets].freeze
+        UNKNOWN = "The development engine was started again.".freeze
+
+        attr_reader :trouble
+
+        # `models` and `routes` say, at each reload, what the compiled app
+        # would sync and draw.
+        def initialize(root:, folder:, models:, routes:, reload: -> {})
+          @root = root.to_s
+          @folder = folder
+          @models = models
+          @routes = routes
+          @reload = reload
+          @sessions = {}
+          @trouble = nil
+          @serious = false
+          @current = nil
+          @connected = nil
+          @waiting = []
+        end
+
+        # One call. `input` of "boot" and "open" is a replica's name. A block
+        # answers when the app asks for the network.
+        def call(id, entry, input, label: "", &exchange)
+          return failed(@trouble) if @trouble && (@serious || DRAWS.include?(entry))
+          return failed(UNKNOWN, unknown: true) unless entry == "boot" || @sessions[id]
+
+          session = @sessions[id] ||= Session.new(id: id, label: label, memory: {})
+          case entry
+          when "boot", "open" then open(session, input)
+          else
+            enter(session)
+            Bridge.call(entry, input, exchange)
+          end
+        rescue *FAILURES => error
+          # A phone that could not boot has no session to speak of.
+          @sessions.delete(id) if entry == "boot"
+          failed(describe(error))
+        end
+
+        # Files were saved. True when every screen can be asked for again.
+        def changes(saved)
+          # With what was saved while something did not parse.
+          paths = @waiting = (@waiting | saved)
+          unparsable = saved.filter_map { |path| syntax_error(path) }.first
+          if unparsable
+            @trouble = unparsable
+            # What was already broken stays so.
+            return false
+          end
+          @trouble = nil
+          @serious = false
+          @reload.call(paths)
+          load_app
+          if paths.any? { |path| path.end_with?("db/schema.rb") }
+            @connected = nil
+            @current = nil
+          end
+          settle_models if @connected
+          @waiting = []
+          true
+        rescue *FAILURES => error
+          broken(error)
+          false
+        end
+
+        # The app did not load at all. The next good save puts it right.
+        def broken(error)
+          @trouble = describe(error)
+          @serious = true
+        end
+
+        # Load what a phone would hold, so that a mistake in any of it is said
+        # at the save that made it.
+        def load_app
+          loader = Rails.autoloaders.main
+          LOADED.each do |folder|
+            full = File.join(@root, folder)
+            loader.eager_load_dir(full) if File.directory?(full) && loader.dirs.include?(full)
+          end
+          names = @models.call
+          InstantRecord.sync(*names.map(&:constantize))
+          Pages.routes = @routes.call
+          InstantRecord::Client.streaming = false
+        end
+
+        # What went wrong, and where in the app.
+        def describe(error)
+          line = error.is_a?(SyntaxError) ? nil : (error.backtrace || []).find { |entry| entry.start_with?("#{@root}/app/", "#{@root}/lib/") }
+          message = error.message.to_s.gsub("#{@root}/", "")
+          # Ruby's detailed message may already hold the line.
+          [("#{error.class}: " unless error.is_a?(SyntaxError)), message, ("\n#{line.delete_prefix("#{@root}/")[/\A[^:]+:\d+/]}" if line)].compact.join
+        end
+
+        private
+
+        def failed(message, unknown: false)
+          Bridge::Answer.new(ok: false, out: "", notice: "", reads: unknown ? "unknown" : "", error: message.to_s)
+        end
+
+        def open(session, name)
+          previous = session.path
+          begin
+            session.path = prepared(name)
+            enter(session, connect: true)
+          rescue *FAILURES
+            # Its screens go on working in the one it had.
+            session.path = previous
+            @connected = nil
+            enter(session) if previous
+            raise
+          end
+          InstantRecord::Client.forget_database
+          Bridge::Answer.new(ok: true, out: "", notice: "", reads: "", error: "")
+        end
+
+        def prepared(name)
+          replica = Replica.new(folder: @folder, name: name, schema: File.join(@root, "db/schema.rb"), synced_tables: InstantRecord.syncable_models.map(&:table_name))
+          @connected = nil
+          replica.prepare
+          replica.path
+        end
+
+        # Put back what the client held in memory for this phone, and its database.
+        def enter(session, connect: false)
+          if @current != session
+            @current.memory = remembered if @current
+            forget
+            session.memory.each { |name, value| InstantRecord::Client.instance_variable_set(name, value) }
+            @current = session
+          end
+          return if !connect && @connected == session.path
+
+          # The schema may have changed since.
+          prepared(File.basename(session.path, ".sqlite3")) unless connect
+          ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: session.path)
+          @connected = session.path
+          settle_models
+        end
+
+        # The seams are the process's. The rest is one phone's.
+        OURS = %i[@transport @notifier @streaming].freeze
+        private_constant :OURS
+
+        def remembered
+          (InstantRecord::Client.instance_variables - OURS).to_h { |name| [name, InstantRecord::Client.instance_variable_get(name)] }
+        end
+
+        def forget
+          (InstantRecord::Client.instance_variables - OURS).each { |name| InstantRecord::Client.remove_instance_variable(name) }
+        end
+
+        # As a compiled app does at `open`: a set of models that has changed
+        # means there are rows it was never sent.
+        def settle_models
+          set = InstantRecord.syncable_models.map(&:name).sort.join(",")
+          known = InstantRecord::SyncMetadata.get("compiled_models")
+          return if known == set
+
+          InstantRecord::SyncMetadata.where(key: "cursor").delete_all unless known.nil?
+          InstantRecord::SyncMetadata.set("compiled_models", set)
+        end
+
+        def syntax_error(path)
+          return unless path.end_with?(".rb") && File.file?(path)
+
+          result = Prism.parse_file(path)
+          return if result.success?
+
+          error = result.errors.first
+          "SyntaxError: #{error.message}\n#{path.delete_prefix("#{@root}/")}:#{error.location.start_line}"
+        end
+      end
+    end
+  end
+end
