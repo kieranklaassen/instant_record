@@ -36,7 +36,7 @@ not reported, so read Apple's release notes as well.
 | `wont` | left out | the reason, always |
 
 `covered` takes `list` (a public method of Screen), `styled glass` (a name in
-Modifiers.swift), `capability audio.play` or `page native_bar`. The audit
+`lib/instant_record/native/vocabulary.rb`), `gesture on_drag` (a method of Node), `capability audio.play` or `page native_bar`. The audit
 checks that each exists and that a Swift source uses the symbol. It cannot check that they belong together: read the Swift before
 you write `covered`. A style the renderer fixes, such as `gaugeStyle`, is `view` with a note.
 
@@ -51,9 +51,10 @@ binding Ruby cannot hold, a gesture or an animation stays `view`.
 
 A modifier:
 
-1. A `case` in `Modifiers.swift`. A name drawn in `text`, `room` or `look`
+1. A line in `lib/instant_record/native/vocabulary.rb`: its name and what its value may be.
+2. A `case` in `Modifiers.swift`, or for what moves in `Motion.swift` with its name in `Motion.names`. A name drawn in `text`, `room` or `look`
    also goes into the list in `apply`.
-2. An example in `test/native/sample_screen.rb`, and a line in `docs/ios/ruby-screens.md`.
+3. An example in `test/native/sample_screen.rb`. `rake native:audit` writes the table in `docs/ios/elements.md`.
 
 An element:
 

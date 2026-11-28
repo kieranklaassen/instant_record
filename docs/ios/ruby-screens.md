@@ -50,6 +50,7 @@ end
 | `empty_state`, `notice_banner`, `skeleton`, `chip`, `avatar_image`, `qr_code`, `audio_player`, `clock_text`, `countdown`, `labeled_value`, `web_link` | small ready-made parts |
 | `group_box`, `settings_form`, `control_group`, `layers`, `data_table` with `table_line`, `two_panes`, `first_that_fits`, `shape_view`, `gradient` | more arrangements |
 | `glass_group` | things `styled("glass")`, drawn as one piece of glass from iOS 26 |
+| `local_value`, `local_text`, `carousel`, `carousel_dots`, `drag_order` | [state the view keeps](motion.md#local-state), pages and an order under a finger |
 | `edit_button` | in a toolbar, the system's Edit for `reorderable` rows |
 | `swift` | one of your [SwiftUI views](swiftui-views.md) |
 | `web` | one of your [Rails pages](rails-pages.md), in the room that is left: beside a list, not in one |
@@ -69,7 +70,7 @@ end
 
 ## Modifiers
 
-Any element takes SwiftUI's modifiers by `styled`, in order. [Coverage](coverage.md#modifiers) has them all.
+Any element takes SwiftUI's modifiers by `styled`, in order. [Styles](elements.md) has every name and its values, and [motion](motion.md) what moves.
 
 ```ruby
 field("mail", label: "Email").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send")

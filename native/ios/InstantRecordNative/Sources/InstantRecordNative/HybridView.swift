@@ -75,8 +75,9 @@ private struct PageStack: View {
             if let host, page.path.contains(where: \.isScreen) { AppBanners(host: host, theme: theme) }
             NavigationStack(path: $page.path) {
                 HybridPage(page: page)
-                    .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: site, views: views) }
+                    .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: site, views: views).modifier(ZoomArrival(route: $0)) }
             }
+            .modifier(ZoomStack())
         }
         .modifier(Bars(tabs: bar))
         .modifier(PageSheet(page: page, host: host, site: site, views: views, theme: theme))

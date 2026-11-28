@@ -3,7 +3,7 @@
 # docs/ios/coverage.md from it. .claude/skills/native-sdk-audit says how.
 #
 # covered: what covers it, with commas between. "list" is a method of Screen,
-#   "styled glass" a modifier, "capability audio.play" the device's and
+#   "styled glass" a style, "gesture on_drag" a method of Node, "capability audio.play" the device's and
 #   "page native_bar" a page helper. The renderer's Swift has to use the symbol.
 # wont: the reason. The others may carry a note.
 sdk: "27.2"
@@ -169,6 +169,8 @@ views:
 
 modifiers:
   covered:
+    accessibilityAction: drag_order
+    accessibilityActions: gesture on_drag, gesture on_swipe_away, gesture on_hold, gesture on_turn, gesture on_taps, gesture on_pull
     accessibilityAddTraits: styled heading, styled tap
     accessibilityAdjustableAction: star_rating
     accessibilityElement: row
@@ -177,6 +179,8 @@ modifiers:
     accessibilityIdentifier: styled id
     accessibilityLabel: styled label
     accessibilityValue: styled value
+    accessibilityZoomAction: gesture on_pinch
+    allowsHitTesting: styled touches
     animation: styled animate
     aspectRatio: styled ratio
     autocorrectionDisabled: styled autocorrect
@@ -191,8 +195,10 @@ modifiers:
     clipShape: styled corner, styled clip
     colorInvert: styled invert
     confirmationDialog: confirm
+    containerRelativeFrame: carousel
+    contentMargins: carousel
     contentShape: styled tap
-    contentTransition: styled number
+    contentTransition: styled number, styled content
     contextMenu: context_menu
     contrast: styled contrast
     controlSize: styled size
@@ -207,7 +213,9 @@ modifiers:
     fontWidth: styled font-width
     foregroundStyle: styled color
     frame: styled width, styled height, styled max-width, styled fill, styled fill-width, styled fill-height
+    gesture: gesture on_drag, gesture on_swipe_away, gesture on_pinch, drag_order
     glassEffect: styled glass
+    glassEffectID: styled glass-id
     grayscale: styled grayscale
     help: styled help
     hidden: styled hidden
@@ -216,6 +224,7 @@ modifiers:
     italic: styled italic
     keyboardShortcut: styled shortcut
     keyboardType: styled keyboard
+    keyframeAnimator: styled keyframes, styled keyframes-loop
     labelsHidden: styled labels
     layoutPriority: styled priority
     lineLimit: styled lines
@@ -224,25 +233,29 @@ modifiers:
     listRowInsets: styled insets
     listRowSeparator: styled separator
     listStyle: styled list
+    matchedGeometryEffect: styled matched
+    matchedTransitionSource: styled opens
     minimumScaleFactor: styled scale
     monospacedDigit: styled monospaced
     multilineTextAlignment: styled align
     navigationDestination: row
     navigationSubtitle: styled subtitle
     navigationTitle: navigation
+    navigationTransition: styled opens
     offset: styled offset-x, styled offset-y
-    onLongPressGesture: styled long-press
+    onLongPressGesture: styled long-press, gesture on_hold
     onSubmit: search_field
-    onTapGesture: styled tap
+    onTapGesture: styled tap, gesture on_taps
     opacity: styled opacity
     overlay: layers, styled border
     padding: styled padding, styled padding-x, styled padding-y, styled padding-top, styled padding-bottom
+    phaseAnimator: styled phases
     pickerStyle: picker
     popover: popover
     presentationCompactAdaptation: popover
     privacySensitive: styled private
     redacted: styled redacted, skeleton
-    refreshable: list
+    refreshable: list, gesture on_pull
     rotation3DEffect: styled rotate-3d
     rotationEffect: styled rotate
     safeAreaInset: bottom
@@ -252,14 +265,18 @@ modifiers:
     scaleEffect: styled zoom
     scrollDismissesKeyboard: styled dismiss-keyboard
     scrollIndicators: styled indicators
-    scrollTargetBehavior: styled snap
+    scrollPosition: carousel
+    scrollTargetBehavior: styled snap, carousel
     scrollTargetLayout: scroll, styled snap
+    scrollTransition: styled scroll-effect
+    sensoryFeedback: styled haptic
     shadow: styled shadow
     sheet: item
+    simultaneousGesture: gesture on_turn
     strikethrough: styled strike
     submitLabel: styled submit
     swipeActions: swipe
-    symbolEffect: styled symbol
+    symbolEffect: styled symbol, styled symbol-change
     symbolRenderingMode: styled rendering
     tabViewStyle: pages
     textCase: styled case
@@ -270,12 +287,12 @@ modifiers:
     toolbar: toolbar
     toolbarTitleMenu: page native_bar
     tracking: styled tracking
+    transition: styled enter, styled leave
     truncationMode: styled truncate
     underline: styled underline
+    visualEffect: styled parallax
     zIndex: styled z
   view:
-    accessibilityAction:
-    accessibilityActions:
     accessibilityActivationPoint:
     accessibilityChartDescriptor:
     accessibilityChildren:
@@ -299,11 +316,9 @@ modifiers:
     accessibilityShowsLargeContentViewer:
     accessibilitySortPriority:
     accessibilityTextContentType:
-    accessibilityZoomAction:
     alert: "confirm asks with a confirmation dialog"
     alignmentGuide:
     allowedDynamicRange:
-    allowsHitTesting:
     allowsTightening:
     allowsWindowActivationEvents:
     arrangementViewStyle:
@@ -323,9 +338,7 @@ modifiers:
     compositingGroup:
     containerBackground:
     containerCornerOffset:
-    containerRelativeFrame:
     containerShape:
-    contentMargins:
     contentToolbar:
     controlGroupStyle:
     coordinateSpace:
@@ -370,8 +383,6 @@ modifiers:
     formStyle: "settings_form has one style"
     fullScreenCover: "a menu item's `sheet:` is a sheet"
     gaugeStyle: "gauge has one style"
-    gesture: "tap and long press are covered, a drag or a pinch is not"
-    glassEffectID:
     glassEffectTransition:
     glassEffectUnion:
     gridCellAnchor:
@@ -392,7 +403,6 @@ modifiers:
     interactiveDismissDisabled:
     invalidatableContent:
     kerning: "`styled tracking` is close"
-    keyframeAnimator:
     labeledContentStyle:
     labelIconToTitleSpacing:
     labelReservedIconWidth:
@@ -411,8 +421,6 @@ modifiers:
     listSectionSpacing:
     luminanceToAlpha:
     mask:
-    matchedGeometryEffect:
-    matchedTransitionSource:
     materialActiveAppearance:
     menuActionDismissBehavior:
     menuIndicator:
@@ -426,7 +434,6 @@ modifiers:
     navigationLinkIndicatorVisibility:
     navigationSplitViewColumnWidth:
     navigationSplitViewStyle:
-    navigationTransition:
     onAppear: "`more` hears of it, and `perform(\"open\")` is the screen's"
     onChange:
     onContinueUserActivity:
@@ -452,7 +459,6 @@ modifiers:
     paletteSelectionEffect:
     pasteDestination:
     persistentSystemOverlays:
-    phaseAnimator:
     position:
     preferredColorScheme: "`styled scheme` sets it for an element and what it holds, not for the window"
     presentationBackground: "the theme sets it"
@@ -480,8 +486,6 @@ modifiers:
     scrollEdgeEffectStyle:
     scrollIndicatorsFlash:
     scrollInputBehavior:
-    scrollPosition:
-    scrollTransition:
     searchable: "search_field draws a field in the screen, not in the bar"
     searchCompletion:
     searchDictationBehavior:
@@ -494,8 +498,6 @@ modifiers:
     sectionActions:
     sectionIndexLabel:
     selectionDisabled:
-    sensoryFeedback: "`haptics.play` answers a tap, a change of value needs a view"
-    simultaneousGesture:
     sliderThumbVisibility:
     speechAdjustedPitch:
     speechAlwaysIncludesPunctuation:
@@ -543,12 +545,10 @@ modifiers:
     toolbarVerticalCompressionBehavior:
     toolbarVisibility:
     transformEffect:
-    transition:
     typeSelectEquivalent:
     typesettingLanguage:
     unredacted:
     userActivity:
-    visualEffect:
     windowToolbarFullScreenVisibility:
     writingDirection:
     writingToolsAffordanceVisibility:

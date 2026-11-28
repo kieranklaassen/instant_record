@@ -106,6 +106,31 @@ class LettersScreen < InstantRecord::Native::Screen
         field("mail").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send").styled("dismiss-keyboard", "interactively")
         button("Save", action: "save").styled("shortcut", "s")
         scroll { text "Last" }.styled("anchor", "bottom").styled("subtitle", "3 letters")
+        local_value "open", "false"
+        local_value "page", "0"
+        button "More", action: local_toggle("open")
+        button "Next", action: local_step("page", "1", "0", "2")
+        button "First", action: local_set("page", "0")
+        text("Hidden").styled("shown", "open true").styled("enter", "fade top").styled("leave", "fade")
+        local_text "body", shows: "left", limit: "280", after: " left", tone: "secondary"
+        disclosure("Details", name: "open") { text "Inside" }
+        carousel("page", height: "180", peek: "24") do
+          @box.letters.each { |letter| card { text letter.from }.keyed("page-" + letter.id) }
+        end
+        carousel_dots "page", @box.letters.size.to_s
+        drag_order(action: "order", args: { "box" => param("box") }) do
+          @box.letters.each { |letter| card { text letter.subject }.keyed(letter.id) }
+        end
+        stack do
+          @box.letters.each { |letter| text(letter.from).keyed(letter.id).styled("enter", "fade scale").styled("appear", "bottom fade").styled("stagger", "1 0.05") }
+        end.styled("animate", "spring 0.4 0.2 delay 0.1")
+        card { text "Card" }.on_swipe_away("skip", edge: "leading", args: { "id" => "a\"1" }, label: "Skip").on_swipe_away("keep", edge: "trailing")
+        card { text "Drag" }.on_drag("moved", axis: "horizontal", threshold: "80", args: place)
+        picture("/b.png").on_pinch("sized", most: "3").on_turn("turned").on_taps("liked", count: "2").on_hold("held", seconds: "1", args: message_args)
+        scroll { text "Pull" }.on_pull("pulled", args: message_args)
+        text("Heart").styled("trigger", "$open").styled("haptic", "success").styled("keyframes", "0.1 scale 1.3; 0.2 scale 1").styled("when", "open true zoom 1.2")
+        image("heart").styled("symbol-change", "bounce").styled("phases", "scale 1; scale 1.1 opacity 0.8").styled("scroll-effect", "fade").styled("matched", "hero follow")
+        row(id: "z1", link: "letter", params: place) { text "Zooms" }.styled("opens", "zoom")
         toggle "seen", label: "Seen", on: true, action: "seen"
         slider "size", value: "0.5"
         stepper "count", label: "Count", value: "2", max: "9"
@@ -170,6 +195,8 @@ class LettersScreen < InstantRecord::Native::Screen
   # Where this screen is, built from its own params as a real screen does.
   def place = { "box" => box, "odd" => param("odd") }
   def place_of(id) = { "box" => box, "odd" => param("odd"), "id" => id }
+
+  def message_args = { "box" => box }
 
   # A param behind a method of its own, as a real screen reads one.
   def box = param("box")

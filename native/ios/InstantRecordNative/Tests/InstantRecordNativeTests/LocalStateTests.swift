@@ -1,0 +1,129 @@
+import SwiftUI
+import XCTest
+@testable import InstantRecordNative
+
+final class LocalStateTests: XCTestCase {
+    private let engine = FakeEngine()
+    private lazy var host = AppHost(engine: engine, root: Route("mailbox"), store: { _ in AppHost.Store(database: "", endpoint: "") },
+                                    exchange: { _ in "200\n" }, clock: ManualClock(), reachability: ManualReachability())
+    private var route: Route { host.root }
+
+    private func node(_ kind: String, action: String = "", text: String = "", _ props: [String: String] = [:]) -> Node {
+        Node(kind: kind, id: "", text: text, action: action, params: [:], args: [:], props: props, children: [])
+    }
+
+    private func declare(_ text: String) { host.locals.declare(node("screen", ["local": text]), on: route) }
+
+    func testALocalActionWritesAndNeverAsksRuby() {
+        declare("tab 0\nopen false")
+        host.perform("local:set tab two words", on: route)
+        host.perform("local:toggle open", on: route)
+        host.settle()
+
+        XCTAssertEqual(["two words", "true"], ["tab", "open"].map { host.local($0, on: route) })
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action") })
+    }
+
+    func testAStepStaysInItsBounds() {
+        declare("page 1")
+        for (action, page) in [("local:step page 1 0 2", "2"), ("local:step page 1 0 2", "2"), ("local:step page -5 0 2", "0"), ("local:step page 0.5 0 2", "0.5")] {
+            host.perform(action, on: route)
+            XCTAssertEqual(page, host.local("page", on: route))
+        }
+    }
+
+    func testWhatIsNoWriteChangesNothing() {
+        declare("page 1")
+        for action in ["local:", "local:set", "local:step page 1", "local:step page x 0 2", "local:step page 1 2 0", "local:spin page"] {
+            XCTAssertNil(LocalWrite(action))
+            host.perform(action, on: route)
+        }
+        host.settle()
+        XCTAssertEqual("1", host.local("page", on: route))
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action") })
+    }
+
+    func testRubysNewWordWinsAndItsOldOneDoesNot() {
+        declare("tab 0")
+        host.perform("local:set tab 3", on: route)
+        declare("tab 0")
+        XCTAssertEqual("3", host.local("tab", on: route))
+        declare("tab 1")
+        XCTAssertEqual("1", host.local("tab", on: route))
+    }
+
+    func testLocalsReachPerformUnderWhatIsTyped() {
+        declare("tab 2\nbody ")
+        host.typed[route] = ["body": "hello"]
+        host.perform("send", on: route)
+        host.settle()
+
+        XCTAssertEqual(["action mailbox  send  values body=hello,tab=2"], engine.calls.filter { $0.hasPrefix("action") })
+    }
+
+    func testAControlThatIsALocalLastsAndOneWithAnActionIsRubys() {
+        declare("open false\nseen false")
+        let local = node("toggle", ["name": "open", "value": "false"]), rubys = node("toggle", action: "seen", ["name": "seen", "value": "false"])
+        host.hold("true", local, on: route)
+        host.hold("true", rubys, on: route)
+
+        XCTAssertEqual(["true", "true"], [host.held(local, on: route, usual: "false"), host.held(rubys, on: route, usual: "false")])
+        XCTAssertEqual(["seen": "true"], host.typed[route])
+        host.typed[route] = nil
+        XCTAssertEqual(["true", "false"], [host.held(local, on: route, usual: "false"), host.held(rubys, on: route, usual: "false")])
+    }
+
+    func testATextsLengthFollowsWhatIsTypedAndIsForgottenWithIt() {
+        declare("body ")
+        let count = node("local-text", ["name": "body", "shows": "left", "limit": "10"])
+        host.typed[route] = ["body": "héllo👩‍👩‍👧"]
+        XCTAssertEqual("4", LocalElementView.said(count, host.local("body", on: route)))
+        host.typed[route] = nil
+        XCTAssertEqual("10", LocalElementView.said(count, host.local("body", on: route)))
+        XCTAssertEqual(["3", "abc"], [LocalElementView.said(node("local-text", ["shows": "length"]), "abc"), LocalElementView.said(node("local-text"), "abc")])
+    }
+
+    func testAFieldKeepsWhatRubyGaveItAndIsWrittenOver() {
+        declare("note ")
+        let field = node("field", text: "Saved", ["name": "note"])
+        XCTAssertNil(host.typed[route]?["note"], "the field shows \(field.text)")
+        host.typed[route] = ["note": "half a reply"]
+        host.perform("local:set note ", on: route)
+        XCTAssertEqual(["note": ""], host.typed[route])
+        XCTAssertEqual("", host.local("note", on: route))
+    }
+
+    func testALocalNobodyDeclaredIsToldOnceItIsWritten() {
+        XCTAssertEqual("", host.local("read", on: route))
+        host.write("2", to: "page", on: route)
+        XCTAssertEqual(["page": "2"], host.locals.values(route))
+    }
+
+    func testTheLastOfTwoDeclarationsStandsAndAnOldOneIsForgotten() {
+        declare("open false\nopen true")
+        host.perform("local:set open maybe", on: route)
+        declare("open false\nopen true")
+        XCTAssertEqual("maybe", host.local("open", on: route))
+        declare("")
+        XCTAssertFalse(host.locals.declares("open", on: route))
+        declare("open true")
+        XCTAssertEqual("true", host.local("open", on: route))
+    }
+
+    func testAScreenThatIsGoneIsForgotten() {
+        let other = Route("thread")
+        declare("tab 1")
+        host.locals.of(other).declare("tab 5")
+        host.locals.forget(except: [route])
+        XCTAssertEqual(["1", ""], [host.local("tab", on: route), host.local("tab", on: other)])
+    }
+
+    @MainActor
+    func testEveryLocalElementDraws() throws {
+        declare("page 0")
+        for (kind, props) in [("local-text", ["name": "page"]), ("dots", ["name": "page", "count": "3"]), ("carousel", ["name": "page", "height": "100"])] {
+            let one = Node(kind: kind, id: "", text: "", action: "", params: [:], args: [:], props: props, children: [node("text", text: "One")])
+            XCTAssertNotNil(ImageRenderer(content: NodeView(node: one, route: route, host: host).frame(width: 300)).cgImage, kind)
+        }
+    }
+}

@@ -3,6 +3,7 @@ require "json"
 require "open3"
 require "tmpdir"
 require "yaml"
+require_relative "vocabulary"
 
 module InstantRecord
   module Native
@@ -29,6 +30,7 @@ module InstantRecord
       # The names a coverage file may claim, each read from its source.
       PARTS = {
         "styled" => "native/ios/InstantRecordNative/Sources/InstantRecordNative/Modifiers.swift",
+        "motion" => "native/ios/InstantRecordNative/Sources/InstantRecordNative/Motion.swift",
         "capability" => "native/ios/InstantRecordNative/Sources/InstantRecordNative/StandardCapabilities.swift",
         "page" => "app/helpers/instant_record/native_helper.rb"
       }.freeze
@@ -180,8 +182,8 @@ module InstantRecord
           @root = root
         end
 
-        # "list" is a method of Screen, "styled glass" a modifier by that name,
-        # "capability audio.play" a capability and "page native_bar" a helper.
+        # "list" is a method of Screen, "styled glass" a name of Vocabulary,
+        # "gesture on_drag" a method of Node, "capability audio.play" a capability and "page native_bar" a helper.
         def include?(claim)
           part, name = claim.split(" ", 2)
           name ? names(part).include?(name) : names("screen").include?(part)
@@ -193,7 +195,8 @@ module InstantRecord
           when "screen" then ruby_methods("lib/instant_record/native/screen.rb")
           when "page" then ruby_methods(PARTS.fetch(part))
           when "capability" then read(PARTS.fetch(part)).scan(/\badd\("([^"]+)"\)/).flatten
-          when "styled" then styled
+          when "styled" then Vocabulary.names
+          when "gesture" then ruby_methods("lib/instant_record/native/node.rb").grep(/\Aon_/)
           else []
           end
         end
@@ -206,6 +209,13 @@ module InstantRecord
           when "frameworks" then /^import #{word}\b/
           else /\b#{word}\b/
           end)
+        end
+
+        # Where Vocabulary and the Swift differ, as sentences.
+        def vocabulary
+          drawn = (styled + read(PARTS.fetch("motion"))[/static let names: Set<String> = \[(.*?)\]/m, 1].scan(/"([^"]+)"/).flatten).uniq
+          (Vocabulary.names - drawn).map { |name| "styled #{name} is in vocabulary.rb, and no Swift draws it" } +
+            (drawn - Vocabulary.names).map { |name| "styled #{name} is drawn, and is not in vocabulary.rb" }
         end
 
         private
@@ -241,7 +251,7 @@ module InstantRecord
           out << "| | #{KINDS.map { |kind| TITLES[kind] }.join(" | ")} | |\n|---|#{"---:|" * KINDS.size}---|\n"
           STATUSES.each { |status, means| out << "| #{status} | #{KINDS.map { |kind| coverage.of(kind, status).size }.join(" | ")} | #{means} |\n" }
           out << "| all | #{KINDS.map { |kind| coverage.entries(kind).size }.join(" | ")} | |\n"
-          out << "\nA bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go to `.styled(name, value)` on any element, `capability` is [the device's](capabilities.md), and `page` is a helper of a [Rails page](rails-pages.md).\n"
+          out << "\nA bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go to `.styled(name, value)` on any element, `gesture` names are called on one, `capability` is [the device's](capabilities.md), and `page` is a helper of a [Rails page](rails-pages.md).\n"
           KINDS.each { |kind| out << section(coverage, kind) }
           out
         end
@@ -269,6 +279,9 @@ module InstantRecord
 
       COVERAGE = "native/ios/coverage.yml".freeze
       PAGE = "docs/ios/coverage.md".freeze
+      STYLES_PAGE = "docs/ios/elements.md".freeze
+      STYLES_FROM = "<!-- styles: written by rake native:audit from lib/instant_record/native/vocabulary.rb -->".freeze
+      STYLES_TO = "<!-- /styles -->".freeze
 
       module_function
 
@@ -293,10 +306,27 @@ module InstantRecord
         elsif !File.exist?(page) || File.read(page) != text
           bad << "#{PAGE} is out of date: run rake native:audit"
         end
+        bad += styles(root, check)
         bad.each { |line| out.puts line }
         out.puts bad.empty? ? "Everything has its place." : "#{bad.size} to settle in #{COVERAGE}."
         bad.empty?
       end
+
+      # Holds Vocabulary to the Swift, and the table of styles to it.
+      def styles(root, check)
+        page = File.join(root, STYLES_PAGE)
+        return [] unless File.exist?(page)
+
+        was = File.read(page)
+        now = was.sub(/#{Regexp.escape(STYLES_FROM)}.*#{Regexp.escape(STYLES_TO)}/m) { styles_table }
+        File.write(page, now) unless check
+        found = Sources.new(root).vocabulary
+        found << "#{STYLES_PAGE} has lost the marks its table stands between" unless was.include?(STYLES_FROM) && was.include?(STYLES_TO)
+        found << "#{STYLES_PAGE} is out of date: run rake native:audit" if check && was != now
+        found
+      end
+
+      def styles_table = "#{STYLES_FROM}\n\n#{Vocabulary.table}\n#{STYLES_TO}"
     end
   end
 end

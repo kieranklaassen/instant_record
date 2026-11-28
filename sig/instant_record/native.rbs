@@ -17,6 +17,16 @@ module InstantRecord
       attr_accessor args: Hash[String, String]
       def self.strings: () -> Hash[String, String]
       def styled: (String name, ?String value) -> InstantRecord::Native::Node
+      def keyed: (String id) -> InstantRecord::Native::Node
+      def on_drag: (String action, ?args: Hash[String, String], ?axis: String, ?threshold: String, ?label: String) -> InstantRecord::Native::Node
+      def on_swipe_away: (String action, edge: String, ?args: Hash[String, String], ?threshold: String, ?label: String) -> InstantRecord::Native::Node
+      def on_hold: (String action, ?args: Hash[String, String], ?seconds: String, ?label: String) -> InstantRecord::Native::Node
+      def on_pinch: (String action, ?args: Hash[String, String], ?least: String, ?most: String, ?label: String) -> InstantRecord::Native::Node
+      def on_turn: (String action, ?args: Hash[String, String], ?step: String, ?label: String) -> InstantRecord::Native::Node
+      def on_taps: (String action, ?count: String, ?args: Hash[String, String], ?label: String) -> InstantRecord::Native::Node
+      def on_pull: (String action, ?args: Hash[String, String], ?label: String) -> InstantRecord::Native::Node
+      def gesture_node: (String kind, String action, Hash[String, String] args, String label) -> InstantRecord::Native::Node
+      def add_gesture: (InstantRecord::Native::Node gesture) -> InstantRecord::Native::Node
       def set: (String name, String value) -> nil
       def json: () -> String
       def write: (String out) -> String
@@ -78,6 +88,15 @@ module InstantRecord
       def point: (String label, String value, ?series: String) -> InstantRecord::Native::Node
       def map_view: (?height: String) -> InstantRecord::Native::Node
       def pin: (String label, latitude: String, longitude: String) -> InstantRecord::Native::Node
+      def disclosure: (String label, ?name: String) -> InstantRecord::Native::Node
+      def local_value: (String name, ?String value) -> InstantRecord::Native::Node
+      def local_set: (String name, String value) -> String
+      def local_toggle: (String name) -> String
+      def local_step: (String name, String by, String least, String most) -> String
+      def local_text: (String name, ?shows: String, ?limit: String, ?before: String, ?after: String, ?style: String, ?tone: String) -> InstantRecord::Native::Node
+      def carousel: (String name, ?height: String, ?peek: String) -> InstantRecord::Native::Node
+      def carousel_dots: (String name, String count, ?label: String) -> InstantRecord::Native::Node
+      def drag_order: (action: String, ?args: Hash[String, String], ?axis: String) -> InstantRecord::Native::Node
       def control: (String kind, String name, String label, String value, String action, Hash[String, String] args) -> InstantRecord::Native::Node
       def bounds: (InstantRecord::Native::Node node, String min, String max, String step) -> InstantRecord::Native::Node
       def media: (InstantRecord::Native::Node node, String url, String label, String height) -> InstantRecord::Native::Node

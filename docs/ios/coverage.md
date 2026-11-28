@@ -6,8 +6,8 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 58 | 104 | 15 | from Ruby or a page now |
-| view | 20 | 279 | 31 | write it in SwiftUI and register the view |
+| covered | 58 | 123 | 15 | from Ruby or a page now |
+| view | 20 | 260 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
@@ -15,7 +15,7 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 | wont | 2 | 3 | 12 | left out, for the reason given |
 | all | 153 | 412 | 314 | |
 
-A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go to `.styled(name, value)` on any element, `capability` is [the device's](capabilities.md), and `page` is a helper of a [Rails page](rails-pages.md).
+A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go to `.styled(name, value)` on any element, `gesture` names are called on one, `capability` is [the device's](capabilities.md), and `page` is a helper of a [Rails page](rails-pages.md).
 
 ## Views
 
@@ -109,6 +109,8 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 
 | | By |
 |---|---|
+| `accessibilityAction` | `drag_order` |
+| `accessibilityActions` | `gesture on_drag`, `gesture on_swipe_away`, `gesture on_hold`, `gesture on_turn`, `gesture on_taps`, `gesture on_pull` |
 | `accessibilityAddTraits` | `styled heading`, `styled tap` |
 | `accessibilityAdjustableAction` | `star_rating` |
 | `accessibilityElement` | `row` |
@@ -117,6 +119,8 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `accessibilityIdentifier` | `styled id` |
 | `accessibilityLabel` | `styled label` |
 | `accessibilityValue` | `styled value` |
+| `accessibilityZoomAction` | `gesture on_pinch` |
+| `allowsHitTesting` | `styled touches` |
 | `animation` | `styled animate` |
 | `aspectRatio` | `styled ratio` |
 | `autocorrectionDisabled` | `styled autocorrect` |
@@ -131,8 +135,10 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `clipShape` | `styled corner`, `styled clip` |
 | `colorInvert` | `styled invert` |
 | `confirmationDialog` | `confirm` |
+| `containerRelativeFrame` | `carousel` |
+| `contentMargins` | `carousel` |
 | `contentShape` | `styled tap` |
-| `contentTransition` | `styled number` |
+| `contentTransition` | `styled number`, `styled content` |
 | `contextMenu` | `context_menu` |
 | `contrast` | `styled contrast` |
 | `controlSize` | `styled size` |
@@ -147,7 +153,9 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `fontWidth` | `styled font-width` |
 | `foregroundStyle` | `styled color` |
 | `frame` | `styled width`, `styled height`, `styled max-width`, `styled fill`, `styled fill-width`, `styled fill-height` |
+| `gesture` | `gesture on_drag`, `gesture on_swipe_away`, `gesture on_pinch`, `drag_order` |
 | `glassEffect` | `styled glass` |
+| `glassEffectID` | `styled glass-id` |
 | `grayscale` | `styled grayscale` |
 | `help` | `styled help` |
 | `hidden` | `styled hidden` |
@@ -156,6 +164,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `italic` | `styled italic` |
 | `keyboardShortcut` | `styled shortcut` |
 | `keyboardType` | `styled keyboard` |
+| `keyframeAnimator` | `styled keyframes`, `styled keyframes-loop` |
 | `labelsHidden` | `styled labels` |
 | `layoutPriority` | `styled priority` |
 | `lineLimit` | `styled lines` |
@@ -164,25 +173,29 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `listRowInsets` | `styled insets` |
 | `listRowSeparator` | `styled separator` |
 | `listStyle` | `styled list` |
+| `matchedGeometryEffect` | `styled matched` |
+| `matchedTransitionSource` | `styled opens` |
 | `minimumScaleFactor` | `styled scale` |
 | `monospacedDigit` | `styled monospaced` |
 | `multilineTextAlignment` | `styled align` |
 | `navigationDestination` | `row` |
 | `navigationSubtitle` | `styled subtitle` |
 | `navigationTitle` | `navigation` |
+| `navigationTransition` | `styled opens` |
 | `offset` | `styled offset-x`, `styled offset-y` |
-| `onLongPressGesture` | `styled long-press` |
+| `onLongPressGesture` | `styled long-press`, `gesture on_hold` |
 | `onSubmit` | `search_field` |
-| `onTapGesture` | `styled tap` |
+| `onTapGesture` | `styled tap`, `gesture on_taps` |
 | `opacity` | `styled opacity` |
 | `overlay` | `layers`, `styled border` |
 | `padding` | `styled padding`, `styled padding-x`, `styled padding-y`, `styled padding-top`, `styled padding-bottom` |
+| `phaseAnimator` | `styled phases` |
 | `pickerStyle` | `picker` |
 | `popover` | `popover` |
 | `presentationCompactAdaptation` | `popover` |
 | `privacySensitive` | `styled private` |
 | `redacted` | `styled redacted`, `skeleton` |
-| `refreshable` | `list` |
+| `refreshable` | `list`, `gesture on_pull` |
 | `rotation3DEffect` | `styled rotate-3d` |
 | `rotationEffect` | `styled rotate` |
 | `safeAreaInset` | `bottom` |
@@ -192,14 +205,18 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `scaleEffect` | `styled zoom` |
 | `scrollDismissesKeyboard` | `styled dismiss-keyboard` |
 | `scrollIndicators` | `styled indicators` |
-| `scrollTargetBehavior` | `styled snap` |
+| `scrollPosition` | `carousel` |
+| `scrollTargetBehavior` | `styled snap`, `carousel` |
 | `scrollTargetLayout` | `scroll`, `styled snap` |
+| `scrollTransition` | `styled scroll-effect` |
+| `sensoryFeedback` | `styled haptic` |
 | `shadow` | `styled shadow` |
 | `sheet` | `item` |
+| `simultaneousGesture` | `gesture on_turn` |
 | `strikethrough` | `styled strike` |
 | `submitLabel` | `styled submit` |
 | `swipeActions` | `swipe` |
-| `symbolEffect` | `styled symbol` |
+| `symbolEffect` | `styled symbol`, `styled symbol-change` |
 | `symbolRenderingMode` | `styled rendering` |
 | `tabViewStyle` | `pages` |
 | `textCase` | `styled case` |
@@ -210,8 +227,10 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `toolbar` | `toolbar` |
 | `toolbarTitleMenu` | `page native_bar` |
 | `tracking` | `styled tracking` |
+| `transition` | `styled enter`, `styled leave` |
 | `truncationMode` | `styled truncate` |
 | `underline` | `styled underline` |
+| `visualEffect` | `styled parallax` |
 | `zIndex` | `styled z` |
 
 ### Modifiers: view
@@ -224,7 +243,6 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `formStyle` | settings_form has one style |
 | `fullScreenCover` | a menu item's `sheet:` is a sheet |
 | `gaugeStyle` | gauge has one style |
-| `gesture` | tap and long press are covered, a drag or a pinch is not |
 | `imageScale` | image has one scale |
 | `kerning` | `styled tracking` is close |
 | `listRowSeparatorTint` | the theme sets it |
@@ -238,10 +256,9 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `progressViewStyle` | progress keeps the system's |
 | `scrollContentBackground` | the theme sets it |
 | `searchable` | search_field draws a field in the screen, not in the bar |
-| `sensoryFeedback` | `haptics.play` answers a tap, a change of value needs a view |
 | `textFieldStyle` | the theme sets it |
 
-`accessibilityAction`, `accessibilityActions`, `accessibilityActivationPoint`, `accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityCustomContent`, `accessibilityDefaultFocus`, `accessibilityDirectTouch`, `accessibilityDragPoint`, `accessibilityDropPoint`, `accessibilityFocused`, `accessibilityHeading`, `accessibilityIgnoresInvertColors`, `accessibilityInputLabels`, `accessibilityLinkedGroup`, `accessibilityRemoveTraits`, `accessibilityRepresentation`, `accessibilityRespondsToUserInteraction`, `accessibilityRotor`, `accessibilityRotorEntry`, `accessibilityScrollAction`, `accessibilityScrollStatus`, `accessibilityShowsLargeContentViewer`, `accessibilitySortPriority`, `accessibilityTextContentType`, `accessibilityZoomAction`, `alignmentGuide`, `allowedDynamicRange`, `allowsHitTesting`, `allowsTightening`, `allowsWindowActivationEvents`, `arrangementViewStyle`, `assistiveAccessNavigationIcon`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `backgroundExtensionEffect`, `backgroundStyle`, `badgeProminence`, `baselineOffset`, `border`, `buttonBorderShape`, `buttonRepeatBehavior`, `buttonSizing`, `colorEffect`, `colorMultiply`, `compositingGroup`, `containerBackground`, `containerCornerOffset`, `containerRelativeFrame`, `containerShape`, `contentMargins`, `contentToolbar`, `controlGroupStyle`, `coordinateSpace`, `copyable`, `cuttable`, `datePickerStyle`, `defaultAdaptableTabBarPlacement`, `defaultFocus`, `defaultHoverEffect`, `defaultTabBarPlacement`, `defersSystemGestures`, `deleteDisabled`, `dialogIcon`, `dialogSuppressionToggle`, `disclosureGroupStyle`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `drawingGroup`, `dropConfiguration`, `fileDialogBrowserOptions`, `fileDialogConfirmationLabel`, `fileDialogCustomizationID`, `fileDialogDefaultDirectory`, `fileDialogImportsUnresolvedAliases`, `fileDialogMessage`, `fileDialogURLEnabled`, `fileExporter`, `fileExporterFilenameLabel`, `fileImporter`, `fileMover`, `findDisabled`, `findNavigator`, `flipsForRightToLeftLayoutDirection`, `focusable`, `focused`, `focusEffectDisabled`, `glassEffectID`, `glassEffectTransition`, `glassEffectUnion`, `gridCellAnchor`, `gridCellColumns`, `gridCellUnsizedAxes`, `gridColumnAlignment`, `groupBoxStyle`, `handGestureShortcut`, `handlesExternalEvents`, `headerProminence`, `highPriorityGesture`, `hoverEffect`, `hoverEffectDisabled`, `indexViewStyle`, `inspector`, `inspectorColumnWidth`, `interactiveDismissDisabled`, `invalidatableContent`, `keyframeAnimator`, `labeledContentStyle`, `labelIconToTitleSpacing`, `labelReservedIconWidth`, `labelStyle`, `labelsVisibility`, `layerEffect`, `layoutDirectionBehavior`, `lineHeight`, `listItemTint`, `listRowSpacing`, `listSectionIndexVisibility`, `listSectionMargins`, `listSectionSeparator`, `listSectionSeparatorTint`, `listSectionSpacing`, `luminanceToAlpha`, `mask`, `matchedGeometryEffect`, `matchedTransitionSource`, `materialActiveAppearance`, `menuActionDismissBehavior`, `menuIndicator`, `menuOrder`, `menuStyle`, `moveDisabled`, `navigationDocument`, `navigationLinkIndicatorVisibility`, `navigationSplitViewColumnWidth`, `navigationSplitViewStyle`, `navigationTransition`, `onChange`, `onContinueUserActivity`, `onContinuousHover`, `onDisappear`, `onDrag`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onGeometryChange`, `onHingeChange`, `onHover`, `onInteractiveResizeChange`, `onKeyPress`, `onOpenURL`, `onPencilDoubleTap`, `onPencilSqueeze`, `onScrollGeometryChange`, `onScrollPhaseChange`, `onScrollTargetVisibilityChange`, `onScrollVisibilityChange`, `overlayArrangementEdge`, `paletteSelectionEffect`, `pasteDestination`, `persistentSystemOverlays`, `phaseAnimator`, `position`, `presentationBackgroundInteraction`, `presentationContentInteraction`, `presentationCornerRadius`, `presentationDragIndicator`, `presentationPlacement`, `presentationSizing`, `projectionEffect`, `renameAction`, `reorderContainer`, `replaceDisabled`, `safeAreaBar`, `safeAreaPadding`, `sceneAccessory`, `scenePadding`, `scrollBounceBehavior`, `scrollClipDisabled`, `scrollDisabled`, `scrollEdgeEffectHidden`, `scrollEdgeEffectStyle`, `scrollIndicatorsFlash`, `scrollInputBehavior`, `scrollPosition`, `scrollTransition`, `searchCompletion`, `searchDictationBehavior`, `searchFocused`, `searchPresentationToolbarBehavior`, `searchScopes`, `searchSelection`, `searchSuggestions`, `searchToolbarBehavior`, `sectionActions`, `sectionIndexLabel`, `selectionDisabled`, `simultaneousGesture`, `sliderThumbVisibility`, `speechAdjustedPitch`, `speechAlwaysIncludesPunctuation`, `speechAnnouncementsQueued`, `speechSpellsOutCharacters`, `splitArrangementFixedLayoutSize`, `splitArrangementLayoutRatio`, `splitArrangementLayoutSize`, `springLoadingBehavior`, `submitScope`, `swipeActionsContainer`, `symbolColorRenderingMode`, `symbolEffectsRemoved`, `symbolVariableValueMode`, `symbolVariant`, `tabBarMinimizeBehavior`, `tableColumnHeaders`, `tableStyle`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSearchActivation`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `task`, `textEditorStyle`, `textInputBorderShape`, `textInputFormattingControlVisibility`, `textRenderer`, `textScale`, `textSelectionAffinity`, `toggleStyle`, `toolbarBackground`, `toolbarBackgroundVisibility`, `toolbarColorScheme`, `toolbarMinimizationBehavior`, `toolbarMinimizationRestoration`, `toolbarMinimizationSafeAreaAdjustment`, `toolbarOverflowMenu`, `toolbarRole`, `toolbarTitleAlignment`, `toolbarTitleDisplayMode`, `toolbarVerticalBehavior`, `toolbarVerticalCompressionBehavior`, `toolbarVisibility`, `transformEffect`, `transition`, `typeSelectEquivalent`, `typesettingLanguage`, `unredacted`, `userActivity`, `visualEffect`, `windowToolbarFullScreenVisibility`, `writingDirection`, `writingToolsAffordanceVisibility`, `writingToolsBehavior`
+`accessibilityActivationPoint`, `accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityCustomContent`, `accessibilityDefaultFocus`, `accessibilityDirectTouch`, `accessibilityDragPoint`, `accessibilityDropPoint`, `accessibilityFocused`, `accessibilityHeading`, `accessibilityIgnoresInvertColors`, `accessibilityInputLabels`, `accessibilityLinkedGroup`, `accessibilityRemoveTraits`, `accessibilityRepresentation`, `accessibilityRespondsToUserInteraction`, `accessibilityRotor`, `accessibilityRotorEntry`, `accessibilityScrollAction`, `accessibilityScrollStatus`, `accessibilityShowsLargeContentViewer`, `accessibilitySortPriority`, `accessibilityTextContentType`, `alignmentGuide`, `allowedDynamicRange`, `allowsTightening`, `allowsWindowActivationEvents`, `arrangementViewStyle`, `assistiveAccessNavigationIcon`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `backgroundExtensionEffect`, `backgroundStyle`, `badgeProminence`, `baselineOffset`, `border`, `buttonBorderShape`, `buttonRepeatBehavior`, `buttonSizing`, `colorEffect`, `colorMultiply`, `compositingGroup`, `containerBackground`, `containerCornerOffset`, `containerShape`, `contentToolbar`, `controlGroupStyle`, `coordinateSpace`, `copyable`, `cuttable`, `datePickerStyle`, `defaultAdaptableTabBarPlacement`, `defaultFocus`, `defaultHoverEffect`, `defaultTabBarPlacement`, `defersSystemGestures`, `deleteDisabled`, `dialogIcon`, `dialogSuppressionToggle`, `disclosureGroupStyle`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `drawingGroup`, `dropConfiguration`, `fileDialogBrowserOptions`, `fileDialogConfirmationLabel`, `fileDialogCustomizationID`, `fileDialogDefaultDirectory`, `fileDialogImportsUnresolvedAliases`, `fileDialogMessage`, `fileDialogURLEnabled`, `fileExporter`, `fileExporterFilenameLabel`, `fileImporter`, `fileMover`, `findDisabled`, `findNavigator`, `flipsForRightToLeftLayoutDirection`, `focusable`, `focused`, `focusEffectDisabled`, `glassEffectTransition`, `glassEffectUnion`, `gridCellAnchor`, `gridCellColumns`, `gridCellUnsizedAxes`, `gridColumnAlignment`, `groupBoxStyle`, `handGestureShortcut`, `handlesExternalEvents`, `headerProminence`, `highPriorityGesture`, `hoverEffect`, `hoverEffectDisabled`, `indexViewStyle`, `inspector`, `inspectorColumnWidth`, `interactiveDismissDisabled`, `invalidatableContent`, `labeledContentStyle`, `labelIconToTitleSpacing`, `labelReservedIconWidth`, `labelStyle`, `labelsVisibility`, `layerEffect`, `layoutDirectionBehavior`, `lineHeight`, `listItemTint`, `listRowSpacing`, `listSectionIndexVisibility`, `listSectionMargins`, `listSectionSeparator`, `listSectionSeparatorTint`, `listSectionSpacing`, `luminanceToAlpha`, `mask`, `materialActiveAppearance`, `menuActionDismissBehavior`, `menuIndicator`, `menuOrder`, `menuStyle`, `moveDisabled`, `navigationDocument`, `navigationLinkIndicatorVisibility`, `navigationSplitViewColumnWidth`, `navigationSplitViewStyle`, `onChange`, `onContinueUserActivity`, `onContinuousHover`, `onDisappear`, `onDrag`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onGeometryChange`, `onHingeChange`, `onHover`, `onInteractiveResizeChange`, `onKeyPress`, `onOpenURL`, `onPencilDoubleTap`, `onPencilSqueeze`, `onScrollGeometryChange`, `onScrollPhaseChange`, `onScrollTargetVisibilityChange`, `onScrollVisibilityChange`, `overlayArrangementEdge`, `paletteSelectionEffect`, `pasteDestination`, `persistentSystemOverlays`, `position`, `presentationBackgroundInteraction`, `presentationContentInteraction`, `presentationCornerRadius`, `presentationDragIndicator`, `presentationPlacement`, `presentationSizing`, `projectionEffect`, `renameAction`, `reorderContainer`, `replaceDisabled`, `safeAreaBar`, `safeAreaPadding`, `sceneAccessory`, `scenePadding`, `scrollBounceBehavior`, `scrollClipDisabled`, `scrollDisabled`, `scrollEdgeEffectHidden`, `scrollEdgeEffectStyle`, `scrollIndicatorsFlash`, `scrollInputBehavior`, `searchCompletion`, `searchDictationBehavior`, `searchFocused`, `searchPresentationToolbarBehavior`, `searchScopes`, `searchSelection`, `searchSuggestions`, `searchToolbarBehavior`, `sectionActions`, `sectionIndexLabel`, `selectionDisabled`, `sliderThumbVisibility`, `speechAdjustedPitch`, `speechAlwaysIncludesPunctuation`, `speechAnnouncementsQueued`, `speechSpellsOutCharacters`, `splitArrangementFixedLayoutSize`, `splitArrangementLayoutRatio`, `splitArrangementLayoutSize`, `springLoadingBehavior`, `submitScope`, `swipeActionsContainer`, `symbolColorRenderingMode`, `symbolEffectsRemoved`, `symbolVariableValueMode`, `symbolVariant`, `tabBarMinimizeBehavior`, `tableColumnHeaders`, `tableStyle`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSearchActivation`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `task`, `textEditorStyle`, `textInputBorderShape`, `textInputFormattingControlVisibility`, `textRenderer`, `textScale`, `textSelectionAffinity`, `toggleStyle`, `toolbarBackground`, `toolbarBackgroundVisibility`, `toolbarColorScheme`, `toolbarMinimizationBehavior`, `toolbarMinimizationRestoration`, `toolbarMinimizationSafeAreaAdjustment`, `toolbarOverflowMenu`, `toolbarRole`, `toolbarTitleAlignment`, `toolbarTitleDisplayMode`, `toolbarVerticalBehavior`, `toolbarVerticalCompressionBehavior`, `toolbarVisibility`, `transformEffect`, `typeSelectEquivalent`, `typesettingLanguage`, `unredacted`, `userActivity`, `windowToolbarFullScreenVisibility`, `writingDirection`, `writingToolsAffordanceVisibility`, `writingToolsBehavior`
 
 ### Modifiers: internal
 
