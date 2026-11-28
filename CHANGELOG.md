@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Every write says how it stands.** `record.write_status` is held, waiting, settled or returned, with when, the server's reason and what was written, and `amend!`, `retry!` and `let_go!`. `InstantRecord.write_statuses` reads a list at once, and `on_returned_write` tells the model. Ready-made parts: `instant_record_write_status` (ERB), `useWriteStatuses` and `WriteStatus` (React), `write_standing` (Ruby screens). A returned `sync_action` can now be retried. No migration (`docs/ios/write-status.md`).
 - **Over-the-air releases of pages drawn on the device.** `instant_record:release` signs the WebAssembly site; an app with `Releases` takes it, verifies every file, tries it in a hidden web view and uses it with or without a network (`docs/ios/updates.md`).
 - **Kinds of app.** `--standalone` for an app with no server. The styles and scripts of device pages are carried in the app. 34 more Ruby elements, and SwiftUI's modifiers on any of them with `styled`. Two panes on iPad, Mac and iPhone Duo.
 - **The device, by name, from Ruby, pages and SwiftUI.** `Capabilities` calls sound, speech, haptics, location, Face ID, keychain, local notifications and more as `native:haptics.play`, `InstantRecord.call("haptics.play")` or `capabilities.call`. What asks the person is added by group, and any other API with `capabilities.add`.
