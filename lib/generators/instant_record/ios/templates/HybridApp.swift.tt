@@ -28,7 +28,7 @@ struct <%= app_name %>App: App {
         // Info.plist.
         let capabilities = Capabilities()
         // Newer pages over the air (docs/ios/updates.md):
-        //   let releases = Releases(source: server.appending(path: "native_release"), key: "…", built: 0)
+        //   let releases = Releases(source: server.appending(path: "native_release"), key: "…", built: 0, channel: "stable")
         let releases: Releases? = nil
 <% if compiled? -%>
         let folder = URL.applicationSupportDirectory

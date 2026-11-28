@@ -27,6 +27,9 @@ InstantRecord::Engine.routes.draw do
   delete "sync_notices/:id", to: "sync_notices#dismiss"
   # A native app's tabs and routes (config/native.yml).
   get "native/config", to: "native_config#show"
+  # How a release went on a phone. Answers 404 unless the app set
+  # config.instant_record.native_outcomes.
+  post "native/outcomes", to: InstantRecord::NativeOutcomes
   # A native app's screens while developing. Answers 404 unless the app set
   # config.instant_record.native_dev, in a local environment, to this machine.
   post "native/render", to: "native_screens#show"

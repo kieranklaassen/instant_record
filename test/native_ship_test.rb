@@ -1,0 +1,509 @@
+require "test_helper"
+require "tmpdir"
+require "open3"
+require "rake"
+require "instant_record/native/ship"
+require "instant_record/native/ship/schema_safety"
+
+class NativeShipTest < ActiveSupport::TestCase
+  Ship = InstantRecord::Native::Ship
+
+  APP = <<~SWIFT
+    // let releases = Releases(source: old, key: "x", built: 1)
+    let home = URL(string: "https://shop.example/a")! // Releases(built: 2)
+    let releases = Releases(source: server.appending(path: "native_release"), key: "a//b", built: 20_260_101_000_000, channel: "stable")
+  SWIFT
+
+  FILES = {
+    "README.md" => "x", "app/views/todos/index.html.erb" => "x", "app/views/about/show.html.erb" => "x",
+    "app/models/todo.rb" => "class Todo; end", "app/models/invoice.rb" => "class Invoice; end", "app/screens/todo_screen.rb" => "x",
+    "app/assets/a.css" => "a{}", "app/jobs/mail_job.rb" => "x", "config/native.yml" => "tabs: []", "config/routes.rb" => "x",
+    "lib/odd.rb" => "x", "native/ios/Shop/ShopApp.swift" => APP, "native/ios/Shop/LibraryEngine.swift" => "x",
+    "native/ios/Shop.xcodeproj/project.pbxproj" => "x", "db/schema.rb" => "ActiveRecord::Schema[8.0].define(version: 2026_01_01_000001) do\nend\n"
+  }.freeze
+  STAGED = %w[app/views/todos/index.html.erb app/models/todo.rb app/screens/todo_screen.rb].freeze
+
+  def in_app(files = FILES, sub: nil)
+    Dir.mktmpdir do |dir|
+      top = File.realpath(dir)
+      root = sub ? File.join(top, sub) : top
+      FileUtils.mkdir_p(root)
+      put(root, files)
+      git(top, "init", "-q")
+      commit(top)
+      yield root, top
+    end
+  end
+
+  def put(root, files)
+    files.each do |path, text|
+      FileUtils.mkdir_p(File.dirname(File.join(root, path)))
+      File.write(File.join(root, path), text)
+    end
+  end
+
+  def git(dir, *arguments)
+    out, status = Open3.capture2e("git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *arguments, chdir: dir)
+    assert status.success?, out
+    out
+  end
+
+  def commit(dir)
+    git(dir, "add", "-A")
+    git(dir, "commit", "-qm", "x", "--allow-empty")
+  end
+
+  def ship(root, **options) = Ship.new(root: root, staged: STAGED, **options)
+
+  def shipped(root, at: 1)
+    ship(root).marker.record(:build, commit: ship(root).head, at: at, number: 1, schema: 1)
+    commit(root)
+  end
+
+  test "each change goes its way, and the slowest decides" do
+    routes = {
+      "README.md" => :none, "config/native.yml" => :deploy, "app/views/about/show.html.erb" => :deploy, "app/models/invoice.rb" => :deploy, "app/jobs/mail_job.rb" => :deploy,
+      "app/views/todos/index.html.erb" => :release, "app/assets/a.css" => :release,
+      "app/models/todo.rb" => :build, "app/screens/todo_screen.rb" => :build, "config/routes.rb" => :build, "lib/odd.rb" => :build, "native/ios/Shop/LibraryEngine.swift" => :build,
+      "db/schema.rb" => :build, "something/new.xyz" => :build, "Gemfile.lock" => :build
+    }
+    in_app do |root|
+      shipped(root)
+      routes.each do |path, route|
+        put(root, path => "changed", "README.md" => "more")
+        decision = ship(root).decide
+        assert_equal route, decision.route, "#{path}\n#{decision}"
+        assert_includes decision.to_s, "  #{path}: "
+        assert_includes decision.to_s, "Decision: #{Ship::NAMES[route].downcase}."
+        git(root, "checkout", "-q", "--", ".")
+        git(root, "clean", "-fdq")
+      end
+    end
+  end
+
+  test "with nothing shipped before it is a build, and with nothing changed it is nothing" do
+    in_app do |root|
+      assert_equal :build, ship(root).decide.route
+      shipped(root)
+      assert_equal :none, ship(root).decide.route
+    end
+  end
+
+  test "a release does not make a screen's change forgotten, nor a deploy a page's" do
+    in_app do |root|
+      shipped(root)
+      put(root, "app/screens/todo_screen.rb" => "new", "app/views/todos/index.html.erb" => "new")
+      commit(root)
+      ship(root).marker.record(:release, commit: ship(root).head, at: 2, number: 2)
+      commit(root)
+      decision = ship(root).decide
+      assert_equal :build, decision.route
+      assert_equal %w[app/screens/todo_screen.rb], decision.places.map(&:path) - %w[config/instant_record_shipped.json]
+      put(root, "app/views/todos/index.html.erb" => "newer")
+      commit(root)
+      ship(root).marker.record(:deploy, commit: ship(root).head, at: 3)
+      assert_includes ship(root).decide.places.map(&:path), "app/views/todos/index.html.erb"
+      # A build carries both.
+      ship(root).marker.record(:build, commit: ship(root).head, at: 4, number: 4)
+      assert_equal :none, ship(root).decide.route
+    end
+  end
+
+  test "a file that is gone, or was moved, is not taken for a server page's" do
+    in_app do |root|
+      shipped(root)
+      git(root, "mv", "app/models/invoice.rb", "app/models/bill.rb")
+      assert_equal :build, ship(root).decide.route
+    end
+  end
+
+  test "what is outside the app in its repository is not known, unless the app says" do
+    in_app(FILES, sub: "web") do |root, top|
+      shipped(root)
+      put(top, "gems/thing.rb" => "x")
+      decision = ship(root).decide
+      assert_equal [:build, "../gems/thing.rb"], [decision.route, decision.places.find { |place| place.route == :build }.path]
+      assert_equal :none, ship(root, rules: { "../gems/**" => :none }).decide.route
+      assert_raises(ArgumentError) { ship(root, rules: { "x" => :fast }) }
+    end
+  end
+
+  test "an app that takes no releases gets a build, and one with nothing compiled a deploy" do
+    in_app(FILES.merge("native/ios/Shop/ShopApp.swift" => "let releases: Releases? = nil")) do |root|
+      shipped(root)
+      put(root, "app/views/todos/index.html.erb" => "changed")
+      assert_equal :build, ship(root).decide.route
+      FileUtils.rm(File.join(root, "native/ios/Shop/LibraryEngine.swift"))
+      commit(root)
+      shipped(root, at: 2)
+      put(root, "app/views/todos/index.html.erb" => "changed again", "app/models/todo.rb" => "changed")
+      assert_equal :deploy, Ship.new(root: root, screens: false).decide.route
+    end
+  end
+
+  test "an app compiled whole has no server pages" do
+    in_app do |root|
+      shipped(root)
+      put(root, "app/models/invoice.rb" => "changed")
+      assert_equal :build, Ship.new(root: root, staged: nil).decide.route
+      assert_equal :release, Ship.new(root: root, staged: nil, screens: false).decide.route
+    end
+  end
+
+  test "built is kept and filled, in code and not in comments, and is no change of the app's" do
+    in_app do |root|
+      shipped(root)
+      file = File.join(root, "native/ios/Shop/ShopApp.swift")
+      assert_equal 20_260_101_000_000, ship(root).built
+      undo = ship(root).fill_built(20_261_128_120_000)
+      assert_equal APP.sub("20_260_101_000_000", "20261128120000"), File.read(file)
+      assert_equal :none, ship(root).decide.route
+      assert_raises(Ship::Refused) { ship(root).fill_built(20_261_128_120_000) }
+      undo.call
+      assert_equal APP, File.read(file)
+      File.write(file, "#{APP}let b = on ? Releases(source: URL(string: env(\"X\", of: a(b)))!, key: k, built: 7) : nil\nlet c: Releases? = .init(source: s, key: k, built: 8)\nhost(releases: Releases(source: s, built: 9))")
+      undo = ship(root).fill_built(20_261_128_120_000)
+      assert_equal 4, File.read(file).scan("built: 20261128120000").size
+      undo.call
+      File.write(file, "#{APP}let other = Releases(source: s, key: k, built: number)")
+      assert_raises(Ship::Refused, "each has its own") { ship(root).fill_built(20_261_128_120_000) }
+      File.write(file, APP.sub("20_260_101_000_000", "number"))
+      assert_match(/built: 0/, assert_raises(Ship::Refused) { ship(root).fill_built(20_261_128_120_000) }.message)
+      assert_equal :build, ship(root).decide.route
+    end
+  end
+
+  test "what is recorded by its commit is committed" do
+    in_app do |root|
+      ship(root).require_clean
+      put(root, "config/instant_record_shipped.json" => "{}", "public/native_release/release.json" => "{}")
+      ship(root).require_clean
+      put(root, "app/models/new.rb" => "x")
+      assert_match(%r{app/models/new.rb}, assert_raises(Ship::Refused) { ship(root).require_clean }.message)
+    end
+  end
+
+  test "the marker waits for a person's word, and one that cannot be read is not guessed at" do
+    in_app do |root|
+      ship(root).marker.pend(:build, commit: ship(root).head, at: 1, schema: 7, number: 3)
+      marker = ship(root).marker
+      assert_nil marker[:build]
+      assert_equal [{ "schema" => 7 }], marker.schemas, "it may have been uploaded"
+      assert_raises(ArgumentError) { marker.pend(:deploy, commit: "x") }
+      assert_equal "build", marker.confirm
+      assert_equal 3, ship(root).marker[:build]["number"]
+      assert_raises(ArgumentError) { ship(root).marker.drop }
+      put(root, "config/instant_record_shipped.json" => "{")
+      assert_raises(ArgumentError) { ship(root) }
+      put(root, "config/instant_record_shipped.json" => JSON.generate(build: { commit: "0" * 40, at: 1 }))
+      assert_match(/not here/, assert_raises(Ship::Refused) { ship(root).decide }.message)
+      put(root, "config/instant_record_shipped.json" => JSON.generate(build: { commit: "--output=x", at: 1 }))
+      assert_raises(Ship::Refused) { ship(root).decide }
+    end
+  end
+
+  test "a Releases in any form, or a screen, is compiled Ruby and not a deploy" do
+    ["let r: Releases? = .init(source: s, key: k, built: 5)", "host(releases: Releases(source: s, built: 5))", "let r = on ? Releases(source: s, built: 5) : nil", "let r = makeReleases() as Releases"].each do |swift|
+      in_app(FILES.merge("native/ios/Shop/ShopApp.swift" => swift).except("native/ios/Shop/LibraryEngine.swift", "app/screens/todo_screen.rb")) do |root|
+        shipped(root)
+        put(root, "app/views/todos/index.html.erb" => "new")
+        assert_equal :release, ship(root).decide.route, swift
+      end
+    end
+    in_app(FILES.except("native/ios/Shop/LibraryEngine.swift").merge("native/ios/Shop/ShopApp.swift" => "x")) do |root|
+      shipped(root)
+      put(root, "app/models/todo.rb" => "new")
+      assert_equal :build, ship(root).decide.route
+    end
+  end
+
+  test "what is compiled is so wherever it lies, and git's settings hide nothing" do
+    in_app(FILES, sub: "web") do |root, top|
+      put(top, "g/a.rb" => "x")
+      commit(top)
+      shipped(root)
+      git(top, "config", "diff.relative", "true")
+      put(top, "g/a.rb" => "y")
+      assert_equal :build, ship(root).decide.route
+      git(top, "checkout", "-q", "--", ".")
+      put(root, "app/jobs/mail_job.rb" => "y")
+      assert_equal :deploy, ship(root).decide.route
+      assert_equal :build, Ship.new(root: root, staged: ["./app/jobs/mail_job.rb"]).decide.route
+      put(root, "native/ios/Admin.xcodeproj/project.pbxproj" => "x")
+      assert_raises(Ship::Refused) { ship(root).require_one_app }
+    end
+  end
+
+  test "a recall puts the record back, and keeps the schema" do
+    in_app do |root|
+      shipped(root)
+      marker = ship(root).marker
+      marker.record(:release, commit: "a" * 40, at: 2, number: 2, schema: 2)
+      marker.record(:release, commit: "b" * 40, at: 3, number: 3, schema: 3)
+      marker.recalled(3)
+      assert_equal 2, ship(root).marker[:release]["number"]
+      marker.recalled(2)
+      assert_nil ship(root).marker[:release]
+      assert_equal [1, 2, 3], ship(root).marker.schemas.map { |entry| entry["schema"] }
+      60.times { |at| marker.record(:build, commit: "c" * 40, at: 10 + at, schema: 100 + at) }
+      assert_includes ship(root).marker.schemas.map { |entry| entry["schema"] }, 1
+    end
+  end
+
+  # ---- Schemas
+
+  def in_schema
+    Dir.mktmpdir do |root|
+      migration(root, 1, "CreateNotes", 'create_table(:notes, id: :string) { |t| t.string :title, null: false; t.string :body; t.integer :rank }')
+      yield root
+    end
+  end
+
+  def migration(root, version, name, body)
+    number = 20_260_101_000_000 + version
+    FileUtils.mkdir_p(File.join(root, "db/migrate"))
+    File.write(File.join(root, "db/migrate/#{number}_#{name.underscore}.rb"), "class #{name} < ActiveRecord::Migration[8.0]\n  def change\n    #{body}\n  end\nend\n")
+    File.write(File.join(root, "db/schema.rb"), "ActiveRecord::Schema[8.0].define(version: #{Dir.children(File.join(root, "db/migrate")).map(&:to_i).max}) do\nend\n")
+    InstantRecord::Compiler.lock_schema(root: root)
+    number
+  end
+
+  def sql(root, version, name, text)
+    FileUtils.mkdir_p(File.join(root, "db/browser_migrate"))
+    File.write(File.join(root, "db/browser_migrate/#{20_260_101_000_000 + version}_#{name.underscore}.sql"), text)
+  end
+
+  def problems(root, *phones, models: []) = Ship::SchemaSafety.new(root: root, phones: phones, models: models).problems
+
+  FIRST = 20_260_101_000_001
+
+  test "a schema that only grows is safe for older builds" do
+    in_schema do |root|
+      assert_empty problems(root, FIRST)
+      migration(root, 2, "AddColor", "add_column :notes, :color, :string")
+      migration(root, 3, "AddDone", "add_column :notes, :done, :boolean, null: false, default: false")
+      assert_empty problems(root, FIRST)
+      assert_empty problems(root)
+    end
+  end
+
+  test "a required column with no default is refused, for what is queued lacks it" do
+    in_schema do |root|
+      sql(root, 2, "AddOwner", "CREATE TABLE n2 (id varchar PRIMARY KEY, title varchar NOT NULL, body varchar, rank integer, owner varchar NOT NULL); INSERT INTO n2 SELECT id, title, body, rank, '' FROM notes; DROP TABLE notes; ALTER TABLE n2 RENAME TO notes;")
+      migration(root, 2, "AddOwner", "execute 'x'")
+      assert_match(/notes.owner is new and required/, problems(root, FIRST).join)
+      assert_empty problems(root, 20_260_101_000_002)
+    end
+  end
+
+  class UpcastedNote
+    def self.table_name = "notes"
+    def self.instant_record_outbox_upcasters = [{ from: nil, to: nil, operation: nil, transform: ->(changes) { changes.except("body", "title") } }]
+  end
+
+  test "a column that is gone needs an upcaster, and one an old build must be given is refused with one" do
+    in_schema do |root|
+      sql(root, 2, "DropBody", "ALTER TABLE notes DROP COLUMN body;")
+      migration(root, 2, "DropBody", "execute 'x'")
+      assert_match(/upcast_outbox/, problems(root, FIRST).join)
+      assert_empty problems(root, FIRST, models: [UpcastedNote.name])
+      sql(root, 3, "DropTitle", "ALTER TABLE notes DROP COLUMN title;")
+      migration(root, 3, "DropTitle", "execute 'x'")
+      assert_match(/notes.title is gone, and a build/, problems(root, FIRST, models: [UpcastedNote.name]).join)
+      assert_empty problems(root, 20_260_101_000_003, models: [UpcastedNote.name])
+    end
+  end
+
+  test "another type, an older schema and a lock that is missing are refused" do
+    in_schema do |root|
+      assert_match(/this one is older/, problems(root, FIRST + 50).join)
+      assert_match(/older than any/, problems(root, 5).join)
+      sql(root, 2, "Retype", "CREATE TABLE n2 (id varchar PRIMARY KEY, title varchar NOT NULL, body varchar, rank varchar); INSERT INTO n2 SELECT * FROM notes; DROP TABLE notes; ALTER TABLE n2 RENAME TO notes;")
+      migration(root, 2, "Retype", "execute 'x'")
+      assert_match(/notes.rank was integer/, problems(root, FIRST).join)
+      FileUtils.rm(InstantRecord::Compiler::SchemaLock.path(root))
+      assert_match(/schema:lock/, problems(root, FIRST).join)
+      assert_empty problems(root, 20_260_101_000_002)
+    end
+  end
+
+  test "a migration merged late, under the number phones have, is refused" do
+    in_schema do |root|
+      last = migration(root, 3, "AddColor", "add_column :notes, :color, :string")
+      had = { "schema" => last, "versions" => Ship::SchemaSafety.versions(root) }
+      assert_empty problems(root, had)
+      number = migration(root, 2, "AddLate", "add_column :notes, :late, :string")
+      assert_match(/Migration #{number} was not in a build/, problems(root, had).join)
+    end
+  end
+
+  test "a new rule for rows, and one that is gone, are refused" do
+    in_schema do |root|
+      migration(root, 2, "Unique", "add_index :notes, :body, unique: true")
+      assert_match(/one row for each body/, problems(root, FIRST).join)
+      sql(root, 3, "Check", "CREATE TABLE n2 (id varchar PRIMARY KEY, title varchar, body varchar, rank integer CHECK (rank > 0)); INSERT INTO n2 SELECT * FROM notes; DROP TABLE notes; ALTER TABLE n2 RENAME TO notes;")
+      migration(root, 3, "Check", "execute 'x'")
+      found = problems(root, FIRST).join("\n")
+      assert_match(/CHECK \(rank > 0\)/, found)
+      assert_match(/notes.title may now be empty/, found)
+    end
+  end
+
+  # ---- The tasks
+
+  def run_task(root, task, env = {}, stub: "")
+    script = <<~RUBY
+      $LOAD_PATH.unshift(#{File.expand_path("../lib", __dir__).inspect})
+      require "rake"
+      require "pathname"
+      require "active_support/all"
+      require "active_support/ordered_options"
+      require "instant_record"
+      module Rails
+        def self.root = Pathname(#{root.inspect})
+        def self.application
+          @application ||= begin
+            cfg = Struct.new(:instant_record, :paths).new(ActiveSupport::OrderedOptions.new, { "db/migrate" => Struct.new(:existent).new([File.join(#{root.inspect}, "db/migrate")]) })
+            Struct.new(:config) { def eager_load! = nil }.new(cfg)
+          end
+        end
+      end
+      def InstantRecord.syncable_models = []
+      Rake::Task.define_task(:environment)
+      Rake::Task.define_task("instant_record:compile") { puts "COMPILED" }
+      Rake::Task.define_task("instant_record:native", [:target]) { |_, given| puts "NATIVE \#{given[:target]}" }
+      load #{File.expand_path("../lib/tasks/instant_record_ship.rake", __dir__).inspect}
+      def system(*command) = (puts("RAN " + command.join(" ")); $archived)
+      $archived = true
+      #{stub}
+      Rake::Task[#{task.inspect}].invoke
+    RUBY
+    out, status = Open3.capture2e({ "INSTANT_RECORD_RELEASE_KEY" => nil, "RAKEOPT" => nil }.merge(env), RbConfig.ruby, "-e", script)
+    [out, status.success?]
+  end
+
+  def in_shop
+    in_app(FILES.merge(".gitignore" => "config/native_release.key\npublic/native_release\ntmp\n", "app/views/todos/index.html.erb" => "x")) do |root|
+      InstantRecord::Native::Release.write_key(File.join(root, "config/native_release.key"))
+      migration(root, 1, "CreateNotes", "create_table(:notes, id: :string) { |t| t.string :title }")
+      put(root, "tmp/instant_record/compiled/web/dist/index.html" => "<h1>x</h1>")
+      commit(root)
+      yield root
+    end
+  end
+
+  def state(root) = git(root, "status", "--porcelain", "--ignored") + Dir[File.join(root, "{config,public}/**/*")].sort.join
+
+  test "ship is a dry run unless told, then archives, with built filled, and waits to be told it was uploaded" do
+    in_shop do |root|
+      before = state(root)
+      out, ok = run_task(root, "instant_record:ship")
+      assert ok, out
+      assert_match(/Decision: an app store build.*dry run/m, out)
+      assert_equal before, state(root), "a dry run changes nothing"
+
+      out, ok = run_task(root, "instant_record:ship", { "ACT" => "1" }, stub: "$archived = false")
+      refute ok, out
+      assert_equal before, state(root), "an archive that fails leaves nothing"
+
+      out, ok = run_task(root, "instant_record:ship", { "ACT" => "1" })
+      assert ok, out
+      assert_match(/NATIVE iphoneos.*RAN xcodebuild -project .*Shop.xcodeproj.* archive$/m, out)
+      refute_match(/RAN .*(exportArchive|altool|deploy)/, out)
+      assert_match(/Deploy first:.*-exportArchive/m, out)
+      number = out[/Shop-(\d{14})\.xcarchive/, 1]
+      assert_includes File.read(File.join(root, "native/ios/Shop/ShopApp.swift")), "built: #{number}, channel"
+
+      out, ok = run_task(root, "instant_record:ship")
+      refute ok, "one thing at a time: #{out}"
+      commit(root)
+      assert run_task(root, "instant_record:shipped").last
+      assert_match(/Nothing|nothing to ship/, run_task(root, "instant_record:ship").first)
+    end
+  end
+
+  test "ship signs a release for some, which can then be offered to all and recalled" do
+    in_shop do |root|
+      run_task(root, "instant_record:shipped", { "KIND" => "build" })
+      put(root, "app/views/todos/index.html.erb" => "new")
+      commit(root)
+      whole = "InstantRecord::Compiler.define_singleton_method(:manifest) { |**| raise 'no routes' }"
+      out, ok = run_task(root, "instant_record:ship", {}, stub: "require 'instant_record/compiler'\n#{whole}")
+      assert ok, out
+      assert_match(/could not be read.*Would compile, and sign release \d+ for 10% of stable/m, out)
+      refute File.exist?(File.join(root, "public/native_release"))
+
+      out, ok = run_task(root, "instant_record:ship", { "ACT" => "1", "PERCENT" => "25" }, stub: "require 'instant_record/compiler'\n#{whole}")
+      assert ok, out
+      assert_match(/COMPILED.*for 25% of stable/m, out)
+      number = out[/Release (\d+)/, 1].to_i
+      stages = InstantRecord::Native::ReleaseStages.new(out: File.join(root, "public/native_release"), key: File.read(File.join(root, "config/native_release.key")))
+      assert_equal [{ "number" => number, "percent" => 25, "requires" => 1 }], stages.list("stable")["releases"]
+      refute File.exist?(File.join(root, "public/native_release/release.json")), "that has no shares"
+
+      assert run_task(root, "instant_record:release:offer", { "NUMBER" => number.to_s }).last
+      assert File.exist?(File.join(root, "public/native_release/release.json"))
+      assert run_task(root, "instant_record:release:renew").last
+      out, ok = run_task(root, "instant_record:release:recall", { "NUMBER" => number.to_s })
+      assert ok, out
+      assert_equal [number], stages.recalled
+      refute run_task(root, "instant_record:shipped").last, "nothing is pending any more"
+      out, ok = run_task(root, "instant_record:ship", { "ACT" => "1" }, stub: "require 'instant_record/compiler'\n#{whole}")
+      assert ok, out
+      second = out[/Release (\d+)/, 1].to_i
+      out, ok = run_task(root, "instant_record:shipped", { "DROP" => "1" })
+      assert ok, out
+      assert_equal [number, second], stages.recalled
+      refute run_task(root, "instant_record:release:offer", { "NUMBER" => number.to_s }).last
+      refute run_task(root, "instant_record:release:recall").last
+      out, ok = run_task(root, "instant_record:ship", { "PERCENT" => "0" })
+      refute ok, out
+    end
+  end
+
+  test "a key that is in git, or is about to be, signs nothing" do
+    in_shop do |root|
+      shipping = InstantRecord::Native::Ship.new(root: root)
+      key = File.join(root, "config/native_release.key")
+      assert_nil shipping.require_secret(key)
+      assert_nil shipping.require_secret("/nowhere/else.key")
+      put(root, ".gitignore" => "tmp\n")
+      assert_match(/Add config\/native_release.key to .gitignore/, assert_raises(InstantRecord::Native::Ship::Refused) { shipping.require_secret(key) }.message)
+      commit(root)
+      assert_match(/is in git/, assert_raises(InstantRecord::Native::Ship::Refused) { shipping.require_secret(key) }.message)
+      out, ok = run_task(root, "instant_record:ship", { "ACT" => "1" })
+      refute ok, out
+      assert_match(/is in git/, out)
+    end
+  end
+
+  test "a new key is ignored from the start" do
+    in_app(FILES) do |root|
+      put(root, ".dockerignore" => "tmp\n")
+      stub = "load #{File.expand_path("../lib/tasks/instant_record.rake", __dir__).inspect}"
+      out, ok = run_task(root, "instant_record:release_key", {}, stub: stub)
+      assert ok, out
+      [".gitignore", ".dockerignore"].each { |name| assert_includes File.readlines(File.join(root, name), chomp: true), "/config/native_release.key" }
+      assert_nil InstantRecord::Native::Ship.new(root: root).require_secret(File.join(root, "config/native_release.key"))
+    end
+  end
+
+  test "ship refuses a release whose schema is not safe, dry run or not" do
+    in_shop do |root|
+      FileUtils.rm_rf(File.join(root, "app/screens"))
+      commit(root)
+      run_task(root, "instant_record:shipped", { "KIND" => "build" })
+      commit(root)
+      sql(root, 2, "DropTitle", "ALTER TABLE notes DROP COLUMN title;")
+      migration(root, 2, "DropTitle", "execute 'x'")
+      commit(root)
+      [{}, { "ACT" => "1" }].each do |env|
+        out, ok = run_task(root, "instant_record:ship", env)
+        refute ok, out
+        assert_match(/Schema:.*upcast_outbox/, out)
+        assert_match(/Refused: a release/, out)
+        refute_includes out, "COMPILED"
+      end
+    end
+  end
+end

@@ -69,7 +69,18 @@ namespace :instant_record do
   task release_key: :environment do
     require "instant_record/native/release"
     path = release_key.call
-    puts InstantRecord::Native::Release.write_key(path)
+    public_half = InstantRecord::Native::Release.write_key(path)
+    # Neither git nor an image built from this folder is to have it.
+    inside = Pathname(path).relative_path_from(Rails.root).to_s
+    %w[.gitignore .dockerignore].each do |name|
+      file = Rails.root.join(name)
+      next if inside.start_with?("..") || (name == ".dockerignore" && !file.exist?)
+      next if file.exist? && file.readlines(chomp: true).include?("/#{inside}")
+
+      file.open("a") { |io| io.puts("", "# Signs over-the-air releases.", "/#{inside}") }
+      puts "Added /#{inside} to #{name}."
+    end
+    puts public_half
     puts "Keep #{path} out of git, and give the line above to Releases(source:key:) in the app."
   rescue ArgumentError => e
     abort e.message
@@ -77,11 +88,16 @@ namespace :instant_record do
 
   desc "Sign the compiled browser site as a release for installed apps, in public/native_release"
   task release: :environment do
-    require "instant_record/native/release"
+    require "instant_record/native/release_stages"
     key = release_key.call
     abort "No key at #{key}. Run bin/rails instant_record:release_key." unless File.file?(key)
     site = ENV.fetch("SITE") { Rails.root.join("tmp/instant_record/compiled/web/dist").to_s }
-    made = InstantRecord::Native::Release.new(site: site, out: Rails.root.join("public/native_release"), key: File.read(key)).write
+    out = Rails.root.join("public/native_release").to_s
+    stages = InstantRecord::Native::ReleaseStages.new(out: out, key: File.read(key))
+    before = stages.latest("stable")
+    Rake::Task["instant_record:release_check"].invoke if Rake::Task.task_defined?("instant_record:release_check")
+    made = InstantRecord::Native::Release.new(site: site, out: out, key: File.read(key), before: before && stages.release(before)).write
+    stages.offer(made[:number])
     puts "Release #{made[:number]}: #{made[:files]} files, #{made[:bytes]} bytes. Deploy public/native_release."
   rescue ArgumentError => e
     abort e.message

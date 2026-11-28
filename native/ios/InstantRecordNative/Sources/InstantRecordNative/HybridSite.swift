@@ -41,6 +41,7 @@ public final class HybridSite {
         app.switched = { [weak self] in
             self?.local?.forget()
             // A release's records are the account's it was taken for.
+            self?.switched = true
             self?.turn(to: nil)
             Task { await self?.local?.learn() }
             self?.tabs.forEach { $0.tab?.accountChanged() }
@@ -49,7 +50,10 @@ public final class HybridSite {
     }
 
     private var taking = false
-    private var opening: Releases?
+    var opening: Releases?
+    var heeding = false
+    /// Another account was opened since the app was.
+    private(set) var switched = false
 
     /// The release in use at launch, watched until a page of it has opened.
     func start(with releases: Releases) async {
@@ -62,7 +66,7 @@ public final class HybridSite {
     func saw() {
         guard let releases = opening, local?.release != nil else { return }
         opening = nil
-        Task { await releases.opened() }
+        Task { await releases.wasSeen() }
     }
 
     /// The app's own library is as new as the release: send what waits in
@@ -96,6 +100,7 @@ public final class HybridSite {
             case .untried: return .failure(Releases.Trouble.untried)
             case .broken:
                 await releases.refuse(release.list.number)
+                await releases.note(release.list.number, .refused, "trial")
                 return .failure(Releases.Trouble.refused)
             }
             guard !first || waiting() == 0 else { return .failure(Releases.Trouble.old) }
@@ -110,6 +115,14 @@ public final class HybridSite {
     func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil) {
         local?.turn(to: release, before: before)
         tabs.forEach { $0.tab?.tellRoutes() }
+    }
+
+    /// Say again which addresses the device draws.
+    func tellRoutes(reloading: Bool = false) {
+        tabs.compactMap(\.tab).forEach { tab in
+            tab.tellRoutes()
+            if reloading, tab.web.url?.scheme == LocalPages.scheme { tab.reload() }
+        }
     }
 
     private struct Held { weak var tab: HybridTab? }

@@ -5,6 +5,7 @@ require "instant_record/files"
 require "instant_record/outbox_upcaster"
 require "instant_record/shell"
 require "instant_record/native_config"
+require "instant_record/native_outcomes"
 
 module InstantRecord
   class Engine < ::Rails::Engine
@@ -16,6 +17,12 @@ module InstantRecord
     config.instant_record.shell_snapshot = nil
     # Serve a native app's screens over HTTP for development (NativeScreensController).
     config.instant_record.native_dev = false
+    # What is called with each outcome of a release on a phone
+    # (NativeOutcomesController). Nothing is taken while it is nil.
+    config.instant_record.native_outcomes = nil
+    # Where files this app has of its own go, by glob, for instant_record:ship:
+    # { "lib/reports/**" => :deploy, "marketing/**" => :none }.
+    config.instant_record.ship = nil
     # Optional island name (for monoliths declaring multiple local_first(:name) blocks)
     # and explicit manifest include overrides for dynamic Ruby patterns.
     config.instant_record.island = nil
