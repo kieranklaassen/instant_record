@@ -605,7 +605,8 @@ module InstantRecord
         node
       end
 
-      # `colors` is their names with spaces between. "linear", "radial" or "angular".
+      # `colors` is their names with spaces between. "linear", "radial",
+      # "elliptical" or "angular".
       def gradient(colors, style: "linear", height: "")
         node = add("gradient")
         node.set("colors", colors)
@@ -748,6 +749,20 @@ module InstantRecord
         node = add("copy")
         node.text = label
         node.set("value", value)
+        node
+      end
+
+      # Side by side, what is `styled("glass")` in it is drawn as one piece
+      # of glass that parts and meets. Before iOS 26, a plain row.
+      def glass_group
+        inside(add("glass")) { yield }
+      end
+
+      # In a toolbar: the system's Edit, which shows the handles of a list's
+      # `reorderable` rows. `position` is as for a button.
+      def edit_button(position: "")
+        node = add("edit")
+        node.set("position", position)
         node
       end
 

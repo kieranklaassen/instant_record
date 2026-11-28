@@ -33,6 +33,17 @@ namespace :compile do
   end
 end
 
+namespace :native do
+  desc "Hold the installed iOS SDK against native/ios/coverage.yml and write docs/ios/coverage.md (native:audit[check] writes nothing and fails on what is not classified)"
+  task :audit, [:mode] do |_task, args|
+    abort "native:audit takes check, or nothing." unless [nil, "check"].include?(args[:mode])
+    require_relative "lib/instant_record/native/sdk_audit"
+    check = args[:mode] == "check"
+    settled = InstantRecord::Native::SdkAudit.run(root: __dir__, check: check)
+    abort "iOS SDK audit failed." if check && !settled
+  end
+end
+
 namespace :instant_record do
   desc "Run headless dual-runtime parity checks across CRuby, compiled app.wasm (Node AppHost), and Native C ABI (Fiddle)"
   task :verify_parity do

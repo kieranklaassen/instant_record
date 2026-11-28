@@ -48,7 +48,7 @@ module InstantRecord
       #
       #   text("Hello").styled("font", "title2").styled("padding", "12")
       #
-      # docs/ios/elements.md lists them. One the app does not know does nothing.
+      # docs/ios/coverage.md lists them. One the app does not know does nothing.
       def styled(name, value = "")
         line = value.length > 0 ? name + " " + value.gsub("\n", " ") : name
         had = @props.fetch("with", "")

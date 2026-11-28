@@ -6,7 +6,7 @@ import SwiftUI
 struct MoreElementView: View {
     static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "popover", "empty", "group", "labeled", "web-link", "layers",
                                      "shape", "gradient", "clock", "table", "days", "paste", "reorder", "split", "fit", "controls", "form",
-                                     "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy"]
+                                     "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit"]
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
@@ -90,8 +90,20 @@ struct MoreElementView: View {
         case "signature": Signature(put: put).frame(height: side("height") ?? 160)
         case "copy":
             Button { Task { try? await host.capabilities?.call("clipboard.write", ["text": node.prop("value")]) } } label: { Label(node.text, systemImage: "doc.on.doc") }
+        case "glass": glass
+        case "edit":
+            #if os(iOS)
+            EditButton()
+            #else
+            EmptyView()
+            #endif
         default: EmptyView()
         }
+    }
+
+    // Glass that stands together is drawn together.
+    @ViewBuilder private var glass: some View {
+        if #available(iOS 26, macOS 26, *) { GlassEffectContainer { HStack(spacing: 12) { children } } } else { HStack(spacing: 12) { children } }
     }
 
     private func side(_ name: String) -> CGFloat? { amount(name) > 0 ? amount(name) : nil }
@@ -111,6 +123,7 @@ struct MoreElementView: View {
         let colors = node.prop("colors").split(separator: " ").map { color(String($0)) }
         switch node.prop("style") {
         case "radial": RadialGradient(colors: colors, center: .center, startRadius: 0, endRadius: 200)
+        case "elliptical": EllipticalGradient(colors: colors)
         case "angular": AngularGradient(colors: colors, center: .center)
         default: LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
         }

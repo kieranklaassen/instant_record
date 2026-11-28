@@ -36,7 +36,7 @@ struct ElementView: View {
         case "divider": Divider()
         case "scroll":
             ScrollView(node.prop("axis") == "horizontal" ? .horizontal : .vertical) {
-                if node.prop("axis") == "horizontal" { LazyHStack(spacing: 12) { children } } else { LazyVStack(alignment: .leading, spacing: 12) { children }.padding(.horizontal) }
+                if node.prop("axis") == "horizontal" { LazyHStack(spacing: 12) { children }.scrollTargetLayout() } else { LazyVStack(alignment: .leading, spacing: 12) { children }.scrollTargetLayout().padding(.horizontal) }
             }
         case "grid":
             LazyVGrid(columns: [GridItem(.adaptive(minimum: max(40, amount("width"))), spacing: 12)], spacing: 12) { children }

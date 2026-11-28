@@ -74,6 +74,12 @@ struct Modified: ViewModifier {
         }
     }
 
+    /// The largest the person's text size may make it.
+    static func typeSize(_ text: String) -> DynamicTypeSize? {
+        ["small": .small, "medium": .medium, "large": .large, "xLarge": .xLarge, "xxLarge": .xxLarge, "xxxLarge": .xxxLarge,
+         "accessibility1": .accessibility1, "accessibility2": .accessibility2, "accessibility3": .accessibility3][text]
+    }
+
     private func weight(_ text: String) -> Font.Weight? {
         ["ultraLight": .ultraLight, "thin": .thin, "light": .light, "regular": .regular, "medium": .medium,
          "semibold": .semibold, "bold": .bold, "heavy": .heavy, "black": .black][text]
@@ -87,7 +93,7 @@ struct Modified: ViewModifier {
     @ViewBuilder private func apply(_ name: String, _ value: String, to view: AnyView) -> some View {
         switch name {
         // Text
-        case "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "selectable", "scale", "truncate":
+        case "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "selectable", "scale", "truncate", "line-spacing", "font-width", "type-size":
             text(name, value, view)
         // Room
         case "padding", "padding-x", "padding-y", "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-width", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z":
@@ -114,6 +120,9 @@ struct Modified: ViewModifier {
         case "case": view.textCase(["upper": .uppercase, "lower": .lowercase][value])
         case "monospaced": view.monospacedDigit()
         case "selectable": view.textSelection(.enabled)
+        case "line-spacing": view.lineSpacing(max(0, number(value) ?? 0))
+        case "font-width": view.fontWidth(["compressed": .compressed, "condensed": .condensed, "expanded": .expanded][value] ?? .standard)
+        case "type-size": if let size = Self.typeSize(value) { view.dynamicTypeSize(...size) } else { view }
         case "scale": view.minimumScaleFactor(min(max(number(value) ?? 1, 0.1), 1))
         default: view.truncationMode(["head": .head, "middle": .middle][value] ?? .tail)
         }
@@ -201,6 +210,14 @@ struct Modified: ViewModifier {
         case "labels": if value == "hidden" { view.labelsHidden() } else { view }
         case "indicators": view.scrollIndicators(value == "hidden" ? .hidden : .automatic)
         case "snap": view.scrollTargetBehavior(.viewAligned)
+        case "anchor": view.defaultScrollAnchor(["top": .top, "bottom": .bottom, "leading": .leading, "trailing": .trailing][value] ?? .center)
+        case "dismiss-keyboard": view.scrollDismissesKeyboard(["immediately": .immediately, "never": .never][value] ?? .interactively)
+        case "autocorrect": view.autocorrectionDisabled(value == "false")
+        case "submit": view.submitLabel(["done": .done, "go": .go, "send": .send, "join": .join, "route": .route, "search": .search, "next": .next, "continue": .continue][value] ?? .return)
+        case "content-type": contentType(view, value)
+        case "shortcut": shortcut(view, value)
+        case "draggable": view.draggable(value)
+        case "subtitle": if #available(iOS 26, macOS 11, *) { view.navigationSubtitle(value) } else { view }
         case "scheme": view.environment(\.colorScheme, value == "dark" ? .dark : .light)
         case "keyboard": keyboard(view, value)
         case "safe": view.ignoresSafeArea()
@@ -241,6 +258,28 @@ struct Modified: ViewModifier {
         case "inset": view.listStyle(.insetGrouped)
         #endif
         default: view
+        }
+    }
+
+    // What the field is for, so that the phone can fill it in.
+    @ViewBuilder private func contentType(_ view: AnyView, _ value: String) -> some View {
+        #if os(iOS)
+        let types: [String: UITextContentType] = [
+            "name": .name, "username": .username, "password": .password, "new-password": .newPassword, "code": .oneTimeCode,
+            "email": .emailAddress, "phone": .telephoneNumber, "url": .URL, "organization": .organizationName,
+            "address": .fullStreetAddress, "city": .addressCity, "postcode": .postalCode, "country": .countryName]
+        if let type = types[value] { view.textContentType(type) } else { view }
+        #else
+        view
+        #endif
+    }
+
+    // With Command held, on a keyboard. "return" and "escape" stand alone.
+    @ViewBuilder private func shortcut(_ view: AnyView, _ value: String) -> some View {
+        switch value {
+        case "return": view.keyboardShortcut(.defaultAction)
+        case "escape": view.keyboardShortcut(.cancelAction)
+        default: if value.count == 1, let key = value.first { view.keyboardShortcut(KeyEquivalent(key)) } else { view }
         }
     }
 
