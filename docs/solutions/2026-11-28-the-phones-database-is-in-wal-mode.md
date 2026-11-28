@@ -7,7 +7,7 @@ So anything outside the library that reads the file's bytes reads an old databas
 - for pages, through `sqlite_dbpage` (`compiled/pipeline/native_pages.c`). It reads and writes whole pages in an ordinary transaction, and grows the file. The whole-file header must keep its bytes 18 and 19, the journal mode, or the commit is refused.
 - for a copy, with the backup API.
 
-Three more that cost time:
+Four more that cost time:
 
 - The WASM SQLite locks with a directory, `development.sqlite3.lock`, in its memory file system, and removes it as each transaction ends. In `locking_mode = NORMAL` that says exactly which page writes are whole.
 - In WAL mode the change counter in page 1 does not say that someone wrote. `PRAGMA data_version` does, for writes of other connections only.
