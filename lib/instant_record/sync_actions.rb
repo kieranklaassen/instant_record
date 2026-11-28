@@ -3,7 +3,7 @@ require "securerandom"
 module InstantRecord
   # Raised by a sync_action to reject a mutation with a clean domain reason.
   # Rolls back the transaction on both client and server; on the server,
-  # MutationApplier returns the message in the rejection payload.
+  # ActionReplay returns the message in the rejection payload.
   class MutationRejected < StandardError; end
 
   # Declarative dual-runtime transactional custom mutators (`sync_action`).
@@ -17,7 +17,7 @@ module InstantRecord
   #   suppresses per-row outbox mutations, captures local rollback snapshots,
   #   and queues a single `{ mutator, args, mutation_id }` outbox intent.
   # - On the server runtime, direct calls run in one transaction with normal
-  #   server change logging; replayed intents run inside MutationApplier's
+  #   server change logging; replayed intents run inside ActionReplay's
   #   transaction with AppliedMutation idempotency, unified SyncScope + action
   #   authorization, commit-guarded ActiveJob enqueueing, and rollback payloads.
   # - In compiled Spinel builds, EntryBuilder generates a static `case`
@@ -159,7 +159,7 @@ module InstantRecord
     end
 
     # --- cruby-server-frame:start ---
-    # Server-only execution frame used by MutationApplier during authoritative
+    # Server-only execution frame used by ActionReplay during authoritative
     # replay (and direct server calls with deterministic mutation_id).
     class ServerFrame
       attr_reader :mutation_id, :identity, :scope, :partition, :enforcing
