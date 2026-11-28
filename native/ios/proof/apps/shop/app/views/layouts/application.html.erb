@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>Proof</title>
+    <%= csrf_meta_tags %>
+    <%= native_head %>
+    <%= stylesheet_link_tag "application" %>
+    <%= javascript_importmap_tags %>
+  </head>
+  <body>
+    <%= native_tabs %><div class="native-top"></div>
+    <%= yield %>
+  </body>
+</html>

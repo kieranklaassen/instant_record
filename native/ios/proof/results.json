@@ -1,0 +1,147 @@
+[
+  {
+    "scenario": "hybrid",
+    "check": "testABarsButtonFollowsItsAddress",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testAConfirmedDeleteAndACancelledOne",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testAFormShowsItsToastAndBackPassesOverIt",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testALinkLeadsToAnotherPageAndBack",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testALinkOpensARubyScreenAsASheet",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testALinkOpensARubyScreenWithSwiftUIAndAPageInIt",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testALinkOpensASwiftUIView",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testALostServerOffersARetry",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testAMenusLineClicksAnElementThePageHides",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testARubyTabOpensAPageAViewAndASheet",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testASwiftUITabIsDrawn",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testSegmentsChangeThePage",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testStylesAndScriptsArePresent",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testTabsComeFromTheServersConfig",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "mac",
+    "check": "testTheMacAppBuilds",
+    "device": "Mac",
+    "os": "macOS 27.0",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass"
+  },
+  {
+    "scenario": "mac",
+    "check": "testTheMacAppLaunchesAndLoadsItsFirstPage",
+    "device": "Mac",
+    "os": "macOS 27.0",
+    "date": "2026-11-28",
+    "commit": "4acc8ce+",
+    "state": "pass",
+    "note": "its first page was asked for; nothing was tapped"
+  }
+]

@@ -1,0 +1,23 @@
+<%= native_bar "Orders",
+      buttons: [
+        native_button("New order", icon: "plus", href: new_order_path),
+        native_button("More", icon: "ellipsis.circle", menu: [
+          native_button("Say hello", click: "#hello"),
+          native_button("Reviews", href: "/reviews")
+        ])
+      ],
+      segments: [
+        native_button("Open", href: orders_path, selected: action_name == "index"),
+        native_button("Done", href: done_orders_path, selected: action_name == "done")
+      ] %>
+<%= native_badge @orders.size, tab: :orders %>
+<h1><%= action_name == "done" ? "Done orders" : "Open orders" %></h1>
+<button id="hello" class="web-only" onclick="document.querySelector('#said').textContent = 'Hello was said'">Hello</button>
+<p id="said"></p>
+<% @orders.each do |order| %>
+  <p><a href="<%= order_path(order) %>"><%= order.name %></a></p>
+<% end %>
+<p><a href="/reviews">Read reviews</a></p>
+<p><a href="/native/product/tea">Tea as a Ruby screen</a></p>
+<p><a href="/native/sheet/tea">Tea as a sheet</a></p>
+<p><a href="/native/place/harbour">Harbour in SwiftUI</a></p>

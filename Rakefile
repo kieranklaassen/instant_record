@@ -42,6 +42,31 @@ namespace :native do
     settled = InstantRecord::Native::SdkAudit.run(root: __dir__, check: check)
     abort "iOS SDK audit failed." if check && !settled
   end
+
+  desc "Prove the iOS apps in the simulator and write docs/ios/proof.md: all scenarios, or native:prove[hybrid mac] (native/ios/proof)"
+  task :prove, [:scenarios] do |_task, args|
+    require_relative "native/ios/proof/lib/runner"
+    runner = begin
+      Proof::Runner.new(Proof.choose(args[:scenarios].to_s.split))
+    rescue ArgumentError => e
+      abort e.message
+    end
+    abort "Something failed." unless runner.run
+  end
+
+  namespace :prove do
+    desc "Write docs/ios/proof.md again from what was recorded, running nothing"
+    task :table do
+      require_relative "native/ios/proof/lib/runner"
+      File.write(Proof::Runner::TABLE, Proof::Results.new(Proof::Runner::RESULTS).markdown)
+    end
+
+    desc "Name the scenarios native:prove runs"
+    task :list do
+      require_relative "native/ios/proof/lib/scenarios"
+      Proof::SCENARIOS.each { |one| puts format("%-16s %s%s", one.key, one.title, (" (needs the toolchain)" if one.compiled?)) }
+    end
+  end
 end
 
 namespace :instant_record do
