@@ -45,6 +45,10 @@ end
 | `picture`, `video`, `model_3d`, `share_link` | media by URL: an image, a film, a USDZ, a share button |
 | `chart` with `point`, `map_view` with `pin` | a chart, a map |
 | `scroll`, `grid`, `card`, `pages`, `disclosure` | arrangements outside a list |
+| `secure_field`, `text_editor`, `search_field`, `days_picker`, `star_rating`, `photo_picker`, `signature_pad`, `paste_button`, `copy_button` | more controls |
+| `confirm`, `popover`, `context_menu` with `held_content` and `held_menu`, `reorderable` | asking, showing, holding, dragging |
+| `empty_state`, `notice_banner`, `skeleton`, `chip`, `avatar_image`, `qr_code`, `audio_player`, `clock_text`, `countdown`, `labeled_value`, `web_link` | small ready-made parts |
+| `group_box`, `settings_form`, `control_group`, `layers`, `data_table` with `table_line`, `two_panes`, `first_that_fits`, `shape_view`, `gradient` | more arrangements |
 | `swift` | one of your [SwiftUI views](swiftui-views.md) |
 | `web` | one of your [Rails pages](rails-pages.md), in the room that is left: beside a list, not in one |
 

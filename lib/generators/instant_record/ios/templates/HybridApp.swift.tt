@@ -27,6 +27,9 @@ struct <%= app_name %>App: App {
         // person are added by group: capabilities.allow(.location). Say why in
         // Info.plist.
         let capabilities = Capabilities()
+        // Newer pages over the air (docs/ios/updates.md):
+        //   let releases = Releases(source: server.appending(path: "native_release"), key: "…", built: 0)
+        let releases: Releases? = nil
 <% if compiled? -%>
         let folder = URL.applicationSupportDirectory
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -35,9 +38,9 @@ struct <%= app_name %>App: App {
             AppHost.Store(database: folder.appending(path: "app.sqlite3").path, endpoint: address + "<%= mount_path %>")
         }<% if standalone? %>, syncs: false<% end %>)
         app.start()
-        _host = StateObject(wrappedValue: HybridHost(server: server, mount: "<%= mount_path %>", app: app, screens: rubyScreens, capabilities: capabilities))
+        _host = StateObject(wrappedValue: HybridHost(server: server, mount: "<%= mount_path %>", app: app, screens: rubyScreens, capabilities: capabilities, releases: releases))
 <% else -%>
-        _host = StateObject(wrappedValue: HybridHost(server: server, mount: "<%= mount_path %>", views: views, capabilities: capabilities))
+        _host = StateObject(wrappedValue: HybridHost(server: server, mount: "<%= mount_path %>", views: views, capabilities: capabilities, releases: releases))
 <% end -%>
     }
 

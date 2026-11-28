@@ -29,18 +29,54 @@ public final class HybridSite {
         self.outside = outside
     }
 
-    func draw(with app: AppHost, pages: LocalPages? = nil) {
+    func draw(with app: AppHost?, pages: LocalPages? = nil) {
         local = pages ?? LocalPages(app: app, server: server)
         let local = local
         Task { [weak self] in
             await local?.learn()
             self?.tabs.forEach { $0.tab?.tellRoutes() }
         }
+        guard let app else { return }
         app.switched = { [weak self] in
             self?.local?.forget()
             self?.tabs.forEach { $0.tab?.accountChanged() }
         }
         app.changed = { [weak self] in self?.tabs.forEach { $0.tab?.recordsChanged() } }
+    }
+
+    private var taking = false
+    private var ready: Task<Void, Never>?
+    func hold(until task: Task<Void, Never>) { ready = task }
+    func settled() async { await ready?.value }
+
+    /// Look for a newer release, try it, and use it from the next page on.
+    /// Writes of the library's that still wait to sync would be left behind
+    /// by the first one, so it waits for them.
+    @discardableResult
+    func update(from releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void, waiting: @escaping () -> Int, synced: Bool = true) async -> Result<Int, Error> {
+        guard let local, !taking else { return .failure(Releases.Trouble.old) }
+        taking = true
+        defer { taking = false }
+        do {
+            let release = try await releases.take()
+            let first = local.release == nil
+            let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: first ? data : .nonPersistent())
+            let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
+            guard await trial.passes(path: path, synced: synced && first) else {
+                await releases.refuse(release.list.number)
+                return .failure(Releases.Trouble.refused)
+            }
+            guard !first || waiting() == 0 else { return .failure(Releases.Trouble.old) }
+            try await releases.use(release.list.number)
+            turn(to: release)
+            return .success(release.list.number)
+        } catch { return .failure(error) }
+    }
+
+    /// Use a release from the next page on. A page on show is left as it is.
+    func turn(to release: (folder: URL, list: Releases.List)) {
+        local?.turn(to: release)
+        tabs.forEach { $0.tab?.tellRoutes() }
     }
 
     private struct Held { weak var tab: HybridTab? }

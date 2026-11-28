@@ -16,7 +16,12 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     nonisolated static let scheme = "instant-record"
     nonisolated static let root = URL(string: "instant-record://app/")!
 
-    private let app: AppHost
+    private let app: AppHost?
+    private let mount: String
+    private let prepare: (inout URLRequest) -> Void
+    /// A release taken over the air, whose pages are drawn in the library's place.
+    private(set) var release: (folder: URL, list: Releases.List)?
+    private var proxies: [ObjectIdentifier: Task<Void, Never>] = [:]
     private let server: URL
     private let bundled: URL?
     private let copies: URL
@@ -26,9 +31,11 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     /// Where a page is sent that this app does not draw.
     nonisolated static let elsewhere = "X-Instant-Record-Location"
 
-    init(app: AppHost, server: URL, bundled: URL? = Bundle.main.url(forResource: "Pages", withExtension: nil),
+    init(app: AppHost?, server: URL, mount: String = "/instant_record", prepare: @escaping (inout URLRequest) -> Void = { _ in }, bundled: URL? = Bundle.main.url(forResource: "Pages", withExtension: nil),
          copies: URL = URL.cachesDirectory.appending(path: "instant-record-pages")) {
         self.app = app
+        self.mount = mount
+        self.prepare = prepare
         self.server = server
         self.bundled = bundled
         self.copies = copies
@@ -58,6 +65,9 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         let id = ObjectIdentifier(task)
         running.insert(id)
+        // A release's own sync speaks to the server, through here, so that it
+        // is one origin with its pages and carries the app's token.
+        if release != nil, let url = task.request.url, url.host == "app", url.path == mount || url.path.hasPrefix(mount + "/") { return proxy(task, id) }
         Task {
             let answer = await self.answer(task.request)
             // A task that was stopped must not be answered.
@@ -69,7 +79,57 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         }
     }
 
-    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { running.remove(ObjectIdentifier(task)) }
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { running.remove(ObjectIdentifier(task))
+        proxies.removeValue(forKey: ObjectIdentifier(task))?.cancel()
+    }
+
+    private func proxy(_ task: WKURLSchemeTask, _ id: ObjectIdentifier) {
+        guard Self.own(task.request), let url = task.request.url else {
+            running.remove(id)
+            return task.didFailWithError(URLError(.noPermissionsToReadFile))
+        }
+        var request = URLRequest(url: Self.remote(url, server: server))
+        request.httpMethod = task.request.httpMethod
+        for (name, value) in task.request.allHTTPHeaderFields ?? [:] where !["origin", "referer", "host", "cookie"].contains(name.lowercased()) { request.setValue(value, forHTTPHeaderField: name) }
+        let body = task.request.body
+        if !body.isEmpty { request.httpBody = body }
+        request.timeoutInterval = 60
+        prepare(&request)
+        let sent = request
+        proxies[id] = Task {
+            defer { proxies[id] = nil }
+            do {
+                let (bytes, response) = try await URLSession.shared.bytes(for: sent)
+                guard running.contains(id), let http = response as? HTTPURLResponse else { return }
+                var headers = http.allHeaderFields as? [String: String] ?? [:]
+                // Already unpacked, and of another length.
+                for name in ["Content-Encoding", "Content-Length", "Set-Cookie"] { headers[name] = nil }
+                guard let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
+                task.didReceive(answer)
+                var piece = Data()
+                let live = http.mimeType == "text/event-stream"
+                for try await byte in bytes {
+                    piece.append(byte)
+                    // An event is whole at its line's end, and is not kept waiting.
+                    guard piece.count >= 16_384 || (live && byte == 10) else { continue }
+                    guard running.contains(id) else { return }
+                    task.didReceive(piece)
+                    piece.removeAll(keepingCapacity: true)
+                }
+                guard running.remove(id) != nil else { return }
+                if !piece.isEmpty { task.didReceive(piece) }
+                task.didFinish()
+            } catch {
+                if running.remove(id) != nil { task.didFailWithError(error) }
+            }
+        }
+    }
+
+    /// Draw pages with a release from the next one on.
+    func turn(to release: (folder: URL, list: Releases.List)?) {
+        self.release = release
+        if let release { routes = LocalRoute.all(release.list.routes.joined(separator: "\n")) }
+    }
 
     struct Answer {
         var url: URL?
@@ -79,7 +139,10 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     }
 
     /// Ask the library once which pages it draws.
-    func learn() async { routes = LocalRoute.all(await app.routes()) }
+    func learn() async {
+        guard release == nil, let app else { return }
+        routes = LocalRoute.all(await app.routes())
+    }
 
     /// Another account's session is not this one's.
     func forget() { cookies = [:] }
@@ -112,7 +175,8 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         guard let url = request.url, url.host == "app" else { return plain(request.url, 400, "Not this app's.") }
         guard Self.own(request) else { return plain(url, 403, "A write comes from this app's own pages.") }
         let get = request.httpMethod == nil || request.httpMethod == "GET"
-        if get, let file = bundledFile(url.path) { return file.answer(for: url) }
+        if let release { return await answer(url, get: get, from: release) }
+        if get, let file = bundledFile(url.path, in: bundled) { return file.answer(for: url) }
         if get, isAsset(url.path) { return await asset(url) }
         if routes.isEmpty { await learn() }
 
@@ -126,7 +190,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         }
         // A redirect is followed here: a web view follows none of a scheme's.
         for _ in 0..<5 {
-            let said = await app.page(HTTPText.request(method: method, path: Self.path(at), headers: request.allHTTPHeaderFields ?? [:], body: body, host: Self.root.host!, cookies: cookies))
+            let said = await app?.page(HTTPText.request(method: method, path: Self.path(at), headers: request.allHTTPHeaderFields ?? [:], body: body, host: Self.root.host!, cookies: cookies))
             guard let said else { return plain(at, 500, "The app could not draw this page.") }
             keep(said.cookies)
             guard [301, 302, 303, 307, 308].contains(said.status), let to = said.headers["location"].flatMap({ URL(string: $0, relativeTo: at)?.absoluteURL }) else {
@@ -168,8 +232,18 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         path.hasPrefix("/assets/") || path.hasPrefix("/vite/") || ["css", "js", "png", "jpg", "jpeg", "svg", "webp", "gif", "ico", "woff", "woff2"].contains((path as NSString).pathExtension.lowercased())
     }
 
-    private func bundledFile(_ path: String) -> File? {
-        guard let bundled, path.count > 1 else { return nil }
+    // A release is a site: its files, and for a page the shell that draws it.
+    // What its pages send they answer themselves.
+    private func answer(_ url: URL, get: Bool, from release: (folder: URL, list: Releases.List)) async -> Answer {
+        guard get else { return plain(url, 404, "A release's pages answer what they send.") }
+        if let file = bundledFile(url.path, in: release.folder) { return file.answer(for: url) }
+        if isAsset(url.path) { return await asset(url) }
+        guard has(url), let shell = try? Data(contentsOf: release.folder.appending(path: "index.html")) else { return away(to: Self.remote(url, server: server), at: url) }
+        return Answer(url: url, status: 200, headers: ["Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"], body: shell)
+    }
+
+    private func bundledFile(_ path: String, in bundled: URL?) -> File? {
+        guard let bundled, path.count > 1, !path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) else { return nil }
         let file = bundled.appending(path: String(path.dropFirst())).standardizedFileURL
         // A path with .. in it names nothing outside.
         guard file.path.hasPrefix(bundled.standardizedFileURL.path + "/") else { return nil }
@@ -211,6 +285,8 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
             case "jpg", "jpeg": "image/jpeg"
             case "webp": "image/webp"
             case "gif": "image/gif"
+            case "wasm": "application/wasm"
+            case "html": "text/html; charset=utf-8"
             case "woff": "font/woff"
             case "woff2": "font/woff2"
             default: "application/octet-stream"

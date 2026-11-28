@@ -115,6 +115,7 @@ public final class HybridTab: NSObject, ObservableObject {
             if let local = site.local {
                 let here = LocalPages.local(url)
                 Task {
+                    await self.site.settled()
                     if local.routes.isEmpty { await local.learn() }
                     self.move(to: local.has(here) ? here : LocalPages.remote(url, server: server), replace: replace)
                 }
@@ -130,7 +131,8 @@ public final class HybridTab: NSObject, ObservableObject {
 
     /// The app's data changed: a page drawn from it is drawn again in place.
     func recordsChanged() {
-        guard web.url?.scheme == LocalPages.scheme else { return }
+        // A release redraws its own pages, from its own database.
+        guard web.url?.scheme == LocalPages.scheme, site.local?.release == nil else { return }
         // Not under a form that is being filled in or sent: it would be lost.
         run("""
         const event = new CustomEvent("instant-record:records-changed", { cancelable: true })

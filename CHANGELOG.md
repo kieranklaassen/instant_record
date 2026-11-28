@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Over-the-air releases of pages drawn on the device.** `instant_record:release` signs the WebAssembly site; an app with `Releases` takes it, verifies every file, tries it in a hidden web view and uses it with or without a network (`docs/ios/updates.md`).
+- **Kinds of app.** `--standalone` for an app with no server. The styles and scripts of device pages are carried in the app. 34 more Ruby elements, and SwiftUI's modifiers on any of them with `styled`. Two panes on iPad, Mac and iPhone Duo.
 - **The device, by name, from Ruby, pages and SwiftUI.** `Capabilities` calls sound, speech, haptics, location, Face ID, keychain, local notifications and more as `native:haptics.play`, `InstantRecord.call("haptics.play")` or `capabilities.call`. What asks the person is added by group, and any other API with `capabilities.add`.
 - **Controls, charts, maps, video and 3D in Ruby screens**, 24 new methods (`docs/ios/ruby-screens.md`).
 - **iPad and Mac.** A generated app runs on iPad, and one with no compiled Ruby on the Mac. An audit of the iOS SDK is in `docs/ios/audit.md`.

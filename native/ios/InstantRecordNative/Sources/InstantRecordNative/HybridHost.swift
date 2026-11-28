@@ -28,6 +28,11 @@ public final class HybridHost: ObservableObject {
     let views: Screens
     private let screens: Set<String>
     private let store: HybridConfigStore
+    private let releases: Releases?
+    private let mount: String
+    private let prepare: (inout URLRequest) -> Void
+    /// The release last taken over the air, or why one was not.
+    @Published public private(set) var update: Result<Int, Error>?
     private var reading = false
 
     /// - app: the compiled app, started. A tab that names its first screen is
@@ -35,17 +40,20 @@ public final class HybridHost: ObservableObject {
     /// - screens: the Ruby screens a route may open, by name.
     /// - views: SwiftUI views for an app with no compiled Ruby. With `app`,
     ///   its own are used.
-    public convenience init(server: URL, mount: String = "/instant_record", app: AppHost? = nil, screens: Set<String> = [], views: Screens = Screens(), capabilities: Capabilities? = nil, outside: @escaping @MainActor (URL) -> Void = HybridHost.open) {
+    public convenience init(server: URL, mount: String = "/instant_record", app: AppHost? = nil, screens: Set<String> = [], views: Screens = Screens(), capabilities: Capabilities? = nil, releases: Releases? = nil, prepare: @escaping (inout URLRequest) -> Void = { _ in }, outside: @escaping @MainActor (URL) -> Void = HybridHost.open) {
         let site = HybridSite(server: server, outside: outside)
         // Given none, the standard ones. An empty one allows none.
         let capabilities = capabilities ?? Capabilities()
         site.capabilities = capabilities
         if app?.capabilities == nil { app?.capabilities = capabilities }
-        self.init(site: site, app: app, screens: screens, views: views, mount: mount, defaults: .standard, exchange: Transport().exchange)
+        self.init(site: site, releases: releases, prepare: prepare, app: app, screens: screens, views: views, mount: mount, defaults: .standard, exchange: Transport().exchange)
     }
 
-    init(site: HybridSite, app: AppHost?, screens: Set<String>, views: Screens, mount: String = "/instant_record", defaults: UserDefaults, exchange: @escaping (String) -> String) {
+    init(site: HybridSite, releases: Releases? = nil, prepare: @escaping (inout URLRequest) -> Void = { _ in }, app: AppHost?, screens: Set<String>, views: Screens, mount: String = "/instant_record", defaults: UserDefaults, exchange: @escaping (String) -> String) {
         self.site = site
+        self.releases = releases
+        self.mount = mount
+        self.prepare = prepare
         self.app = app
         self.screens = app == nil ? [] : screens
         self.views = app?.views ?? views
@@ -53,7 +61,15 @@ public final class HybridHost: ObservableObject {
         config = store.kept() ?? .bare
         app?.site = site
         // With compiled Rails its pages are drawn here, with or without a network.
-        if let app, app.drawsPages { site.draw(with: app) }
+        if let app, app.drawsPages {
+            site.draw(with: app, pages: LocalPages(app: app, server: site.server, mount: mount, prepare: prepare))
+        } else if releases != nil {
+            site.draw(with: nil, pages: LocalPages(app: nil, server: site.server, mount: mount, prepare: prepare))
+        }
+        // A release in use is there before the first page is asked for.
+        if let releases {
+            site.hold(until: Task { [weak site] in if let release = await releases.current() { site?.turn(to: release) } })
+        }
         show(config)
     }
 
@@ -67,7 +83,13 @@ public final class HybridHost: ObservableObject {
     }
 
     /// The app came to the front: read the config again.
-    public func front() { Task { await refresh() } }
+    public func front() {
+        Task {
+            await refresh()
+            guard let releases else { return }
+            update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app] in app?.status.pending ?? 0 })
+        }
+    }
 
     func refresh() async {
         guard !reading else { return }
