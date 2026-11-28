@@ -77,7 +77,8 @@ final class LocalPagesTests: XCTestCase {
 
         let refused = await post("/instant_record/sync_notices/writes/amend", fields + "&overrides%5Btitle%5D=blank")
         XCTAssertEqual(422, refused.status)
-        XCTAssertEqual("Title can't be blank", String(decoding: refused.body, as: UTF8.self))
+        XCTAssertTrue(String(decoding: refused.body, as: UTF8.self).contains("Title can't be blank"))
+        XCTAssertTrue(refused.headers["Content-Type"]?.hasPrefix("text/html") ?? false)
 
         let foreign = await post("/instant_record/sync_notices/writes/let_go", fields, origin: "null")
         XCTAssertEqual(403, foreign.status)

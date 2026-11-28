@@ -61,15 +61,19 @@ final class WriteStatusTests: XCTestCase {
         let host = host(engine)
         host.start()
         host.settle()
-        host.changeWrite(.amend, type: "Note", id: "n-1", overrides: ["title": ""])
+        var said: String?
+        host.changeWrite(.amend, type: "Note", id: "n-1", overrides: ["title": ""]) { said = $0 }
         host.settle()
+        XCTAssertEqual("Title can't be blank", said)
         XCTAssertEqual("Title can't be blank", host.status.error)
     }
 
     // An accepted write changes no record. Screens are drawn after every pass.
-    func testAPageThatShowsAWaitingWriteIsDrawnAgainOnceAfterAPassThatPushed() async {
+    func testAPageThatShowsAWaitingWriteIsDrawnAgainAfterEachPassThatPushedUntilItDoesNot() async {
         let drawn = await pageChanges("<p data-write-state=\"waiting\">")
-        XCTAssertEqual(1, drawn)
+        XCTAssertEqual(2, drawn)
+        let over = await pageChanges("<p data-write-state=\"waiting\">", later: "<p data-write-state=\"settled\">")
+        XCTAssertEqual(1, over)
         let settled = await pageChanges("<p data-write-state=\"settled\">")
         XCTAssertEqual(0, settled)
         let idle = await pageChanges("<p data-write-state=\"waiting\">", pushing: "")
@@ -77,19 +81,20 @@ final class WriteStatusTests: XCTestCase {
     }
 
     func testAPageSaysWhetherItShowsAWriteStillToBeAnswered() {
-        XCTAssertTrue(WriteForm.shown(in: Data("<div data-write-state=\"held\">".utf8)))
-        XCTAssertFalse(WriteForm.shown(in: Data("<div data-write-state=\"settled\">".utf8)))
+        XCTAssertTrue(WriteForm.shown(in: "<div data-write-state=\"held\">"))
+        XCTAssertFalse(WriteForm.shown(in: "<div data-write-state=\"settled\">"))
     }
 
     func testAFormGoesBackToAPageOfThisAppOnly() {
         func back(_ to: String) -> String? { WriteForm(path: "/ir/sync_notices/writes/retry", mount: "/ir", body: "record_type=A&record_id=1&return_to=" + to)?.returnTo }
         XCTAssertEqual("/notes", back("/notes"))
         XCTAssertEqual("/", back("//elsewhere.test"))
+        XCTAssertEqual("/", back("/%5Celsewhere.test"))
         XCTAssertEqual("/", back("https://elsewhere.test"))
         XCTAssertNil(WriteForm(path: "/ir/sync_notices/writes/retry", mount: "/ir", body: ""))
     }
 
-    @MainActor private func pageChanges(_ body: String, pushing: String = "{\"mutations\":[1]}") async -> Int {
+    @MainActor private func pageChanges(_ body: String, later: String? = nil, pushing: String = "{\"mutations\":[1]}") async -> Int {
         let engine = FakeEngine()
         engine.pageBody = body
         let clock = ManualClock()
@@ -108,6 +113,10 @@ final class WriteStatusTests: XCTestCase {
             engine.push = pushing
             clock.fire()
             await settled(host)
+            if let later {
+                engine.pageBody = later
+                _ = await host.page("GET /notes HTTP/1.1\r\n\r\n")
+            }
         }
         return changes
     }

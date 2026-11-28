@@ -23,8 +23,6 @@ module InstantRecord
   # errors. A queued write counts as the last one, also where an older one came
   # back: `returned` says how many did, and they show again once nothing is queued.
   class WriteStatus
-    STATES = %w[none held waiting settled returned].freeze
-
     # SyncMetadata key: the moment this device heard that a write was accepted.
     SETTLED_PREFIX = "settled:".freeze
 
@@ -104,6 +102,14 @@ module InstantRecord
         end
       end
       WriteStatus.find(@record_type, @record_id)
+    end
+
+    # A form sends every field it shows, as text. Those left as they were are
+    # not changes, and keep what they were: a number, nothing at all, a list.
+    def changed_from(fields)
+      out = {}
+      fields.each { |name, value| out[name] = value unless @wrote.key?(name) && @wrote[name].to_s == value.to_s }
+      out
     end
 
     # For JSON: the bridges, the React hook and the Swift app read this.
@@ -195,7 +201,7 @@ module InstantRecord
         slice.each do |id|
           waiting = (queued[id] || []) + mutators.select { |mutation| touches?(mutation.touched_records, record_type, id) }
           returned = (back[id] || []) + elsewhere.select { |notice| concerns?(notice, record_type, id) }
-          found[id].read(oldest_first(waiting), oldest_first(returned), marks[settled_key(record_type, id)], now)
+          found[id].read(oldest_first(waiting), oldest_written_first(returned), marks[settled_key(record_type, id)], now)
         end
       end
       found
@@ -214,6 +220,11 @@ module InstantRecord
         @at = Client.parse_time(settled_at.to_s)
       end
       self
+    end
+
+    # One write that came back, on its own, whatever else is queued on the record.
+    def self.of_returned(record_type, record_id, notice)
+      new(record_type.to_s, record_id.to_s).read([], [notice], nil, Time.now.utc)
     end
 
     # -- Acting, from a page, a worker or an app: one JSON-ready answer.
@@ -240,7 +251,7 @@ module InstantRecord
 
     def self.act_on(status, action, overrides)
       case action
-      when "write_amend" then status.amend!(SyncNotice.normalize_hash(overrides))
+      when "write_amend" then status.amend!(status.changed_from(SyncNotice.normalize_hash(overrides)))
       when "write_retry" then status.retry!
       when "write_let_go" then status.let_go!
       else raise ArgumentError, "Unknown write action: #{action}"
@@ -275,12 +286,17 @@ module InstantRecord
       SyncMetadata.delete(settled_key(record_type, record_id))
     end
 
+    # "Mail::Entry" begins as "Mail" does.
+    def self.mark_of?(key, record_type)
+      prefix = "#{SETTLED_PREFIX}#{record_type}:"
+      key.start_with?(prefix) && !key.start_with?(prefix + ":")
+    end
+
     # Rows that left without callbacks, as an eviction's do, leave their marks.
     def self.forget_missing(model)
       prefix = "#{SETTLED_PREFIX}#{model.name}:"
       marks = SyncMetadata.where("key >= :from AND key < :to", from: prefix, to: prefix.chop + ";").to_a
-      # "Mail::Entry" begins as "Mail" does.
-      marks = marks.reject { |entry| entry.key[prefix.length..].start_with?(":") }
+      marks = marks.select { |entry| mark_of?(entry.key, model.name) }
       ids = marks.map { |entry| entry.key[prefix.length..] }
       kept = {}
       ids.each_slice(BATCH) { |slice| model.where(id: slice).each { |record| kept[record.id.to_s] = true } }
@@ -308,6 +324,15 @@ module InstantRecord
       rows.sort_by { |row| stamp(row.created_at).to_s + " " + row.id.to_s }
     end
 
+    # In the order they were written, which a mutation's id says, and not the
+    # order they came back. An id of another kind, and none, count by the clock.
+    def self.oldest_written_first(notices)
+      notices.sort_by do |notice|
+        id = notice.mutation_id.to_s
+        id.length > 20 && id[20] == "-" ? id : notice.created_at.utc.strftime("%Y%m%d%H%M%S%6N")
+      end
+    end
+
     def self.mutator_mutations
       OutboxMutation.where(operation: "mutator").ordered.to_a
     end
@@ -320,8 +345,7 @@ module InstantRecord
     def self.failed_notices(record_type)
       list = []
       Client.quarantined_entries.each do |entry|
-        notice = failed_notice(entry)
-        list << notice if entry["record_type"] == record_type || entry["operation"] == "mutator"
+        list << failed_notice(entry) if entry["record_type"] == record_type || entry["operation"] == "mutator"
       end
       list
     end
@@ -355,20 +379,24 @@ module InstantRecord
       rows = SyncNotice.active.where(record_type: record_type, record_id: record_id).to_a
       mine = rows.reject { |notice| notice.operation == "mutator" }
       mine += mutator_notices.select { |notice| concerns?(notice, record_type, record_id) }
-      oldest_first(mine)
+      oldest_written_first(mine)
     end
 
     private
 
     def read_queued(mutation, now)
-      @state = mutation.held?(now) ? "held" : "waiting"
+      held = mutation.held?(now)
+      @state = held ? "held" : "waiting"
       @at = mutation.created_at
-      @release_at = mutation.held?(now) ? mutation.release_at : nil
+      @release_at = held ? mutation.release_at : nil
       @operation = mutation.operation
       @mutation_id = mutation.id
       @wrote = mutation.mutator? ? mutation.mutator_args : written(mutation.changes_payload)
-      @actions << "amend" unless mutation.operation == "destroy" || (mutation.mutator? && @state == "held")
-      @actions << "let_go" if @state == "held" && !mutation.mutator?
+      # An action's arguments are not columns: it is changed once it has come back.
+      return if mutation.mutator?
+
+      @actions << "amend" unless mutation.operation == "destroy"
+      @actions << "let_go" if held
     end
 
     def read_returned(notices)
@@ -401,7 +429,8 @@ module InstantRecord
     def require_action!(action)
       return if @actions.include?(action)
 
-      raise ArgumentError, "A write that is #{@state} cannot be #{action == "let_go" ? "let go" : action == "amend" ? "amended" : "retried"}"
+      done = { "amend" => "amended", "retry" => "retried", "let_go" => "let go" }
+      raise ArgumentError, "A write that is #{@state} cannot be #{done[action]}"
     end
 
     def record!
@@ -423,6 +452,10 @@ module InstantRecord
 
     def amend_held(changes)
       record = record!
+      # A staging branch hands over the writes it added, and not a change to one
+      # from before it.
+      return amend_held_in_branch(record, changes) if InstantRecord.branched?
+
       OutboxMutation.transaction do
         mutation = OutboxMutation.find_by(id: @mutation_id)
         raise ArgumentError, "The write has been sent already" unless mutation && mutation.held?
@@ -430,6 +463,11 @@ module InstantRecord
         record.amend_outbox_mutation(mutation)
         record.update!(writable(record, changes))
       end
+    end
+
+    def amend_held_in_branch(record, changes)
+      record.hold_for = [@release_at.to_f - Time.now.to_f, 0.0].max
+      record.update!(writable(record, changes))
     end
 
     def amend_waiting(changes)

@@ -464,15 +464,7 @@ module InstantRecord
       end
 
       def quarantined_mutations
-        entries = []
-        SyncMetadata.all.each do |entry|
-          next unless entry.key.start_with?(QUARANTINE_PREFIX)
-
-          entries << JSON.parse(entry.value)
-        rescue JSON::ParserError
-          next
-        end
-        entries.sort_by { |e| [e["quarantined_at"].to_s, e["mutation_id"].to_s] }
+        quarantined_entries.sort_by { |e| [e["quarantined_at"].to_s, e["mutation_id"].to_s] }
       end
 
       def clear_quarantined_mutations
@@ -540,7 +532,7 @@ module InstantRecord
         end
         Rebaser.reset_types(types)
         SyncNotice.all.each do |notice|
-          notice.destroy if types.include?(notice.record_type)
+          notice.destroy if types.include?(notice.record_type) || touched_any?(notice.operation, notice.attempted_changes, types)
         end
         # The rows that stay were last brought up to date at this cursor. The
         # bootstrap to come only adds and changes rows, so the poll after it
@@ -550,12 +542,12 @@ module InstantRecord
           if entry.key == "cursor" || entry.key == "identity" || entry.key == DRAIN_BATCH_LIMIT_KEY ||
               entry.key.start_with?(HISTORY_KEY_PREFIX) ||
               types.any? { |type| entry.key.start_with?("#{HLC::ROW_PREFIX}#{type}:") } ||
-              types.any? { |type| entry.key.start_with?("#{WriteStatus::SETTLED_PREFIX}#{type}:") } ||
+              types.any? { |type| WriteStatus.mark_of?(entry.key, type) } ||
               (entry.key.start_with?(RETRY_PREFIX) && destroyed_ids.include?(entry.key[RETRY_PREFIX.length..]))
             entry.destroy
           elsif entry.key.start_with?(QUARANTINE_PREFIX)
             parsed = begin JSON.parse(entry.value) rescue nil end
-            entry.destroy if parsed && types.include?(parsed["record_type"])
+            entry.destroy if parsed && (types.include?(parsed["record_type"]) || touched_any?(parsed["operation"], parsed["changes"], types))
           end
         end
         unlisted_changes
@@ -1066,7 +1058,7 @@ module InstantRecord
           end
           if notice
             announce_notice(notice)
-            tell_returned(mutation.returned_records)
+            tell_returned(mutation.returned_records, notice)
           end
           resolved += 1
         end
@@ -1162,7 +1154,7 @@ module InstantRecord
           status: status,
           attempts: attempts,
           error: reason)
-        tell_returned(mutation.returned_records)
+        tell_returned(mutation.returned_records, WriteStatus.failed_notice(payload))
         changed_visible
       end
 
@@ -1798,7 +1790,7 @@ module InstantRecord
           note_record_change(record, was_new ? "create" : "update", changed_columns: changed_cols) if record_delta
           if quarantined
             announce_notice(quarantined)
-            tell_returned([{ "type" => model.name, "id" => record.id }])
+            tell_returned([{ "type" => model.name, "id" => record.id }], quarantined)
           end
         elsif data_changed
           record.save!(validate: false)
@@ -1851,7 +1843,7 @@ module InstantRecord
 
       # Each record a returned write was on hears of it, where its model asked to
       # (on_returned_write). What the app does there must not stop the sync.
-      def tell_returned(entries)
+      def tell_returned(entries, notice)
         entries.each do |entry|
           type = entry["type"].to_s
           model = InstantRecord.synced_model(type)
@@ -1861,17 +1853,27 @@ module InstantRecord
           next unless handler
 
           # A write the app makes here is the device's own, also where this is
-          # told amid the server's changes.
+          # told amid the server's changes, and the pages hear of it.
           previous = @applying_remote
+          capturing = @capturing_changes
           @applying_remote = false
+          @capturing_changes = true
           begin
-            handler.call(WriteStatus.find(type, entry["id"].to_s))
+            handler.call(WriteStatus.of_returned(type, entry["id"], notice))
           rescue StandardError => e
             warn "[instant_record] on_returned_write of #{type} failed: #{e.message}"
           ensure
             @applying_remote = previous
+            @capturing_changes = capturing
           end
         end
+      end
+
+      # An action's record of what it did holds rows of other models too.
+      def touched_any?(operation, changes, types)
+        return false unless operation == "mutator"
+
+        Array(SyncNotice.normalize_hash(changes)["touched"]).any? { |entry| types.include?(entry["type"]) }
       end
 
       def log_failure(phase, error)

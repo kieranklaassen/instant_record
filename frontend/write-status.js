@@ -71,15 +71,22 @@ export function useWriteStatus(recordType, id) {
 // columns a person may change. A settled write is not shown without `settled`.
 export function WriteStatus({ status = NO_WRITE, writes, amend = [], settled = false, className = "ir-write-status" }) {
   const form = useRef(null)
+  // What is being amended stays as it was while it is, whatever the write does
+  // meanwhile. It closes once it has been taken.
+  const [draft, setDraft] = useState(null)
   const shown = ["held", "waiting", "returned"].includes(status.state) || (settled && status.state === "settled")
-  if (!shown) return null
+  if (!shown && !draft) return null
 
   const can = (action) => status.actions.includes(action)
   const does = (name, ...rest) => (writes?.of ? writes[name](status.record_id, ...rest) : writes?.[name](...rest))
-  const fields = can("amend") ? amend.filter((name) => name in status.wrote) : []
-  const send = (event) => {
+  const editing = draft || status
+  const fields = draft || can("amend") ? amend.filter((name) => name in editing.wrote && (editing.wrote[name] === null || typeof editing.wrote[name] !== "object")) : []
+  const send = async (event) => {
     event.preventDefault()
-    does("amend", Object.fromEntries(new FormData(form.current)))
+    const typed = Object.fromEntries(new FormData(form.current))
+    const changed = Object.fromEntries(Object.entries(typed).filter(([name, value]) => value !== String(editing.wrote[name] ?? "")))
+    const reply = await does("amend", changed)
+    if (reply?.ok) setDraft(null)
   }
 
   return h("div", { className: `${className} ${className}--${status.state}`, "data-write-state": status.state, "data-write-id": status.record_id, "aria-live": "polite" },
@@ -90,11 +97,11 @@ export function WriteStatus({ status = NO_WRITE, writes, amend = [], settled = f
     status.state !== "returned" && status.returned > 0 && h("p", { className: `${className}__earlier` }, "An earlier change was not accepted."),
     writes?.error && h("p", { className: `${className}__error`, role: "alert" }, writes.error),
     h("div", { className: `${className}__actions` },
-      fields.length > 0 && h("details", null,
-        h("summary", null, "Amend"),
-        h("form", { ref: form, onSubmit: send, key: status.mutation_id },
-          fields.map((name) => h("label", { key: name }, name, " ", h("textarea", { name, rows: 2, defaultValue: status.wrote[name] ?? "" }))),
-          h("button", { type: "submit" }, "Send"))),
+      fields.length > 0 && !draft && h("button", { type: "button", onClick: () => setDraft(status) }, "Amend"),
+      draft && h("form", { ref: form, onSubmit: send },
+        fields.map((name) => h("label", { key: name }, name, " ", h("textarea", { name, rows: 2, defaultValue: draft.wrote[name] ?? "" }))),
+        h("button", { type: "submit" }, "Send"),
+        h("button", { type: "button", onClick: () => setDraft(null) }, "Cancel")),
       can("retry") && h("button", { type: "button", onClick: () => does("retry") }, "Retry"),
       can("let_go") && h("button", { type: "button", onClick: () => does("letGo") }, status.state === "held" ? "Undo" : "Let go")))
 }

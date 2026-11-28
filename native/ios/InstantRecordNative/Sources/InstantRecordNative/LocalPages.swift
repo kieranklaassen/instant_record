@@ -181,8 +181,11 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         // How a write stands is changed by a form of the gem's, and not by a
         // route of the app's. Then back to the page it stood on.
         if !drawn, method == "POST", let app, let form = WriteForm(path: url.path, mount: mount, body: text) {
-            if let problem = await app.take(form) { return plain(url, 422, problem) }
-            guard let back = URL(string: form.returnTo, relativeTo: Self.root)?.absoluteURL, has(back) else { return away(to: Self.remote(URL(string: form.returnTo, relativeTo: Self.root)?.absoluteURL ?? Self.root, server: server), at: url) }
+            if let problem = await app.take(form) {
+                return Answer(url: url, status: 422, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(form.failure(problem).utf8))
+            }
+            let back = URL(string: form.returnTo, relativeTo: Self.root)?.absoluteURL ?? Self.root
+            guard has(back) else { return away(to: Self.remote(back, server: server), at: url) }
             if turbo { return away(to: back, at: url) }
             (method, body, at) = ("GET", Data(), back)
         } else if !drawn {

@@ -87,12 +87,21 @@ struct WriteForm: Equatable {
         self.id = id
         self.overrides = overrides
         let back = fields["return_to"] ?? "/"
-        returnTo = back.hasPrefix("/") && !back.hasPrefix("//") ? back : "/"
+        returnTo = back.hasPrefix("/") && !back.hasPrefix("//") && !back.contains("\\") ? back : "/"
+    }
+
+    /// What the page shows when the write could not be changed. HTML, which is
+    /// all Turbo takes for a form's answer.
+    func failure(_ problem: String) -> String {
+        func safe(_ text: String) -> String {
+            text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: "\"", with: "&quot;")
+        }
+        return "<!doctype html><title>Not changed</title><p role=\"alert\">\(safe(problem))</p><p><a href=\"\(safe(returnTo))\">Back</a></p>"
     }
 
     /// A page of the library's that shows a write still to be answered.
-    static func shown(in body: Data) -> Bool {
-        ["data-write-state=\"waiting\"", "data-write-state=\"held\""].contains { body.range(of: Data($0.utf8)) != nil }
+    static func shown(in page: String) -> Bool {
+        page.contains("data-write-state=\"waiting\"") || page.contains("data-write-state=\"held\"")
     }
 }
 
@@ -101,15 +110,30 @@ struct WriteStanding: View {
     let node: Node
     @ObservedObject var host: AppHost
     @Environment(\.theme) private var theme
-    @State private var amending = false
+    // What is being amended stays as it was, whatever the write does meanwhile.
+    @State private var amending: Amending?
+
+    private struct Amending: Identifiable {
+        let id = UUID()
+        let status: WriteStatus
+        let fields: [String]
+    }
 
     private var told: WriteStatus { WriteStatus(node.args) }
 
+    // The sheet hangs on the outside, which stands still as the write moves on.
     var body: some View {
-        if let release = told.releaseAt, told.state == .held {
-            TimelineView(.explicit([.now, release])) { drawn(told.after($0.date)) }
-        } else {
-            drawn(told)
+        VStack(alignment: .leading, spacing: 0) {
+            if let release = told.releaseAt, told.state == .held {
+                TimelineView(.explicit([.now, release])) { drawn(told.after($0.date)) }
+            } else {
+                drawn(told)
+            }
+        }
+        .sheet(item: $amending) { one in
+            AmendSheet(status: one.status, fields: one.fields, theme: theme) { values, done in
+                host.changeWrite(.amend, type: one.status.recordType, id: one.status.recordId, overrides: values, done: done)
+            }
         }
     }
 
@@ -124,7 +148,7 @@ struct WriteStanding: View {
                 if status.state == .returned { wrote(status) }
                 if status.state != .returned, status.returned > 0 { Text("An earlier change was not accepted.").foregroundStyle(theme.muted) }
                 HStack(spacing: 12) {
-                    if status.actions.contains("amend"), !fields.isEmpty { Button("Amend") { amending = true } }
+                    if status.actions.contains("amend"), !fields.isEmpty { Button("Amend") { amending = Amending(status: status, fields: fields) } }
                     if status.actions.contains("retry") { Button("Retry") { change(.retry, status) } }
                     if status.actions.contains("let_go") {
                         Button(status.state == .held ? "Undo" : "Let go", role: status.state == .held ? nil : .destructive) { change(.letGo, status) }
@@ -135,7 +159,6 @@ struct WriteStanding: View {
             }
             .font(.caption)
             .fontDesign(theme.ui)
-            .sheet(isPresented: $amending) { AmendSheet(status: status, fields: fields, theme: theme) { change(.amend, status, $0) } }
         }
     }
 
@@ -145,8 +168,8 @@ struct WriteStanding: View {
         }
     }
 
-    private func change(_ action: WriteAction, _ status: WriteStatus, _ overrides: [String: String] = [:]) {
-        host.changeWrite(action, type: status.recordType, id: status.recordId, overrides: overrides)
+    private func change(_ action: WriteAction, _ status: WriteStatus) {
+        host.changeWrite(action, type: status.recordType, id: status.recordId)
     }
 
     private func symbol(_ state: WriteStatus.State) -> String {
@@ -164,13 +187,17 @@ private struct AmendSheet: View {
     let status: WriteStatus
     let fields: [String]
     let theme: Theme
-    let send: ([String: String]) -> Void
+    /// Told what was wrong, or nil.
+    let send: ([String: String], @escaping (String?) -> Void) -> Void
     @State private var values: [String: String] = [:]
+    @State private var problem = ""
+    @State private var sending = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
+                if !problem.isEmpty { Section { Text(problem).foregroundStyle(.red).accessibilityIdentifier("amend-problem") } }
                 if !status.reason.isEmpty { Section { Text(status.reason) } }
                 ForEach(fields, id: \.self) { name in
                     Section(name) {
@@ -185,9 +212,13 @@ private struct AmendSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Send") {
-                        send(values)
-                        dismiss()
+                        sending = true
+                        send(values) { said in
+                            sending = false
+                            if let said { problem = said } else { dismiss() }
+                        }
                     }
+                    .disabled(sending || values.isEmpty)
                 }
             }
         }

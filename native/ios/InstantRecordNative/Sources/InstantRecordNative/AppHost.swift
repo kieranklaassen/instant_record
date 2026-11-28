@@ -250,7 +250,10 @@ public final class AppHost: ObservableObject {
             thread.run {
                 let text = self.engine.call("request", request)
                 if text == nil { self.report() } else if !reading { self.draw() }
-                if let text, WriteForm.shown(in: Data(text.utf8)) { self.pageShowsUnsettled = true }
+                if reading, let text {
+                    let page = String(request.prefix { !$0.isNewline })
+                    if WriteForm.shown(in: text) { self.pagesUnsettled.insert(page) } else { self.pagesUnsettled.remove(page) }
+                }
                 done.resume(returning: text)
             }
         }
@@ -427,8 +430,12 @@ public final class AppHost: ObservableObject {
 
     /// Amend a record's own last write, send it again or let it go
     /// (InstantRecord::WriteStatus).
-    public func changeWrite(_ action: WriteAction, type: String, id: String, overrides: [String: String] = [:]) {
-        thread.run { self.change(action, type: type, id: id, overrides: overrides) }
+    /// `done` is told on the main thread what was wrong, or nil.
+    public func changeWrite(_ action: WriteAction, type: String, id: String, overrides: [String: String] = [:], done: ((String?) -> Void)? = nil) {
+        thread.run {
+            let problem = self.change(action, type: type, id: id, overrides: overrides)
+            if let done { DispatchQueue.main.async { done(problem) } }
+        }
         if action.sends { schedule.request() }
     }
 
@@ -463,15 +470,15 @@ public final class AppHost: ObservableObject {
         return problem
     }
 
-    // Whether a page the library drew shows a write the server has yet to
+    // The pages the library drew that show a write the server has yet to
     // answer. Screens are drawn after every pass, and a page when records
-    // changed, which an accepted write does not. The engine's thread's.
-    private var pageShowsUnsettled = false
+    // changed, which an accepted write does not. One stays here until it has
+    // been drawn without: a page that is being filled in is not drawn again at
+    // once. The engine's thread's.
+    private var pagesUnsettled: Set<String> = []
 
     private func followWrites() {
-        guard pageShowsUnsettled else { return }
-        pageShowsUnsettled = false
-        DispatchQueue.main.async { self.changed?() }
+        if !pagesUnsettled.isEmpty { DispatchQueue.main.async { self.changed?() } }
     }
 
     // Follow the server's events while in front, from the database now open.

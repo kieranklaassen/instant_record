@@ -205,6 +205,33 @@ class WriteStatusTest < Minitest::Test
     end
   end
 
+  def test_a_write_that_failed_and_a_later_one_that_was_refused_are_sent_again_in_the_order_written
+    in_browser do
+      note = settled_note
+      note.update!(title: "Old")
+      fail_on_server(note)
+      note.reload.update!(title: "New")
+      refuse_first(note, "No")
+      status = note.reload.write_status
+      assert_equal ["New", 2], [status.wrote["title"], status.returned]
+      status.retry!
+      assert_equal "New", InstantRecord::OutboxMutation.sole.changes_payload["title"]
+    end
+  end
+
+  def test_writes_that_came_back_in_the_same_moment_keep_their_order
+    in_browser do
+      6.times do
+        note = settled_note
+        note.update!(title: "One")
+        note.update!(title: "Two")
+        2.times { refuse_first(note, "No") }
+        InstantRecord::SyncNotice.update_all(created_at: Time.now.utc)
+        assert_equal "Two", note.write_status.wrote["title"]
+      end
+    end
+  end
+
   def test_letting_go_puts_every_returned_write_of_the_record_away
     in_browser do
       note = settled_note
@@ -270,6 +297,43 @@ class WriteStatusTest < Minitest::Test
     end
   end
 
+  def test_an_amend_of_one_column_does_not_win_back_another_the_server_changed_since
+    in_browser do
+      note = settled_note
+      note.hold_for = 60
+      note.update!(title: "Mine", owner: "me")
+      InstantRecord::Client.apply_change("type" => "Note", "id" => note.id, "operation" => "update", "version" => 5,
+        "hlc" => InstantRecord::HLC.from_time(Time.now.utc + 2, node: InstantRecord::HLC::SERVER_NODE),
+        "attributes" => row(note, title: "Theirs", at: Time.now.utc + 2))
+      assert_equal "Theirs", @model.find(note.id).title
+      @model.find(note.id).write_status.amend!("state" => "done")
+      payload = InstantRecord::OutboxMutation.sole.changes_payload
+      refute payload.key?("title"), payload.inspect
+      assert_equal ["done", "me"], payload.values_at("state", "owner")
+    end
+  end
+
+  def test_a_held_destroy_let_go_is_settled_again
+    in_browser do
+      note = settled_note
+      note.destroy!(hold_for: 60)
+      assert_equal "held", InstantRecord.write_status("Note", note.id).state
+      assert_equal "settled", InstantRecord.write_status("Note", note.id).let_go!.state
+    end
+  end
+
+  def test_in_a_staging_branch_an_amend_of_a_write_from_before_it_is_queued_and_stays_held
+    in_browser do
+      note = @model.create!(title: "Frist", hold_for: 60)
+      InstantRecord.singleton_class.class_eval { alias_method :unstubbed_branched?, :branched?; define_method(:branched?) { true } }
+      status = note.write_status.amend!("title" => "First")
+      assert_equal ["held", 2], [status.state, status.queued]
+      assert_equal %w[Frist First], InstantRecord::OutboxMutation.ordered.map { |mutation| mutation.changes_payload["title"] }
+    ensure
+      InstantRecord.singleton_class.class_eval { alias_method :branched?, :unstubbed_branched? }
+    end
+  end
+
   def test_an_amend_the_model_refuses_changes_nothing
     in_browser do
       note = @model.create!(title: "Good", hold_for: 60)
@@ -329,7 +393,6 @@ class WriteStatusTest < Minitest::Test
       note = settled_note
       assert_equal 1, marks
       note.destroy!
-      assert_equal 0, marks
       apply(note, "status" => "applied")
       assert_equal 0, marks, "an accepted destroy leaves none"
 
@@ -351,9 +414,9 @@ class WriteStatusTest < Minitest::Test
       assert_equal [1, 2], [model.count, marks]
       assert InstantRecord::SyncMetadata.get(namespaced)
 
-      InstantRecord::SyncMetadata.delete(namespaced)
       InstantRecord::Client.reset("types" => ["Note"])
-      assert_equal 0, marks
+      assert_equal 1, marks
+      assert InstantRecord::SyncMetadata.get(namespaced)
     end
   end
 
@@ -372,6 +435,30 @@ class WriteStatusTest < Minitest::Test
     end
     assert_equal %w[rejected failed conflict], @heard.map(&:kind)
     assert_equal %w[Refused Failed Unsent], @heard.map { |status| status.wrote["title"] }
+  end
+
+  def test_the_model_hears_of_the_write_that_came_back_and_not_of_one_queued_behind_it
+    in_browser do
+      note = @model.create!(title: "Refused")
+      note.update!(title: "Behind")
+      refuse_first(note, "No")
+      heard = @heard.sole
+      assert_equal ["returned", "No", "Refused"], [heard.state, heard.reason, heard.wrote["title"]]
+      assert_equal "waiting", InstantRecord.write_status("Note", note.id).state
+    end
+  end
+
+  def test_a_write_the_model_makes_then_is_listed_for_the_pages
+    told = nil
+    InstantRecord::Client.notifier = Class.new { define_method(:records_changed) { told = InstantRecord::Client.changes_notice } }.new
+    model = syncable_model("Note") { on_returned_write { |_status| create!(id: "draft", title: "Draft") } }
+    InstantRecord.sync(model)
+    in_browser do
+      note = model.create!(title: "Refused")
+      refuse(note, "No")
+      InstantRecord::Client.notify_changed
+    end
+    assert_includes told, '"id":"draft"'
   end
 
   def test_an_accepted_write_tells_the_model_nothing
@@ -415,6 +502,7 @@ class WriteStatusTest < Minitest::Test
       InstantRecord.mutate("Note.rename_note", { "id" => note.id, "title" => "Renamed" })
       status = note.reload.write_status
       assert_equal ["waiting", "mutator", "Renamed"], [status.state, status.operation, status.wrote["title"]]
+      assert_empty status.actions, "its arguments are not columns"
 
       apply(nil, "status" => "rejected", "reason" => "Not now")
       status = note.reload.write_status
@@ -425,6 +513,28 @@ class WriteStatusTest < Minitest::Test
       assert_equal "Renamed again", note.reload.title
       apply(nil, "status" => "applied", "records" => [])
       assert note.write_status.settled?
+    end
+  end
+
+  def test_an_action_s_notice_goes_when_a_row_it_touched_belongs_to_someone_else_now
+    secret = syncable_model("Secret")
+    InstantRecord.sync(@model, secret)
+    @model.define_singleton_method(:reveal) { |args| secret.find(args["id"]).update!(title: args["title"]) }
+    @model.sync_action :reveal
+    in_browser do
+      row = settled_note(secret)
+      2.times do
+        InstantRecord.mutate("Note.reveal", { "id" => row.id, "title" => "Private" })
+        apply(nil, "status" => "rejected", "reason" => "No")
+      end
+      InstantRecord.mutate("Note.reveal", { "id" => row.id, "title" => "Private" })
+      fail_on_server(InstantRecord::OutboxMutation.sole)
+      assert_equal 3, InstantRecord.write_status("Secret", row.id).returned
+
+      InstantRecord::Client.reset("types" => ["Secret"])
+      assert_equal "none", InstantRecord.write_status("Secret", row.id).state
+      assert_equal 0, InstantRecord::SyncNotice.count
+      assert_empty InstantRecord::Client.quarantined_mutations
     end
   end
 
@@ -441,6 +551,18 @@ class WriteStatusTest < Minitest::Test
       done = InstantRecord::WriteStatus.answer("action" => "write_amend", "type" => "Note", "id" => note.id, "overrides" => { "title" => "Fine" })
       assert_equal ["waiting", []], [done["statuses"].sole["state"], done["notices"]]
       assert_raises(ArgumentError) { InstantRecord::WriteStatus.answer("action" => "write_delete", "type" => "Note", "id" => note.id) }
+    end
+  end
+
+  def test_a_form_s_untouched_fields_are_not_changes
+    in_browser do
+      note = @model.create!(title: "Mine", state: nil, owner: "me")
+      InstantRecord::WriteStatus.answer("action" => "write_amend", "type" => "Note", "id" => note.id,
+        "overrides" => { "title" => "Mine, shorter", "state" => "", "owner" => "me" })
+      sent = InstantRecord::OutboxMutation.ordered.last.changes_payload
+      assert_equal "Mine, shorter", sent["title"]
+      refute sent.key?("state")
+      assert_nil note.reload.state
     end
   end
 
@@ -474,7 +596,7 @@ class WriteStatusTest < Minitest::Test
   end
 
   def fail_on_server(note)
-    mutation = InstantRecord::OutboxMutation.where(record_id: note.id).sole
+    mutation = note.is_a?(InstantRecord::OutboxMutation) ? note : InstantRecord::OutboxMutation.where(record_id: note.id).sole
     was = InstantRecord.config.max_server_error_retries
     InstantRecord.config.max_server_error_retries = 1
     InstantRecord::Client.apply_prepared_sync(push: { status: 500, body: "", mutation_ids: [mutation.id] })

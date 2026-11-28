@@ -52,7 +52,8 @@ module InstantRecord
       after_validation { @hold_for = nil if errors.any? } if respond_to?(:after_validation)
       after_save       { @hold_for = nil }
       after_destroy    { @hold_for = nil }
-      after_destroy    { InstantRecord::WriteStatus.forget(self.class.name, id) if InstantRecord.browser? }
+      # One of this device's own is forgotten once the server accepts it: it may yet be undone.
+      after_destroy    { InstantRecord::WriteStatus.forget(self.class.name, id) if InstantRecord.browser? && InstantRecord::Client.applying_remote? }
       after_rollback   { @hold_for = nil } if respond_to?(:after_rollback)
 
       # Server-originated writes (jobs, console, seeds) are change-logged so
@@ -418,9 +419,16 @@ module InstantRecord
     end
 
     # A held write takes the changes of this save into itself. It keeps its
-    # place, its release and the snapshot that undoing it goes back to.
+    # place, its release and the snapshot that undoing it goes back to. A column
+    # that a newer server change has since taken over is let go of: with its new
+    # clock this write would win it back.
     def rewrite_outbox_mutation(mutation, changes, hlc)
-      mutation.update!(changes_payload: (mutation.changes_payload || {}).merge(changes))
+      kept = mutation.changes_payload || {}
+      if mutation.operation == "update"
+        current = InstantRecord.wire_attributes(attributes)
+        kept = kept.select { |name, value| current[name] == value }
+      end
+      mutation.update!(changes_payload: kept.merge(changes))
       InstantRecord::HLC.set_mutation_hlc(mutation.id, hlc)
       InstantRecord::HLC.set_row_hlc(self.class.name, id, hlc, force: true)
       @last_outbox_mutation_id = mutation.id

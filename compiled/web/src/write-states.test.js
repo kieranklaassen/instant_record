@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { failurePage, isWriteAction, isWriteRead, watchWriteStates, writeRoute } from "./write-states.js";
+import { failurePage, isWriteAction, isWriteRead, localPath, watchWriteStates, writeRoute } from "./write-states.js";
 
 const page = (...states) => ({
+  querySelector: () => null,
   querySelectorAll: () => states.filter((one) => ["waiting", "held"].includes(one.writeState)).map((dataset) => ({ dataset })),
 });
 
@@ -47,6 +48,27 @@ test("a page that shows a held write is drawn again when the hold ends, once", (
   assert.deepEqual(waits.map(([, ms]) => ms), [5050]);
   waits[0][0]();
   assert.equal(drawn, 1);
+});
+
+test("a page is not drawn again under an open form, and is once it closes", () => {
+  let drawn = 0;
+  let open = true;
+  const watch = watchWriteStates({
+    page: { ...page({ writeState: "waiting" }), querySelector: () => (open ? {} : null) },
+    redraw: () => { drawn++; },
+  });
+  watch.heard("drain.instant_record");
+  watch.toggled();
+  assert.equal(drawn, 0);
+  open = false;
+  watch.toggled();
+  watch.toggled();
+  assert.equal(drawn, 1);
+});
+
+test("only a path of this site is gone back to", () => {
+  assert.equal(localPath("/notes?a=1"), "/notes?a=1");
+  for (const path of ["//elsewhere.test", "/\\elsewhere.test", "https://elsewhere.test", "", null]) assert.equal(localPath(path), "/");
 });
 
 test("what went wrong is shown as text, with a way back that stays here", () => {

@@ -17,7 +17,7 @@ import { createStreamLeader } from "./stream-leader.js";
 import { parseRules, resolveSyncContext } from "./sync-context.js";
 import { runDrain } from "./sync-drain.js";
 import { nextSyncAction } from "./sync-schedule.js";
-import { failurePage, isWriteAction, isWriteRead, writeRoute } from "./write-states.js";
+import { failurePage, isWriteAction, isWriteRead, localPath, writeRoute } from "./write-states.js";
 
 const QUIET_MS = 30;
 const DRAIN_RETRY_BASE_MS = 500;
@@ -259,7 +259,13 @@ export function createWorkerRuntime({
       return withDb("readonly", () => host.notices({ action: "list" }));
     }
     // How writes stand is read for every page that shows it, and writes nothing.
-    if (isWriteRead(action)) return withDb("readonly", () => host.notices(payload));
+    const reading = isWriteRead(action);
+    if (branches.isActive() && (reading || isWriteAction(action))) {
+      const answered = branches.host().notices(payload);
+      if (!reading && answered.ok) emitBranchState(branches.inspect());
+      return answered;
+    }
+    if (reading) return withDb("readonly", () => host.notices(payload));
     const result = await withDb("readwrite", save => {
       const resolved = host.notices(payload);
       if (resolved.ok) {
@@ -331,8 +337,7 @@ export function createWorkerRuntime({
     const headers = [];
     let responseBody = "";
     if (status === 303) {
-      const target = returnTo && returnTo.startsWith("/") && !returnTo.startsWith("//") ? returnTo : "/";
-      headers.push(["Location", target]);
+      headers.push(["Location", localPath(returnTo)]);
     } else if (!result.ok && !route.json && isWriteAction(route.action)) {
       headers.push(["Content-Type", "text/html; charset=utf-8"]);
       responseBody = failurePage(result.error, returnTo);

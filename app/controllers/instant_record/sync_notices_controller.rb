@@ -79,7 +79,8 @@ module InstantRecord
 
     def safe_return_to
       target = params[:return_to].to_s
-      return target if target.start_with?("/") && !target.start_with?("//")
+      # A browser reads a backslash as a slash.
+      return target if target.start_with?("/") && !target.start_with?("//") && !target.include?("\\")
 
       "/"
     end

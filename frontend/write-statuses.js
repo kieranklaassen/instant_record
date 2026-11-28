@@ -107,8 +107,10 @@ export function createWriteStatusesStore({ recordType, call, onChange = () => {}
     amend: (id, overrides) => act("amend", id, overrides),
     retry: (id) => act("retry", id),
     letGo: (id) => act("let_go", id),
+    // What was watched is asked about anew by the next `watch`.
     dispose() {
       asked++
+      ids = []
       clear()
     },
   }

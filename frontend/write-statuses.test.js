@@ -91,6 +91,19 @@ test("a read answered after a later action does not undo it", async () => {
   assert.equal(store.of("a").state, "waiting")
 })
 
+test("a watch begun, disposed of and begun again has its answer, as React does in development", async () => {
+  const { store, asked } = setup(async (input) => {
+    await after(5)
+    return { ok: true, statuses: input.ids.map((id) => status(id, "waiting")) }
+  })
+  const first = store.watch(["a"])
+  store.dispose()
+  await store.watch(["a"])
+  await first
+  assert.equal(asked.length, 2)
+  assert.equal(store.of("a").state, "waiting")
+})
+
 test("a hold that ends is read again", async () => {
   let state = "held"
   const { store, asked } = setup(() => ({ ok: true, statuses: [status("a", state, { release_at: new Date(Date.now() + 20).toISOString() })] }))
