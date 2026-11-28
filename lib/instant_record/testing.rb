@@ -711,7 +711,15 @@ module InstantRecord
         end
         home = ENV["HOME"]
         candidates << File.join(home, ".cache/instant-record-tools/toolchain.env") if home && !home.empty?
-        candidates.find { |path| File.file?(path) }
+        return explicit if explicit.is_a?(Compiler::Toolchain)
+
+        candidates.find { |path| File.file?(path) } || toolchain_gem
+      end
+
+      def toolchain_gem
+        Compiler::ToolchainGem.find
+      rescue Compiler::BuildError
+        nil
       end
 
       def find_wasm(explicit, search_roots)
@@ -747,7 +755,7 @@ module InstantRecord
       end
 
       def find_web_node_modules(toolchain_path, search_roots)
-        if toolchain_path && File.file?(toolchain_path)
+        if toolchain_path.is_a?(Compiler::Toolchain) || (toolchain_path && File.file?(toolchain_path))
           tc = Compiler::Toolchain.load(toolchain_path)
           configured = tc["WEB_NODE_MODULES"]
           return configured if configured && File.directory?(configured)

@@ -1,0 +1,10 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "instant_record/try"
+
+begin
+  InstantRecord::Try.run
+rescue InstantRecord::Try::Error, InstantRecord::Compiler::BuildError => e
+  abort e.message
+end

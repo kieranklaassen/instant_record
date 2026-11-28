@@ -1,10 +1,15 @@
 namespace :instant_record do
-  toolchain_path = lambda do
-    ENV.fetch("INSTANT_RECORD_TOOLCHAIN") { Rails.root.join("config/instant_record_toolchain.env") }
-  end
+  toolchain_files = -> { [Rails.root.join("config/instant_record_toolchain.env").to_s] }
 
-  require_toolchain = lambda do |path|
-    abort "No toolchain file at #{path}. Run bin/rails generate instant_record:install, or set INSTANT_RECORD_TOOLCHAIN." unless File.file?(path)
+  # Raises Compiler::Toolchain::Missing, a BuildError, with the command to run.
+  toolchain = -> { InstantRecord::Compiler::Toolchain.resolve(files: toolchain_files.call) }
+
+  # For tasks that only use what a toolchain holds where there is one.
+  any_toolchain = lambda do
+    require "instant_record/compiler"
+    InstantRecord::Compiler::Toolchain.find(files: toolchain_files.call)
+  rescue InstantRecord::Compiler::BuildError
+    nil
   end
 
   settings = -> { Rails.application.config.instant_record }
@@ -31,7 +36,7 @@ namespace :instant_record do
       **schema_options.call,
       models: models.map(&:name),
       sync_windows: sync_windows,
-      toolchain: toolchain_path.call,
+      toolchain: toolchain.call,
       endpoint: ENV.fetch("SYNC_ENDPOINT") { mount_path.call },
       mount_path: mount_path.call,
       island: app_island.call,
@@ -56,7 +61,6 @@ namespace :instant_record do
   task compile: :environment do
     # The options first: asking for them is what loads the compiler.
     options = compiler_options.call
-    require_toolchain.call(options[:toolchain])
     output = InstantRecord::Compiler.build(**options)
     puts "Compiled browser site: #{output}"
   rescue InstantRecord::Compiler::BuildError, ArgumentError => e
@@ -93,7 +97,6 @@ namespace :instant_record do
   desc "Build this Rails app, with its app/screens, as libraries a native app links: instant_record:native[iphonesimulator] or [iphoneos]"
   task :native, [:target] => :environment do |_task, args|
     options = compiler_options.call
-    require_toolchain.call(options[:toolchain])
     output = InstantRecord::Compiler.build_native(
       **options.except(:shell_snapshot),
       target: args[:target],
@@ -144,7 +147,6 @@ namespace :instant_record do
     models = InstantRecord.syncable_models.map(&:name)
     builder = lambda do
       options = compiler_options.call
-      require_toolchain.call(options[:toolchain])
       InstantRecord::Compiler.build_native(**options.except(:shell_snapshot), out: $stderr)
     end
 
@@ -174,10 +176,8 @@ namespace :instant_record do
   task :doctor, [:target] => :environment do |_task, args|
     require "instant_record/compiler"
     Rails.application.eager_load!
-    toolchain = toolchain_path.call
-    require_toolchain.call(toolchain)
     report = InstantRecord::Compiler.doctor(
-      toolchain: toolchain,
+      toolchain: toolchain.call,
       target: args[:target] || :wasm,
       web_dir: Rails.root.join("tmp/instant_record/compiled/web"),
       **schema_options.call,
@@ -186,6 +186,8 @@ namespace :instant_record do
     )
     puts report
     abort "Doctor check failed." unless report.ok?
+  rescue InstantRecord::Compiler::BuildError, ArgumentError => e
+    abort e.message
   end
 
   namespace :schema do
@@ -263,7 +265,7 @@ namespace :instant_record do
       wasm_path: flags["--wasm"] || (args[:wasm].to_s.empty? ? ENV["WASM"] : args[:wasm]) || positional[1],
       db_path: flags["--db"] || ENV["DB"],
       root: in_rails ? Rails.root : nil,
-      toolchain: in_rails ? toolchain_path.call : nil,
+      toolchain: in_rails ? any_toolchain.call : nil,
       json: flags["--json"] || ENV["JSON"] == "1",
       allow_digest_mismatch: flags["--allow-digest-mismatch"] || ENV["ALLOW_DIGEST_MISMATCH"] == "1",
       stop_on_fault: flags["--stop-on-fault"] || ENV["STOP_ON_FAULT"] == "1",
