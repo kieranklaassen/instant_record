@@ -5,7 +5,7 @@
     "device": "iPad",
     "os": "iOS 27.2 (24B8117)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -14,7 +14,7 @@
     "device": "iPad",
     "os": "iOS 27.2 (24B8117)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -23,7 +23,7 @@
     "device": "iPad",
     "os": "iOS 27.2 (24B8117)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -32,7 +32,7 @@
     "device": "iPad",
     "os": "iOS 27.2 (24B8117)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -41,7 +41,7 @@
     "device": "iPad",
     "os": "iOS 27.2 (24B8117)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -50,7 +50,7 @@
     "device": "iPhone",
     "os": "iOS 27.2 (24B8117)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -59,7 +59,7 @@
     "device": "iPhone",
     "os": "iOS 27.2 (24B8117)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -68,7 +68,7 @@
     "device": "iPhone",
     "os": "iOS 27.2 (24B8117)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -77,7 +77,7 @@
     "device": "iPhone",
     "os": "iOS 27.2 (24B8117)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -86,7 +86,7 @@
     "device": "iPhone",
     "os": "iOS 27.2 (24B8117)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -95,7 +95,7 @@
     "device": "iPhone Duo",
     "os": "iOS 27.2 (24B91016s)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -104,7 +104,7 @@
     "device": "iPhone Duo",
     "os": "iOS 27.2 (24B91016s)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -113,7 +113,7 @@
     "device": "iPhone Duo",
     "os": "iOS 27.2 (24B91016s)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -122,7 +122,7 @@
     "device": "iPhone Duo",
     "os": "iOS 27.2 (24B91016s)",
     "date": "2026-11-28",
-    "commit": "c09f643",
+    "commit": "dfa5d2d+",
     "state": "pass"
   },
   {
@@ -131,9 +131,8 @@
     "device": "iPhone Duo",
     "os": "iOS 27.2 (24B91016s)",
     "date": "2026-11-28",
-    "commit": "c09f643",
-    "state": "fail",
-    "note": "XCTAssertTrue failed - Not reached: \"Send words\" Button"
+    "commit": "dfa5d2d+",
+    "state": "pass"
   },
   {
     "scenario": "hybrid",

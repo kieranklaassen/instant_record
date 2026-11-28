@@ -1,4 +1,7 @@
 module Proof
+  # A run that was asked for wrongly.
+  Refused = Class.new(StandardError)
+
   # One thing a person would want proven. Its checks are the test methods of
   # `tests`, a class in the app's UI tests, or the runner's own when it has none.
   Scenario = Struct.new(:key, :title, :rails, :app, :tests, :devices, :needs, :device_ready, :drawn_by, :generate, keyword_init: true) do
@@ -46,7 +49,7 @@ module Proof
     return SCENARIOS if names.empty?
 
     unknown = names - SCENARIOS.map(&:key)
-    raise ArgumentError, "No scenario is named #{unknown.join(", ")}. They are #{SCENARIOS.map(&:key).join(", ")}." if unknown.any?
+    raise Refused, "No scenario is named #{unknown.join(", ")}. They are #{SCENARIOS.map(&:key).join(", ")}." if unknown.any?
 
     SCENARIOS.select { |scenario| names.include?(scenario.key) }
   end

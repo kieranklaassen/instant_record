@@ -12,15 +12,29 @@ module Proof
     TABLE = File.join(Workspace::REPO, "docs/ios/proof.md")
 
     # `team` and `device` run on an attached iPhone.
-    def initialize(scenarios, out: $stdout, team: ENV["TEAM"], device: ENV["DEVICE"], results: Results.new(RESULTS), table: TABLE, toolchain: Workspace.toolchain, commit: nil)
+    def initialize(scenarios, out: $stdout, team: ENV["TEAM"], device: ENV["DEVICE"], results: Results.new(RESULTS), table: TABLE, toolchain: Workspace.toolchain, commit: nil, lock: File.join(Workspace::REPO, "tmp/proof/.lock"))
       @scenarios, @out, @team, @device, @results, @table, @toolchain = scenarios, out, team, device, results, table, toolchain
+      @lock = lock
       @commit = commit || Proof.commit
       @workspaces, @simulators, @servers = {}, {}, []
-      raise ArgumentError, "Give DEVICE and TEAM together: a phone takes only an app that is signed" if @team.to_s.empty? != @device.to_s.empty?
+      raise Refused, "Give DEVICE and TEAM together: a phone takes only an app that is signed" if @team.to_s.empty? != @device.to_s.empty?
     end
 
     # True when nothing failed. What did not run is not a failure, and is said.
     def run
+      FileUtils.mkdir_p(File.dirname(@lock))
+      # A second run would pull the working copies from under the first.
+      alone = File.open(@lock, "w")
+      raise Refused, "Another native:prove is running in this checkout" unless alone.flock(File::LOCK_EX | File::LOCK_NB)
+
+      prove_all
+    ensure
+      alone&.close
+    end
+
+    private
+
+    def prove_all
       previous = trap("TERM") { raise Interrupt }
       @scenarios.each { |scenario| places(scenario).each { |place| prove(scenario, place) } }
       failed = @seen.to_a.count { |row| row["state"] == "fail" }
@@ -34,8 +48,6 @@ module Proof
       @results.save
       File.write(@table, @results.markdown)
     end
-
-    private
 
     def phone? = !@device.to_s.empty?
     def places(scenario) = phone? ? ["iPhone (attached)"] : scenario.devices

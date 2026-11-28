@@ -2,7 +2,7 @@
 
 Written by `bundle exec rake native:prove` from `native/ios/proof/results.json`. Do not edit it. Each line is the last run of one check, and a check that has not run says so. [How to run them](../../native/ios/proof/README.md).
 
-30 passed, 1 failed, 17 did not run. A commit with a `+` had changes that were not committed.
+31 passed, 0 failed, 17 did not run. A commit with a `+` had changes that were not committed.
 
 Nothing here ran on a real iPhone unless a line names one. A check that passed was seen in that place, on that commit, and no more than that.
 
@@ -33,21 +33,21 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| Controls are drawn and can be reached | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | c09f643 | pass |
-| A toggle and a stepper reach Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | c09f643 | pass |
-| A picker reaches Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | c09f643 | pass |
-| Typed words reach Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | c09f643 | pass |
-| A confirmation is asked and heard | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | c09f643 | pass |
-| Controls are drawn and can be reached | iPad | iOS 27.2 (24B8117) | 2026-11-28 | c09f643 | pass |
-| A toggle and a stepper reach Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-28 | c09f643 | pass |
-| A picker reaches Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-28 | c09f643 | pass |
-| Typed words reach Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-28 | c09f643 | pass |
-| A confirmation is asked and heard | iPad | iOS 27.2 (24B8117) | 2026-11-28 | c09f643 | pass |
-| Controls are drawn and can be reached | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | c09f643 | pass |
-| A toggle and a stepper reach Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | c09f643 | pass |
-| A picker reaches Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | c09f643 | pass |
-| Typed words reach Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | c09f643 | **fail**: XCTAssertTrue failed - Not reached: "Send words" Button |
-| A confirmation is asked and heard | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | c09f643 | pass |
+| Controls are drawn and can be reached | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| A toggle and a stepper reach Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| A picker reaches Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| Typed words reach Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| A confirmation is asked and heard | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| Controls are drawn and can be reached | iPad | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| A toggle and a stepper reach Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| A picker reaches Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| Typed words reach Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| A confirmation is asked and heard | iPad | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| Controls are drawn and can be reached | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | dfa5d2d+ | pass |
+| A toggle and a stepper reach Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | dfa5d2d+ | pass |
+| A picker reaches Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | dfa5d2d+ | pass |
+| Typed words reach Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | dfa5d2d+ | pass |
+| A confirmation is asked and heard | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | dfa5d2d+ | pass |
 
 ## The Mac app
 

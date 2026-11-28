@@ -46,12 +46,12 @@ namespace :native do
   desc "Prove the iOS apps in the simulator and write docs/ios/proof.md: all scenarios, or native:prove[hybrid mac] (native/ios/proof)"
   task :prove, [:scenarios] do |_task, args|
     require_relative "native/ios/proof/lib/runner"
-    runner = begin
-      Proof::Runner.new(Proof.choose(args[:scenarios].to_s.split))
-    rescue ArgumentError => e
+    begin
+      passed = Proof::Runner.new(Proof.choose(args[:scenarios].to_s.split)).run
+    rescue Proof::Refused => e
       abort e.message
     end
-    abort "Something failed." unless runner.run
+    abort "Something failed." unless passed
   end
 
   namespace :prove do

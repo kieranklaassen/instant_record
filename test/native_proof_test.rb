@@ -15,7 +15,7 @@ class NativeProofTest < Minitest::Test
   end
 
   def runner(keys, **given)
-    Proof::Runner.new(Proof.choose(keys), **{ out: StringIO.new, team: nil, device: nil, results: results, table: File.join(@folder, "proof.md"), commit: "abc1234" }.merge(given))
+    Proof::Runner.new(Proof.choose(keys), **{ out: StringIO.new, team: nil, device: nil, results: results, table: File.join(@folder, "proof.md"), commit: "abc1234", lock: File.join(@folder, "lock") }.merge(given))
   end
 
   def test_the_table_is_what_the_results_say
@@ -23,7 +23,7 @@ class NativeProofTest < Minitest::Test
   end
 
   def test_an_unknown_scenario_is_named_with_those_there_are
-    error = assert_raises(ArgumentError) { Proof.choose(%w[hybrid nonsense]) }
+    error = assert_raises(Proof::Refused) { Proof.choose(%w[hybrid nonsense]) }
     assert_match "nonsense", error.message
     assert_match "broken_release", error.message
     assert_equal Proof::SCENARIOS, Proof.choose([])
@@ -79,8 +79,8 @@ class NativeProofTest < Minitest::Test
   end
 
   def test_a_phone_is_given_a_team_and_not_what_reads_a_simulator_s_disk
-    assert_raises(ArgumentError) { runner(%w[compiled], device: "udid") }
-    assert_raises(ArgumentError) { runner(%w[compiled], team: "ABC") }
+    assert_raises(Proof::Refused) { runner(%w[compiled], device: "udid") }
+    assert_raises(Proof::Refused) { runner(%w[compiled], team: "ABC") }
     all = results
     assert runner(%w[release], device: "udid", team: "ABC", results: all, toolchain: "x").run
     assert_equal [["iPhone (attached)", "not_run"]], all.rows.map { |row| row.values_at("device", "state") }
@@ -115,6 +115,16 @@ class NativeProofTest < Minitest::Test
     assert_match "error: no such thing", error.message
     error = assert_raises(Proof::Trouble) { Proof::Sh.run("sleep", "30", log: log, seconds: 0.3) }
     assert_match "longer than", error.message
+  end
+
+  def test_two_runs_do_not_share_a_working_copy
+    subject = runner(%w[mac])
+    subject.define_singleton_method(:prove_all) { true }
+    File.open(File.join(@folder, "lock"), "w") do |file|
+      file.flock(File::LOCK_EX)
+      assert_match "Another native:prove", assert_raises(Proof::Refused) { subject.run }.message
+    end
+    assert subject.run
   end
 
   def test_names_read_as_sentences
