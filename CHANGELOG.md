@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Motion, gestures and local state in Ruby screens** (`docs/ios/motion.md`). Transitions, springs, staggers, matched and zoom transitions, scroll effects, key frames, symbol effects and haptics as styles; `on_drag`, `on_swipe_away`, `on_hold`, `on_pinch`, `on_turn`, `on_taps`, `on_pull` and `drag_order`; and values the view keeps (`local_value`, `carousel`, `styled("shown")`). Styles are one checked table, `InstantRecord::Native::Vocabulary`, and in development a wrong name or value is told of in the log.
 - **Over-the-air releases of pages drawn on the device.** `instant_record:release` signs the WebAssembly site; an app with `Releases` takes it, verifies every file, tries it in a hidden web view and uses it with or without a network (`docs/ios/updates.md`).
 - **Kinds of app.** `--standalone` for an app with no server. The styles and scripts of device pages are carried in the app. 34 more Ruby elements, and SwiftUI's modifiers on any of them with `styled`. Two panes on iPad, Mac and iPhone Duo.
 - **The device, by name, from Ruby, pages and SwiftUI.** `Capabilities` calls sound, speech, haptics, location, Face ID, keychain, local notifications and more as `native:haptics.play`, `InstantRecord.call("haptics.play")` or `capabilities.call`. What asks the person is added by group, and any other API with `capabilities.add`.
