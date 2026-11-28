@@ -84,6 +84,7 @@ namespace :instant_record do
     out = Rails.root.join("public/native_release").to_s
     stages = InstantRecord::Native::ReleaseStages.new(out: out, key: File.read(key))
     before = stages.latest("stable")
+    Rake::Task["instant_record:release_check"].invoke if Rake::Task.task_defined?("instant_record:release_check")
     made = InstantRecord::Native::Release.new(site: site, out: out, key: File.read(key), before: before && stages.release(before)).write
     stages.offer(made[:number])
     puts "Release #{made[:number]}: #{made[:files]} files, #{made[:bytes]} bytes. Deploy public/native_release."

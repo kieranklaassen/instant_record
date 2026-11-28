@@ -71,7 +71,9 @@ module InstantRecord
 
         entries = (list(channel)&.fetch("releases") || []).reject { |entry| entry["number"] == number }
         entries << { "number" => number, "percent" => percent, "requires" => release["requires"] }
-        write(channel, entries.sort_by { |entry| -entry["number"] }.first(KEPT))
+        entries = entries.sort_by { |entry| -entry["number"] }
+        # What all phones are offered stays, however many are tried after it.
+        write(channel, entries.first(KEPT) | [entries.find { |entry| entry["percent"] == 100 }].compact)
         # The list for apps that name no channel has no shares.
         everyone if channel == "stable"
         list(channel)

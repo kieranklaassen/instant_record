@@ -36,9 +36,11 @@ module InstantRecord
       end
 
       NAMES = { none: "Nothing to ship", deploy: "A deploy", release: "A signed release", build: "An App Store build" }.freeze
-      # Where `built:` is given to Releases, in Swift that is no comment.
-      BUILT = /(\bReleases\((?:[^()]|\([^()]*\))*?\bbuilt:\s*)(\d[\d_]*)/
-      RELEASES = /=\s*(?:InstantRecordNative\.)?Releases\(/
+      # Where Swift makes a Releases, and the number it gives as built.
+      RELEASES = /\bReleases\b(?:\.init|[?!]?\s*=\s*\.init)?\s*\(/
+      BUILT = /\bbuilt:\s*(\d[\d_]*)\s*[,)]/
+      # A Releases got some other way is still one.
+      NAMED = /\bReleases\b(?![?!]?\s*=\s*nil\b)/
 
       attr_reader :root, :marker
 
@@ -48,7 +50,7 @@ module InstantRecord
         @root = File.realpath(root.to_s)
         @marker = Marker.new(@root)
         screens = Dir[File.join(@root, "app/screens/**/*.rb")].any? if screens.nil?
-        @classifier = Classifier.new(staged: staged, compiles: compiles?, screens: screens, releases: takes_releases?, rules: rules)
+        @classifier = Classifier.new(staged: staged, compiles: screens || compiles?, screens: screens, releases: takes_releases?, rules: rules)
       end
 
       def decide
@@ -66,7 +68,7 @@ module InstantRecord
 
       # Nothing that is shipped may differ from the commit it is recorded as.
       def require_clean
-        dirty = git("status", "--porcelain", "-z", "--untracked-files=all", "--", ":/").split("\0").map { |line| line[3..] }.compact
+        dirty = git("status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none", "--", ":/").split("\0").map { |line| line[3..] }.compact
         dirty = dirty.map { |path| inside(path) }.reject { |path| path == Marker::FILE || path.start_with?("public/native_release/") }
         raise Refused, "Commit these first: what is shipped is recorded by its commit.\n  #{dirty.first(10).join("\n  ")}" if dirty.any?
       end
@@ -76,22 +78,29 @@ module InstantRecord
       # The app's Swift files that make a Releases.
       def swift
         Dir[File.join(@root, "{native/ios,ios,native}/**/*.swift")].uniq.reject { |path| path.include?("/.build/") }
-          .select { |path| RELEASES.match?(uncommented(File.read(path))) }
+          .reject { |path| path.include?("/InstantRecordNative/") || path.match?(/Tests?\//) }
+          .select { |path| NAMED.match?(uncommented(File.read(path))) }
       end
 
-      def built = swift.filter_map { |path| uncommented(File.read(path))[BUILT, 2]&.delete("_")&.to_i }.max
+      def built = swift.flat_map { |path| numbers(text = File.read(path)).compact.map { |range| text[range].delete("_").to_i } }.max
 
       # The number the app's library matches, in its Swift, so that no older
       # release replaces what it was built with. Gives what undoes it.
       def fill_built(number)
         files = swift
-        missing = files.reject { |path| BUILT.match?(uncommented(File.read(path))) }
+        missing = files.select { |path| (found = numbers(File.read(path))).empty? ? made_here?(files, path) : found.any?(&:nil?) }
         raise Refused, "Give Releases in #{missing.map { |path| inside_root(path) }.join(", ")} `built: 0`, and it is filled in: without it an older release would replace the library" if missing.any?
         raise Refused, "The app has built #{built}, and a number only rises" if files.any? && built.to_i >= number
 
         before = files.to_h { |path| [path, File.read(path)] }
-        before.each { |path, text| File.write(path, fill(text, number)) }
-        -> { before.each { |path, text| File.write(path, text) } }
+        undo = -> { before.each { |path, text| File.write(path, text) } }
+        begin
+          before.each { |path, text| File.write(path, fill(text, number)) }
+        rescue StandardError
+          undo.call
+          raise
+        end
+        undo
       end
 
       # Whether the app links a library of compiled Ruby.
@@ -99,13 +108,17 @@ module InstantRecord
 
       def projects = Dir[File.join(@root, "{native/ios,ios}/*.xcodeproj")] + Dir[File.join(@root, "native/ios/*/*.xcodeproj")]
 
-      def project(name = nil)
-        found = projects
-        found = found.select { |path| File.basename(path, ".xcodeproj") == name } if name
-        raise Refused, "No Xcode project#{" #{name}" if name} in native/ios" if found.empty?
-        raise Refused, "Say which app: APP=#{found.map { |path| File.basename(path, ".xcodeproj") }.join(" or APP=")}" if found.size > 1
+      def project
+        raise Refused, "No Xcode project in native/ios" if projects.empty?
 
-        found.first
+        projects.first
+      end
+
+      # One record cannot say what two apps have.
+      def require_one_app
+        return if projects.size < 2
+
+        raise Refused, "#{Marker::FILE} is for one app, and there are #{projects.map { |path| File.basename(path, ".xcodeproj") }.join(" and ")}. Ship them by hand"
       end
 
       def archive_command(project, number)
@@ -136,7 +149,7 @@ module InstantRecord
         raise Refused, "#{Marker::FILE} names a commit that is not here: #{commit}" unless commit.match?(/\A\h{7,64}\z/) && git?("cat-file", "-e", "#{commit}^{commit}")
 
         (@changed ||= {})[commit] ||= begin
-          lines = git("diff", "--name-status", "--no-renames", "-z", commit, "--", ":/").split("\0").each_slice(2).to_a
+          lines = git("diff", "--name-status", "--no-renames", "--no-relative", "--no-ext-diff", "--ignore-submodules=none", "-z", commit, "--", ":/").split("\0").each_slice(2).to_a
           lines += git("ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/").split("\0").map { |path| ["A", path] }
           lines.uniq(&:last).filter_map do |status, full|
             path = inside(full)
@@ -166,15 +179,31 @@ module InstantRecord
 
       def fill(text, number)
         # A comment is kept as it is, and its length too.
-        blank = uncommented(text)
-        out = +""
-        at = 0
-        while (match = BUILT.match(blank, at))
-          out << text[at...match.begin(2)] << number.to_s
-          at = match.end(2)
-        end
-        out << text[at..]
+        numbers(text).compact.reverse_each.with_object(text.dup) { |range, out| out[range] = number.to_s }
       end
+
+      # For each Releases that is made: where its built number is, or nil when
+      # it has none that is written out.
+      def numbers(text)
+        blank = uncommented(text)
+        found = []
+        at = 0
+        while (match = RELEASES.match(blank, at))
+          at = match.end(0)
+          depth = 1
+          to = at
+          while depth.positive? && to < blank.length
+            depth += { "(" => 1, ")" => -1 }.fetch(blank[to], 0)
+            to += 1
+          end
+          built = BUILT.match(blank[at...to])
+          found << (built && ((at + built.begin(1))...(at + built.end(1))))
+        end
+        found
+      end
+
+      # A file that only names Releases may be given one by another.
+      def made_here?(files, path) = files.none? { |other| other != path && numbers(File.read(other)).any? }
 
       # With each comment and string blanked, so that places in it are places
       # in the text. A URL in a string has slashes too.

@@ -37,19 +37,25 @@ namespace :instant_record do
     ).problems
   end
 
+  ship_schema = lambda do
+    safety = InstantRecord::Native::Ship::SchemaSafety
+    { schema: safety.version(Rails.root), versions: safety.versions(Rails.root) }.compact
+  end
+
   ship_percent = lambda do
     Integer(ENV.fetch("PERCENT", "10"), exception: false)&.then { |percent| percent if percent.between?(1, 100) } or abort "PERCENT is from 1 to 100"
   end
 
   number_given = -> { Integer(ENV["NUMBER"].to_s, exception: false) or abort "Give NUMBER=, as the release said it when it was signed." }
 
-  desc "Say how what changed since it was last shipped reaches a phone. ACT=1 compiles and signs a release, or builds an archive (CHANNEL=stable PERCENT=10 APP=). Never deploys or uploads"
+  desc "Say how what changed since it was last shipped reaches a phone. ACT=1 compiles and signs a release, or builds an archive (CHANNEL=stable PERCENT=10). Never deploys or uploads"
   task ship: :environment do
     act = ENV["ACT"] == "1"
     shipping = ship.call
     marker = shipping.marker
     abort "#{marker.class::FILE} has a #{marker.pending["kind"]} pending, of #{marker.pending["commit"].to_s[0, 10]}. Run bin/rails instant_record:shipped once it has reached phones, or with DROP=1 if it never will." if marker.pending
 
+    shipping.require_one_app
     decision = shipping.decide
     puts decision
     next if decision.route == :none
@@ -76,7 +82,12 @@ namespace :instant_record do
     end
 
     shipping.require_clean
-    entry = { commit: shipping.head, at: Time.now.to_i, schema: InstantRecord::Native::Ship::SchemaSafety.version(Rails.root) }
+    entry = { commit: shipping.head, at: Time.now.to_i, **ship_schema.call }
+    # A compile takes minutes, and what is checked out may have changed.
+    same = lambda do
+      shipping.require_clean
+      raise InstantRecord::Native::Ship::Refused, "Another commit is checked out than when this began" if shipping.head != entry[:commit]
+    end
     case decision.route
     when :deploy
       marker.pend(:deploy, **entry)
@@ -89,29 +100,36 @@ namespace :instant_record do
       # Asked before the minutes it takes to compile.
       abort "A channel's name has small letters, digits and dashes: #{channel}" unless channel.match?(InstantRecord::Native::ReleaseStages::CHANNEL)
       Rake::Task["instant_record:compile"].invoke
+      same.call
       made = InstantRecord::Native::Release.new(
         site: ENV.fetch("SITE") { Rails.root.join("tmp/instant_record/compiled/web/dist").to_s }, out: Rails.root.join("public/native_release"),
         key: File.read(ENV.fetch("INSTANT_RECORD_RELEASE_KEY") { Rails.root.join("config/native_release.key").to_s }),
         number: number, everyone: false, before: before && stages.release(before)
       ).write
-      stages.offer(number, channel: channel, percent: percent)
+      # Recorded first: what is offered must not be forgotten.
       marker.pend(:release, **entry, number: number)
+      stages.offer(number, channel: channel, percent: percent)
       puts "Release #{number}: #{made[:files]} files, #{made[:bytes]} bytes, #{made[:patches]} patches, for #{percent}% of #{channel}."
       puts "Deploy public/native_release: #{shipping.deploy_command}"
       puts "Later: bin/rails instant_record:release:offer NUMBER=#{number} CHANNEL=#{channel} PERCENT=100, or instant_record:release:recall NUMBER=#{number}, and deploy."
     when :build
-      project = shipping.project(ENV["APP"])
+      project = shipping.project
       undo = shipping.fill_built(number)
+      filled = shipping.swift.to_h { |path| [path, File.read(path)] }
       begin
         Rake::Task["instant_record:native"].invoke("iphoneos") if shipping.library?
         command = shipping.archive_command(project, number)
         puts command.shelljoin
         system(*command) or raise InstantRecord::Native::Ship::Refused, "The archive was not built"
+        # But for built, as it was when this began.
+        undo.call
+        same.call
+        filled.each { |path, text| File.write(path, text) }
+        marker.pend(:build, **entry, number: number)
       rescue Exception # rubocop:disable Lint/RescueException -- an abort or Ctrl-C too
         undo.call
         raise
       end
-      marker.pend(:build, **entry, number: number)
       puts "Archived #{shipping.archive_path(File.basename(project, ".xcodeproj"), number)}."
       puts "Deploy first: #{shipping.deploy_command}"
       puts "Then upload it, from Xcode's Organizer or with an ExportOptions.plist of yours: #{shipping.upload_command(project, number)}"
@@ -126,14 +144,37 @@ namespace :instant_record do
     require "instant_record/native/ship/schema_safety"
     shipping = ship.call
     if ENV["DROP"] == "1"
-      shipping.marker.drop
-      puts "Dropped."
+      pending = shipping.marker.pending
+      # It is signed and offered: a later deploy would send it.
+      if pending && pending["kind"] == "release"
+        stages = ship_stages.call
+        stages.recall(pending["number"]) if stages.release(pending["number"]) && stages.channels.any?
+        shipping.marker.recalled(pending["number"])
+      else
+        shipping.marker.drop
+      end
+      puts "Dropped#{", and recalled #{pending["number"]}" if pending && pending["kind"] == "release"}."
     elsif ENV["KIND"].present?
-      shipping.marker.record(ENV["KIND"], commit: shipping.head, at: Time.now.to_i, schema: InstantRecord::Native::Ship::SchemaSafety.version(Rails.root), number: ENV["NUMBER"].presence&.to_i || shipping.built)
+      shipping.marker.record(ENV["KIND"], commit: shipping.head, at: Time.now.to_i, **ship_schema.call, number: ENV["NUMBER"].presence&.to_i || shipping.built)
       puts "Recorded #{shipping.head[0, 10]} as the last #{ENV["KIND"]}. Commit #{shipping.marker.class::FILE}."
     else
       puts "Recorded the #{shipping.marker.confirm}. Commit #{shipping.marker.class::FILE}."
     end
+  rescue ArgumentError => e
+    abort e.message
+  end
+
+  # For instant_record:release, in an app that keeps the record: what it signs
+  # meets the same phones.
+  task release_check: :environment do
+    require "instant_record/native/ship"
+    require "instant_record/native/ship/schema_safety"
+    marker = InstantRecord::Native::Ship::Marker.new(Rails.root)
+    next if marker.data.empty?
+
+    problems = ship_problems.call(marker)
+    abort "Refused: a release with this schema is not safe for phones on an older build, or with writes queued.\n#{problems.join("\n")}" if problems.any?
+    marker.noted(at: Time.now.to_i, **ship_schema.call)
   rescue ArgumentError => e
     abort e.message
   end
@@ -151,6 +192,8 @@ namespace :instant_record do
     desc "Recall a release: phones leave it at their next check. NUMBER="
     task recall: :environment do
       ship_stages.call.recall(number_given.call)
+      require "instant_record/native/ship"
+      InstantRecord::Native::Ship::Marker.new(Rails.root).recalled(number_given.call)
       puts "Recalled #{ENV["NUMBER"]} in every channel. Deploy public/native_release."
     rescue ArgumentError => e
       abort e.message

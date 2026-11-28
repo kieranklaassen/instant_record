@@ -36,12 +36,34 @@ module InstantRecord
 
         def pending = @data["pending"]
 
-        # Schemas phones may have: each build's, and those not confirmed too,
-        # since a pending one may have been uploaded. Releases' too, whose own
-        # records and writes wait on phones that have not been opened.
+        # What phones may have: each build's schema and migrations, and those
+        # not confirmed too, since a pending one may have been uploaded.
+        # Releases' too, whose own records and writes wait on phones that have
+        # not been opened.
         def schemas
           all = Array(@data["builds"]) + Array(@data["releases"]) + [(pending if pending && pending["kind"] != "deploy")]
-          all.compact.filter_map { |entry| entry["schema"] }.uniq
+          all.compact.select { |entry| entry["schema"] }.map { |entry| entry.slice("schema", "versions") }.uniq
+        end
+
+        # A release that was signed beside all this: its schema is on phones.
+        def noted(**entry)
+          keep("release", entry.transform_keys(&:to_s))
+          write
+        end
+
+        # Phones left it for what they had. Its changes have not reached them.
+        def recalled(number)
+          if pending && pending["kind"] == "release" && pending["number"] == number
+            keep("release", pending.except("kind"))
+            @data.delete("pending")
+          end
+          list = Array(@data["releases"])
+          return unless list.any? { |entry| entry["number"] == number } || self[:release]&.fetch("number", nil) == number
+
+          list.each { |entry| entry["recalled"] = true if entry["number"] == number }
+          left = list.reject { |entry| entry["recalled"] || entry["commit"].nil? }.last
+          left ? @data["release"] = left : @data.delete("release")
+          write
         end
 
         def pend(kind, **entry)
@@ -71,8 +93,7 @@ module InstantRecord
           @data["deploy"] = shipped.slice("commit", "at")
           # Phones keep old builds for as long as they like. Take one out of
           # this list by hand once the app no longer answers it.
-          @data["builds"] = (Array(@data["builds"]) + [shipped]).last(50) if kind == "build"
-          @data["releases"] = (Array(@data["releases"]) + [shipped]).last(50) if kind == "release"
+          keep(kind, shipped)
           @data.delete("pending")
           write
           kind
@@ -87,6 +108,12 @@ module InstantRecord
         end
 
         private
+
+        def keep(kind, entry)
+          return if kind == "deploy"
+
+          @data["#{kind}s"] = Array(@data["#{kind}s"]) + [entry]
+        end
 
         def newest(*entries) = entries.compact.max_by { |entry| entry["at"].to_i }&.fetch("commit")
 

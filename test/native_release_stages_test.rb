@@ -96,6 +96,15 @@ class NativeReleaseStagesTest < ActiveSupport::TestCase
     end
   end
 
+  test "what all are offered stays in the list" do
+    in_out do |out, dir|
+      (1..8).each { |number| release(dir, number, {}) }
+      stages(out).offer(1)
+      (2..8).each { |number| stages(out).offer(number, percent: 10) }
+      assert_equal [8, 7, 6, 5, 4, 1], stages(out).list("stable")["releases"].map { |entry| entry["number"] }
+    end
+  end
+
   test "one that a channel no longer lists can still be recalled" do
     in_out do |out, dir|
       (1..7).each { |number| release(dir, number, {}); stages(out).offer(number) }

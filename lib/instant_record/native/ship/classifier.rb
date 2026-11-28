@@ -12,11 +12,11 @@ module InstantRecord
           [%r{\A(test|spec|docs|doc|tmp|log|coverage|features|\.github|\.vscode|\.idea|\.claude)/}, "reaches no phone"],
           [%r{\A[^/]+\.(md|txt)\z|\A(LICENSE|CHANGELOG|README)[^/]*\z|\A\.(gitignore|gitattributes|rubocop.*|editorconfig|dockerignore)\z}, "reaches no phone"],
           [%r{\Alib/tasks/|\Adb/seeds(\.rb|/)}, "run by hand, and on no phone"],
-          [%r{\Apublic/native_release/}, "a release, signed already"],
           [%r{\Aconfig/instant_record_shipped\.json\z}, "the record of what was shipped"]
         ].freeze
 
         DEPLOY = [
+          [%r{\Apublic/native_release/}, "releases, and who is offered them"],
           [%r{\Aconfig/native\.yml\z}, "the phone reads it from the server"],
           [%r{\A(bin|script)/|\ARakefile\z|\A(Dockerfile|Procfile[^/]*|config\.ru|render\.yaml|fly\.toml|app\.json)\z|\A\.kamal/|\Aconfig/(deploy[^/]*\.yml|puma\.rb|database\.yml|cable\.yml|storage\.yml|queue\.yml|cache\.yml|recurring\.yml|master\.key|credentials.*)\z|\Aconfig/(credentials|deploy)/}, "the server's alone"],
           [%r{\Aapp/(jobs|mailers|channels|mailboxes)/|\Aapp/views/[^/]+_mailer/|\Aapp/views/layouts/mailer\.}, "the server's alone"]
@@ -41,7 +41,7 @@ module InstantRecord
         # - releases: whether the app takes releases.
         # - rules: the app's own, by glob.
         def initialize(staged:, compiles: true, screens: true, releases: true, rules: nil)
-          @staged = staged&.to_h { |path| [path, true] }
+          @staged = staged&.to_h { |path| [path.delete_prefix("./"), true] }
           @compiles = compiles
           @screens = screens
           @releases = releases
@@ -63,6 +63,9 @@ module InstantRecord
           rule = @rules.find { |glob, _| File.fnmatch?(glob, path, File::FNM_PATHNAME | File::FNM_EXTGLOB) }
           return [rule.last.to_sym, "this app's rule for #{rule.first}"] if rule
           return [:build, "outside the app, so what uses it is not known"] if path.start_with?("../")
+
+          # What is compiled is compiled wherever it lies.
+          return compiled(path, gone) if @staged&.key?(path) && BUILD.none? { |pattern, _| pattern.match?(path) }
 
           { build: BUILD, none: NONE, deploy: DEPLOY }.each do |found, patterns|
             _, why = patterns.find { |pattern, _| pattern.match?(path) }
