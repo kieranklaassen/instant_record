@@ -30,7 +30,73 @@ namespace :compile do
     )
     puts report
     abort "Toolchain check failed." unless report.ok?
+  rescue InstantRecord::Compiler::BuildError => e
+    abort e.message
   end
+end
+
+namespace :toolchain do
+  tools = lambda do
+    require_relative "lib/instant_record/compiler"
+    require_relative "lib/instant_record/compiler/toolchain_setup"
+    from = ENV["FROM"].to_s
+    from.empty? ? InstantRecord::Compiler.demo_toolchain : InstantRecord::Compiler::ToolchainSetup.tools(from)
+  end
+
+  desc "Build the instant_record-toolchain gem in pkg/ from a toolchain.env (FROM=, or the one this repository builds with). Pin it with toolchain:pin"
+  task :gem do
+    toolchain = tools.call
+    InstantRecord::Compiler::ToolchainPackage.new(toolchain: toolchain, out_dir: "pkg/toolchain").build
+  rescue InstantRecord::Compiler::BuildError, ArgumentError => e
+    abort e.message
+  end
+
+  desc "Build the gem of no platform, which holds no tools and lets a lockfile with other platforms resolve"
+  task :empty_gem do
+    require_relative "lib/instant_record/compiler"
+    require_relative "lib/instant_record/compiler/toolchain_package"
+    InstantRecord::Compiler::ToolchainPackage.new(toolchain: nil, out_dir: "pkg/toolchain").build
+  end
+
+  desc "Pin instant_record to the gem toolchain:gem built last"
+  task :pin do
+    require_relative "lib/instant_record/compiler"
+    require_relative "lib/instant_record/compiler/toolchain_package"
+    built = JSON.parse(File.read("pkg/toolchain/stage-#{InstantRecord::Compiler::ToolchainGem.platform}/toolchain.json"))
+    lock = InstantRecord::Compiler::ToolchainGem.lock
+    # The other platforms' digests are of another version.
+    lock = { "version" => built["version"], "platforms" => {} } unless lock["version"] == built["version"]
+    lock["platforms"][built["platform"]] = built["digest"]
+    File.write(InstantRecord::Compiler::ToolchainGem::LOCK, "#{JSON.pretty_generate(lock)}\n")
+    puts "Pinned #{built['platform']} to #{built['digest']}"
+  end
+
+  desc "Make the toolchain ready: install GEM=file.gem, or build it FROM=toolchain.env, and fetch what is fetched once"
+  task :setup do
+    require_relative "lib/instant_record/compiler"
+    require_relative "lib/instant_record/compiler/toolchain_setup"
+    InstantRecord::Compiler::ToolchainSetup.new(files: [File.expand_path("compiled/toolchain.env", __dir__)], gem_file: ENV["GEM"], from: ENV["FROM"]).run
+  rescue InstantRecord::Compiler::BuildError, ArgumentError => e
+    abort e.message
+  end
+end
+
+desc "Open a prebuilt demo in a browser, offline (SITE=folder or ARCHIVE=file; by default compiled/web/dist)"
+task :try do
+  require_relative "lib/instant_record/try"
+  built = File.expand_path("compiled/web/dist", __dir__)
+  InstantRecord::Try.run(site: ENV["SITE"] || (built if !ENV["ARCHIVE"] && File.directory?(built)))
+rescue InstantRecord::Try::Error, InstantRecord::Compiler::BuildError => e
+  abort e.message
+end
+
+desc "Pack compiled/web/dist (or SITE=) as the archive instant_record:try opens, in pkg/"
+task "try:archive" do
+  require_relative "lib/instant_record/try"
+  path = InstantRecord::Try.pack(site: ENV["SITE"] || File.expand_path("compiled/web/dist", __dir__), out: "pkg/#{InstantRecord::Try::ARCHIVE_NAME}")
+  puts "#{path} (#{File.size(path)} bytes, SHA-256 #{Digest::SHA256.file(path).hexdigest})"
+rescue InstantRecord::Try::Error => e
+  abort e.message
 end
 
 namespace :native do

@@ -436,6 +436,47 @@ class WasmBuildTest < ActiveSupport::TestCase
     end
   end
 
+  test "an importmap's Turbo that cannot be found stops the build, and an installed gem is found by the app's lockfile" do
+    Dir.mktmpdir do |dir|
+      env = create_app_fixture(dir)
+      FileUtils.mkdir_p([File.join(env[:app_root], "config"), File.join(dir, "assets")])
+      File.write(File.join(env[:app_root], "config/importmap.rb"), %(pin "@hotwired/turbo-rails", to: "turbo.min.js"\n))
+      build = build_for(env)
+      specs = %w[turbo-rails stimulus-rails].to_h { |name| [name, Gem.loaded_specs.delete(name)] }
+      paths = Gem.path
+      begin
+        File.write(File.join(env[:app_root], "Gemfile.lock"), "GEM\n  specs:\n    turbo-rails (0.0.7)\n")
+        assert_match(/pins turbo.min.js.*turbo-rails 0.0.7/, assert_raises(InstantRecord::Compiler::BuildError) { build.send(:copy_hotwire_assets, File.join(dir, "assets")) }.message)
+        %w[0.0.7 0.0.9].each do |version|
+          js = File.join(dir, "home/gems/turbo-rails-#{version}/app/assets/javascripts")
+          FileUtils.mkdir_p(js)
+          File.write(File.join(js, "turbo.min.js"), version)
+        end
+        Gem.paths = { "GEM_HOME" => File.join(dir, "home"), "GEM_PATH" => File.join(dir, "home") }
+        build.send(:copy_hotwire_assets, File.join(dir, "assets"))
+        assert_equal "0.0.7", File.read(File.join(dir, "assets/turbo.min.js"))
+        assert_equal "turbo-rails-0.0.9", File.basename(InstantRecord::Compiler::Toolchain.installed_gem("turbo-rails"))
+      ensure
+        Gem.paths = { "GEM_HOME" => paths.first, "GEM_PATH" => paths.join(File::PATH_SEPARATOR) }
+        specs.each { |name, spec| Gem.loaded_specs[name] = spec if spec }
+      end
+    end
+  end
+
+  test "packages of one's own stop a build that has the gem's before it starts" do
+    Dir.mktmpdir do |dir|
+      env = create_app_fixture(dir)
+      build = build_for(env)
+      toolchain = build.instance_variable_get(:@toolchain)
+      toolchain.define_singleton_method(:own_web_modules?) { true }
+      FileUtils.mkdir_p(File.join(env[:workspace], "web/node_modules"))
+      assert_match(/Remove it/, assert_raises(InstantRecord::Compiler::BuildError) { build.emit_tree }.message)
+      refute Dir.exist?(File.join(build.build_dir, "app-src"))
+      check = toolchain.doctor(web_dir: File.join(env[:workspace], "web")).checks.find { |found| found.name == "WEB_NODE_MODULES" }
+      assert_equal :fail, check.status
+    end
+  end
+
   test "swap_dist replaces output cleanly and restores previous output on rename failure" do
     Dir.mktmpdir do |dir|
       env = create_app_fixture(dir)

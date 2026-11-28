@@ -1,3 +1,4 @@
+require "digest"
 require "open3"
 require "pathname"
 require_relative "runner"
@@ -50,7 +51,63 @@ module InstantRecord
         end
       end
 
+      class Missing < BuildError; end
+
+      # A gem's folder where RubyGems has it, in the bundle or not. Of a given
+      # version, or the newest.
+      def self.installed_gem(name, version = nil)
+        dirs = Gem.path.flat_map { |path| Dir.glob(File.join(path, "gems", "#{name}-#{version || '[0-9]*'}")) }
+        dirs.select { |dir| Gem::Version.correct?(File.basename(dir).delete_prefix("#{name}-")) }
+            .max_by { |dir| Gem::Version.new(File.basename(dir).delete_prefix("#{name}-")) }
+      end
+
+      ENV_NAME = "INSTANT_RECORD_TOOLCHAIN".freeze
+      PLACEHOLDER = "/path/to/a/working/folder".freeze
+      TOOL_KEYS = %w[SPINEL_HOME ROUNDHOUSE_BIN WASI_SDK SQLITE_SRC WEB_NODE_MODULES CACHE].freeze
+      # What an env file's digest is taken over, by key.
+      IDENTITY_FILES = {
+        "SPINEL_HOME" => %w[bin/spinel bin/spin {lib,builtins,packages}/**/*],
+        "ROUNDHOUSE_BIN" => [""],
+        "WASI_SDK" => %w[VERSION],
+        "SQLITE_SRC" => %w[sqlite3.c sqlite3.h],
+        "WEB_NODE_MODULES" => %w[.package-lock.json]
+      }.freeze
+      # Made by a compile, inside the checkout.
+      BUILT_THERE = %r{\A/packages/[^/]+/build/}
+      private_constant :PLACEHOLDER, :TOOL_KEYS, :IDENTITY_FILES, :BUILT_THERE
+
       attr_reader :path, :values
+
+      # A toolchain, or an error with the one command to run. In order: the one
+      # given, INSTANT_RECORD_TOOLCHAIN, the first of files that is filled in,
+      # the toolchain gem.
+      def self.resolve(given: nil, files: [])
+        find(given: given, files: files) || raise(Missing, "No compiler toolchain. Run #{setup_command}.")
+      end
+
+      # The same, or nil where there is none.
+      def self.find(given: nil, files: [])
+        named = given || ENV[ENV_NAME]
+        unless named.nil? || named.to_s.empty?
+          return named if named.is_a?(self)
+          raise Missing, "No toolchain file at #{named}. Run #{setup_command} with #{ENV_NAME} unset, or name a file that exists." unless File.file?(named)
+
+          return load(named)
+        end
+
+        files.each do |file|
+          next unless File.file?(file)
+
+          toolchain = load(file)
+          return toolchain if toolchain.filled_in?
+        end
+        require_relative "toolchain_gem"
+        ToolchainGem.find
+      end
+
+      def self.setup_command
+        File.file?("bin/rails") ? "bin/rails instant_record:setup" : "bundle exec rake toolchain:setup"
+      end
 
       def self.load(path)
         return path if path.is_a?(self)
@@ -118,13 +175,62 @@ module InstantRecord
         File.join(fetch(key), *parts)
       end
 
+      # False for the example file as it was copied.
+      def filled_in?
+        TOOL_KEYS.any? { |key| !self[key].to_s.empty? && !self[key].start_with?(PLACEHOLDER) }
+      end
+
+      # What compiled, without a path: stamped into the manifest of a build.
+      def identity
+        { "source" => "env", "digest" => @digest ||= files_digest }
+      end
+
+      def describe
+        @path
+      end
+
+      # What a build asks before it starts.
+      def check!
+      end
+
+      # True where the identity covers the web build's packages.
+      def own_web_modules? = false
+
+      # Only a toolchain gem fetches.
+      def fetch_downloads
+      end
+
       def doctor(target: :wasm, web_dir: nil)
         mode = target.nil? || target.to_s.empty? ? :wasm : target.to_sym
         target_specific = target_checks(mode, target: target, web_dir: web_dir)
-        Report.new(target: mode, path: @path, checks: common_checks + target_specific)
+        Report.new(target: mode, path: @path, checks: identity_checks + common_checks + target_specific)
       end
 
       private
+
+      def identity_checks
+        [Check.new(name: "toolchain", status: :ok,
+          detail: "version #{identity['version'] || 'own tools'}, source #{identity['source']}: #{describe}, digest #{identity['digest']}")]
+      end
+
+      # A tool that is not there is recorded as absent: a native build has no SDK.
+      def files_digest
+        digest = Digest::SHA256.new
+        IDENTITY_FILES.each do |key, patterns|
+          base = self[key].to_s
+          patterns.each do |pattern|
+            paths = pattern.empty? ? [base] : Dir.glob(File.join(escape_glob(base), pattern)).sort
+            paths = paths.select { |path| !base.empty? && File.file?(path) && !path.delete_prefix(base).match?(BUILT_THERE) }
+            digest.update("#{key}/#{pattern} #{paths.size}\0")
+            paths.each { |path| digest.update("#{path.delete_prefix(base)}\0#{Digest::SHA256.file(path).hexdigest}\0") }
+          end
+        end
+        digest.hexdigest
+      end
+
+      def escape_glob(path)
+        path.gsub(/[\\{}\[\]*?]/) { |char| "\\#{char}" }
+      end
 
       def common_checks
         [
@@ -234,6 +340,9 @@ module InstantRecord
       def check_web_modules(web_dir)
         configured = optional_path("WEB_NODE_MODULES")
         local = web_dir && File.join(web_dir, "node_modules")
+        if own_web_modules? && local && File.directory?(local) && !File.symlink?(local)
+          return Check.new(name: "WEB_NODE_MODULES", status: :fail, detail: "#{local} would be used in place of the toolchain's packages. Remove it")
+        end
         if configured && File.directory?(configured)
           Check.new(name: "WEB_NODE_MODULES", status: :ok, detail: configured)
         elsif local && File.directory?(local)
@@ -249,8 +358,10 @@ module InstantRecord
           Check.new(name: "RAILS_GEMS", status: :ok, detail: configured)
         elsif %w[turbo-rails stimulus-rails].all? { |gem_name| Gem.loaded_specs.key?(gem_name) }
           Check.new(name: "RAILS_GEMS", status: :ok, detail: "resolved from Gem.loaded_specs")
+        elsif %w[turbo-rails stimulus-rails].all? { |gem_name| self.class.installed_gem(gem_name) }
+          Check.new(name: "RAILS_GEMS", status: :ok, detail: "installed gems")
         else
-          Check.new(name: "RAILS_GEMS", status: :missing, detail: "missing directory: #{configured || 'RAILS_GEMS'}")
+          Check.new(name: "RAILS_GEMS", status: :missing, detail: configured ? "missing directory: #{configured}" : "gem install turbo-rails stimulus-rails, or set RAILS_GEMS")
         end
       end
 

@@ -32,6 +32,11 @@ class GemspecTest < ActiveSupport::TestCase
       compiled/web/src/main.js
       compiled/web/src/server-request.js
       compiled/toolchain.env.example
+      lib/instant_record/compiler/toolchain_lock.json
+      lib/tasks/instant_record_toolchain.rake
+      exe/instant_record_try
+      toolchain/gemspec.txt
+      toolchain/LICENSES.md
       frontend/index.js
       frontend/files.js
       frontend/package.json

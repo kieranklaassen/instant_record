@@ -117,7 +117,7 @@ module InstantRecord
           staged = File.join(@root, "tmp/instant_record/compiled/web/node_modules")
           dirs << staged if File.directory?(staged)
         end
-        if @toolchain && File.file?(@toolchain.to_s)
+        if @toolchain
           begin
             require "instant_record/compiler/toolchain"
             tc = InstantRecord::Compiler::Toolchain.load(@toolchain)

@@ -15,7 +15,7 @@ class RakeTasksTest < ActiveSupport::TestCase
         output = out + err
         refute status.success?, "expected #{task_name} to fail"
         assert_includes output, "No toolchain file at #{missing}"
-        assert_includes output, "instant_record:install"
+        assert_includes output, ":setup"
       end
     end
   end

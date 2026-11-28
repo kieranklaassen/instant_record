@@ -183,7 +183,7 @@ class ToolchainTest < ActiveSupport::TestCase
         assert_equal :wasm, wasm.target
         assert_equal(
           [
-            "spinel", "spin", "roundhouse", "sqlite3.c", "CACHE",
+            "toolchain", "spinel", "spin", "roundhouse", "sqlite3.c", "CACHE",
             "spinel wasm-rt", "wasi clang", "wasi llvm-ar", "wasi llvm-strip",
             "npx", "WEB_NODE_MODULES", "RAILS_GEMS", "wasm-opt"
           ],
@@ -199,7 +199,7 @@ class ToolchainTest < ActiveSupport::TestCase
         assert native.ok?, native.to_s
         assert_equal :native, native.target
         assert_equal(
-          ["spinel", "spin", "roundhouse", "sqlite3.c", "CACHE", "spinel rt", "fake-cc", "ar"],
+          ["toolchain", "spinel", "spin", "roundhouse", "sqlite3.c", "CACHE", "spinel rt", "fake-cc", "ar"],
           native.checks.map(&:name)
         )
 
@@ -211,7 +211,7 @@ class ToolchainTest < ActiveSupport::TestCase
           assert sim.ok?, sim.to_s
           assert_equal :iphonesimulator, sim.target
           assert_equal(
-            ["spinel", "spin", "roundhouse", "sqlite3.c", "CACHE", "spinel Makefile", "iphonesimulator SDK", "ar"],
+            ["toolchain", "spinel", "spin", "roundhouse", "sqlite3.c", "CACHE", "spinel Makefile", "iphonesimulator SDK", "ar"],
             sim.checks.map(&:name)
           )
           assert_equal "/SDKs/iphonesimulator.sdk", sim.checks.find { |c| c.name == "iphonesimulator SDK" }.detail

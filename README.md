@@ -54,7 +54,9 @@ gem "instant_record"
 - **Ruby 3.3 or newer.**
 - **SQLite or PostgreSQL on the server.** The gem's tests run on SQLite and the demo's on PostgreSQL. No other database is tested.
 
-The browser build uses the [Roundhouse and Spinel toolchain](compiled/README.md#install-the-toolchain).
+To see it run before you build anything, `ARCHIVE=instant_record-try.tar.gz bin/rails instant_record:try` opens a prebuilt demo, offline. The archive is not published yet: [make or name one](compiled/README.md#try-a-demo-first).
+
+The browser build's compilers are one more gem, pinned by digest. `bin/rails instant_record:setup` makes them ready and says what is missing. The gem is not on rubygems.org yet, so for now `setup` takes a gem file or [tools you built](compiled/README.md#install-the-toolchain).
 
 ### 2. Make a model syncable
 
@@ -111,10 +113,11 @@ InstantRecord.sync(Issue, Todo)
 
 ### 3. Build the browser bundle
 
-The install generator copies two files, `config/instant_record_toolchain.env` and a commented `config/initializers/instant_record.rb`. Fill in the tool paths in the first, check them with `instant_record:doctor`, and compile:
+The install generator writes a commented `config/initializers/instant_record.rb`. Make the toolchain ready, check it, and compile:
 
 ```sh
 bin/rails generate instant_record:install
+bin/rails instant_record:setup
 bin/rails db:migrate
 bin/rails instant_record:doctor
 bin/rails instant_record:compile
@@ -485,9 +488,10 @@ The gem includes an experimental ahead-of-time compiler. Roundhouse and Spinel
 compile the app’s routes, controllers, views, and syncable models into a WebAssembly
 reactor. A dedicated worker runs it against local SQLite and syncs with your Rails server.
 
-After installing the toolchain and filling in `config/instant_record_toolchain.env`, run:
+Run:
 
 ```sh
+bin/rails instant_record:setup
 bin/rails db:migrate
 bin/rails instant_record:doctor
 bin/rails instant_record:compile
@@ -540,7 +544,7 @@ Exposed MCP tools: `instant_record_status`, `instant_record_sync`, `instant_reco
 ## Running the demo
 
 Install Ruby 3.3.3, Node and npm, PostgreSQL and the [compiler toolchain](compiled/README.md#install-the-toolchain).
-Copy `compiled/toolchain.env.example` to `compiled/toolchain.env` and fill in the tool paths.
+`bundle exec rake toolchain:setup` makes the toolchain ready.
 
 ```sh
 bundle install && bundle exec rake test

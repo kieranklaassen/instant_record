@@ -17,7 +17,7 @@ Gem::Specification.new do |spec|
   spec.metadata["changelog_uri"]   = "#{spec.homepage}/blob/main/CHANGELOG.md"
 
   spec.bindir      = "exe"
-  spec.executables = ["instant_record_mcp"]
+  spec.executables = ["instant_record_mcp", "instant_record_try"]
 
   # db/ is not optional: the engine appends its own db/migrate to the host app's
   # migration paths, and those migrations create the tables the sync protocol
@@ -35,6 +35,7 @@ Gem::Specification.new do |spec|
     "compiled/web/{index.html,vite.config.js,package.json,package-lock.json}",
     "compiled/README.md",
     "compiled/toolchain.env.example",
+    "toolchain/**/*",
     "docs/ios/*.md",
     "native/ios/README.md",
     "native/ios/InstantRecordNative/Package.swift",

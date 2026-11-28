@@ -1105,6 +1105,9 @@ class CompilerTest < ActiveSupport::TestCase
       assert File.file?(output.join("index.html"))
       assert File.file?(output.join("instant-record-release.json"))
       assert File.file?(output.join("instant_record.manifest.json"))
+      stamped = JSON.parse(output.join("instant_record.manifest.json").read)["toolchain"]
+      assert_equal InstantRecord::Compiler::Toolchain.load(fake[:toolchain_file]).identity, stamped
+      refute_includes stamped.to_json, dir
       assert File.file?(output.join("service-worker.js"))
       assert File.file?(output.join("assets/turbo.min.js"))
       assert_equal 1, Dir.glob(output.join("app-*.wasm").to_s).size
@@ -1135,6 +1138,14 @@ class CompilerTest < ActiveSupport::TestCase
         )
       end
       assert_equal calls_before, File.read(fake[:call_log]).lines.count
+
+      # A changed compiler makes the site out of date, though its path is the same.
+      spinel = File.join(dir, "tools/spinel/bin/spinel")
+      File.write(spinel, "#{File.read(spinel)}# newer\n")
+      with_path(fake[:bin_dir]) do
+        InstantRecord::Compiler.build(root: app_root, models: ["Task"], toolchain: fake[:toolchain_file], endpoint: "/instant_record")
+      end
+      assert_operator File.read(fake[:call_log]).lines.count, :>, calls_before
 
       # Updating WEB_NODE_MODULES replaces a stale symlink cleanly.
       new_modules = File.join(dir, "tools/web_node_modules_v2")
