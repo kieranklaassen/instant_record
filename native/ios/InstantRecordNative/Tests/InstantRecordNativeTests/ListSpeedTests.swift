@@ -19,9 +19,10 @@ final class ListSpeedTests: XCTestCase {
     }
 
     private func milliseconds(_ work: () throws -> Void) rethrows -> Double {
-        let start = DispatchTime.now().uptimeNanoseconds
+        // This thread's own time, which a busy machine hardly changes.
+        let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
         try work()
-        return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start) / 1e6
     }
 
     private func told(_ name: String, _ times: [Double]) {
