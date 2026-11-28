@@ -47,10 +47,16 @@ class ProofCase: XCTestCase {
         element.tap()
     }
 
-    /// Scroll until it can be tapped.
+    /// Scroll until it can be tapped. The drag is above where a keyboard lies,
+    /// which on an iPhone Duo is half the screen.
     func reach(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
-        for _ in 0..<14 where !(element.exists && element.isHittable) { app.swipeUp(velocity: .slow) }
+        for _ in 0..<24 where !(element.exists && element.isHittable) { drag(from: 0.45, to: 0.15) }
         XCTAssertTrue(element.exists && element.isHittable, "Not reached: \(element)", file: file, line: line)
+    }
+
+    func drag(from start: CGFloat, to end: CGFloat) {
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: start))
+            .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: end)))
     }
 
     func tab(_ title: String) -> XCUIElement { app.tabBars.buttons[title].firstMatch }

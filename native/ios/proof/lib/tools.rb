@@ -31,14 +31,15 @@ module Proof
     end
 
     def run!(*command, log:, **rest)
-      run(*command, log: log, **rest) or raise Trouble, "#{command.map(&:to_s).first(4).join(" ")} failed: #{last(log)} (#{log})"
+      from = File.size?(log) || 0
+      run(*command, log: log, **rest) or raise Trouble, "#{command.map(&:to_s).first(4).join(" ")} failed: #{last(log, from)} (#{log.delete_prefix("#{Workspace::REPO}/")})"
     end
 
     def say(*command) = Open3.capture2e(*command).first.strip
 
-    # The first line that says what is wrong, and else the last.
-    def last(log)
-      lines = File.readlines(log, encoding: "UTF-8", invalid: :replace).map(&:strip).reject(&:empty?).last(400)
+    # The last line that says what is wrong, of those written since `from`.
+    def last(log, from = 0)
+      lines = File.binread(log, nil, from).to_s.force_encoding("UTF-8").scrub.lines.map(&:strip).reject(&:empty?).last(400)
       lines.grep(/error:|Error\b|failed/i).last || lines.last || "it said nothing"
     end
 

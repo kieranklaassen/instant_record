@@ -1,5 +1,141 @@
 [
   {
+    "scenario": "gallery",
+    "check": "testAConfirmationIsAskedAndHeard",
+    "device": "iPad",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAPickerReachesRuby",
+    "device": "iPad",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAToggleAndAStepperReachRuby",
+    "device": "iPad",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testControlsAreDrawnAndCanBeReached",
+    "device": "iPad",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testTypedWordsReachRuby",
+    "device": "iPad",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAConfirmationIsAskedAndHeard",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAPickerReachesRuby",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAToggleAndAStepperReachRuby",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testControlsAreDrawnAndCanBeReached",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testTypedWordsReachRuby",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAConfirmationIsAskedAndHeard",
+    "device": "iPhone Duo",
+    "os": "iOS 27.2 (24B91016s)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAPickerReachesRuby",
+    "device": "iPhone Duo",
+    "os": "iOS 27.2 (24B91016s)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAToggleAndAStepperReachRuby",
+    "device": "iPhone Duo",
+    "os": "iOS 27.2 (24B91016s)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testControlsAreDrawnAndCanBeReached",
+    "device": "iPhone Duo",
+    "os": "iOS 27.2 (24B91016s)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testTypedWordsReachRuby",
+    "device": "iPhone Duo",
+    "os": "iOS 27.2 (24B91016s)",
+    "date": "2026-11-28",
+    "commit": "c09f643",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Not reached: \"Send words\" Button"
+  },
+  {
     "scenario": "hybrid",
     "check": "testABarsButtonFollowsItsAddress",
     "device": "iPhone",

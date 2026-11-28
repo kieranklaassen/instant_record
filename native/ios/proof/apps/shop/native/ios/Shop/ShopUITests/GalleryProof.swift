@@ -31,7 +31,7 @@ final class GalleryProof: ProofCase {
         let oldest = app.segmentedControls.buttons["Oldest"].firstMatch
         reach(oldest)
         oldest.tap()
-        for _ in 0..<10 where !containing("Heard sort").exists { app.swipeDown() }
+        for _ in 0..<24 where !containing("Heard sort").exists { drag(from: 0.2, to: 0.48) }
         see("Heard sort")
     }
 
@@ -44,7 +44,7 @@ final class GalleryProof: ProofCase {
         let send = app.buttons["Send words"].firstMatch
         if !send.isHittable { reach(send) }
         send.tap()
-        for _ in 0..<10 where !containing("Heard words hello").exists { app.swipeDown() }
+        for _ in 0..<24 where !containing("Heard words hello").exists { drag(from: 0.2, to: 0.48) }
         see("Heard words hello")
     }
 
@@ -54,7 +54,7 @@ final class GalleryProof: ProofCase {
         reach(button)
         button.tap()
         tap(app.buttons["Yes, do"].firstMatch)
-        for _ in 0..<14 where !containing("Heard sure").exists { app.swipeDown() }
+        for _ in 0..<24 where !containing("Heard sure").exists { drag(from: 0.2, to: 0.48) }
         see("Heard sure")
     }
 }

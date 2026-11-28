@@ -27,5 +27,6 @@ Start with Rails pages when you want to ship often. Write a Ruby screen where a 
 9. [Updates without an app build](updates.md)
 10. [Audit](audit.md): iOS's patterns, and how you reach each
 11. [Coverage](coverage.md): every view, modifier and framework of the SDK, and what covers it
+12. [Proof](proof.md): what was run in the simulator and on the Mac, when, and what was not
 
 [native/ios/README.md](../../native/ios/README.md) is the reference for the renderer, themes, sync and the Inbox demo.
