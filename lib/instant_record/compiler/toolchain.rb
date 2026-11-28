@@ -58,13 +58,15 @@ module InstantRecord
       TOOL_KEYS = %w[SPINEL_HOME ROUNDHOUSE_BIN WASI_SDK SQLITE_SRC WEB_NODE_MODULES CACHE].freeze
       # What an env file's digest is taken over, by key.
       IDENTITY_FILES = {
-        "SPINEL_HOME" => %w[bin/spinel bin/spin {lib,builtins}/**/* packages/*/*],
+        "SPINEL_HOME" => %w[bin/spinel bin/spin {lib,builtins,packages}/**/*],
         "ROUNDHOUSE_BIN" => [""],
         "WASI_SDK" => %w[VERSION],
         "SQLITE_SRC" => %w[sqlite3.c sqlite3.h],
         "WEB_NODE_MODULES" => %w[.package-lock.json]
       }.freeze
-      private_constant :PLACEHOLDER, :TOOL_KEYS, :IDENTITY_FILES
+      # Made by a compile, inside the checkout.
+      BUILT_THERE = %r{\A/packages/[^/]+/build/}
+      private_constant :PLACEHOLDER, :TOOL_KEYS, :IDENTITY_FILES, :BUILT_THERE
 
       attr_reader :path, :values
 
@@ -183,6 +185,9 @@ module InstantRecord
       def check!
       end
 
+      # True where the identity covers the web build's packages.
+      def own_web_modules? = false
+
       # Only a toolchain gem fetches.
       def fetch_downloads
       end
@@ -207,7 +212,7 @@ module InstantRecord
           base = self[key].to_s
           patterns.each do |pattern|
             paths = pattern.empty? ? [base] : Dir.glob(File.join(escape_glob(base), pattern)).sort
-            paths = paths.select { |path| !base.empty? && File.file?(path) }
+            paths = paths.select { |path| !base.empty? && File.file?(path) && !path.delete_prefix(base).match?(BUILT_THERE) }
             digest.update("#{key}/#{pattern} #{paths.size}\0")
             paths.each { |path| digest.update("#{path.delete_prefix(base)}\0#{Digest::SHA256.file(path).hexdigest}\0") }
           end

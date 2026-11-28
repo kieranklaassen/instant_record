@@ -12,7 +12,8 @@ Gem::Specification.new do |spec|
   spec.metadata = { "source_code_uri" => spec.homepage, "rubygems_mfa_required" => "true" }
   spec.required_ruby_version = ">= 3.3"
   spec.platform = ENV.fetch("INSTANT_RECORD_TOOLCHAIN_PLATFORM", "ruby")
-  spec.require_paths = ["."]
+  # Holds no Ruby: nothing of the gem is ever loaded.
+  spec.require_paths = ["licenses"]
   spec.files = Dir.glob("**/*", File::FNM_DOTMATCH, base: __dir__).select { |path| File.file?(File.join(__dir__, path)) }
                   .reject { |path| path.end_with?(".gemspec", ".gem") }.sort
 end

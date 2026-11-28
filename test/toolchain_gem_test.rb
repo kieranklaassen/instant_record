@@ -63,6 +63,39 @@ class ToolchainGemTest < ActiveSupport::TestCase
     assert_refused(/has the digest/, lock: other)
   end
 
+  test "a digest named by hand excludes the pinned one" do
+    ENV["INSTANT_RECORD_TOOLCHAIN_DIGEST"] = "0" * 64
+    assert_refused(/accepts only 0{64}/)
+  end
+
+  test "a machine's platform leaves out the version of its system and keeps musl" do
+    { "arm64-darwin-27" => "arm64-darwin", "x86_64-linux" => "x86_64-linux", "x86_64-linux-gnu" => "x86_64-linux", "x86_64-linux-musl" => "x86_64-linux-musl" }.each do |name, expected|
+      assert_equal expected, ToolchainGem.platform(Gem::Platform.new(name)), name
+    end
+  end
+
+  test "a browser build with a gem and no SDK stops offline before it compiles anything" do
+    ENV["INSTANT_RECORD_TOOLCHAIN_OFFLINE"] = "1"
+    build = InstantRecord::Compiler::WasmBuild.new(workspace: File.join(@dir, "work"), gem_root: InstantRecord::Compiler.gem_root, toolchain: find, out: StringIO.new)
+    build.define_singleton_method(:emit_tree) { |**| flunk "compiled" }
+    error = assert_raises(BuildError) { build.run }
+    assert_match(/could not be fetched.*setup/m, error.message)
+  end
+
+  test "parity tests pass over the example and take the gem" do
+    require "instant_record/testing"
+    root = Pathname(File.join(@dir, "app"))
+    FileUtils.mkdir_p(root.join("config"))
+    File.write(root.join("config/instant_record_toolchain.env"), "TOOLS=/path/to/a/working/folder\nSPINEL_HOME=$TOOLS/spinel\n")
+    home, ENV["HOME"] = ENV["HOME"], @dir
+    toolchain = find
+    stub_singleton(ToolchainGem, :find, -> { toolchain }) do
+      assert_same toolchain, InstantRecord::Testing.send(:find_toolchain, nil, [root])
+    end
+  ensure
+    ENV["HOME"] = home
+  end
+
   test "a list changed after the build is refused, and so is one that cannot be read" do
     file = File.join(@gem, "toolchain.json")
     File.write(file, File.read(file).sub("sqlite/sqlite3.c", "sqlite/sqlite3.d"))
@@ -148,7 +181,9 @@ class ToolchainGemTest < ActiveSupport::TestCase
     assert_equal digests[0][0], digests[1][0]
     assert_equal "env", digests[0][0]["source"]
     refute_includes digests[0][0].to_json, @dir
-    File.write(File.join(digests[1][1], "lib/a.h"), "b")
+    nested = File.join(digests[1][1], "packages/cgi/cgi")
+    FileUtils.mkdir_p(nested)
+    File.write(File.join(nested, "util.rb"), "b")
     refute_equal digests[0][0], Toolchain.new(path: "x", values: { "SPINEL_HOME" => digests[1][1] }).identity
   end
 

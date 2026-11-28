@@ -43,7 +43,7 @@ module InstantRecord
         raise Error, "The demo's archive is not published yet. Name one: ARCHIVE=path/to/#{ARCHIVE_NAME}, or SITE=path/to/a/compiled/site. " \
           "In a checkout, bundle exec rake compile makes a site and rake try:archive packs it."
       end
-      unpacked(pinned(ARCHIVE_URL, ARCHIVE_SHA256))
+      unpacked(pinned(ARCHIVE_SHA256, url: ARCHIVE_URL))
     end
 
     # The same site gives the same bytes.
@@ -91,12 +91,15 @@ module InstantRecord
       path = File.expand_path(archive)
       raise Error, "No archive at #{path}" unless File.file?(path)
 
-      pinned("file://#{URI::RFC2396_PARSER.escape(path)}", given?(sha256) ? sha256 : Digest::SHA256.file(path).hexdigest)
+      wanted = given?(sha256) ? sha256.strip.downcase : Digest::SHA256.file(path).hexdigest
+      raise Error, "SHA256 is 64 hexadecimal digits, not #{sha256.inspect}" unless wanted.match?(/\A\h{64}\z/)
+
+      pinned(wanted, file: path)
     end
 
-    def pinned(url, sha256)
+    def pinned(sha256, **source)
       Compiler::PinnedArchive.new(
-        name: "try", url: url, sha256: sha256, root: File.join(Compiler.cache_home, "try"),
+        **source, name: "try", sha256: sha256, root: File.join(Compiler.cache_home, "try"),
         command: "instant_record_try", &method(:unpack)
       )
     end

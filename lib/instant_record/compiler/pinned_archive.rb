@@ -28,18 +28,18 @@ module InstantRecord
       OFFLINE = "INSTANT_RECORD_TOOLCHAIN_OFFLINE".freeze
       REDIRECTS = 5
       LOOPBACK = %w[127.0.0.1 localhost ::1 [::1]].freeze
-      NETWORK_ERRORS = [SocketError, SystemCallError, IOError, Timeout::Error, OpenSSL::SSL::SSLError, Net::ProtocolError, Net::HTTPBadResponse].freeze
+      NETWORK_ERRORS = [URI::InvalidURIError, SocketError, SystemCallError, IOError, Timeout::Error, OpenSSL::SSL::SSLError, Net::ProtocolError, Net::HTTPBadResponse].freeze
       private_constant :LOOPBACK, :NETWORK_ERRORS, :REDIRECTS
 
-      attr_reader :name, :sha256
-
+      # file: a local path to read in place of the URL.
       # unpack: given the archive and an empty folder. By default tar, which
       # drops the archive's own top folder and takes only members, if any.
-      def initialize(name:, url:, sha256:, root:, members: nil, command: "bin/rails instant_record:setup", out: $stderr, &unpack)
+      def initialize(name:, sha256:, root:, url: nil, file: nil, members: nil, command: "bin/rails instant_record:setup", out: $stderr, &unpack)
         raise ArgumentError, "#{name} has no valid SHA-256" unless sha256.to_s.match?(/\A[0-9a-f]{64}\z/)
 
         @name = name
         @url = url
+        @file = file
         @sha256 = sha256
         @root = root
         @members = members
@@ -53,14 +53,14 @@ module InstantRecord
       end
 
       def present?
-        File.file?(marker) && File.read(marker).strip == @sha256
+        File.file?(marker) && File.read(marker) == marked(path)
       end
 
       # The unpacked folder.
       def ensure!
         return path if present?
 
-        FileUtils.mkdir_p(@root)
+        private_root
         File.open(File.join(@root, ".#{File.basename(path)}.lock"), "a") do |lock|
           lock.flock(File::LOCK_EX)
           install unless present?
@@ -72,6 +72,29 @@ module InstantRecord
 
       def marker
         File.join(path, ".instant-record-archive")
+      end
+
+      # What is run from here must be what was verified when it was unpacked.
+      def private_root
+        FileUtils.mkdir_p(File.dirname(@root))
+        FileUtils.mkdir_p(@root, mode: 0o700)
+        stat = File.stat(@root)
+        return if stat.owned? && (stat.mode & 0o022).zero?
+
+        raise Error, "#{@root} belongs to another user or can be written by others: tools are not kept there. Remove it, or set XDG_CACHE_HOME."
+      end
+
+      # The digest, and the names, sizes and modes of what was unpacked: a tree
+      # that was cut short or altered since is fetched again.
+      def marked(tree)
+        listed = Digest::SHA256.new
+        Dir.glob("**/*", File::FNM_DOTMATCH, base: tree).sort.each do |rel|
+          next if rel == File.basename(marker)
+
+          stat = File.lstat(File.join(tree, rel))
+          listed.update("#{rel} #{stat.ftype} #{stat.size if stat.file?} #{stat.executable? if stat.file?}\n")
+        end
+        "#{@sha256} #{listed.hexdigest}\n"
       end
 
       def install
@@ -86,18 +109,20 @@ module InstantRecord
           tree = File.join(temp, "tree")
           FileUtils.mkdir_p(tree)
           @unpack.call(archive, tree)
-          File.write(File.join(tree, File.basename(marker)), "#{@sha256}\n")
+          File.write(File.join(tree, File.basename(marker)), marked(tree))
           FileUtils.rm_rf(path)
           File.rename(tree, path)
         end
       end
 
       def filename
-        File.basename(URI(@url).path)
+        File.basename(@file || URI(@url).path)
       end
 
       # What is read: a local path, or a URL.
       def source
+        return @file if @file
+
         mirror = ENV[MIRROR]
         return @url if mirror.nil? || mirror.empty?
         return "#{mirror.chomp('/')}/#{filename}" if mirror.match?(%r{\A\w+://})
@@ -108,8 +133,7 @@ module InstantRecord
       # Copies the source to path and returns its digest.
       def obtain(path)
         from = source
-        local = from.start_with?("file://") ? URI.decode_uri_component(URI(from).path) : from
-        return copy(local, path) unless local.match?(%r{\A\w+://})
+        return copy(from, path) unless from.match?(%r{\A\w+://}) && from != @file
 
         raise Error, offline("#{OFFLINE} is set") if ENV[OFFLINE] == "1"
 
@@ -127,7 +151,7 @@ module InstantRecord
       end
 
       def copy(local, path)
-        raise Error, "No #{filename} at #{local}. Run #{@command} with #{MIRROR} unset, or put the file there." unless File.file?(local)
+        raise Error, "No #{filename} at #{local}. Put the file there, or run #{@command} with #{MIRROR} unset." unless File.file?(local)
 
         FileUtils.cp(local, path)
         Digest::SHA256.file(path).hexdigest

@@ -1,5 +1,4 @@
 require "fileutils"
-require "json"
 require "open3"
 require "rubygems/package"
 require "tmpdir"
@@ -20,47 +19,77 @@ module InstantRecord
         @out = out
       end
 
+      # The tools a folder, or a toolchain.env in it, names.
+      def self.tools(from)
+        Toolchain.load(File.directory?(from) ? File.join(from, "toolchain.env") : from)
+      end
+
       def run
         if @gem_file
           install(@gem_file)
         elsif @from
-          Dir.mktmpdir { |dir| install(ToolchainPackage.new(toolchain: Toolchain.load(env_file(@from)), out_dir: dir, out: @out).build) }
+          Dir.mktmpdir { |dir| install(ToolchainPackage.new(toolchain: self.class.tools(@from), out_dir: dir, out: @out).build) }
         end
 
-        toolchain = Toolchain.find(files: @files)
-        raise Toolchain::Missing, guidance unless toolchain
-
+        toolchain = find
         toolchain.check!
+        missing = toolchain.doctor(target: :native).checks.reject(&:ok?)
+        raise BuildError, missing.map { |check| "#{check.name}: #{check.detail}" }.join("\n") if missing.any?
+
         toolchain.fetch_downloads
+        @out.puts "The gem is installed, and not used while #{toolchain.path} is there." if (@gem_file || @from) && !toolchain.is_a?(ToolchainGem)
         @out.puts "Ready: #{toolchain.describe}, digest #{toolchain.identity['digest']}"
         toolchain
       end
 
       private
 
-      # Checked before RubyGems runs: a gem of another name or digest is not installed.
+      def find
+        Toolchain.find(files: @files) || raise(Toolchain::Missing, guidance)
+      rescue ToolchainGem::Refused => e
+        raise ToolchainGem::Refused, "#{e.message}\n\n#{guidance}"
+      end
+
+      # A copy is checked and that copy installed. RubyGems runs nothing of a gem
+      # whose every file is in the pinned list and that names nothing to run.
       def install(path)
         raise BuildError, "No gem at #{path}" unless File.file?(path)
 
-        spec = Gem::Package.new(path).spec
-        raise BuildError, "#{path} is #{spec.name}, not #{ToolchainGem::NAME}" unless spec.name == ToolchainGem::NAME
-        raise BuildError, "#{path} would run code when installed, which a toolchain does not" if spec.extensions.any?
-
         Dir.mktmpdir do |dir|
-          Gem::Package.new(path).extract_files(dir)
-          ToolchainGem.open(dir).check!
-        end
-        output, status = Open3.capture2e({ "RUBYOPT" => nil }, Gem.ruby, "-S", "gem", "install", "--local", "--no-document", "--force", path)
-        raise BuildError, "gem install failed:\n#{output}" unless status.success?
+          copy = File.join(dir, File.basename(path))
+          FileUtils.cp(path, copy)
+          inspect_gem(copy, File.join(dir, "files"), path)
+          output, status = Open3.capture2e({ "RUBYOPT" => nil }, Gem.ruby, "-S", "gem", "install", "--local", "--no-document", "--force", copy)
+          raise BuildError, "gem install failed:\n#{output}" unless status.success?
 
-        @out.puts output.lines.grep(/Successfully/).join
+          @out.puts output.lines.grep(/Successfully/).join
+        end
         Gem::Specification.reset
       rescue Gem::Package::Error => e
         raise BuildError, "#{path} is not a whole gem: #{e.message}"
       end
 
-      def env_file(from)
-        File.directory?(from) ? File.join(from, "toolchain.env") : from
+      def inspect_gem(copy, files, path)
+        spec = Gem::Package.new(copy).spec
+        raise BuildError, "#{path} is #{spec.name}, not #{ToolchainGem::NAME}" unless spec.name == ToolchainGem::NAME
+
+        Gem::Package.new(copy).extract_files(files)
+        toolchain = ToolchainGem.open(files)
+        data = toolchain.data
+        runs = spec.extensions + spec.executables + spec.dependencies.map(&:name)
+        runs += spec.require_paths - ["licenses"]
+        raise BuildError, "#{path} names #{runs.first}, which a toolchain does not: it is not installed" if runs.any?
+        unless spec.version.to_s == data["version"] && spec.platform.to_s == Gem::Platform.new(data["platform"]).to_s
+          raise BuildError, "#{path} says #{spec.version} #{spec.platform}, and holds #{data['version']} #{data['platform']}"
+        end
+
+        wrong = toolchain.altered + unlisted(files, data)
+        raise BuildError, "#{path} is not as it was built: #{wrong.first(3).join('; ')}. It is not installed." if wrong.any?
+      end
+
+      def unlisted(dir, data)
+        present = Dir.glob("**/*", File::FNM_DOTMATCH, base: dir).reject { |rel| File.directory?(File.join(dir, rel)) && !File.symlink?(File.join(dir, rel)) }
+        (present - data["files"].map(&:first) - [ToolchainGem::FILE]).map { |rel| "#{rel} is not listed" }
       end
 
       def guidance

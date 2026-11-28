@@ -38,11 +38,9 @@ end
 namespace :toolchain do
   tools = lambda do
     require_relative "lib/instant_record/compiler"
-    require_relative "lib/instant_record/compiler/toolchain_package"
     require_relative "lib/instant_record/compiler/toolchain_setup"
     from = ENV["FROM"].to_s
-    from = File.join(from, "toolchain.env") if File.directory?(from)
-    from.empty? ? InstantRecord::Compiler.demo_toolchain : InstantRecord::Compiler::Toolchain.load(from)
+    from.empty? ? InstantRecord::Compiler.demo_toolchain : InstantRecord::Compiler::ToolchainSetup.tools(from)
   end
 
   desc "Build the instant_record-toolchain gem in pkg/ from a toolchain.env (FROM=, or the one this repository builds with). Pin it with toolchain:pin"

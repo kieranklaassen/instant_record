@@ -12,6 +12,8 @@ module InstantRecord
       SYNC = "/instant_record".freeze
       HEADER_LIMIT = 16_384
       SECONDS = 10
+      CONNECTIONS = 64
+      PIECE = 65_536
       TYPES = {
         ".html" => "text/html; charset=utf-8", ".js" => "text/javascript", ".mjs" => "text/javascript", ".css" => "text/css",
         ".wasm" => "application/wasm", ".json" => "application/json", ".svg" => "image/svg+xml", ".png" => "image/png",
@@ -35,9 +37,15 @@ module InstantRecord
       def url = "http://#{HOST}:#{@port}/"
 
       def run
+        open = ThreadGroup.new
         loop do
-          client = @socket.accept
-          Thread.new(client) { |connection| serve(connection) }.report_on_exception = false
+          client = accept or next
+          next client.close if open.list.size >= CONNECTIONS
+
+          client.timeout = SECONDS
+          thread = Thread.new(client) { |connection| serve(connection) }
+          thread.report_on_exception = false
+          open.add(thread)
         end
       rescue IOError, Errno::EBADF
         nil # closed
@@ -49,6 +57,13 @@ module InstantRecord
 
       private
 
+      def accept
+        @socket.accept
+      rescue Errno::EMFILE, Errno::ENFILE, Errno::ECONNABORTED
+        sleep 0.1
+        nil
+      end
+
       def serve(client)
         method, target, headers = Timeout.timeout(SECONDS) { read_request(client) }
         status, type, body, path = answer(method, target, headers)
@@ -57,7 +72,13 @@ module InstantRecord
           "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
         return if method == "HEAD"
 
-        path ? File.open(path, "rb") { |file| IO.copy_stream(file, client) } : client.write(body)
+        return client.write(body) unless path
+
+        File.open(path, "rb") do |file|
+          while (piece = file.read(PIECE))
+            client.write(piece)
+          end
+        end
       rescue Timeout::Error, SystemCallError, IOError
         nil # the browser left
       ensure
@@ -88,7 +109,9 @@ module InstantRecord
         return plain(503, "No Rails server is behind this demo") if path == SYNC || path.start_with?("#{SYNC}/")
         return plain(405, "GET and HEAD only") unless %w[GET HEAD].include?(method)
 
-        file = site_file(path) || (site_file("/index.html") if headers["accept"].to_s.include?("text/html"))
+        # A page's address has no extension. The service worker asks for it without naming a type.
+        page = File.extname(path).empty? && !path.start_with?("/assets/", "/harness/")
+        file = site_file(path) || (site_file("/index.html") if page)
         file ? [200, TYPES.fetch(File.extname(file), "application/octet-stream"), nil, file] : plain(404, "Not found")
       rescue ArgumentError
         plain(400, "Bad request")

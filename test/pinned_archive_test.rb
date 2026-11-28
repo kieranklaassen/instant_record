@@ -30,7 +30,7 @@ class PinnedArchiveTest < ActiveSupport::TestCase
   end
 
   test "a local archive is unpacked once, without its top folder, with links and only the members asked for" do
-    archive = pinned("file://#{@archive}", members: ["bin"])
+    archive = local(members: ["bin"])
     refute archive.present?
     path = archive.ensure!
     assert File.executable?(File.join(path, "bin/clang"))
@@ -38,6 +38,31 @@ class PinnedArchiveTest < ActiveSupport::TestCase
 
     File.delete(@archive)
     assert_equal path, archive.ensure!
+  end
+
+  test "an unpacked tree that was cut short or changed is fetched again" do
+    archive = local
+    path = archive.ensure!
+    File.delete(File.join(path, "extra"))
+    refute archive.present?
+    archive.ensure!
+    assert File.file?(File.join(path, "extra"))
+    File.chmod(0o644, File.join(path, "bin/clang-23"))
+    refute archive.present?
+  end
+
+  test "a cache others can write is refused" do
+    FileUtils.mkdir_p(@root)
+    File.chmod(0o777, @root)
+    assert_match(/can be written by others/, assert_raises(PinnedArchive::Error) { local.ensure! }.message)
+  end
+
+  test "a file named by path is read whatever the mirror says, and whatever its name holds" do
+    ENV["INSTANT_RECORD_TOOLCHAIN_MIRROR"] = "http://example.invalid"
+    odd = File.join(@dir, "a [b]?#%.tar.gz")
+    FileUtils.cp(@archive, odd)
+    path = PinnedArchive.new(name: "tools", file: odd, sha256: @sha256, root: @root) { |archive, tree| FileUtils.cp(archive, tree) }.ensure!
+    assert File.file?(File.join(path, File.basename(odd)))
   end
 
   test "a download follows a redirect and makes no second request" do
@@ -90,7 +115,7 @@ class PinnedArchiveTest < ActiveSupport::TestCase
   end
 
   test "a folder a stopped unpack left is replaced" do
-    archive = pinned("file://#{@archive}")
+    archive = local
     FileUtils.mkdir_p(archive.path)
     File.write(File.join(archive.path, "half"), "")
     refute archive.present?
@@ -117,6 +142,10 @@ class PinnedArchiveTest < ActiveSupport::TestCase
 
   def pinned(url, sha256: @sha256, members: nil)
     PinnedArchive.new(name: "tools", url: url, sha256: sha256, root: @root, members: members, command: "setup-command", out: StringIO.new)
+  end
+
+  def local(members: nil)
+    PinnedArchive.new(name: "tools", file: @archive, sha256: @sha256, root: @root, members: members)
   end
 
   def ok(body) = "HTTP/1.1 200 OK\r\nContent-Length: #{body.bytesize}\r\nConnection: close\r\n\r\n".b + body

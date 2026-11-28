@@ -703,6 +703,8 @@ module InstantRecord
       end
 
       def find_toolchain(explicit, search_roots)
+        return explicit if explicit.is_a?(Compiler::Toolchain)
+
         candidates = []
         candidates << explicit if explicit && !explicit.to_s.empty?
         search_roots.each do |base|
@@ -711,9 +713,7 @@ module InstantRecord
         end
         home = ENV["HOME"]
         candidates << File.join(home, ".cache/instant-record-tools/toolchain.env") if home && !home.empty?
-        return explicit if explicit.is_a?(Compiler::Toolchain)
-
-        candidates.find { |path| File.file?(path) } || toolchain_gem
+        candidates.find { |path| File.file?(path) && (path == explicit || Compiler::Toolchain.load(path).filled_in?) } || toolchain_gem
       end
 
       def toolchain_gem

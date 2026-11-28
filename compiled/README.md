@@ -9,27 +9,21 @@ to the Rails sync endpoint. This backend uses an experimental compiler toolchain
 
 ## Install the toolchain
 
-Use Ruby 3.3+, Node and npm, and a C toolchain (Xcode's on a Mac). The compilers are a gem:
-
-```ruby
-# Gemfile
-gem "instant_record-toolchain", "0.1.0", require: false, group: :development
-```
-
-```sh
-bundle install
-bin/rails instant_record:setup    # checks it, and fetches the WASI SDK once
-bin/rails instant_record:doctor   # version, source and digest, and every file of the gem
-```
-
-**It is not on rubygems.org yet.** Until it is, give `setup` a gem file, or tools you built, which it packs into one:
+Use Ruby 3.3+, Node and npm, and a C toolchain (Xcode's on a Mac). The compilers are a gem, `instant_record-toolchain`. **It is not on rubygems.org yet**: do not install that name from there. Give `setup` a gem file, or tools you built, which it packs into one:
 
 ```sh
 bin/rails instant_record:setup GEM=instant_record-toolchain-0.1.0-arm64-darwin.gem
 bin/rails instant_record:setup FROM=path/to/toolchain.env
+bin/rails instant_record:doctor   # version, source and digest, and every file of the gem
 ```
 
-A gem installed so is found without a line in the Gemfile.
+Once it is published, a line in the Gemfile and `bundle install` take the place of the first two:
+
+```ruby
+gem "instant_record-toolchain", "0.1.0", require: false, group: :development
+```
+
+`setup` refuses a gem that is not the pinned one, byte for byte, before RubyGems installs it. Run with neither it checks what is there and fetches the WASI SDK. A gem installed so is found without a line in the Gemfile.
 
 The gem (50 MB for arm64 macOS, the one platform built so far) holds Spinel, Roundhouse, SQLite's amalgamation and the packages of the web build. `instant_record` is pinned to its version and digest (`lib/instant_record/compiler/toolchain_lock.json`) and refuses another. The digest of a gem you packed from your own tools is not the pinned one: `INSTANT_RECORD_TOOLCHAIN_DIGEST=<digest>` accepts exactly that one.
 

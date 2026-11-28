@@ -22,16 +22,13 @@ module InstantRecord
       class Refused < BuildError; end
 
       class << self
-        def lock(path = LOCK)
-          JSON.parse(File.read(path))
+        def lock
+          JSON.parse(File.read(LOCK))
         end
 
         # RubyGems' name for this machine, without the version of its system.
-        def platform
-          local = Gem::Platform.local
-          return local.to_s if local.os == "linux"
-
-          [local.cpu, local.os].join("-")
+        def platform(local = Gem::Platform.local)
+          [local.cpu, local.os, ("musl" if local.version.to_s.start_with?("musl"))].compact.join("-")
         end
 
         def digest_of(data)
@@ -58,7 +55,7 @@ module InstantRecord
           check!(data, lock: lock, platform: platform)
           new(dir: dir, data: data)
         rescue JSON::ParserError => e
-          raise Refused, "#{file} cannot be read (#{e.message}). Install the gem again: gem install #{NAME} --force"
+          raise Refused, "#{file} cannot be read (#{e.message}). #{again}"
         end
 
         # A bundle that has the gem, else any folder RubyGems installs into: only
@@ -66,6 +63,11 @@ module InstantRecord
         def installed_dirs
           bundled = Gem.loaded_specs[NAME]&.full_gem_path
           ([bundled] + Gem.path.flat_map { |path| Dir.glob(File.join(path, "gems", "#{NAME}-[0-9]*")) }).compact.select { |dir| File.directory?(dir) }.uniq
+        end
+
+        # By file: the name is not to be asked of rubygems.org before it is published.
+        def again
+          "Install it again: #{Toolchain.setup_command} GEM=<the gem's file>"
         end
 
         private
@@ -76,11 +78,15 @@ module InstantRecord
 
           digest = digest_of(data)
           unless data["digest"] == digest
-            raise Refused, "#{NAME} #{data['version']} was changed: its list of files has the digest #{digest} and says #{data['digest']}. Install the gem again."
+            raise Refused, "#{NAME} #{data['version']} was changed: its list of files has the digest #{digest} and says #{data['digest']}. #{again}"
           end
 
           accepted = ENV[DIGEST_OVERRIDE]
-          return if accepted && !accepted.empty? && accepted == digest
+          if accepted && !accepted.empty?
+            return if accepted == digest
+
+            raise Refused, "#{NAME} #{data['version']} has the digest #{digest}, and #{DIGEST_OVERRIDE} accepts only #{accepted}."
+          end
 
           version = lock.fetch("version")
           unless data["version"] == version
@@ -103,15 +109,14 @@ module InstantRecord
 
       attr_reader :data, :dir
 
-      def initialize(dir:, data:, archives: nil, cache: nil, out: $stderr)
+      def initialize(dir:, data:)
         @dir = dir
         @data = data
         home = Compiler.cache_home
-        archive_root = archives || File.join(home, "archives")
         @archives = Array(data["downloads"]).to_h do |entry|
           archive = PinnedArchive.new(
             name: entry.fetch("name"), url: entry.fetch("url"), sha256: entry.fetch("sha256"),
-            members: entry["members"], root: archive_root, command: Toolchain.setup_command, out: out
+            members: entry["members"], root: File.join(home, "archives"), command: Toolchain.setup_command
           )
           [entry.fetch("key"), archive]
         end
@@ -121,7 +126,7 @@ module InstantRecord
           "SQLITE_SRC" => File.join(dir, "sqlite"),
           "WEB_NODE_MODULES" => File.join(dir, "web/node_modules"),
           # A folder of its own, so an object of one toolchain is never linked by another.
-          "CACHE" => cache || File.join(home, "build", data.fetch("digest")[0, 16]),
+          "CACHE" => File.join(home, "build", data.fetch("digest")[0, 16]),
           **@archives.transform_values(&:path)
         })
       end
@@ -135,6 +140,8 @@ module InstantRecord
       def fetch_downloads
         @archives.each_value(&:ensure!)
       end
+
+      def own_web_modules? = true
 
       def version = data.fetch("version")
 
@@ -151,7 +158,7 @@ module InstantRecord
         wrong = altered(hashed: BINARIES)
         return if wrong.empty?
 
-        raise Refused, "#{NAME} #{version} is not as it was built: #{wrong.first(3).join('; ')}. Install it again: gem install #{NAME} --force"
+        raise Refused, "#{NAME} #{version} is not as it was built: #{wrong.first(3).join('; ')}. #{self.class.again}"
       end
 
       # What differs from the packed list. hashed: nil hashes every file.

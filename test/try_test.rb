@@ -48,6 +48,7 @@ class TryTest < ActiveSupport::TestCase
     assert_raises(Try::Error) { Try.folder(archive: archive) }
     assert_raises(Try::Error) { Try.folder(archive: File.join(@dir, "none.tar.gz")) }
     assert_raises(Try::Error) { Try.folder(site: @dir) }
+    assert_raises(Try::Error) { Try.folder(archive: archive, sha256: "xyz") }
   end
 
   test "until the archive is published, the message says what to name" do
@@ -76,6 +77,7 @@ class TryTest < ActiveSupport::TestCase
     wasm = get("/app-1.wasm")
     assert_equal ["200", "application/wasm", "\0asm".b], [wasm.code, wasm["content-type"], wasm.body.b]
     assert_equal "<p>shell</p>", get("/todos/1?x=1", "Accept" => "text/html").body
+    %w[/ /email].each { |path| assert_equal "<p>shell</p>", get(path, "Accept" => "*/*").body, path }
     assert_equal "404", get("/assets/none.js").code
     assert_equal "", Net::HTTP.start("127.0.0.1", @server.port) { |http| http.head("/app-1.wasm") }.body.to_s
   end

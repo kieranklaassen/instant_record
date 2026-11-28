@@ -102,6 +102,44 @@ class ToolchainPackageTest < ActiveSupport::TestCase
     refute Dir.exist?("#{@dir}/gems/gems")
   end
 
+  test "setup refuses a pinned list with another file beside it, changed bytes, or something to run" do
+    path, digest = build(tools("home/someone/tools"))
+    ENV["INSTANT_RECORD_TOOLCHAIN_DIGEST"] = digest
+    ENV["GEM_HOME"] = "#{@dir}/gems"
+    stage = "#{@dir}/pkg-home-someone/stage-#{ToolchainGem.platform}"
+    {
+      /rubygems_plugin.rb is not listed/ => -> { File.write("#{stage}/rubygems_plugin.rb", "exit") },
+      /sqlite3.c has other bytes/ => -> { File.delete("#{stage}/rubygems_plugin.rb"); File.write("#{stage}/sqlite/sqlite3.c", "d") },
+      /names rails/ => lambda {
+        File.write("#{stage}/sqlite/sqlite3.c", "c")
+        spec = "#{stage}/instant_record-toolchain.gemspec"
+        File.write(spec, File.read(spec).sub(/^end\s*\z/, %(  spec.bindir = "spinel/bin"\n  spec.executables = ["rails"]\n  spec.files += ["spinel/bin/rails"]\nend\n)))
+        File.write("#{stage}/spinel/bin/rails", "#!ruby")
+      }
+    }.each do |message, change|
+      change.call
+      output, status = Open3.capture2e({ "RUBYOPT" => nil, "INSTANT_RECORD_TOOLCHAIN_PLATFORM" => ToolchainGem.platform }, "gem", "build", "instant_record-toolchain.gemspec", "--output", path, chdir: stage)
+      assert status.success?, output
+      assert_match message, assert_raises(BuildError) { setup_with(path) }.message
+      refute Dir.exist?("#{@dir}/gems/gems")
+    end
+  end
+
+  test "setup with a gem of another version says what to do, and does not send the reader in a circle" do
+    stub_singleton(ToolchainGem, :find, -> { raise ToolchainGem::Refused, "another version" }) do
+      ENV.delete("INSTANT_RECORD_TOOLCHAIN")
+      message = assert_raises(ToolchainGem::Refused) { Setup.new(out: StringIO.new).run }.message
+      assert_match(/another version.*GEM=/m, message)
+    end
+  end
+
+  test "setup does not call tools ready that are not there" do
+    env = "#{@dir}/toolchain.env"
+    File.write(env, "SPINEL_HOME=/nonexistent/spinel\n")
+    ENV.delete("INSTANT_RECORD_TOOLCHAIN")
+    assert_match(/spinel: not executable/, assert_raises(BuildError) { Setup.new(files: [env], out: StringIO.new).run }.message)
+  end
+
   test "setup with nothing says what to give it, and takes a toolchain.env as it is" do
     stub_singleton(ToolchainGem, :find, -> {}) do
       ENV.delete("INSTANT_RECORD_TOOLCHAIN")

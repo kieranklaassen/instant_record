@@ -55,7 +55,7 @@ module InstantRecord
         platform.end_with?("darwin") ? entry.merge("members" => WASI_MEMBERS) : entry
       end
 
-      attr_reader :stage
+      attr_reader :digest
 
       def initialize(toolchain:, out_dir:, platform: ToolchainGem.platform, home: Dir.home, out: $stdout)
         @toolchain = toolchain
@@ -77,8 +77,6 @@ module InstantRecord
 
         build_gem.tap { |path| @out.puts "#{path} (#{File.size(path)} bytes)#{", digest #{@digest}" if @digest}" }
       end
-
-      attr_reader :digest
 
       private
 
@@ -167,8 +165,7 @@ module InstantRecord
       # A path of the machine that built the tools is taken out, at the same
       # length, and a Mac's binary is signed again as it then has other bytes.
       def free_of_paths
-        private_paths = [@home, File.dirname(File.expand_path(@toolchain.path)), @toolchain.fetch("SPINEL_HOME")]
-          .flat_map { |path| [path, File.exist?(path) ? File.realpath(path) : path] }.uniq.sort_by { |path| -path.size }
+        private_paths = machine_paths
         each_file(@stage) do |rel, path|
           bytes = File.binread(path)
           found = private_paths.select { |prefix| bytes.include?(prefix.b) }
@@ -176,9 +173,21 @@ module InstantRecord
 
           found.each { |prefix| PathScrubber.scrub(path, prefix) }
           sign(path) if macho?(bytes)
-          left = private_paths.find { |prefix| File.binread(path).include?(prefix.b) }
+          scrubbed = File.binread(path)
+          left = private_paths.find { |prefix| scrubbed.include?(prefix.b) }
           raise BuildError, "#{rel} still holds #{left}" if left
         end
+      end
+
+      # Paths, the longest first. One as short as /root is found in other text too.
+      def machine_paths
+        named = %w[SPINEL_HOME WASI_SDK SQLITE_SRC WEB_NODE_MODULES].map { |key| @toolchain.fetch(key) }
+        paths = [@home, File.dirname(File.expand_path(@toolchain.path)), git_root(@toolchain.fetch("ROUNDHOUSE_BIN")), ENV["CARGO_HOME"], *named].compact
+        paths = paths.flat_map { |path| [path, File.exist?(path) ? File.realpath(path) : path] }.uniq
+        short = paths.find { |path| path.delete_prefix("/").split("/").size < 2 }
+        raise BuildError, "#{short.inspect} is too short a path to take out of the tools. Use a folder inside another." if short
+
+        paths.sort_by { |path| -path.size }
       end
 
       def macho?(bytes)
