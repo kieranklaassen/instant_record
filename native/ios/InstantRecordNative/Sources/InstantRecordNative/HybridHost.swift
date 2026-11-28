@@ -68,7 +68,7 @@ public final class HybridHost: ObservableObject {
         }
         // A release in use is there before the first page is asked for.
         if let releases {
-            site.hold(until: Task { [weak site] in if let release = await releases.current() { site?.turn(to: release) } })
+            site.hold(until: Task { [weak site] in await site?.start(with: releases) })
         }
         show(config)
     }
@@ -87,6 +87,7 @@ public final class HybridHost: ObservableObject {
         Task {
             await refresh()
             guard let releases else { return }
+            await site.retire(releases, mount: mount, prepare: prepare)
             update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app] in app?.status.pending ?? 0 })
         }
     }

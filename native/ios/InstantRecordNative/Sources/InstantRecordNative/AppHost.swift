@@ -93,6 +93,8 @@ public final class AppHost: ObservableObject {
     public var drawsPages: Bool { engine.syncs }
     /// The screen the app was made with, whatever has since replaced it.
     let home: String
+    /// Which account's database is the first screen's, and what its requests carry.
+    var accountHeaders: [String: String] { store(root).headers }
 
     /// The SwiftUI views a screen can ask for by name.
     public let views: Screens
@@ -298,7 +300,7 @@ public final class AppHost: ObservableObject {
                     self.report()
                 }
             }
-            guard let leaving, self.pending() > 0 else { return change() }
+            guard self.syncsWithServer, let leaving, self.pending() > 0 else { return change() }
             self.run(leaving) { _ in change() }
             self.network.asyncAfter(deadline: .now() + self.leaveWithin) { self.thread.run(change) }
         }
@@ -307,7 +309,7 @@ public final class AppHost: ObservableObject {
     /// Fetch the page a `more` element stands for and hand it to the app,
     /// which keeps it and says whether more lies below.
     public func loadMore(_ key: String, query: String) {
-        guard paging[key] != .loading else { return }
+        guard syncsWithServer, paging[key] != .loading else { return }
         paging[key] = .loading
         thread.run {
             guard let store = self.open else { return self.paged(key, failed: true) }

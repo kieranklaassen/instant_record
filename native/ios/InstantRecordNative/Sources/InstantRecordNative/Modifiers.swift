@@ -14,9 +14,9 @@ struct Modified: ViewModifier {
 
     /// "name value" a line, as Node#styled writes them.
     static func parse(_ text: String) -> [(name: String, value: String)] {
-        text.split(separator: "\n").map { line in
+        text.split(separator: "\n").compactMap { line in
             let parts = line.split(separator: " ", maxSplits: 1)
-            return (String(parts[0]), parts.count > 1 ? String(parts[1]) : "")
+            return parts.first.map { (String($0), parts.count > 1 ? String(parts[1]) : "") }
         }
     }
 

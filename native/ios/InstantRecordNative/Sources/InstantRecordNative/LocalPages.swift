@@ -21,7 +21,8 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     private let prepare: (inout URLRequest) -> Void
     /// A release taken over the air, whose pages are drawn in the library's place.
     private(set) var release: (folder: URL, list: Releases.List)?
-    private var proxies: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var before: URL?
+    private var proxies: [ObjectIdentifier: ServerStream] = [:]
     private let server: URL
     private let bundled: URL?
     private let copies: URL
@@ -95,39 +96,27 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         if !body.isEmpty { request.httpBody = body }
         request.timeoutInterval = 60
         prepare(&request)
-        let sent = request
-        proxies[id] = Task {
-            defer { proxies[id] = nil }
-            do {
-                let (bytes, response) = try await URLSession.shared.bytes(for: sent)
-                guard running.contains(id), let http = response as? HTTPURLResponse else { return }
-                var headers = http.allHeaderFields as? [String: String] ?? [:]
-                // Already unpacked, and of another length.
-                for name in ["Content-Encoding", "Content-Length", "Set-Cookie"] { headers[name] = nil }
-                guard let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else { return }
-                task.didReceive(answer)
-                var piece = Data()
-                let live = http.mimeType == "text/event-stream"
-                for try await byte in bytes {
-                    piece.append(byte)
-                    // An event is whole at its line's end, and is not kept waiting.
-                    guard piece.count >= 16_384 || (live && byte == 10) else { continue }
-                    guard running.contains(id) else { return }
-                    task.didReceive(piece)
-                    piece.removeAll(keepingCapacity: true)
-                }
-                guard running.remove(id) != nil else { return }
-                if !piece.isEmpty { task.didReceive(piece) }
-                task.didFinish()
-            } catch {
-                if running.remove(id) != nil { task.didFailWithError(error) }
-            }
-        }
+        app?.accountHeaders.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+        proxies[id] = ServerStream(request, server: server, answered: { [weak self] http in
+            guard let self, self.running.contains(id) else { return }
+            var headers = http.allHeaderFields as? [String: String] ?? [:]
+            // Already unpacked, and of another length.
+            for name in ["Content-Encoding", "Content-Length", "Set-Cookie"] { headers[name] = nil }
+            if let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers) { task.didReceive(answer) }
+        }, came: { [weak self] data in
+            if let self, self.running.contains(id) { task.didReceive(data) }
+        }, ended: { [weak self] error in
+            guard let self, self.running.remove(id) != nil else { return }
+            self.proxies[id] = nil
+            if let error { task.didFailWithError(error) } else { task.didFinish() }
+        })
     }
 
     /// Draw pages with a release from the next one on.
-    func turn(to release: (folder: URL, list: Releases.List)?) {
+    func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil) {
         self.release = release
+        self.before = before
+        if release == nil { routes = [] }
         if let release { routes = LocalRoute.all(release.list.routes.joined(separator: "\n")) }
     }
 
@@ -141,7 +130,9 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     /// Ask the library once which pages it draws.
     func learn() async {
         guard release == nil, let app else { return }
-        routes = LocalRoute.all(await app.routes())
+        let text = await app.routes()
+        guard release == nil else { return }
+        routes = LocalRoute.all(text)
     }
 
     /// Another account's session is not this one's.
@@ -175,7 +166,8 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         guard let url = request.url, url.host == "app" else { return plain(request.url, 400, "Not this app's.") }
         guard Self.own(request) else { return plain(url, 403, "A write comes from this app's own pages.") }
         let get = request.httpMethod == nil || request.httpMethod == "GET"
-        if let release { return await answer(url, get: get, from: release) }
+        // A form still open on a page the library drew is the library's to take.
+        if let release, get { return await answer(url, from: release) }
         if get, let file = bundledFile(url.path, in: bundled) { return file.answer(for: url) }
         if get, isAsset(url.path) { return await asset(url) }
         if routes.isEmpty { await learn() }
@@ -185,7 +177,8 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         let turbo = request.value(forHTTPHeaderField: "X-Turbo-Request-Id") != nil
         var method = HTTPText.method(request.httpMethod ?? "GET", type: request.value(forHTTPHeaderField: "Content-Type") ?? "", text: text)
         var (body, at) = (sent, url)
-        guard has(url, method: method) else {
+        let drawn = release == nil ? has(url, method: method) : LocalRoute.all(await app?.routes() ?? "").contains { $0.matches(method, url.path) }
+        guard drawn else {
             return get ? away(to: Self.remote(url, server: server), at: url) : plain(url, 404, "This app draws no such page.")
         }
         // A redirect is followed here: a web view follows none of a scheme's.
@@ -233,10 +226,10 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     }
 
     // A release is a site: its files, and for a page the shell that draws it.
-    // What its pages send they answer themselves.
-    private func answer(_ url: URL, get: Bool, from release: (folder: URL, list: Releases.List)) async -> Answer {
-        guard get else { return plain(url, 404, "A release's pages answer what they send.") }
+    private func answer(_ url: URL, from release: (folder: URL, list: Releases.List)) async -> Answer {
         if let file = bundledFile(url.path, in: release.folder) { return file.answer(for: url) }
+        // A page of the one before, still on show, asks for its own.
+        if let file = bundledFile(url.path, in: before) ?? bundledFile(url.path, in: bundled) { return file.answer(for: url) }
         if isAsset(url.path) { return await asset(url) }
         guard has(url), let shell = try? Data(contentsOf: release.folder.appending(path: "index.html")) else { return away(to: Self.remote(url, server: server), at: url) }
         return Answer(url: url, status: 200, headers: ["Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"], body: shell)
@@ -317,6 +310,46 @@ struct LocalRoute: Equatable {
     /// The same match, for the page script.
     var pattern: String {
         "^/" + parts.map { $0.hasPrefix(":") ? "[^/]+" : NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "/") + "/?$"
+    }
+}
+
+/// One request to the app's server, as its answer comes. It follows no
+/// redirect to another, which would be handed the app's token.
+private final class ServerStream: NSObject, URLSessionDataDelegate {
+    private let server: URL
+    private let answered: (HTTPURLResponse) -> Void
+    private let came: (Data) -> Void
+    private let ended: (Error?) -> Void
+    private var session: URLSession?
+
+    init(_ request: URLRequest, server: URL, answered: @escaping (HTTPURLResponse) -> Void, came: @escaping (Data) -> Void, ended: @escaping (Error?) -> Void) {
+        self.server = server
+        self.answered = answered
+        self.came = came
+        self.ended = ended
+        super.init()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
+        session?.dataTask(with: request).resume()
+    }
+
+    func cancel() { session?.invalidateAndCancel() }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(request.url.flatMap(Origin.init) == Origin(server) ? request : nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let http = response as? HTTPURLResponse { answered(http) }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) { came(data) }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        ended(error)
+        session.finishTasksAndInvalidate()
     }
 }
 

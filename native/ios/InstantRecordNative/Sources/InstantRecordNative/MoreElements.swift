@@ -73,7 +73,7 @@ struct MoreElementView: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(node.text.isEmpty ? "Rating" : node.text)
             .accessibilityValue("\(value.isEmpty ? "0" : value) of 5")
-            .accessibilityAdjustableAction { way in put(String(min(5, max(1, (Int(value) ?? 0) + (way == .increment ? 1 : -1))))) }
+            .accessibilityAdjustableAction { way in put(String(min(5, max(1, min(5, max(0, Int(value) ?? 0)) + (way == .increment ? 1 : -1))))) }
         case "avatar": avatar
         case "chip":
             Button(action: act) { Text(node.text).font(.subheadline).padding(.horizontal, 12).padding(.vertical, 6) }
@@ -86,7 +86,7 @@ struct MoreElementView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
                 .background(color(node.prop("color")).opacity(0.15), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        case "skeleton": VStack(alignment: .leading) { ForEach(0..<min(20, max(1, Int(amount("lines")))), id: \.self) { _ in Text("Loading this line of text") } }.redacted(reason: .placeholder)
+        case "skeleton": VStack(alignment: .leading) { ForEach(0..<Int(min(20, max(1, amount("lines")))), id: \.self) { _ in Text("Loading this line of text") } }.redacted(reason: .placeholder)
         case "signature": Signature(put: put).frame(height: side("height") ?? 160)
         case "copy":
             Button { Task { try? await host.capabilities?.call("clipboard.write", ["text": node.prop("value")]) } } label: { Label(node.text, systemImage: "doc.on.doc") }
@@ -225,6 +225,8 @@ private struct Reorder: View {
             now.move(fromOffsets: from, toOffset: to)
             order = now
             host.perform(node.action, args: node.args.merging(["order": now.joined(separator: ",")]) { _, new in new }, on: route)
+            // Ruby's order is the one that counts, also when it said no.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { order = [] }
         }
         .onChange(of: given) { order = [] }
     }

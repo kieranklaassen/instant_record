@@ -25,7 +25,8 @@ class NativeReleaseTest < ActiveSupport::TestCase
       assert_equal 32, Base64.decode64(public_half).bytesize
       made = Release.new(site: site, out: out, key: File.read(File.join(dir, "key")), number: 7).write
 
-      text = File.binread(File.join(out, "release.json"))
+      signed = JSON.parse(File.read(File.join(out, "release.json")))
+      text = signed["list"]
       list = JSON.parse(text)
       assert_equal 7, list["number"]
       assert_equal ["GET /todo"], list["routes"]
@@ -33,7 +34,7 @@ class NativeReleaseTest < ActiveSupport::TestCase
       assert_equal 3, made[:files]
       list["files"].each { |path, digest| assert_equal File.binread(File.join(site, path)), File.binread(File.join(out, "files", digest)) }
       key = OpenSSL::PKey.read(File.read(File.join(dir, "key")))
-      assert key.verify(nil, Base64.decode64(File.read(File.join(out, "release.sig"))), text)
+      assert key.verify(nil, Base64.decode64(signed["signature"]), text)
     end
   end
 

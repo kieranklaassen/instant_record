@@ -13,11 +13,14 @@ final class ReleasesTests: XCTestCase {
 
     private func sha(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
+    private func signed(_ list: Data, _ key: Curve25519.Signing.PrivateKey) throws -> Data {
+        try JSONEncoder().encode(["list": String(decoding: list, as: UTF8.self), "signature": key.signature(for: list).base64EncodedString()])
+    }
+
     private func publish(_ number: Int, _ files: [String: String], requires: Int = 1, signer: Curve25519.Signing.PrivateKey? = nil) throws {
         let digests = files.mapValues { sha(Data($0.utf8)) }
         let list = try JSONEncoder().encode(Releases.List(number: number, requires: requires, routes: ["GET /todo"], files: digests))
-        served.files["release.json"] = list
-        served.files["release.sig"] = Data(try (signer ?? key).signature(for: list).base64EncodedString().utf8)
+        served.files["release.json"] = try signed(list, signer ?? key)
         for (_, text) in files { served.files["files/" + sha(Data(text.utf8))] = Data(text.utf8) }
     }
 
@@ -101,7 +104,61 @@ final class ReleasesTests: XCTestCase {
         _ = try await releases.take()
         XCTAssertEqual(served.asked.filter { $0.hasPrefix("files/") }.count, 1)
         try await releases.use(3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appending(path: "2").path), "a page of it may be on show")
+        try publish(4, ["index.html": "four", "big.wasm": "same"])
+        _ = try await releases.take()
+        try await releases.use(4)
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appending(path: "2").path))
+    }
+
+    func testOneThatNeverOpensIsLeftForTheOneBefore() async throws {
+        let releases = try releases()
+        try publish(2, ["index.html": "two"])
+        _ = try await releases.take()
+        try await releases.use(2)
+        await releases.opened()
+        try publish(3, ["index.html": "three"])
+        _ = try await releases.take()
+        try await releases.use(3)
+        for _ in 0..<3 {
+            let now = await releases.start()
+            XCTAssertEqual(now?.list.number, 3)
+        }
+        let after = await releases.start()
+        XCTAssertEqual(after?.list.number, 2)
+        let again = await trouble { _ = try await releases.take() }
+        XCTAssertEqual(again, .refused)
+    }
+
+    func testOneTheAppHasCaughtUpWithStaysUntilItIsRetired() async throws {
+        try publish(2, ["index.html": "two"])
+        let before = try releases()
+        _ = try await before.take()
+        try await before.use(2)
+        let after = try releases(built: 9)
+        let kept = await after.current(), caught = await after.caughtUp()
+        XCTAssertEqual(kept?.list.number, 2)
+        XCTAssertTrue(caught)
+        await after.retire()
+        let gone = await after.current()
+        XCTAssertNil(gone)
+    }
+
+    @MainActor func testWithNoServerAFirstReleaseIsLeftForLaterAndNotRefused() async throws {
+        try publish(2, ["index.html": "<body><p>x</p><script>window.__spinel = { role: 'leader', marks: { firstResponse: 1 }, call: async () => ({ offline: true }) }</script></body>"])
+        let releases = try releases()
+        let release = try await releases.take()
+        let trial = ReleaseTrial(release: release, server: URL(string: "http://localhost:1")!, mount: "/instant_record", prepare: { _ in }, data: .nonPersistent())
+        let outcome = await trial.run(path: "/todo", synced: true, within: 2)
+        XCTAssertEqual(outcome, .untried)
+        try publish(3, ["index.html": "<body><p>x</p><script>window.__spinel = { role: 'leader', marks: { firstResponse: 1, firstStatus: 500 } }</script></body>"])
+        let broken = try await releases.take()
+        let second = await ReleaseTrial(release: broken, server: URL(string: "http://localhost:1")!, mount: "/instant_record", prepare: { _ in }, data: .nonPersistent()).run(path: "/todo", synced: false, within: 5)
+        XCTAssertEqual(second, .broken)
+    }
+
+    func testHostileValuesStopNothing() {
+        XCTAssertEqual(Modified.parse(" \nbold\n\n x y").map(\.name), ["bold", "x"])
     }
 
     /// What the rake task wrote, when RELEASE_DIR and RELEASE_PUBLIC name it.
@@ -128,8 +185,7 @@ final class ReleasesTests: XCTestCase {
             served.files["files/" + sha(data)] = data
         }
         let list = try JSONEncoder().encode(Releases.List(number: 2, requires: 1, routes: ["GET /todo"], files: files))
-        served.files["release.json"] = list
-        served.files["release.sig"] = Data(try key.signature(for: list).base64EncodedString().utf8)
+        served.files["release.json"] = try signed(list, key)
 
         let hybrid = HybridSite(server: URL(string: "http://localhost:1")!, data: .nonPersistent(), outside: { _ in })
         hybrid.draw(with: nil, pages: LocalPages(app: nil, server: hybrid.server, bundled: nil))

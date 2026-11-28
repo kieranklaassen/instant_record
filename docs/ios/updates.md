@@ -29,18 +29,22 @@ bin/rails instant_record:compile
 bin/rails instant_record:release       # writes public/native_release
 ```
 
-Deploy. Each app looks when it is opened or comes to the front. Files it has already are not fetched again.
+Deploy, and serve `release.json` with `Cache-Control: no-cache`. Each app looks when it is opened or comes to the front. Files it has already are not fetched again.
 
 ## What keeps it safe
 
 - Only a list your key signed is taken, and each file must have its digest. The signature is checked again each time the app starts.
 - A number only rises. An older release is never taken.
-- It is opened in a hidden web view first. One that does not start, draw a page and sync is refused, and not tried again.
+- It is opened in a hidden web view first. One that does not start, or does not draw a page, is refused and not tried again. The first must also sync. One that could not be tried, with no network, is tried the next time.
+- One that never opens on the phone in three launches is left for the one before.
+- A page on show keeps what it has. A page of a release that nobody is typing in may load itself again when a newer one is in use.
 - `requires` in a release keeps it from an app too old to run it.
 
 ## Two databases
 
-A release keeps its records in the web view's storage, and the compiled library in the phone's SQLite. Both sync with your server, so each sees the other's changes when there is a network. Without one, a Ruby screen does not see what a release's page wrote, and the other way round. The first release waits until the library's writes have been sent, and has fetched its records before it is used. In an app that mixes Ruby screens and device pages over the same records, weigh that before turning releases on. An app with no server cannot use them.
+A release keeps its records in the web view's storage, and the compiled library in the phone's SQLite. Both sync with your server, so each sees the other's changes when there is a network. Without one, a Ruby screen does not see what a release's page wrote, and the other way round. The first release waits until the library's writes have been sent, and has fetched its records before it is used. In an app that mixes Ruby screens and device pages over the same records, weigh that before turning releases on. An app with no server cannot use them, and one that changes account draws with its library until it is opened again, so leave releases out of an app with several accounts.
+
+When an App Store build catches up with a release, the release stays in use until what it has waiting is sent, and the library draws from the launch after.
 
 ## Apple's rules
 

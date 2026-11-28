@@ -16,7 +16,6 @@ module InstantRecord
     # A release's number only rises: an app takes a higher one than it has.
     class Release
       LIST = "release.json"
-      SIGNATURE = "release.sig"
       # Not the device's: a site's copies for browsers, and its tools.
       LEFT_OUT = %w[.br .gz .map].freeze
 
@@ -50,10 +49,9 @@ module InstantRecord
         list = JSON.generate("number" => @number, "requires" => @requires, "routes" => routes, "files" => files)
         FileUtils.mkdir_p(@out)
         files.each { |path, digest| copy(path, digest) }
-        # The list last, whole, and after its signature's bytes are known.
-        signature = Base64.strict_encode64(@key.sign(nil, list))
-        replace(SIGNATURE, signature)
-        replace(LIST, list)
+        # The list and its signature in one file, so that neither is ever
+        # read beside another's. It goes last, when every file it names is there.
+        replace(LIST, JSON.generate("list" => list, "signature" => Base64.strict_encode64(@key.sign(nil, list))))
         { number: @number, files: files.size, bytes: files.keys.sum { |path| File.size(File.join(@site, path)) } }
       end
 

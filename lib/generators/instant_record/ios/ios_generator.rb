@@ -31,6 +31,7 @@ module InstantRecord
         raise Thor::Error, "Name the app with letters and digits, starting with a capital: Shop" unless app_name.match?(/\A[A-Z][A-Za-z0-9]*\z/)
         raise Thor::Error, "Give --screen NAME for an app of Ruby screens, --hybrid for one of Rails pages, or both" unless compiled? || hybrid?
         raise Thor::Error, "A --standalone app is drawn by its own Ruby: give --screen NAME" if standalone? && !compiled?
+        raise Thor::Error, "A --standalone app has no server, and a --hybrid one asks one for its tabs. Choose one" if standalone? && hybrid?
       end
 
       # The app's own file is the developer's once written: it holds their

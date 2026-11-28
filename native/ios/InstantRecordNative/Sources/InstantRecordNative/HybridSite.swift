@@ -33,18 +33,47 @@ public final class HybridSite {
         local = pages ?? LocalPages(app: app, server: server)
         let local = local
         Task { [weak self] in
+            await self?.settled()
             await local?.learn()
             self?.tabs.forEach { $0.tab?.tellRoutes() }
         }
         guard let app else { return }
         app.switched = { [weak self] in
             self?.local?.forget()
+            // A release's records are the account's it was taken for.
+            self?.turn(to: nil)
+            Task { await self?.local?.learn() }
             self?.tabs.forEach { $0.tab?.accountChanged() }
         }
         app.changed = { [weak self] in self?.tabs.forEach { $0.tab?.recordsChanged() } }
     }
 
     private var taking = false
+    private var opening: Releases?
+
+    /// The release in use at launch, watched until a page of it has opened.
+    func start(with releases: Releases) async {
+        guard let release = await releases.start() else { return }
+        turn(to: release, before: await releases.previous())
+        opening = releases
+    }
+
+    /// A page of this app was seen.
+    func saw() {
+        guard let releases = opening, local?.release != nil else { return }
+        opening = nil
+        Task { await releases.opened() }
+    }
+
+    /// The app's own library is as new as the release: send what waits in
+    /// the release, and draw with the library from the next launch.
+    func retire(_ releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void) async {
+        guard let release = await releases.current(), await releases.caughtUp() else { return }
+        let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: data)
+        let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
+        if await trial.drained(path: path) { await releases.retire() }
+    }
+
     private var ready: Task<Void, Never>?
     func hold(until task: Task<Void, Never>) { ready = task }
     func settled() async { await ready?.value }
@@ -62,20 +91,24 @@ public final class HybridSite {
             let first = local.release == nil
             let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: first ? data : .nonPersistent())
             let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
-            guard await trial.passes(path: path, synced: synced && first) else {
+            switch await trial.run(path: path, synced: synced && first) {
+            case .opened: break
+            case .untried: return .failure(Releases.Trouble.untried)
+            case .broken:
                 await releases.refuse(release.list.number)
                 return .failure(Releases.Trouble.refused)
             }
             guard !first || waiting() == 0 else { return .failure(Releases.Trouble.old) }
             try await releases.use(release.list.number)
-            turn(to: release)
+            turn(to: release, before: await releases.previous())
+            opening = releases
             return .success(release.list.number)
         } catch { return .failure(error) }
     }
 
     /// Use a release from the next page on. A page on show is left as it is.
-    func turn(to release: (folder: URL, list: Releases.List)) {
-        local?.turn(to: release)
+    func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil) {
+        local?.turn(to: release, before: before)
         tabs.forEach { $0.tab?.tellRoutes() }
     }
 

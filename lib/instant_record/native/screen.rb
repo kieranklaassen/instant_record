@@ -646,7 +646,7 @@ module InstantRecord
       end
 
       # In a list: its rows take another order under a finger. `args` then
-      # hold "order", the rows' ids with commas between.
+      # hold "order", the rows' ids with commas between. Give each row an id.
       def reorderable(action:, args: Node.strings)
         node = add("reorder")
         node.action = action
