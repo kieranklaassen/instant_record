@@ -194,10 +194,17 @@ extension Node {
 }
 
 /// Pages a finger swipes between. The page on show is a local.
-private struct Carousel: View {
+struct Carousel: View {
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
+
+    struct Place: Equatable { let page: Int?, keys: [String] }
+
+    static func page(_ was: Place, _ now: Place) -> Int? {
+        guard let page = now.page, page == was.page, was.keys.indices.contains(page), !now.keys.isEmpty else { return now.page }
+        return now.keys.firstIndex(of: was.keys[page]) ?? min(page, now.keys.count - 1)
+    }
 
     var body: some View {
         let pages = node.keyed
@@ -215,6 +222,12 @@ private struct Carousel: View {
         .scrollPosition(id: Binding(
             get: { Int(host.local(name, on: route)).flatMap { pages.indices.contains($0) ? pages[$0].key : nil } },
             set: { key in if let page = pages.firstIndex(where: { $0.key == key }) { host.write(String(page), to: name, on: route, moving: false) } }))
+        // The page on show stays when others come and go around it, unless
+        // Ruby or a tap says otherwise at the same time.
+        .onChange(of: Place(page: Int(host.local(name, on: route)), keys: pages.map(\.key))) { was, now in
+            guard let page = Self.page(was, now), page != now.page else { return }
+            host.write(String(page), to: name, on: route, moving: false)
+        }
         .frame(height: Double(node.prop("height")).flatMap { $0.isFinite && $0 > 0 ? $0 : nil })
     }
 }

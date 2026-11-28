@@ -55,6 +55,24 @@ final class GestureTests: XCTestCase {
         XCTAssertNil(Touch.read("{}"))
     }
 
+    func testRightToLeftAnActionSaysWhatTheDragWould() {
+        let drag = touch("drag", ["axis": "horizontal", "threshold": "80"])
+        for (at, x) in [(0, -80.0), (1, 80.0)] {
+            XCTAssertEqual(Touch.drag(drag, way: CGSize(width: x, height: 0), rightToLeft: true), Touch.accessible([drag], rightToLeft: true)[at].values)
+        }
+    }
+
+    func testACardThatLeavesIsTakenForAnotherOnlyWhenItIs() {
+        func card(_ text: String, _ args: String) -> Node {
+            let line = #"{"kind":"swipe","id":"","text":"","action":"keep","params":{},"args":{\#(args)},"props":{"edge":"leading"},"children":[]}"#
+            return Node(kind: "card", id: "", text: text, action: "", params: [:], args: [:], props: ["with": "gesture \(line)"], children: [])
+        }
+        XCTAssertFalse(Dragged.another(card("a", #""id":"1""#), card("b", #""id":"1""#), told: true), "a word changed by a sync")
+        XCTAssertTrue(Dragged.another(card("a", #""id":"1""#), card("a", #""id":"2""#), told: false))
+        XCTAssertFalse(Dragged.another(card("a", ""), card("b", ""), told: false))
+        XCTAssertTrue(Dragged.another(card("a", ""), card("b", ""), told: true))
+    }
+
     func testAnOrderUnderAFingerKeepsUpWithWhatThereIs() {
         XCTAssertEqual(["c", "a", "d"], DragOrder.kept(["c", "b", "a"], of: ["a", "c", "d"]))
     }

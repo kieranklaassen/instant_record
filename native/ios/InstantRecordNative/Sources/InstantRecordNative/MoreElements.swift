@@ -34,7 +34,7 @@ struct MoreElementView: View {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(theme.muted).accessibilityHidden(true)
                 TextField(node.text, text: text).onSubmit(act).submitLabel(.search).accessibilityIdentifier(node.prop("name"))
-                if !value.isEmpty { Button { put("") } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(theme.muted).accessibilityLabel("Clear") }
+                if !text.wrappedValue.isEmpty { Button { text.wrappedValue = ""; act() } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).foregroundStyle(theme.muted).accessibilityLabel("Clear") }
             }
             .padding(10)
             .background(theme.fill ?? .gray.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))

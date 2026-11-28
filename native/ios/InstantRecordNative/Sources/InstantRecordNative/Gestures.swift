@@ -23,6 +23,9 @@ enum Touch {
         return node
     }
 
+    /// Those of an element.
+    static func lines(_ node: Node) -> [Node] { Modified.parse(node.prop("with")).filter { $0.name == "gesture" }.compactMap { read($0.value) } }
+
     static func amount(_ touch: Node, _ name: String, _ usual: Double) -> Double { Motion.number(touch.prop(name)) ?? usual }
 
     static func written(_ number: Double) -> String { ElementView.written((number * 100).rounded() / 100) }
@@ -78,13 +81,13 @@ enum Touch {
 
     /// What VoiceOver offers in the gestures' place. A pinch has the
     /// system's own zoom action instead.
-    static func accessible(_ touches: [Node]) -> [(label: String, touch: Node, values: [String: String])] {
+    static func accessible(_ touches: [Node], rightToLeft: Bool = false) -> [(label: String, touch: Node, values: [String: String])] {
         touches.flatMap { touch -> [(label: String, touch: Node, values: [String: String])] in
             let label = label(touch)
             switch touch.kind {
             case "drag":
                 let far = amount(touch, "threshold", 60)
-                let all: [(String, String, Double, Double)] = [("left", "leading", -far, 0), ("right", "trailing", far, 0), ("up", "top", 0, -far), ("down", "bottom", 0, far)]
+                let all: [(String, String, Double, Double)] = [("left", rightToLeft ? "trailing" : "leading", -far, 0), ("right", rightToLeft ? "leading" : "trailing", far, 0), ("up", "top", 0, -far), ("down", "bottom", 0, far)]
                 let ways = touch.prop("axis") == "horizontal" ? Array(all[..<2]) : touch.prop("axis") == "vertical" ? Array(all[2...]) : all
                 return ways.map { ("\(label) \($0.0)", touch, ["edge": $0.1, "x": written($0.2), "y": written($0.3)]) }
             case "swipe": return [(label, touch, ["edge": touch.prop("edge")])]
@@ -119,6 +122,7 @@ struct Gestures: ViewModifier {
     let route: Route
     let host: AppHost
     let node: Node
+    @Environment(\.layoutDirection) private var direction
 
     /// What VoiceOver works one by one, and a stack read as one would hide.
     private static let worked: Set<String> = ["field", "secure", "editor", "search", "toggle", "slider", "stepper", "picker", "dates", "colors", "days", "rating", "signature", "paste", "photo",
@@ -135,7 +139,7 @@ struct Gestures: ViewModifier {
         if first("pinch") != nil || first("turn") != nil { view = AnyView(view.modifier(Pinched(pinch: first("pinch"), turn: first("turn"), perform: perform))) }
         if let hold = first("hold") { view = AnyView(view.contentShape(Rectangle()).onLongPressGesture(minimumDuration: max(0.1, Touch.amount(hold, "seconds", 0.5))) { perform(hold) }) }
         let swipes = touches.filter { $0.kind == "swipe" }
-        if !swipes.isEmpty || first("drag") != nil { view = AnyView(view.contentShape(Rectangle()).modifier(Dragged(node: node, swipes: swipes, drag: first("drag"), perform: perform))) }
+        if !swipes.isEmpty || first("drag") != nil { view = AnyView(view.contentShape(Rectangle()).modifier(Dragged(node: node, swipes: swipes, drag: first("drag"), perform: perform, afterwards: host.afterwards))) }
         if let pull = first("pull") {
             view = AnyView(view.refreshable {
                 perform(pull)
@@ -144,7 +148,7 @@ struct Gestures: ViewModifier {
         }
         // What scrolls is read row by row.
         if Self.readAsOne(node) { view = AnyView(view.accessibilityElement(children: .combine)) }
-        let others = Touch.accessible(touches)
+        let others = Touch.accessible(touches, rightToLeft: direction == .rightToLeft)
         return view.accessibilityActions {
             ForEach(Array(others.enumerated()), id: \.offset) { _, other in Button(other.label) { perform(other.touch, other.values) } }
         }
@@ -193,28 +197,42 @@ private struct ZoomAction: ViewModifier {
 
 /// Follows one finger. Let go beyond a threshold, it performs: a card has
 /// left by then, and anything else springs back.
-private struct Dragged: ViewModifier {
+struct Dragged: ViewModifier {
     let node: Node
     let swipes: [Node]
     let drag: Node?
     let perform: (Node, [String: String]) -> Void
+    let afterwards: (@escaping () -> Void) -> Void
     @State private var way = CGSize.zero
     @State private var leaving = false
+    // Which swipe it is leaving by, and whether Ruby has been told of it.
+    @State private var flight = 0
+    @State private var told = false
     @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     private var rightToLeft: Bool { direction == .rightToLeft }
+
+    /// Cards whose gestures carry the same `args` are told apart only once
+    /// Ruby has been told.
+    static func another(_ was: Node, _ now: Node, told: Bool) -> Bool {
+        func args(_ node: Node) -> [[String: String]] { Touch.lines(node).map(\.args) }
+        return args(was) != args(now) || (told && args(now).allSatisfy(\.isEmpty))
+    }
+
     private var across: Bool { swipes.contains { ["leading", "trailing"].contains($0.prop("edge")) } || drag.map { $0.prop("axis") != "vertical" } ?? false }
     private var down: Bool { swipes.contains { ["top", "bottom"].contains($0.prop("edge")) } || drag.map { $0.prop("axis") != "horizontal" } ?? false }
 
     func body(content: Content) -> some View {
         content
             .rotationEffect(.degrees(drag == nil && across && !reduced ? Double(way.width) / 22 : 0))
-            .offset(reduced && leaving ? .zero : way)
+            // `way` is the finger's, and an offset is mirrored right to left.
+            .offset(reduced && leaving ? .zero : CGSize(width: rightToLeft ? -way.width : way.width, height: way.height))
             .opacity(leaving ? 0 : 1)
-            .onChange(of: node) {
-                // Another card in the same place.
-                guard leaving else { return }
+            .onChange(of: node) { was, now in
+                // Another card in the same place, and not a word changed on
+                // the one that leaves.
+                guard leaving, Self.another(was, now, told: told) else { return }
                 leaving = false
                 way = .zero
             }
@@ -249,6 +267,9 @@ private struct Dragged: ViewModifier {
     private func leave(_ swipe: Node, _ at: CGSize) {
         let edge = swipe.prop("edge")
         let far = 700.0
+        flight += 1
+        told = false
+        let mine = flight
         withAnimation(.easeOut(duration: 0.25)) {
             leaving = true
             way = switch edge {
@@ -259,8 +280,9 @@ private struct Dragged: ViewModifier {
             }
         } completion: {
             perform(swipe, ["edge": edge])
+            if mine == flight { told = true }
             // It is back when Ruby kept it.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { if leaving { rest() } }
+            afterwards { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { if leaving, mine == flight { rest() } } }
         }
     }
 }
@@ -400,8 +422,11 @@ struct DragOrder: View {
     @State private var start = CGPoint.zero
     @State private var frames: [String: CGRect] = [:]
     @Namespace private var space
+    @State private var asked = 0
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.layoutDirection) private var direction
 
+    private var rightToLeft: Bool { across && direction == .rightToLeft }
     private var given: [String] { node.keyed.map(\.key) }
     private var shown: [String] { order.isEmpty || Set(order) != Set(given) ? given : order }
     private var across: Bool { node.prop("axis") == "horizontal" }
@@ -441,15 +466,17 @@ struct DragOrder: View {
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(space)) } action: { frames[id] = $0 }
             .zIndex(held == id ? 1 : 0)
             .sensoryFeedback(.selection, trigger: held == id ? shown : [])
-            .modifier(Holding(moved: { moved(id, $0) }, ended: { ended($0) }))
-            .accessibilityAction(named: across ? "Move left" : "Move up") { step(id, -1) }
-            .accessibilityAction(named: across ? "Move right" : "Move down") { step(id, 1) }
+            .modifier(Holding(moved: { moved(id, $0) }, ended: { ended(id, $0) }))
+            .accessibilityAction(named: across ? "Move left" : "Move up") { step(id, rightToLeft ? 1 : -1) }
+            .accessibilityAction(named: across ? "Move right" : "Move down") { step(id, rightToLeft ? -1 : 1) }
     }
 
     // Under the finger, wherever the layout has since put it.
     private func offset(_ id: String) -> CGSize {
         let now = frames[id].map { CGPoint(x: $0.midX, y: $0.midY) } ?? start
-        return across ? CGSize(width: start.x + way.width - now.x, height: 0) : CGSize(width: 0, height: start.y + way.height - now.y)
+        // Frames and fingers are not mirrored right to left, and an offset is.
+        let x = start.x + way.width - now.x
+        return across ? CGSize(width: rightToLeft ? -x : x, height: 0) : CGSize(width: 0, height: start.y + way.height - now.y)
     }
 
     private func moved(_ id: String, _ to: CGSize) {
@@ -460,7 +487,8 @@ struct DragOrder: View {
         }
         guard held == id else { return }
         way = to
-        let next = Self.order(order, moving: id, to: across ? start.x + to.width : start.y + to.height, middles: frames.mapValues { across ? $0.midX : $0.midY })
+        let sign = rightToLeft ? -1.0 : 1
+        let next = Self.order(order, moving: id, to: across ? sign * (start.x + to.width) : start.y + to.height, middles: frames.mapValues { across ? sign * $0.midX : $0.midY })
         if next != order { withAnimation(reduced ? nil : .snappy) { order = next } }
     }
 
@@ -473,7 +501,8 @@ struct DragOrder: View {
         return others
     }
 
-    private func ended(_ kept: Bool) {
+    private func ended(_ id: String, _ kept: Bool) {
+        guard held == id else { return }
         withAnimation(reduced ? nil : .snappy) {
             held = nil
             way = .zero
@@ -494,7 +523,9 @@ struct DragOrder: View {
         guard order != given, Set(order) == Set(given) else { return }
         host.perform(node.action, args: node.args.merging(["order": order.joined(separator: ",")]) { _, new in new }, on: route)
         // Ruby's order is the one that counts, also when it said no.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if held == nil { withAnimation(reduced ? nil : .default) { order = [] } } }
+        asked += 1
+        let mine = asked
+        host.afterwards { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if held == nil, mine == asked { withAnimation(reduced ? nil : .default) { order = [] } } } }
     }
 }
 

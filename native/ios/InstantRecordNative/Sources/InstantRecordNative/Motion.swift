@@ -166,7 +166,10 @@ private struct MotionSpaceKey: EnvironmentKey { static let defaultValue: Namespa
 /// What a stack's screens share: the space a zoom happens in, and the places
 /// a row on show zooms into.
 final class Zooms {
-    var routes: Set<Route> = []
+    private var shown: [Route: Int] = [:]
+    func contains(_ route: Route) -> Bool { (shown[route] ?? 0) > 0 }
+    func came(_ route: Route) { shown[route, default: 0] += 1 }
+    func went(_ route: Route) { shown[route] = contains(route) && shown[route] != 1 ? shown[route]! - 1 : nil }
 }
 
 private struct ZoomSpaceKey: EnvironmentKey { static let defaultValue: (space: Namespace.ID, zooms: Zooms)? = nil }
@@ -206,7 +209,7 @@ struct ZoomArrival: ViewModifier {
 
     private var zooms: Bool {
         if let zooms = once.zooms { return zooms }
-        let found = zoom?.zooms.routes.contains(route) ?? false
+        let found = zoom?.zooms.contains(route) ?? false
         once.zooms = found
         return found
     }
@@ -333,7 +336,7 @@ struct Moving: ViewModifier {
         let place = Route(node.prop("link"), node.params)
         #if os(iOS)
         if #available(iOS 18, *), let zoom, !node.prop("link").isEmpty {
-            view.matchedTransitionSource(id: place, in: zoom.space).onAppear { zoom.zooms.routes.insert(place) }
+            view.matchedTransitionSource(id: place, in: zoom.space).onAppear { zoom.zooms.came(place) }.onDisappear { zoom.zooms.went(place) }
         } else {
             view
         }

@@ -24,6 +24,23 @@ final class LocalStateTests: XCTestCase {
         XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action") })
     }
 
+    func testACarouselStaysAtItsPageWhenOthersComeAndGo() {
+        func page(_ was: Int, _ before: [String], _ now: Int, _ after: [String]) -> Int? { Carousel.page(.init(page: was, keys: before), .init(page: now, keys: after)) }
+        XCTAssertEqual([3, 1, 0, 1], [page(2, ["a", "b", "c"], 2, ["x", "a", "b", "c"]), page(2, ["a", "b", "c"], 2, ["a", "c"]), page(0, ["a"], 0, ["a"]), page(2, ["a", "b", "c"], 2, ["a", "b"])])
+        XCTAssertEqual(0, page(2, ["a", "b", "c"], 0, ["x", "a", "b", "c"]), "Ruby's word at the same time")
+    }
+
+    func testAPlaceIsZoomedIntoOnlyWhileARowOfItIsOnShow() {
+        let zooms = Zooms(), place = Route("mail")
+        zooms.came(place)
+        zooms.came(place)
+        zooms.went(place)
+        XCTAssertTrue(zooms.contains(place))
+        zooms.went(place)
+        zooms.went(place)
+        XCTAssertFalse(zooms.contains(place))
+    }
+
     func testAStepStaysInItsBounds() {
         declare("page 1")
         for (action, page) in [("local:step page 1 0 2", "2"), ("local:step page 1 0 2", "2"), ("local:step page -5 0 2", "0"), ("local:step page 0.5 0 2", "0.5")] {

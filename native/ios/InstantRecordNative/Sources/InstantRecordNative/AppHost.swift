@@ -235,6 +235,9 @@ public final class AppHost: ObservableObject {
         schedule.request()
     }
 
+    /// On the main thread, once Ruby has done and drawn what was asked so far.
+    func afterwards(_ then: @escaping () -> Void) { thread.run { DispatchQueue.main.async(execute: then) } }
+
     /// Told on the main thread when the app's data may have changed, so that
     /// a page drawn from it can be drawn again.
     var changed: (() -> Void)?
@@ -742,8 +745,13 @@ public final class AppHost: ObservableObject {
             let fresh = another || self.root != route
             self.root = route
             self.switched?()
+            // Also when its first screen could not be drawn.
+            if another {
+                self.typed = [:]
+                self.locals.forget(except: [])
+            }
+            if fresh { self.locals.forget(route) }
             if let drawn {
-                if fresh { self.locals.forget(route) }
                 self.locals.declare(drawn, on: route)
                 self.screens[route] = drawn
             }
