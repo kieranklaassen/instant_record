@@ -294,11 +294,14 @@ final class ReleaseStagesTests: XCTestCase {
         word = await releases.check()
         XCTAssertEqual(word, .stay)
         served.offline = false
-        for answer in [old, Data("{}".utf8), nil] {
+        // One bad answer is not reason enough, nor are several in an hour.
+        for (answer, days, expected) in [(old, 0.0, Releases.Word.stay), (Data("{}".utf8), 0, .stay), (nil, 0, .stay), (old, 3, .stale)] as [(Data?, Double, Releases.Word)] {
+            served.time += days * 86_400
             served.files["channels/stable.json"] = answer
             word = await releases.check()
-            XCTAssertEqual(word, .stale)
+            XCTAssertEqual(word, expected)
         }
+        served.files["channels/stable.json"] = nil
         let taken = await trouble { _ = try await releases.take() }
         XCTAssertEqual(taken, .unreachable)
         await releases.leave(word)
@@ -323,8 +326,63 @@ final class ReleaseStagesTests: XCTestCase {
         var word = await releases.check()
         XCTAssertEqual(word, .stay)
         served.time += 91 * 86_400
-        word = await releases.check()
-        XCTAssertEqual(word, .stale)
+        for expected in [Releases.Word.stay, .stay, .stale] {
+            word = await releases.check()
+            XCTAssertEqual(word, expected)
+            served.time += 2 * 86_400
+        }
+    }
+
+    func testAGoodListEndsTheDoubt() async throws {
+        try publish(2)
+        let releases = try releases()
+        try list(1, [(2, 100)])
+        _ = try await takeAndUse(releases)
+        served.files["channels/stable.json"] = nil
+        for _ in 0..<2 { _ = await releases.check() }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appending(path: "doubt").path), "not while the list seen is in date")
+        served.time += 91 * 86_400
+        for _ in 0..<2 { _ = await releases.check() }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appending(path: "doubt").path))
+        try list(2, [(2, 100)])
+        let word = await releases.check()
+        XCTAssertEqual(word, .stay)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appending(path: "doubt").path))
+    }
+
+    func testAReleaseThatWasLeftIsRememberedUntilItsWritesAreSent() async throws {
+        try publish(2)
+        let releases = try releases()
+        try list(1, [(2, 100)])
+        _ = try await takeAndUse(releases)
+        try list(2, [], recalled: [2])
+        await releases.leave(await releases.check())
+        // Also by an app that was put away in between.
+        let again = try self.releases()
+        let left = await again.draining()
+        XCTAssertEqual(left?.list.number, 2)
+        let used = await now(again)
+        XCTAssertNil(used)
+        let folder = try XCTUnwrap(left?.folder)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+        await again.drained()
+        let sent = await again.draining()
+        XCTAssertNil(sent)
+    }
+
+    func testARecalledReleaseWithOneBeforeItHasNothingLeftBehind() async throws {
+        try publish(2, 3)
+        let releases = try releases()
+        try list(1, [(2, 100)])
+        _ = try await takeAndUse(releases)
+        try list(2, [(3, 100)])
+        _ = try await takeAndUse(releases)
+        try list(3, [], recalled: [3])
+        await releases.leave(await releases.check())
+        let used = await now(releases)
+        XCTAssertEqual(used, 2)
+        let left = await releases.draining()
+        XCTAssertNil(left, "the one before opens the same records")
     }
 
     func testARefusedReleaseFallsBackToNeitherARecalledOneNorOneOlderThanTheLibrary() async throws {
@@ -421,6 +479,8 @@ final class ReleaseStagesTests: XCTestCase {
         try list(4, [], recalled: [2, 3])
         await site.heed(releases, mount: "/instant_record", prepare: { _ in }, within: 1)
         XCTAssertNil(site.local?.release)
+        let waiting = await releases.draining()
+        XCTAssertNil(waiting, "nothing waited in it")
         XCTAssertEqual(site.local?.has(URL(string: "instantrecord://app/todo")!), false)
     }
 

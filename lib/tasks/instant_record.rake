@@ -69,7 +69,18 @@ namespace :instant_record do
   task release_key: :environment do
     require "instant_record/native/release"
     path = release_key.call
-    puts InstantRecord::Native::Release.write_key(path)
+    public_half = InstantRecord::Native::Release.write_key(path)
+    # Neither git nor an image built from this folder is to have it.
+    inside = Pathname(path).relative_path_from(Rails.root).to_s
+    %w[.gitignore .dockerignore].each do |name|
+      file = Rails.root.join(name)
+      next if inside.start_with?("..") || (name == ".dockerignore" && !file.exist?)
+      next if file.exist? && file.readlines(chomp: true).include?("/#{inside}")
+
+      file.open("a") { |io| io.puts("", "# Signs over-the-air releases.", "/#{inside}") }
+      puts "Added /#{inside} to #{name}."
+    end
+    puts public_half
     puts "Keep #{path} out of git, and give the line above to Releases(source:key:) in the app."
   rescue ArgumentError => e
     abort e.message

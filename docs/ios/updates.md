@@ -14,7 +14,7 @@ Pages the device draws can change over the air. Your Rails app is compiled to We
 bin/rails instant_record:release_key   # once: prints the public key
 ```
 
-Keep `config/native_release.key` out of git: whoever holds it can change your app's pages. Give the public half to the app, in `ShopApp.swift`:
+The task adds `config/native_release.key` to `.gitignore`, and to `.dockerignore` if there is one, and `instant_record:ship` refuses while git has it: whoever holds it can change your app's pages. Give the public half to the app, in `ShopApp.swift`:
 
 ```swift
 let releases = Releases(source: server.appending(path: "native_release"), key: "the public key", built: 20261128120000, channel: "stable")
@@ -67,13 +67,13 @@ bin/rails instant_record:release:renew
 
 Deploy `public/native_release` after each. They are static files: nothing knows your phones. Each phone makes a random id, and works out from that and the release's number whether it is among the first. One that was in stays in as the share grows. A smaller share takes a release from nobody. Keep `public/native_release` from one ship to the next: the recalls are in it, and patches are made from it.
 
-A release recalled is left at the next check, when the app is opened or comes to the front. What waits in it is sent first, for up to about half a minute, and then its pages are loaded again, with what was being typed lost. The one before is used, if the phone has it, it is not recalled and the library is not newer, and otherwise the app's library. A phone never takes an older release than one it has used. Writes that could not be sent stay in the web view's storage until a release is in use again. The one before opens the records of the one recalled, so do not recall across a schema change without trying it. A recalled number is never offered again: numbers only rise. A phone with an app that names no channel keeps what it has.
+A release recalled is left at the next check, when the app is opened or comes to the front. That is written down first, and then what waits in it is sent, for up to about half a minute, and its pages are loaded again, with what was being typed lost. The one before is used, if the phone has it, it is not recalled and the library is not newer, and otherwise the app's library. A phone never takes an older release than one it has used. Writes that could not be sent stay in the web view's storage, and are tried again at each check until they are sent or a release is in use again. After a change of account they are not sent as the new one's. The one before opens the records of the one recalled, so do not recall across a schema change without trying it. A recalled number is never offered again: numbers only rise. One signed before there were channels can be recalled by its number. A phone with an app that names no channel keeps what it has.
 
 A phone fetches a patch, where there is one, for a file of the release it has, and the whole file when the patch is missing or does not give the file's digest. Patches are made against the release last offered in the channel. Changing 2,000 scattered bytes of a 12 MB `app.wasm`, and putting 3 KB in, made a patch of 11 KB. Two compiles of one app were not measured.
 
 ### How long an old list can hold a phone
 
-A channel's list is signed, has a sequence a phone never goes back from, and is good for 90 days. A server that replays an old list, or answers with something else or an error, keeps a phone on a recalled release until the date in the newest list the phone has seen. Then the phone leaves the release for its library, and takes none until a list is in date. So:
+A channel's list is signed, has a sequence a phone never goes back from, and is good for 90 days. A server that replays an old list, or answers with something else or an error, keeps a phone on a recalled release until the date in the newest list the phone has seen. After that date, once the server has answered three times with no list in date, the first of them three days ago or more, the phone leaves the release for its library, and takes none until a list is in date. So:
 
 - Sign the lists again at least every 90 days, with any `ship`, `offer` or `recall`, or with `renew`. If you do not, phones go back to their libraries.
 - A phone that gets no byte of an answer cannot tell a hostile network from none. It keeps its release, and no date ends that. A recall reaches it when it is next answered.

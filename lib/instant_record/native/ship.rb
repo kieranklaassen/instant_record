@@ -66,6 +66,20 @@ module InstantRecord
         Decision.new(route: route, places: places, first: false)
       end
 
+      # Whoever has the key can change the app's pages, so it is in no commit
+      # and not about to be.
+      def require_secret(key)
+        path = File.expand_path(key)
+        return unless File.file?(path) && path.start_with?(top + "/")
+
+        inside = path.delete_prefix(top + "/")
+        tracked = git("ls-files", "-z", "--", ":/" + inside) != ""
+        raise Refused, "#{inside} is in git. Whoever has read it can sign releases: make another key, and take this one out of the history" if tracked
+
+        _, ignored = Open3.capture2e("git", "-C", @root, "check-ignore", "-q", path)
+        raise Refused, "Add #{inside} to .gitignore, and to .dockerignore: it signs releases and is in no commit" unless ignored.success?
+      end
+
       # Nothing that is shipped may differ from the commit it is recorded as.
       def require_clean
         dirty = git("status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none", "--", ":/").split("\0").map { |line| line[3..] }.compact

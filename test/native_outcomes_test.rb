@@ -1,10 +1,10 @@
 require "test_helper"
 require "rails"
-require "action_controller"
+require "active_support/ordered_options"
 require "rack/mock"
-require File.expand_path("../app/controllers/instant_record/native_outcomes_controller", __dir__)
+require "instant_record/native_outcomes"
 
-class NativeOutcomesControllerTest < ActiveSupport::TestCase
+class NativeOutcomesTest < ActiveSupport::TestCase
   GOOD = { install: "0b6ce4a2-1111-4222-8333-944445555666", channel: "stable", number: 20_261_128_120_000, outcome: "left", why: "recalled" }.freeze
 
   def ask(body, type: "application/json", taker: ->(outcome) { @taken = outcome })
@@ -13,7 +13,7 @@ class NativeOutcomesControllerTest < ActiveSupport::TestCase
     env = Rack::MockRequest.env_for("/instant_record/native/outcomes", method: "POST", input: body.is_a?(String) ? body : JSON.generate(body), "CONTENT_TYPE" => type, "HTTP_COOKIE" => "session=secret")
     before = Rails.application
     Rails.application = application
-    InstantRecord::NativeOutcomesController.action(:create).call(env).first
+    InstantRecord::NativeOutcomes.call(env).first
   ensure
     Rails.application = before
   end

@@ -461,6 +461,33 @@ class NativeShipTest < ActiveSupport::TestCase
     end
   end
 
+  test "a key that is in git, or is about to be, signs nothing" do
+    in_shop do |root|
+      shipping = InstantRecord::Native::Ship.new(root: root)
+      key = File.join(root, "config/native_release.key")
+      assert_nil shipping.require_secret(key)
+      assert_nil shipping.require_secret("/nowhere/else.key")
+      put(root, ".gitignore" => "tmp\n")
+      assert_match(/Add config\/native_release.key to .gitignore/, assert_raises(InstantRecord::Native::Ship::Refused) { shipping.require_secret(key) }.message)
+      commit(root)
+      assert_match(/is in git/, assert_raises(InstantRecord::Native::Ship::Refused) { shipping.require_secret(key) }.message)
+      out, ok = run_task(root, "instant_record:ship", { "ACT" => "1" })
+      refute ok, out
+      assert_match(/is in git/, out)
+    end
+  end
+
+  test "a new key is ignored from the start" do
+    in_app(FILES) do |root|
+      put(root, ".dockerignore" => "tmp\n")
+      stub = "load #{File.expand_path("../lib/tasks/instant_record.rake", __dir__).inspect}"
+      out, ok = run_task(root, "instant_record:release_key", {}, stub: stub)
+      assert ok, out
+      [".gitignore", ".dockerignore"].each { |name| assert_includes File.readlines(File.join(root, name), chomp: true), "/config/native_release.key" }
+      assert_nil InstantRecord::Native::Ship.new(root: root).require_secret(File.join(root, "config/native_release.key"))
+    end
+  end
+
   test "ship refuses a release whose schema is not safe, dry run or not" do
     in_shop do |root|
       FileUtils.rm_rf(File.join(root, "app/screens"))

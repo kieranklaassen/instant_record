@@ -77,7 +77,7 @@ extension Releases {
         // What it recalls is kept before the list is, and is not taken back by
         // a later list that leaves it out.
         remember(list.recalled)
-        try? FileManager.default.removeItem(at: askedFile)
+        for file in [askedFile, doubtFile] { try? FileManager.default.removeItem(at: file) }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try envelope.write(to: stagesFile, options: .atomic)
         return list
@@ -115,10 +115,34 @@ extension Releases {
         } catch is Trouble {
             if refused().contains(now) { return .recalled }
             // One that was never shown a list is given as long as a list is.
-            return (seen()?.until ?? asked() + 90 * 86_400) <= time(seen()) ? .stale : .stay
+            return (seen()?.until ?? asked() + 90 * 86_400) <= time(seen()) && doubted() ? .stale : .stay
         } catch { return .stay }
         return refused().contains(now) ? .recalled : .stay
     }
+
+    private var doubtFile: URL { folder.appending(path: "doubt") }
+
+    /// One bad answer after a long time away is no reason to leave: three, the
+    /// first of them three days ago or more, are.
+    private func doubted() -> Bool {
+        let now = time(seen())
+        let parts = ((try? String(contentsOf: doubtFile, encoding: .utf8)) ?? "").split(separator: " ").compactMap { Int($0) }
+        let (since, times) = parts.count == 2 && parts[0] <= now ? (parts[0], min(parts[1], 1000) + 1) : (now, 1)
+        try? Data("\(since) \(times)".utf8).write(to: doubtFile, options: .atomic)
+        return times >= 3 && now - since >= 3 * 86_400
+    }
+
+    /// A release that was left and may have writes that were not sent.
+    func draining() -> (folder: URL, list: List)? {
+        guard let number = number("draining"), let list = try? kept(number) else { return nil }
+        return (place(number), list)
+    }
+
+    func drained() { try? FileManager.default.removeItem(at: folder.appending(path: "draining")) }
+
+    // Said before the release is left, so that it is known also to an app that
+    // was put away in between.
+    private func drain(_ number: Int) { try? Data(String(number).utf8).write(to: folder.appending(path: "draining"), options: .atomic) }
 
     /// The highest that was ever in use here.
     func reached(_ number: Int) {
@@ -151,11 +175,14 @@ extension Releases {
         reached(now)
         // Nor one the app's own library is newer than.
         let before = number("previous").flatMap { $0 != now && $0 > built && !refused().contains($0) && (try? kept($0)) != nil ? $0 : nil }
-        try? FileManager.default.removeItem(at: folder.appending(path: "previous"))
         if let before {
             try? Data("0".utf8).write(to: folder.appending(path: "opening"), options: .atomic)
             try? Data(String(before).utf8).write(to: pointer, options: .atomic)
+            // Last: an app put away before this has one to go back to.
+            try? FileManager.default.removeItem(at: folder.appending(path: "previous"))
         } else {
+            drain(now)
+            try? FileManager.default.removeItem(at: folder.appending(path: "previous"))
             try? FileManager.default.removeItem(at: folder.appending(path: "opening"))
             try? FileManager.default.removeItem(at: pointer)
         }
@@ -171,6 +198,7 @@ extension Releases {
         reached(now)
         // The one before is as old. A list in date may offer either again.
         note(now, .left, "stale")
+        drain(now)
         for name in ["current", "previous", "opening"] { try? FileManager.default.removeItem(at: folder.appending(path: name)) }
     }
 }
@@ -178,27 +206,33 @@ extension Releases {
 extension HybridSite {
     /// Ask whether the release in use may be used, and leave it if not. That is
     /// written down first: the app may be put away. What waits in the release
-    /// is then sent, if it can be. It would wait in the web view's storage
-    /// until a release is in use again.
+    /// is then sent, and tried again each time until it has been.
     func heed(_ releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void, within seconds: TimeInterval = 20) async {
         await settled()
         guard let local, !heeding else { return }
         heeding = true
         defer { heeding = false }
         let word = await releases.check()
-        guard word != .stay, let release = await releases.current() else { return }
-        await releases.leave(word)
-        // After a change of account pages are the library's already, and what
-        // waits in the release is another's.
-        guard local.release?.list.number == release.list.number else { return }
-        let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
-        _ = await ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: data).drained(path: path, within: seconds)
-        guard local.release?.list.number == release.list.number else { return }
+        let left = word == .stay ? nil : await releases.current()
+        if left != nil { await releases.leave(word) }
+        await send(releases, mount: mount, prepare: prepare, within: seconds)
+        guard let left, local.release?.list.number == left.list.number else { return }
         let now = await releases.current()
         opening = now == nil ? nil : releases
-        turn(to: now, before: release.folder)
+        turn(to: now, before: left.folder)
         if now == nil { await local.learn() }
         // A page of the one left could no longer speak to the server.
         tellRoutes(reloading: true)
+    }
+
+    // What waits in a release that was left. One in use opens the same records
+    // and sends them itself.
+    private func send(_ releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void, within seconds: TimeInterval) async {
+        guard let left = await releases.draining() else { return }
+        if await releases.current() != nil { return await releases.drained() }
+        // After a change of account what waits is another's, and is not sent as this one's.
+        guard !switched else { return }
+        let path = left.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
+        if await ReleaseTrial(release: left, server: server, mount: mount, prepare: prepare, data: data).drained(path: path, within: seconds) { await releases.drained() }
     }
 }

@@ -61,6 +61,15 @@ module InstantRecord
       # A release by its number, as it was signed.
       def release(number) = Release.read(File.join(@out, "lists", "#{Integer(number)}.json"), @key)
 
+      # Whether a number could be one that is on phones. One from before there
+      # were channels has no list here, and is older than all that have.
+      def known?(number)
+        first = Dir.children(File.join(@out, "lists")).filter_map { |name| name[/\A(\d+)\.json\z/, 1]&.to_i }.min
+        !release(number).nil? || (number.positive? && first && number < first)
+      rescue Errno::ENOENT
+        false
+      end
+
       def offer(number, channel: "stable", percent: 100)
         number = Integer(number)
         percent = Integer(percent)
@@ -84,7 +93,7 @@ module InstantRecord
       def recall(number)
         number = Integer(number)
         raise ArgumentError, "No channel is published in #{@out}, so no phone could read of it" if channels.empty?
-        raise ArgumentError, "There is no release #{number} signed by this key in #{@out}/lists" unless release(number)
+        raise ArgumentError, "There is no release #{number} signed by this key in #{@out}/lists" unless known?(number)
 
         all = recalled | [number]
         channels.each { |channel| write(channel, list(channel)["releases"].reject { |entry| entry["number"] == number }, all) }
@@ -102,10 +111,14 @@ module InstantRecord
       def path(channel) = File.join(@out, "channels", "#{channel}.json")
 
       def write(channel, releases, recalled = self.recalled)
+        before = list(channel)
+        # A list signed once by a clock that was ahead is not gone back from: a
+        # phone that read it takes none that ends before it was signed.
+        issued = [@now, before&.fetch("issued") || 0].max
         list = {
           "kind" => "stages", "requires" => REQUIRES, "channel" => channel,
-          "sequence" => [(list(channel)&.fetch("sequence") || 0) + 1, @now].max,
-          "issued" => @now, "until" => @now + DAYS * 86_400,
+          "sequence" => [(before&.fetch("sequence") || 0) + 1, @now].max,
+          "issued" => issued, "until" => issued + DAYS * 86_400,
           "releases" => releases, "recalled" => recalled
         }
         Release.replace(path(channel), Release.sign(JSON.generate(list), @key))
@@ -114,10 +127,11 @@ module InstantRecord
       # `release.json`: the newest that all phones of "stable" are offered. Once
       # none is, there is none, and an app that has it keeps it.
       def everyone
-        return unless (stable = list("stable"))
+        # With no stable list none is offered to all, and a recall still counts.
+        return if channels.empty?
 
         file = File.join(@out, Release::LIST)
-        number = stable["releases"].select { |entry| entry["percent"] == 100 }.map { |entry| entry["number"] }.max
+        number = (list("stable")&.fetch("releases") || []).select { |entry| entry["percent"] == 100 }.map { |entry| entry["number"] }.max
         if number
           FileUtils.cp(File.join(@out, "lists", "#{number}.json"), "#{file}.tmp")
           File.rename("#{file}.tmp", file)

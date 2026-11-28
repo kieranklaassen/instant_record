@@ -41,6 +41,7 @@ public final class HybridSite {
         app.switched = { [weak self] in
             self?.local?.forget()
             // A release's records are the account's it was taken for.
+            self?.switched = true
             self?.turn(to: nil)
             Task { await self?.local?.learn() }
             self?.tabs.forEach { $0.tab?.accountChanged() }
@@ -51,6 +52,8 @@ public final class HybridSite {
     private var taking = false
     var opening: Releases?
     var heeding = false
+    /// Another account was opened since the app was.
+    private(set) var switched = false
 
     /// The release in use at launch, watched until a page of it has opened.
     func start(with releases: Releases) async {

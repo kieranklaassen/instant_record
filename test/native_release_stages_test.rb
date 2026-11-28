@@ -114,6 +114,38 @@ class NativeReleaseStagesTest < ActiveSupport::TestCase
     end
   end
 
+  test "a release from before there were channels is recalled by its number, and one that never was is not" do
+    in_out do |out, dir|
+      release(dir, 5, {})
+      stages(out).offer(5, channel: "beta")
+      stages(out).recall(3)
+      assert_equal [3], stages(out).list("beta")["recalled"]
+      assert_nil stages(out).list("stable")
+      [6, 0, -1].each { |number| assert_raises(ArgumentError) { stages(out).recall(number) } }
+    end
+  end
+
+  test "with no stable list, a recall still takes the one apps with no channel are offered" do
+    in_out do |out, dir|
+      release(dir, 5, {})
+      stages(out).offer(5, channel: "beta")
+      FileUtils.cp(File.join(out, "lists/5.json"), File.join(out, "release.json"))
+      stages(out).recall(5)
+      refute File.exist?(File.join(out, "release.json"))
+    end
+  end
+
+  test "a list signed by a clock that was ahead does not make the next one end before it" do
+    in_out do |out, dir|
+      release(dir, 5, {})
+      ahead = Time.now + 200 * 86_400
+      Stages.new(out: out, key: KEY, now: ahead).offer(5)
+      stages(out).recall(5)
+      assert_equal ahead.to_i, stages(out).list("stable")["issued"]
+      assert_equal ahead.to_i + 90 * 86_400, stages(out).list("stable")["until"]
+    end
+  end
+
   test "who is among the first stays in as the share grows, and is not the same for each release" do
     ids = (1..2000).map { |id| "phone-#{id}" }
     first = ids.select { |id| Stages.among?(id, 5, 10) }

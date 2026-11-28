@@ -5,6 +5,7 @@ require "instant_record/files"
 require "instant_record/outbox_upcaster"
 require "instant_record/shell"
 require "instant_record/native_config"
+require "instant_record/native_outcomes"
 
 module InstantRecord
   class Engine < ::Rails::Engine

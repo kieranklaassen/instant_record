@@ -164,7 +164,8 @@ public actor Releases {
         let all = refused().union([number]).sorted().map(String.init).joined(separator: "\n")
         try? Data(all.utf8).write(to: refusals, options: .atomic)
         stepBack()
-        try? FileManager.default.removeItem(at: place(number))
+        // One whose writes may wait is needed to send them.
+        if self.number("draining") != number { try? FileManager.default.removeItem(at: place(number)) }
     }
 
     func refused() -> Set<Int> {
@@ -183,6 +184,7 @@ public actor Releases {
     }
 
     private func tidy(keeping numbers: [Int]) {
+        let numbers = numbers + [number("draining")].compactMap { $0 }
         for entry in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where !numbers.map(String.init).contains(entry) && (Int(entry) != nil || entry.hasSuffix(".part")) {
             try? FileManager.default.removeItem(at: folder.appending(path: entry))
         }

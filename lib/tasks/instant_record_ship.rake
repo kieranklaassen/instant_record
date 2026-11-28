@@ -81,6 +81,7 @@ namespace :instant_record do
       next
     end
 
+    shipping.require_secret(ENV.fetch("INSTANT_RECORD_RELEASE_KEY") { Rails.root.join("config/native_release.key").to_s })
     shipping.require_clean
     entry = { commit: shipping.head, at: Time.now.to_i, **ship_schema.call }
     # A compile takes minutes, and what is checked out may have changed.
