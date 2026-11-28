@@ -121,7 +121,16 @@ module Proof
 
     def sources
       files = Dir[File.join(ROOT, "apps", @name, "{app,config,db}/**/*")] + Dir[File.join(REPO, "{lib,app,compiled/pipeline,compiled/web/src,sig}/**/*")] + [self.class.toolchain]
-      files.select { |file| File.file?(file) }.sort.reduce(Digest::SHA256.new) { |all, file| all << file << Digest::SHA256.file(file).hexdigest }.hexdigest + @edition.to_s
+      files.select { |file| File.file?(file) }.sort.reduce(Digest::SHA256.new) { |all, file| all << file << Digest::SHA256.file(file).hexdigest }.hexdigest + @edition.to_s + tools
+    end
+
+    # The compilers themselves, which may change where they are.
+    def tools
+      File.readlines(self.class.toolchain).filter_map { |line| line[/\A(?:SPINEL_HOME|ROUNDHOUSE_BIN|WASI_SDK|SQLITE_SRC)=(.+)/, 1] }.map do |value|
+        home = File.read(self.class.toolchain)[/^TOOLS=(.+)/, 1].to_s
+        path = value.gsub("$TOOLS", home)
+        File.directory?(path) ? Sh.say("git", "-C", path, "rev-parse", "HEAD").to_s[0, 60] : File.mtime(path).to_i.to_s
+      end.join("-")
     end
   end
 end

@@ -26,7 +26,9 @@ module Proof
       row
     end
 
-    def save
+    # A check that was renamed or taken away leaves no row behind.
+    def save(scenarios = SCENARIOS)
+      @rows.select! { |row| scenarios.find { |one| one.key == row["scenario"] }.then { |one| one.nil? || one.checks.include?(row["check"]) } }
       @rows.sort_by! { |row| row.values_at("scenario", "device", "check").map(&:to_s) }
       File.write(@file, JSON.pretty_generate(@rows) + "\n")
     end

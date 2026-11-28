@@ -16,5 +16,6 @@ Rails.application.routes.draw do
 
   # What the server holds, for the runner.
   get "probe/products", to: "probe#products"
+  get "probe/orders", to: "probe#orders"
   get "up", to: "probe#up"
 end

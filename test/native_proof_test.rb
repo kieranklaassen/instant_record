@@ -43,8 +43,10 @@ class NativeProofTest < Minitest::Test
     all.record(scenario: "mac", check: "testX", device: "Other", os: "x", state: "pass", commit: "one")
     all.record(scenario: "mac", check: "testX", device: "Mac", os: "macOS 1", state: "fail", commit: "two", note: "it\nbroke")
     assert_equal [["Other", "pass", nil], ["Mac", "fail", "it broke"]], all.rows.map { |row| row.values_at("device", "state", "note") }
-    all.save
+    all.save([])
     assert_equal 2, results.rows.size
+    all.save
+    assert_empty results.rows, "mac has no check testX"
     assert_raises(ArgumentError) { all.record(scenario: "mac", check: "testX", device: "Mac", os: nil, state: "ok", commit: "x") }
   end
 
@@ -115,6 +117,30 @@ class NativeProofTest < Minitest::Test
     assert_match "error: no such thing", error.message
     error = assert_raises(Proof::Trouble) { Proof::Sh.run("sleep", "30", log: log, seconds: 0.3) }
     assert_match "longer than", error.message
+  end
+
+  def test_a_tree_that_changes_under_a_run_marks_what_it_proved
+    all = results
+    subject = runner(%w[mac], results: all)
+    shas = %w[aaa1111 bbb2222 bbb2222]
+    subject.define_singleton_method(:current) { shas.size > 1 ? shas.shift : shas.first }
+    subject.define_singleton_method(:reason_not_to) { |_| nil }
+    subject.define_singleton_method(:mac) { |scenario, place| scenario.checks.each { |check| note(scenario, check, place, "x", "pass") } }
+    subject.run
+    assert_equal ["aaa1111+"], all.rows.map { |row| row["commit"] }.uniq
+  end
+
+  def test_one_step_of_the_cleaning_up_stops_no_other
+    all = results
+    subject = runner(%w[mac], results: all)
+    stopped = []
+    good = Object.new.tap { |one| one.define_singleton_method(:delete) { stopped << :deleted } }
+    bad = Object.new.tap { |one| one.define_singleton_method(:delete) { raise "stuck" } }
+    subject.instance_variable_set(:@simulators, { "a" => bad, "b" => good })
+    subject.define_singleton_method(:prove) { |*| raise Interrupt }
+    assert_raises(Interrupt) { subject.run }
+    assert_equal [:deleted], stopped
+    assert File.file?(File.join(@folder, "proof.md"))
   end
 
   def test_two_runs_do_not_share_a_working_copy

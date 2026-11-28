@@ -6,10 +6,10 @@ final class GalleryProof: ProofCase {
         see("Heard")
     }
 
-    func testControlsAreDrawnAndCanBeReached() {
+    func testControlsInOrderCanBeScrolledTo() {
         gallery()
         for words in ["A toggle", "A stepper"] { XCTAssertTrue(containing(words).exists, words) }
-        for element in [app.segmentedControls.firstMatch, app.buttons["A chip"].firstMatch, app.buttons["Send words"].firstMatch,
+        for element in [app.sliders.firstMatch, app.segmentedControls.firstMatch, containing("A day"), containing("A colour"), app.buttons["A chip"].firstMatch, app.buttons["Send words"].firstMatch,
                         containing("A label"), containing("Weight"), app.buttons["Copy me"].firstMatch, app.buttons["Ask me"].firstMatch] {
             reach(element)
         }

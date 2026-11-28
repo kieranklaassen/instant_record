@@ -37,7 +37,7 @@ final class AccountsProof: ProofCase {
         ask("server-up")
         choose("Ben")
         see("Tea of ben")
-        ask("holds Tea of ben")
+        ask("holds Tea of ben of owner ben")
     }
 
     func testAPageIsTheOtherAccountsAfterASwitch() {

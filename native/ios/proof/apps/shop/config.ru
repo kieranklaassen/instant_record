@@ -7,7 +7,10 @@ use(Class.new do
   def call(env)
     $stdout.puts "ASKED #{env["PATH_INFO"]} BY #{env["HTTP_USER_AGENT"]}"
     $stdout.flush
-    @app.call(env)
+    answer = @app.call(env)
+    $stdout.puts "ANSWERED #{answer.first} #{env["PATH_INFO"]} BY #{env["HTTP_USER_AGENT"]}"
+    $stdout.flush
+    answer
   end
 end)
 

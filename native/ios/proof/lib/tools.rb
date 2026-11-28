@@ -35,7 +35,17 @@ module Proof
       run(*command, log: log, **rest) or raise Trouble, "#{command.map(&:to_s).first(4).join(" ")} failed: #{last(log, from)} (#{log.delete_prefix("#{Workspace::REPO}/")})"
     end
 
-    def say(*command) = Open3.capture2e(*command).first.strip
+    # What a command says. One that does not end is given up on.
+    def say(*command, seconds: 120)
+      Open3.popen2e(*command, pgroup: true) do |input, output, process|
+        input.close
+        reading = Thread.new { output.read }
+        next reading.value.strip if reading.join(seconds)
+
+        stop(process.pid)
+        raise Trouble, "#{command.first(3).join(" ")} did not answer in #{seconds} seconds"
+      end
+    end
 
     # The last line that says what is wrong, of those written since `from`.
     def last(log, from = 0)
@@ -68,8 +78,9 @@ module Proof
     def url = "http://#{@host}:#{@port}"
 
     def up
-      return if @pid
+      return if @pid && Process.wait(@pid, Process::WNOHANG).nil? && answers?
 
+      down
       bind = @host == "localhost" ? "127.0.0.1" : "0.0.0.0"
       binds = ["-b", "tcp://#{bind}:#{@port}"]
       # localhost may be either of these, and a phone asks ::1 first.
@@ -145,8 +156,8 @@ module Proof
     end
 
     def delete
-      Sh.run("xcrun", "simctl", "shutdown", @udid, log: @log)
-      Sh.run("xcrun", "simctl", "delete", @udid, log: @log)
+      Sh.run("xcrun", "simctl", "shutdown", @udid, log: @log, seconds: 120)
+      Sh.run("xcrun", "simctl", "delete", @udid, log: @log, seconds: 120)
     end
   end
 end

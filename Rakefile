@@ -47,7 +47,7 @@ namespace :native do
   task :prove, [:scenarios] do |_task, args|
     require_relative "native/ios/proof/lib/runner"
     begin
-      passed = Proof::Runner.new(Proof.choose(args[:scenarios].to_s.split)).run
+      passed = Proof::Runner.new(Proof.choose([args[:scenarios], *args.extras].join(" ").split)).run
     rescue Proof::Refused => e
       abort e.message
     end

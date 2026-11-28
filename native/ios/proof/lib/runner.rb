@@ -15,7 +15,7 @@ module Proof
     def initialize(scenarios, out: $stdout, team: ENV["TEAM"], device: ENV["DEVICE"], results: Results.new(RESULTS), table: TABLE, toolchain: Workspace.toolchain, commit: nil, lock: File.join(Workspace::REPO, "tmp/proof/.lock"))
       @scenarios, @out, @team, @device, @results, @table, @toolchain = scenarios, out, team, device, results, table, toolchain
       @lock = lock
-      @commit = commit || Proof.commit
+      @given = commit
       @workspaces, @simulators, @servers = {}, {}, []
       raise Refused, "Give DEVICE and TEAM together: a phone takes only an app that is signed" if @team.to_s.empty? != @device.to_s.empty?
     end
@@ -35,18 +35,41 @@ module Proof
     private
 
     def prove_all
-      previous = trap("TERM") { raise Interrupt }
-      @scenarios.each { |scenario| places(scenario).each { |place| prove(scenario, place) } }
+      previous = %w[TERM HUP].to_h { |name| [name, trap(name) { raise Interrupt }] }
+      @scenarios.each do |scenario|
+        places(scenario).each do |place|
+          begun = current
+          prove(scenario, place)
+          # What was proven is neither when the tree moved under it.
+          moved(scenario, place, begun) if current != begun
+          write
+        end
+      end
       failed = @seen.to_a.count { |row| row["state"] == "fail" }
       missed = @seen.to_a.count { |row| row["state"] == "not_run" }
       @out.puts "#{@seen.to_a.size} checks: #{failed} failed, #{missed} did not run. See docs/ios/proof.md."
       failed.zero?
     ensure
-      trap("TERM", previous || "DEFAULT")
-      @servers.each(&:down)
-      @simulators.each_value(&:delete)
+      # Nothing cuts this short, and one step's fault stops no other.
+      stops = %w[INT TERM HUP].to_h { |name| [name, trap(name, "IGNORE")] }
+      [-> { write }, *@servers.map { |one| -> { one.down } }, *@simulators.values.map { |one| -> { one.delete } }].each do |step|
+        step.call
+      rescue StandardError => e
+        @out.puts "  While cleaning up: #{e.message}"
+      end
+      stops.merge(previous || {}).each { |name, handler| trap(name, handler || "DEFAULT") }
+    end
+
+    def write
       @results.save
       File.write(@table, @results.markdown)
+    end
+
+    def current = @given || Proof.commit
+
+    def moved(scenario, place, begun)
+      @out.puts "  The tree changed while this ran"
+      @results.rows.each { |row| row["commit"] = "#{begun.delete_suffix("+")}+" if row["scenario"] == scenario.key && row["device"] == place && @seen.to_a.include?(row) }
     end
 
     def phone? = !@device.to_s.empty?
@@ -67,15 +90,15 @@ module Proof
 
     def reason_not_to(scenario)
       return "needs the simulator's disk, or a server on this Mac" if phone? && !scenario.device_ready
-      return "needs a Mac with Xcode" unless RUBY_PLATFORM.include?("darwin")
-      "no compiler toolchain (INSTANT_RECORD_TOOLCHAIN or compiled/toolchain.env)" if scenario.compiled? && @toolchain.nil?
+      return "no compiler toolchain (INSTANT_RECORD_TOOLCHAIN or compiled/toolchain.env)" if scenario.compiled? && @toolchain.nil?
+      "needs a Mac with Xcode" unless RUBY_PLATFORM.include?("darwin")
     end
 
     def each_check(scenario, &block) = scenario.checks.each(&block)
 
     def note(scenario, check, place, os, state, words = nil)
       @out.puts "  #{{ "pass" => "pass", "fail" => "FAIL", "not_run" => "not run" }[state]}: #{Results.words(check)}#{": #{words}" if words}"
-      (@seen ||= []) << @results.record(scenario: scenario.key, check: check, device: place, os: os, state: state, commit: @commit, note: words)
+      (@seen ||= []) << @results.record(scenario: scenario.key, check: check, device: place, os: os, state: state, commit: current, note: words)
     end
 
     def said?(scenario, check, place) = @seen.to_a.any? { |row| row.values_at("scenario", "check", "device") == [scenario.key, check, place] }
@@ -95,14 +118,15 @@ module Proof
         binary = File.join(work.derived, "Build/Products/Debug/#{scenario.app}.app/Contents/MacOS/#{scenario.app}")
         pid = Process.spawn(binary, "-server", server.url, "-ApplePersistenceIgnoreState", "YES", [:out, :err] => [work.log, "a"], pgroup: true)
         begin
-          wanted = %r{ASKED / BY .*InstantRecordNative/1 macOS/}
+          # The page was answered, and then asked for its script: it was drawn.
+          wanted = %r{ANSWERED 200 / BY [^\n]*InstantRecordNative/1 macOS/.*ANSWERED 200 /assets/application-\h+\.js BY}m
           limit = Sh.now + 45
           sleep 0.5 until (asked = File.read(server.log).match?(wanted)) || Sh.now > limit
           sleep 3
           alive = Process.wait(pid, Process::WNOHANG).nil?
           pid = nil unless alive
-          words = alive ? ("it never asked the server for its first page" unless asked) : "it stopped"
-          note(scenario, launched, place, os, words ? "fail" : "pass", words || "its first page was asked for; nothing was tapped")
+          words = alive ? ("its first page was not answered and drawn" unless asked) : "it stopped"
+          note(scenario, launched, place, os, words ? "fail" : "pass", words || "its first page and script were asked for; nothing was tapped")
         ensure
           Sh.stop(pid) if pid
         end
@@ -120,7 +144,7 @@ module Proof
       end
       simulator = phone? ? nil : simulator(place, work.log)
       bundle = work.bundle(scenario.app)
-      simulator&.forget(bundle)
+      simulator ? simulator.forget(bundle) : Sh.run("xcrun", "devicectl", "device", "uninstall", "app", "--device", @device, bundle, log: work.log, seconds: 120)
       with_server(work, scenario) do |server|
         key = OpenSSL::PKey.generate_key("ED25519").private_to_pem
         errands = simulator && Errands.new(server: server, simulator: simulator, bundle: bundle, app: work.path, release: second, key: key)
@@ -149,16 +173,17 @@ module Proof
       FileUtils.rm_rf(folder)
       FileUtils.mkdir_p(folder)
       log, bundle, signal = %w[xcodebuild.log result.xcresult signal].map { |name| File.expand_path(name, folder) }
+      FileUtils.mkdir_p(signal)
       env = { "TEST_RUNNER_SERVER" => server&.url.to_s, "TEST_RUNNER_RELEASE_KEY" => InstantRecordKey.public(key) }
       env["TEST_RUNNER_SIGNAL"] = signal if errands
       signing = phone? ? ["DEVELOPMENT_TEAM=#{@team}", "-allowProvisioningUpdates"] : []
       destination = simulator ? simulator.destination : "platform=iOS,id=#{@device}"
       Sh.run("xcodebuild", "test", "-project", work.project(scenario.app), "-scheme", scenario.app, "-destination", destination, "-derivedDataPath", work.derived,
         "-resultBundlePath", bundle, "-only-testing:#{scenario.app}UITests/#{scenario.tests}", "-parallel-testing-enabled", "NO", *signing, log: log, env: env, seconds: 5400) do
-        answer(signal, errands) if errands && File.file?(signal)
+        answer(signal, errands) if errands
       end
       said = Outcomes.read(bundle)
-      os = simulator ? simulator.os : "iOS"
+      os = simulator ? simulator.os : "iOS #{Outcomes.version(bundle)}".strip
       scenario.checks.each do |check|
         state, words = said[check]
         next note(scenario, check, place, os, "fail", "it never ran: #{Sh.last(log)}") unless state
@@ -167,13 +192,20 @@ module Proof
       end
     end
 
-    def answer(signal, errands)
-      begin
-        errands.do(File.read(signal).strip)
-      rescue Trouble, StandardError => e
-        File.write("#{signal}.refused", e.message)
+    # A request has a file of its own, so that one that was given up on is
+    # never taken for the next.
+    def answer(folder, errands)
+      Dir[File.join(folder, "*.ask")].sort_by { |file| File.mtime(file) }.each do |file|
+        said = "done"
+        begin
+          errands.do(File.read(file).strip)
+        rescue StandardError => e
+          said = e.message
+        end
+        FileUtils.rm_f(file)
+        File.write("#{file}.part", said)
+        File.rename("#{file}.part", file.sub(/\.ask\z/, ".said"))
       end
-      FileUtils.rm_f(signal)
     end
   end
 
@@ -198,6 +230,14 @@ module Proof
       found
     rescue JSON::ParserError
       {}
+    end
+
+    # The phone's iOS, as Xcode names it.
+    def version(bundle)
+      found = JSON.parse(Sh.say("xcrun", "xcresulttool", "get", "test-results", "tests", "--path", bundle))
+      found["devices"].to_a.filter_map { |device| device["osVersion"] }.first
+    rescue JSON::ParserError
+      nil
     end
 
     def message(node)

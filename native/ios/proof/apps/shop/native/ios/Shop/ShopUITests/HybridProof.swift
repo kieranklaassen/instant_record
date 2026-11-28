@@ -72,11 +72,14 @@ final class HybridProof: ProofCase {
         see("Order Doomed")
         tap(app.navigationBars.buttons["Delete"])
         tap(app.alerts.buttons["Cancel"])
+        sleep(2)
         see("Order Doomed")
+        ask("has order Doomed")
         tap(app.navigationBars.buttons["Delete"])
         tap(app.alerts.buttons["OK"])
         see("Open orders")
         gone("Doomed")
+        ask("lacks Doomed")
     }
 
     func testALinkLeadsToAnotherPageAndBack() {
@@ -102,6 +105,7 @@ final class HybridProof: ProofCase {
         tap(app.webViews.links["Tea as a sheet"].firstMatch)
         see("Product screen of Green tea")
         app.swipeDown(velocity: .fast)
+        gone("Product screen of Green tea")
         see("Open orders")
     }
 

@@ -19,7 +19,11 @@ module Proof
       case request
       when "server-down" then @server&.down
       when "server-up" then @server&.up
-      when /\Aholds (.+)\z/ then name = $1; eventually("the server never held #{name}") { products.any? { |one| one["name"] == name } }
+      when /\Aholds (.+?)(?: of owner (\w+))?\z/
+        name, owner = $1, $2
+        eventually("the server never held #{[name, owner].compact.join(", of ")} (#{products})") { products.any? { |one| one["name"] == name && (owner.nil? || one["owner"] == owner) } }
+      when /\Alacks (.+)\z/ then raise Trouble, "the server holds #{$1}" if products.any? { |one| one["name"] == $1 } || orders.include?($1)
+      when /\Ahas order (.+)\z/ then raise Trouble, "the server has no order #{$1}" unless orders.include?($1)
       when "release none" then FileUtils.rm_rf(File.join(@app, "public/native_release"))
       when /\Arelease (two|broken|foreign)\z/ then publish($1)
       when /\Ataken (two)\z/ then eventually("release #{$1} was never in use (#{state})", 150) { read("current") == NUMBERS[$1].to_s }
@@ -31,7 +35,7 @@ module Proof
         raise Trouble, "the app never asked for it" unless File.read(@server.log).scan("ASKED /native_release/release.json").size > @asked.to_i
       when /\Adamage (two)\z/ then damage($1)
       when "widgets" then @widgets = widgets
-      when "widgets-changed" then eventually("the snapshots are as they were", 20) { widgets != @widgets }
+      when "widgets-changed" then eventually("the snapshots do not each count one more: #{@widgets}, then #{widgets}", 30) { widgets == @widgets.transform_values(&:succ) }
       when "outbox" then outbox
       else raise Trouble, "nobody knows how to do that"
       end
@@ -39,6 +43,7 @@ module Proof
 
     private
 
+    def orders = JSON.parse(@server.get("/probe/orders"))
     def products = JSON.parse(@server.get("/probe/products"))
 
     def publish(which)
@@ -81,7 +86,8 @@ module Proof
       end
       raise Trouble, "a snapshot is not a screen" unless found.values.all? { |json| JSON.parse(json)["kind"] == "screen" && json.include?("Stock") }
 
-      found
+      # The number each draws, which is how many products there are.
+      found.transform_values { |json| Integer(json[/"text":"(\d+)"/, 1] || json[/:"(\d+)"/, 1]) }
     end
 
     def outbox
