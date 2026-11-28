@@ -739,9 +739,11 @@ public final class AppHost: ObservableObject {
             widgetsChanged()
         }
         DispatchQueue.main.async {
+            let fresh = another || self.root != route
             self.root = route
             self.switched?()
             if let drawn {
+                if fresh { self.locals.forget(route) }
                 self.locals.declare(drawn, on: route)
                 self.screens[route] = drawn
             }

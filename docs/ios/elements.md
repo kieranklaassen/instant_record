@@ -120,7 +120,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `symbol` | without end: `pulse`, `variable`, `bounce`, `wiggle`, `rotate`, `breathe` |
 | `symbol-change` | each time `trigger` changes: `pulse`, `variable`, `bounce`, `wiggle`, `rotate`, `breathe` |
 | `haptic` | each time `trigger` changes: `success`, `warning`, `error`, `selection`, `impact`, `light`, `heavy`, `increase`, `decrease`, `alignment` |
-| `trigger` | or `$` and a local's name: words |
+| `trigger` | or `$` and a local's name: words, or nothing |
 | `shown` | a local's name, then the value it must have, or `!` and one it must not |
 | `when` | a local's name, its value, a style and its value, and `else` with another |
 | `glass-id` | in a `glass_group`, from iOS 26: words |
@@ -136,16 +136,16 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `indicators` | `hidden`, `automatic` |
 | `snap` | no value |
 | `labels` | `hidden`, `visible` |
-| `badge` | words |
+| `badge` | words, or nothing |
 
 ### Spoken
 
 | Name | Value |
 |---|---|
-| `label` | words |
-| `hint` | words |
-| `value` | words |
-| `id` | words |
+| `label` | words, or nothing |
+| `hint` | words, or nothing |
+| `value` | words, or nothing |
+| `id` | words, or nothing |
 | `heading` | no value |
 | `decorative` | no value |
 
@@ -157,7 +157,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `autocorrect` | nothing, `true` or `false` |
 | `submit` | `done`, `go`, `send`, `join`, `route`, `search`, `next`, `continue`, `return` |
 | `dismiss-keyboard` | `immediately`, `never`, `interactively`, or nothing |
-| `shortcut` | one character, or `return` or `escape`: words |
+| `shortcut` | one character, pressed with Command, or `return` or `escape` |
 
 ### Other
 

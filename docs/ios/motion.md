@@ -13,7 +13,7 @@ stack do
 end.styled("animate", "spring 0.5 0.2")
 ```
 
-`animate` on what holds them animates every change in it: what is put in, moved or taken out. `keyed` says who each one is, and `row id:` does the same. In a `list` the rows move as iOS moves them, and `enter` and `leave` mean nothing.
+`animate` on what holds them animates every change in it: what is put in, moved or taken out. What stands beside it moves at once, so name it on what should move together. `keyed` says who each one is, and `row id:` does the same. In a `list` the rows move as iOS moves them, and `enter` and `leave` mean nothing.
 
 | Style | Value |
 |---|---|
@@ -66,7 +66,7 @@ card { text person.name }
 | `on_pull(action)` | a `scroll` or a `list` is pulled, in place of `refreshable`. The app syncs after it | |
 | `drag_order(action:, axis:) { }` | outside a list, a child held and moved is let go | `order` in `args`, as for `reorderable` |
 
-All take `args:` and all but `drag_order` a `label:`. A card that Ruby keeps comes back after a moment. A pinch and a turn go back to rest: what lasts is what Ruby draws next.
+All take `args:` and all but `drag_order` a `label:`. A card that Ruby keeps comes back after a moment. Give each card `keyed`. A pinch and a turn go back to rest: what lasts is what Ruby draws next.
 
 A drag begins only along its axis, so what scrolls around it still scrolls. On rows of a `list` use `swipe`, `refreshable` and `reorderable`: these gestures would fight the list's own. A `pages` or `carousel` takes sideways drags for itself.
 
@@ -101,16 +101,16 @@ carousel_dots "page", photos.size.to_s
 - A local lasts while its screen is on show. A screen opened again begins afresh.
 - When Ruby declares another first value than last time, that one wins.
 - Locals reach `perform` in `values`. What is typed wins over a local of its name.
-- What is typed in a `field` is still forgotten once it is sent. A `local_text` of that name then reads the declared value.
+- A `field` is never a local: it shows what is typed, or what Ruby gave it, and what is typed is forgotten once it is sent. A `local_text` of its name reads what is typed, and otherwise the local, so give `local_value` the same first value as the field.
 - A control with an `action` is Ruby's, and is no local.
-- `when` needs an `else` for `color`, `background`, `tint`, `border`, `font`, `weight`, `width` and `height`. The others have a resting value, such as 1 for `zoom`. The local's own value is one word there.
+- `when` needs an `else` for `color`, `background`, `tint`, `border`, `font`, `weight`, `width` and `height`. `zoom`, `opacity`, `rotate`, `rotate-3d`, `offset-x`, `offset-y`, `blur`, `saturation`, `contrast`, `brightness`, `grayscale`, `hue`, `padding` and `corner` have a resting value, such as 1 for `zoom`. No other style can be swapped. The local's own value is one word there.
 - A name holds no space.
 
 An app older than this sends `local_` actions to Ruby's `perform`, as any other, and forgets what was typed.
 
 ## For everyone
 
-With Reduce Motion what enters and leaves fades, the rest of the list above stands still, and a card fades where it would have flown. A finger is still followed. Each gesture is also an action VoiceOver offers, by its `label` or else its action's name. A pinch answers to VoiceOver's zoom. `carousel_dots` is adjustable. An element with gestures that holds others is read as one.
+With Reduce Motion what enters, leaves and appears fades, the rest of what is above stands still, and a card fades where it would have flown. A finger is still followed. Each gesture is also an action VoiceOver offers, by its `label` or else its action's name. A pinch answers to VoiceOver's zoom. `carousel_dots` is adjustable. An element with gestures is read as one, unless it holds a control or what scrolls.
 
 ## Misspelt
 

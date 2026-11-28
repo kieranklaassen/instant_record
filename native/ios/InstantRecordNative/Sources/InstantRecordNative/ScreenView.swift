@@ -208,7 +208,7 @@ struct ScreenView: View {
     @Environment(\.theme) private var theme
     // The host forgets a screen as it begins to leave, and it is seen until
     // it has left.
-    private final class Last { var node: Node? }
+    private final class Last { var at: (route: Route, node: Node)? }
     @State private var last = Last()
 
     init(route: Route, host: AppHost, first: Bool, waiting: String = "Loading") {
@@ -234,8 +234,8 @@ struct ScreenView: View {
     }
 
     private var drawn: Node? {
-        if let now = host.screens[route] { last.node = now }
-        return last.node
+        if let now = host.screens[route] { last.at = (route, now) }
+        return last.at.flatMap { $0.route == route ? $0.node : nil }
     }
 }
 
@@ -252,6 +252,8 @@ struct NodeView: View {
     /// True for what sits beside fields that are all blank: there is
     /// nothing to send yet.
     var idle = false
+    /// The styles of an element this one stands for, which draws them.
+    var styled = ""
     @Environment(\.theme) private var theme
     @Environment(\.opens) private var opens
 
@@ -303,7 +305,7 @@ struct NodeView: View {
 
     // What a style names is left to it: of two, SwiftUI takes the inner.
     private var text: some View {
-        let named = Modified.named(node.prop("with"))
+        let named = Modified.named(styled.isEmpty ? node.prop("with") : styled)
         var words = Text(node.text)
         if !named.contains("font") { words = words.font(font) }
         if !named.contains("design") { words = words.fontDesign(face) }
@@ -313,7 +315,7 @@ struct NodeView: View {
 
     /// What a field shows: what was typed, or else what the screen gave it.
     private func shown(_ field: Node) -> String {
-        host.held(field, on: route, usual: field.text)
+        host.typed[route]?[field.prop("name")] ?? field.text
     }
 
     // The screen itself, or its navigation: content, with a title and bar
@@ -406,12 +408,16 @@ struct NodeView: View {
     // An icon by what it means, called that aloud. One the table does not
     // know is decoration.
     @ViewBuilder private var image: some View {
-        let picture = Image(systemName: Icons.symbol(node.text)).imageScale(.small).foregroundStyle(tone)
+        let picture = toned(Image(systemName: Icons.symbol(node.text)).imageScale(.small))
         if Icons.spoken(node.text).isEmpty {
             picture.accessibilityHidden(true)
         } else {
             picture.accessibilityLabel(Icons.spoken(node.text))
         }
+    }
+
+    @ViewBuilder private func toned(_ picture: some View) -> some View {
+        if Modified.named(node.prop("with")).contains("color") { picture } else { picture.foregroundStyle(tone) }
     }
 
     #if os(iOS)

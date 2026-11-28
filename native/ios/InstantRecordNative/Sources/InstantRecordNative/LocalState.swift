@@ -12,6 +12,7 @@ final class LocalState {
 
     private var boxes: [String: Box] = [:]
     private var declared: [String: String] = [:]
+    private var written: Set<String> = []
 
     func declares(_ name: String) -> Bool { declared[name] != nil }
 
@@ -25,14 +26,18 @@ final class LocalState {
     /// "name value" a line, as Screen#local_value writes them. A value that
     /// is another than it was last time is Ruby's word, and wins.
     func declare(_ text: String) {
-        for (name, value) in Modified.parse(text) where declared[name] != value {
-            declared[name] = value
-            box(name).value = value
-        }
+        let now = Dictionary(Modified.parse(text).map { ($0.name, $0.value) }) { $1 }
+        for (name, value) in now where declared[name] != value { box(name).value = value }
+        declared = now
+    }
+
+    func write(_ value: String, to name: String) {
+        written.insert(name)
+        box(name).value = value
     }
 
     /// What `perform` is told of them.
-    var values: [String: String] { declared.keys.reduce(into: [:]) { $0[$1] = box($1).value } }
+    var values: [String: String] { written.union(declared.keys).reduce(into: [:]) { $0[$1] = box($1).value } }
 }
 
 /// Every screen's, for as long as it is on show.
@@ -49,7 +54,7 @@ final class Locals {
     /// Most screens have none, and are given nothing.
     func declare(_ node: Node, on route: Route) {
         let text = node.prop("local")
-        if !text.isEmpty { of(route).declare(text) }
+        if !text.isEmpty { of(route).declare(text) } else { states[route]?.declare("") }
     }
 
     func values(_ route: Route) -> [String: String] { states[route]?.values ?? [:] }
@@ -71,7 +76,7 @@ enum LocalWrite: Equatable {
         case "set": self = .set(parts[1], parts.count > 2 ? parts[2] : "")
         case "toggle": self = .toggle(parts[1])
         case "step":
-            let amounts = (parts.count > 2 ? parts[2] : "").split(separator: " ").compactMap { Double($0) }.filter(\.isFinite)
+            let amounts = (parts.count > 2 ? parts[2] : "").split(separator: " ").compactMap { Motion.number(String($0)) }
             guard amounts.count == 3, amounts[1] <= amounts[2] else { return nil }
             self = .step(parts[1], amounts[0], amounts[1]...amounts[2])
         default: return nil
@@ -121,10 +126,10 @@ extension AppHost {
     /// Writes a local, under the curve of what reads it.
     func write(_ value: String, to name: String, on route: Route, moving: Bool = true) {
         guard local(name, on: route) != value else { return }
-        let box = locals.of(route).box(name)
         withAnimation(moving && !Motion.reduced ? .default : nil) {
-            if typed[route]?[name] != nil { typed[route]?[name] = nil }
-            box.value = value
+            // What is typed in a field of its name is written over too.
+            if typed[route]?[name] != nil { typed[route]?[name] = value }
+            locals.of(route).write(value, to: name)
         }
     }
 
@@ -147,7 +152,7 @@ struct LocalElementView: View {
 
     var body: some View {
         switch node.kind {
-        case "local-text": NodeView(node: node.as("text", saying: node.prop("before") + Self.said(node, host.local(name, on: route)) + node.prop("after")), route: route, host: host)
+        case "local-text": NodeView(node: node.as("text", saying: node.prop("before") + Self.said(node, host.local(name, on: route)) + node.prop("after")), route: route, host: host, styled: node.prop("with"))
         case "carousel": Carousel(node: node, route: route, host: host)
         case "dots": dots
         case "drag-order": DragOrder(node: node, route: route, host: host)
@@ -185,17 +190,6 @@ extension Node {
     /// The same element as another kind, with no styles: whoever asks has them.
     func `as`(_ kind: String, saying text: String) -> Node {
         Node(kind: kind, id: id, text: text, action: "", params: [:], args: [:], props: props.filter { $0.key != "with" }, children: [])
-    }
-
-    init(kind: String, id: String, text: String, action: String, params: [String: String], args: [String: String], props: [String: String], children: [Node]) {
-        self.kind = kind
-        self.id = id
-        self.text = text
-        self.action = action
-        self.params = params
-        self.args = args
-        self.props = props
-        self.children = children
     }
 }
 

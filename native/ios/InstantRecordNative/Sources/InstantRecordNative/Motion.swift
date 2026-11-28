@@ -131,13 +131,17 @@ enum Motion {
     static let rests = ["opacity": "1", "zoom": "1", "offset-x": "0", "offset-y": "0", "rotate": "0", "rotate-3d": "0", "blur": "0", "saturation": "1",
                         "contrast": "1", "brightness": "0", "grayscale": "0", "hue": "0", "padding": "0", "corner": "0"]
 
+    /// What else it may swap, given an `else`. Another style would make and
+    /// unmake the view each time.
+    static let swapped: Set<String> = ["color", "background", "tint", "font", "weight", "width", "height", "border"]
+
     /// "liked true zoom 1.3 else 1": the style it comes to.
     static func when(_ text: String, local: (String) -> String) -> (name: String, value: String)? {
         let parts = text.split(separator: " ", maxSplits: 3).map(String.init)
         guard parts.count > 2 else { return nil }
         let rest = (parts.count > 3 ? parts[3] : "").components(separatedBy: " else ")
         let name = parts[2]
-        if names.contains(name) { return nil }
+        guard rests[name] != nil || (swapped.contains(name) && rest.count > 1) else { return nil }
         if local(parts[0]) == parts[1] { return (name, rest[0]) }
         return (rest.count > 1 ? rest[1] : rests[name]).map { (name, $0) }
     }
@@ -235,14 +239,15 @@ struct Moving: ViewModifier {
     private var curve: Animation? { value("animate").map(Motion.curve) }
 
     private var trigger: String {
-        guard let named = value("trigger") else { return node.text + node.prop("value") }
+        guard let named = value("trigger") else { return node.kind == "local-text" ? LocalElementView.said(node, local(node.prop("name"))) : node.text + node.prop("value") }
         return named.hasPrefix("$") ? local(String(named.dropFirst())) : named
     }
 
     func body(content: Content) -> some View {
         let touches = list.filter { $0.name == "gesture" }.compactMap { Touch.read($0.value) }
+        let tapped = touches.isEmpty ? AnyView(content) : AnyView(content.modifier(CountedTaps(touches: touches, route: route, host: host)))
         if value("shown").map({ Motion.shown($0, local: local) }) ?? true {
-            appearing(gestures(touches, moved(AnyView(content.modifier(CountedTaps(touches: touches, route: route, host: host)))))).transition(transition)
+            appearing(gestures(touches, moved(tapped))).transition(transition)
         }
     }
 
@@ -268,7 +273,7 @@ struct Moving: ViewModifier {
             case "keyframes": if !reduced { view = frames(view, Motion.frames(value), loops: false) }
             case "keyframes-loop": if !reduced { view = frames(view, Motion.frames(value), loops: true) }
             case "symbol-change": if !reduced { view = AnyView(symbol(view, value)) }
-            case "scroll-effect": view = scrolled(view, Motion.Away(value, reduced: reduced))
+            case "scroll-effect": if !reduced { view = scrolled(view, Motion.Away(value, reduced: false)) }
             case "parallax": if !reduced { view = parallax(view, Motion.number(value) ?? 0) }
             default: break
             }
@@ -279,14 +284,15 @@ struct Moving: ViewModifier {
     // MARK: Coming and going
 
     private var transition: AnyTransition {
-        guard value("enter") != nil || value("leave") != nil else { return value("shown") == nil ? .identity : .opacity }
+        guard value("enter") != nil || value("leave") != nil else { return .opacity }
         var enters = Motion.transition(value("enter") ?? value("leave") ?? "", reduced: reduced)
         var leaves = Motion.transition(value("leave") ?? value("enter") ?? "", reduced: reduced)
         let wait = staggered
         // A container that does not animate, as none does with Reduce
         // Motion, leaves it to the element.
-        if wait > 0 || curve != nil || reduced { enters = enters.animation((reduced ? .easeInOut(duration: 0.2) : curve ?? .default).delay(wait)) }
-        if curve != nil || reduced { leaves = leaves.animation(reduced ? .easeInOut(duration: 0.2) : curve) }
+        let own: Animation? = reduced ? .easeInOut(duration: 0.2) : curve
+        if wait > 0 || own != nil { enters = enters.animation((own ?? .default).delay(wait)) }
+        if let own { leaves = leaves.animation(own) }
         return .asymmetric(insertion: enters, removal: leaves)
     }
 
@@ -302,7 +308,7 @@ struct Moving: ViewModifier {
     }
 
     private func gestures(_ touches: [Node], _ view: AnyView) -> AnyView {
-        touches.isEmpty ? view : AnyView(view.modifier(Gestures(touches: touches, route: route, host: host, container: !node.children.isEmpty)))
+        touches.isEmpty ? view : AnyView(view.modifier(Gestures(touches: touches, route: route, host: host, node: node)))
     }
 
     // MARK: Changing

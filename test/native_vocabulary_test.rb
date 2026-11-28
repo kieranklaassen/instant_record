@@ -13,16 +13,16 @@ class NativeVocabularyTest < ActiveSupport::TestCase
   teardown { Vocabulary.unwatch }
 
   GOOD = {
-    flag: ["", "true", "false"], number: %w[12 -3 0.5], whole: %w[0 3], text: ["two words"], action: ["archive"], color: ["tint", "#A1b2C3"], colors: ["red #000000"],
+    flag: ["", "true", "false"], number: %w[12 -3 0.5 .5 1.0e-05], whole: %w[0 3], text: ["two words"], action: ["archive"], color: ["tint", "#A1b2C3"], colors: ["red #000000"],
     curve: ["spring", "spring 0.4 0.2 delay 0.1", "ease-in 1", "default", "delay 1"], effects: ["fade", "fade bottom", "none"], stagger: ["3", "3 0.08"], matched: ["hero", "hero follow"],
     phases: ["scale 1; scale 1.1 opacity 0.8"], frames: ["0.1 scale 1.3; 0.2 scale 1"], shown: ["open", "tab 2", "tab !2"],
-    when: ["liked true zoom 1.3", "liked true zoom 1.3 else 0.9", "tab 1 color tint else muted"], gesture: ['{"kind":"drag"}'], none: [""]
+    when: ["liked true zoom 1.3", "liked true zoom 1.3 else 0.9", "tab 1 color tint else muted"], gesture: ['{"kind":"drag"}', '{"kind":"swipe","props":{"edge":"top"}}'], key: %w[s return], none: [""]
   }.freeze
   BAD = {
     flag: ["yes"], number: ["", "12pt", "1_000", "nan", "."], whole: ["-1", "1.5"], text: [""], action: [""], color: ["", "reddish", "#12345"], colors: ["", "red reddish"],
     curve: ["wobble", "spring fast", "spring 1 2 3", "spring delay", "spring delay -1"], effects: ["spin", "fade none"], stagger: ["x", "-1", "1 2 3"], matched: ["", "hero leads"],
     phases: ["scale 1", "scale; scale 1", "size 1; size 2"], frames: ["scale 1", "0.1", "-1 scale 2"], shown: [""],
-    when: ["", "liked true", "liked true zoom big", "liked true zoom 1 else big", "tab 1 color tint", "liked true font", "liked true shadow 3", "liked true gesture {}"], gesture: ["{}", "not json", "[1]"], none: ["x"]
+    when: ["", "liked true", "liked true zoom big", "liked true zoom 1 else big", "tab 1 color tint", "liked true font", "liked true shadow 3", "liked true gesture {}"], gesture: ["{}", "not json", "[1]", '{"kind":"swipe","props":{"edge":"left"}}', '{"kind":"drag","props":{"axis":"x"}}'], key: ["", "abc"], none: ["x"]
   }.freeze
 
   test "every kind of value has a good one and a bad one, and every style a kind" do

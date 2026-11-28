@@ -118,8 +118,14 @@ struct Gestures: ViewModifier {
     let touches: [Node]
     let route: Route
     let host: AppHost
-    /// Whether it holds others, which are then read aloud as one.
-    let container: Bool
+    let node: Node
+
+    /// What VoiceOver works one by one, and a stack read as one would hide.
+    private static let worked: Set<String> = ["field", "secure", "editor", "search", "toggle", "slider", "stepper", "picker", "dates", "colors", "days", "rating", "signature", "paste", "photo",
+                                              "scroll", "list", "form", "pages", "carousel", "dots", "drag-order", "disclosure", "map", "video", "web", "swift"]
+
+    static func readAsOne(_ node: Node) -> Bool { !node.children.isEmpty && !holds(node) }
+    private static func holds(_ node: Node) -> Bool { worked.contains(node.kind) || node.children.contains(where: holds) }
 
     private func first(_ kind: String) -> Node? { touches.first { $0.kind == kind } }
     private func perform(_ touch: Node, _ values: [String: String] = [:]) { host.perform(touch.action, args: touch.args, values: values, on: route) }
@@ -129,7 +135,7 @@ struct Gestures: ViewModifier {
         if first("pinch") != nil || first("turn") != nil { view = AnyView(view.modifier(Pinched(pinch: first("pinch"), turn: first("turn"), perform: perform))) }
         if let hold = first("hold") { view = AnyView(view.contentShape(Rectangle()).onLongPressGesture(minimumDuration: max(0.1, Touch.amount(hold, "seconds", 0.5))) { perform(hold) }) }
         let swipes = touches.filter { $0.kind == "swipe" }
-        if !swipes.isEmpty || first("drag") != nil { view = AnyView(view.contentShape(Rectangle()).modifier(Dragged(swipes: swipes, drag: first("drag"), perform: perform))) }
+        if !swipes.isEmpty || first("drag") != nil { view = AnyView(view.contentShape(Rectangle()).modifier(Dragged(node: node, swipes: swipes, drag: first("drag"), perform: perform))) }
         if let pull = first("pull") {
             view = AnyView(view.refreshable {
                 perform(pull)
@@ -137,7 +143,7 @@ struct Gestures: ViewModifier {
             })
         }
         // What scrolls is read row by row.
-        if container, first("pull") == nil { view = AnyView(view.accessibilityElement(children: .combine)) }
+        if Self.readAsOne(node) { view = AnyView(view.accessibilityElement(children: .combine)) }
         let others = Touch.accessible(touches)
         return view.accessibilityActions {
             ForEach(Array(others.enumerated()), id: \.offset) { _, other in Button(other.label) { perform(other.touch, other.values) } }
@@ -188,6 +194,7 @@ private struct ZoomAction: ViewModifier {
 /// Follows one finger. Let go beyond a threshold, it performs: a card has
 /// left by then, and anything else springs back.
 private struct Dragged: ViewModifier {
+    let node: Node
     let swipes: [Node]
     let drag: Node?
     let perform: (Node, [String: String]) -> Void
@@ -205,6 +212,12 @@ private struct Dragged: ViewModifier {
             .rotationEffect(.degrees(drag == nil && across && !reduced ? Double(way.width) / 22 : 0))
             .offset(reduced && leaving ? .zero : way)
             .opacity(leaving ? 0 : 1)
+            .onChange(of: node) {
+                // Another card in the same place.
+                guard leaving else { return }
+                leaving = false
+                way = .zero
+            }
             .modifier(Pan(across: across, down: down, moved: moved, ended: ended, cancelled: rest))
     }
 
@@ -220,7 +233,7 @@ private struct Dragged: ViewModifier {
     }
 
     private func rest() {
-        withAnimation(.spring(duration: 0.4, bounce: reduced ? 0 : 0.25)) {
+        withAnimation(reduced ? nil : .spring(duration: 0.4, bounce: 0.25)) {
             way = .zero
             leaving = false
         }
@@ -402,15 +415,30 @@ struct DragOrder: View {
             }
         }
         .coordinateSpace(.named(space))
-        .onChange(of: given) { order = [] }
+        .onChange(of: given) { _, now in
+            guard let one = held, now.contains(one) else {
+                held = nil
+                way = .zero
+                order = []
+                return
+            }
+            order = Self.kept(order, of: now)
+        }
+    }
+
+    /// The order under the finger, of what there is now.
+    static func kept(_ order: [String], of given: [String]) -> [String] {
+        order.filter(given.contains) + given.filter { !order.contains($0) }
     }
 
     private func one(_ item: Node, _ id: String) -> some View {
         NodeView(node: item, route: route, host: host)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(space)) } action: { frames[id] = $0 }
             .offset(held == id ? offset(id) : .zero)
             .scaleEffect(held == id && !reduced ? 1.03 : 1)
             .shadow(color: .black.opacity(held == id ? 0.2 : 0), radius: 8, y: 4)
+            // Outside the offset, which is worked out from it: inside, each
+            // would move the other without end.
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(space)) } action: { frames[id] = $0 }
             .zIndex(held == id ? 1 : 0)
             .sensoryFeedback(.selection, trigger: held == id ? shown : [])
             .modifier(Holding(moved: { moved(id, $0) }, ended: { ended($0) }))
@@ -463,10 +491,10 @@ struct DragOrder: View {
     }
 
     private func tell() {
-        guard !order.isEmpty, order != given else { return }
+        guard order != given, Set(order) == Set(given) else { return }
         host.perform(node.action, args: node.args.merging(["order": order.joined(separator: ",")]) { _, new in new }, on: route)
         // Ruby's order is the one that counts, also when it said no.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if held == nil { withAnimation { order = [] } } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { if held == nil { withAnimation(reduced ? nil : .default) { order = [] } } }
     }
 }
 

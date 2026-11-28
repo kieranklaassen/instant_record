@@ -30,7 +30,7 @@ final class MotionTests: XCTestCase {
         XCTAssertEqual("zoom 1", told(Motion.when("liked false zoom 1.3", local: local)))
         XCTAssertEqual("color muted", told(Motion.when("tab 2 color tint else muted", local: local)))
         XCTAssertEqual("color tint", told(Motion.when("tab 1 color tint else muted", local: local)))
-        for text in ["", "liked", "liked true", "liked false color red", "liked true gesture {}", "liked true when liked true zoom 2"] { XCTAssertNil(Motion.when(text, local: local), text) }
+        for text in ["", "liked", "liked true", "liked false color red", "liked true gesture {}", "liked true bold", "liked true color red", "liked true when liked true zoom 2"] { XCTAssertNil(Motion.when(text, local: local), text) }
     }
 
     private func told(_ style: (name: String, value: String)?) -> String? { style.map { $0.name + " " + $0.value } }

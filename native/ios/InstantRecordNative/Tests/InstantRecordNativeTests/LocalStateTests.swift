@@ -58,7 +58,7 @@ final class LocalStateTests: XCTestCase {
         host.perform("send", on: route)
         host.settle()
 
-        XCTAssertEqual(["action mailbox send values body=hello,tab=2"], engine.calls.filter { $0.hasPrefix("action") })
+        XCTAssertEqual(["action mailbox  send  values body=hello,tab=2"], engine.calls.filter { $0.hasPrefix("action") })
     }
 
     func testAControlThatIsALocalLastsAndOneWithAnActionIsRubys() {
@@ -83,12 +83,31 @@ final class LocalStateTests: XCTestCase {
         XCTAssertEqual(["3", "abc"], [LocalElementView.said(node("local-text", ["shows": "length"]), "abc"), LocalElementView.said(node("local-text"), "abc")])
     }
 
-    func testAnActionThatSetsAFieldTakesTheFieldsTypedValue() {
-        declare("body ")
-        let field = node("field", text: "", ["name": "body"])
-        host.typed[route] = ["body": "half a reply"]
-        host.perform("local:set body ", on: route)
-        XCTAssertEqual("", host.held(field, on: route, usual: field.text))
+    func testAFieldKeepsWhatRubyGaveItAndIsWrittenOver() {
+        declare("note ")
+        let field = node("field", text: "Saved", ["name": "note"])
+        XCTAssertNil(host.typed[route]?["note"], "the field shows \(field.text)")
+        host.typed[route] = ["note": "half a reply"]
+        host.perform("local:set note ", on: route)
+        XCTAssertEqual(["note": ""], host.typed[route])
+        XCTAssertEqual("", host.local("note", on: route))
+    }
+
+    func testALocalNobodyDeclaredIsToldOnceItIsWritten() {
+        XCTAssertEqual("", host.local("read", on: route))
+        host.write("2", to: "page", on: route)
+        XCTAssertEqual(["page": "2"], host.locals.values(route))
+    }
+
+    func testTheLastOfTwoDeclarationsStandsAndAnOldOneIsForgotten() {
+        declare("open false\nopen true")
+        host.perform("local:set open maybe", on: route)
+        declare("open false\nopen true")
+        XCTAssertEqual("maybe", host.local("open", on: route))
+        declare("")
+        XCTAssertFalse(host.locals.declares("open", on: route))
+        declare("open true")
+        XCTAssertEqual("true", host.local("open", on: route))
     }
 
     func testAScreenThatIsGoneIsForgotten() {

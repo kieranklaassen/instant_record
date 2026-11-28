@@ -45,6 +45,7 @@ module InstantRecord
         frames: "frames with `;` between, each its seconds and a list as for `phases`",
         shown: "a local's name, then the value it must have, or `!` and one it must not",
         when: "a local's name, its value, a style and its value, and `else` with another",
+        key: "one character, pressed with Command, or `return` or `escape`",
         gesture: "written by the `on_` methods",
         words: "one of"
       }.freeze
@@ -53,16 +54,18 @@ module InstantRecord
 
       def all = STYLES.values
       def names = STYLES.keys
-      def style(name) = STYLES[name]
 
       # What is wrong with a style, as a sentence, or nil.
       def problem(name, value = "")
         style = STYLES[name]
         return unknown(name) unless style
         return nil if value.empty? && style.optional
+        if style.kind == :when
+          said = when_trouble(value)
+          return said && "styled(\"when\") was given #{value.inspect}: #{said}."
+        end
         return nil if fits?(style, value)
 
-        told = trouble(style, value) and return told
         given = value.empty? ? "was given nothing" : "was given #{value.inspect}"
         "styled(#{name.inspect}) #{given}. It takes #{takes(style)}."
       end
@@ -81,7 +84,7 @@ module InstantRecord
       def fits?(style, value)
         case style.kind
         when :none then value.empty?
-        when :flag then ["", "true", "false"].include?(value)
+        when :flag then %w[true false].include?(value)
         when :number then number?(value)
         when :whole then value.match?(/\A\d+\z/)
         when :text then !value.empty?
@@ -96,15 +99,9 @@ module InstantRecord
         when :phases then value.split(";").size > 1 && value.split(";").all? { |one| frame?(one.split) }
         when :frames then value.split(";").any? && value.split(";").all? { |one| seconds?(one.split.first) && frame?(one.split.drop(1)) }
         when :shown then value.match?(/\A\S+( \S.*)?\z/)
-        when :when then when_trouble(value).nil?
         when :gesture then gesture?(value)
+        when :key then value.length == 1 || %w[return escape].include?(value)
         end
-      end
-
-      def trouble(style, value)
-        return unless style.kind == :when
-
-        said = when_trouble(value) and "styled(\"when\") was given #{value.inspect}: #{said}."
       end
 
       # "liked true zoom 1.3 else 1"
@@ -121,7 +118,7 @@ module InstantRecord
       end
 
       # Ruby's Float takes "1_000" and " 1", which Swift's Double does not.
-      def number?(text) = text.match?(/\A-?\d+(\.\d+)?\z/)
+      def number?(text) = text.match?(/\A-?(\d+(\.\d*)?|\.\d+)(e[-+]?\d+)?\z/)
       def seconds?(text) = number?(text.to_s) && text.to_f >= 0
       def color?(text) = COLORS.include?(text) || text.match?(/\A#\h{6}\z/)
 
@@ -139,9 +136,16 @@ module InstantRecord
 
       def gesture?(value)
         require "json"
-        GESTURES.include?(JSON.parse(value)["kind"])
+        gesture = JSON.parse(value)
+        GESTURES.include?(gesture["kind"]) && ways?(gesture["kind"], gesture["props"] || {})
       rescue JSON::ParserError, TypeError
         false
+      end
+
+      def ways?(kind, given)
+        return %w[horizontal vertical any].include?(given.fetch("axis", "any")) if kind == "drag"
+
+        kind != "swipe" || %w[leading trailing top bottom].include?(given["edge"])
       end
 
       # The table in docs/ios/elements.md.
@@ -167,11 +171,11 @@ module InstantRecord
       def tell(name, value)
         return unless @teller
 
-        # A gesture is written by Node itself, and a new one for every row.
-        said = name == "gesture" ? nil : problem(name.to_s, value.to_s)
-        return if said.nil? || @told.key?(said)
+        said = problem(name.to_s, value.to_s)
+        # A value may be another for every row: no more than so many are told.
+        return if said.nil? || @told.key?(said) || @told.size >= 500
 
-        @told[said] = true if @told.size < 500
+        @told[said] = true
         @teller.call(said, caller_locations(2, 1)&.first)
       end
 
@@ -251,7 +255,7 @@ module InstantRecord
         add.call "Motion", :words, "symbol", words: "pulse variable bounce wiggle rotate breathe", says: "without end"
         add.call "Motion", :words, "symbol-change", words: "pulse variable bounce wiggle rotate breathe", says: "each time `trigger` changes"
         add.call "Motion", :words, "haptic", words: "success warning error selection impact light heavy increase decrease alignment", says: "each time `trigger` changes"
-        add.call "Motion", :text, "trigger", says: "or `$` and a local's name"
+        add.call "Motion", :text, "trigger", optional: true, says: "or `$` and a local's name"
         add.call "Motion", :shown, "shown"
         add.call "Motion", :when, "when"
         add.call "Motion", :text, "glass-id", says: "in a `glass_group`, from iOS 26"
@@ -263,16 +267,16 @@ module InstantRecord
         add.call "Lists", :words, "indicators", words: "hidden", usual: "automatic"
         add.call "Lists", :none, "snap"
         add.call "Lists", :words, "labels", words: "hidden", usual: "visible"
-        add.call "Lists", :text, "badge"
+        add.call "Lists", :text, "badge", optional: true
 
-        add.call "Spoken", :text, "label hint value id"
+        add.call "Spoken", :text, "label hint value id", optional: true
         add.call "Spoken", :none, "heading decorative"
 
         add.call "Typing", :words, "content-type", words: "name username password new-password code email phone url organization address city postcode country"
         add.call "Typing", :flag, "autocorrect"
         add.call "Typing", :words, "submit", words: "done go send join route search next continue", usual: "return"
         add.call "Typing", :words, "dismiss-keyboard", words: "immediately never", usual: "interactively", optional: true
-        add.call "Typing", :text, "shortcut", says: "one character, or `return` or `escape`"
+        add.call "Typing", :key, "shortcut"
 
         add.call "Other", :words, "anchor", words: "top bottom leading trailing", usual: "center"
         add.call "Other", :text, "draggable subtitle"

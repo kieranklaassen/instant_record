@@ -14,7 +14,7 @@ struct MoreElementView: View {
     @Environment(\.openURL) private var openURL
 
     private var value: String { host.held(node, on: route, usual: node.prop("value")) }
-    private var text: Binding<String> { Binding(get: { value }, set: { host.typed[route, default: [:]][node.prop("name")] = $0 }) }
+    private var text: Binding<String> { Binding(get: { host.typed[route]?[node.prop("name")] ?? node.prop("value") }, set: { host.typed[route, default: [:]][node.prop("name")] = $0 }) }
     private func put(_ value: String) {
         host.hold(value, node, on: route)
         if !node.action.isEmpty { act() }

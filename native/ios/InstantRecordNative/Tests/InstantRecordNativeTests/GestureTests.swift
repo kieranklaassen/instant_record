@@ -55,6 +55,17 @@ final class GestureTests: XCTestCase {
         XCTAssertNil(Touch.read("{}"))
     }
 
+    func testAnOrderUnderAFingerKeepsUpWithWhatThereIs() {
+        XCTAssertEqual(["c", "a", "d"], DragOrder.kept(["c", "b", "a"], of: ["a", "c", "d"]))
+    }
+
+    func testWhatVoiceOverWorksIsNotReadAsOne() {
+        func card(_ kind: String) -> Node { Node(kind: "card", id: "", text: "", action: "", params: [:], args: [:], props: [:], children: [touch("stack"), touch(kind)]) }
+        XCTAssertTrue(Gestures.readAsOne(card("text")))
+        XCTAssertFalse(Gestures.readAsOne(card("slider")))
+        XCTAssertFalse(Gestures.readAsOne(touch("text")))
+    }
+
     func testAnElementGoesWhereItsMiddleIs() {
         let middles = ["a": 10.0, "b": 30, "c": 50]
         XCTAssertEqual(["a", "b", "c"], DragOrder.order(["a", "b", "c"], moving: "a", to: 12, middles: middles))
@@ -68,7 +79,7 @@ final class GestureTests: XCTestCase {
         let host = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "", endpoint: "") },
                            exchange: { _ in "200\n" }, clock: ManualClock(), reachability: ManualReachability())
         let touches = ["drag", "swipe", "hold", "pinch", "turn", "taps", "pull", "wave"].map { touch($0) }
-        XCTAssertNotNil(ImageRenderer(content: Text("Card").modifier(Gestures(touches: touches, route: host.root, host: host, container: false)).modifier(CountedTaps(touches: touches, route: host.root, host: host))).cgImage)
+        XCTAssertNotNil(ImageRenderer(content: Text("Card").modifier(Gestures(touches: touches, route: host.root, host: host, node: touch("card"))).modifier(CountedTaps(touches: touches, route: host.root, host: host))).cgImage)
         let order = Node(kind: "drag-order", id: "", text: "", action: "sort", params: [:], args: [:], props: [:],
                          children: ["a", "b"].map { Node(kind: "text", id: $0, text: $0, action: "", params: [:], args: [:], props: [:], children: []) })
         XCTAssertNotNil(ImageRenderer(content: NodeView(node: order, route: host.root, host: host)).cgImage)

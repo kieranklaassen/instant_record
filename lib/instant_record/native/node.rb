@@ -116,9 +116,9 @@ module InstantRecord
 
       # A pull on a `list` or a `scroll`, in place of `refreshable`. The app
       # syncs after it.
-      def on_pull(action, args: Node.strings)
+      def on_pull(action, args: Node.strings, label: "")
         @props.delete("refresh")
-        add_gesture(gesture_node("pull", action, args, ""))
+        add_gesture(gesture_node("pull", action, args, label))
       end
 
       # One line of "with", so that an element with no gesture carries nothing
