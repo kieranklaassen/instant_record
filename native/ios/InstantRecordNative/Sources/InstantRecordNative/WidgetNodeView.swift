@@ -1,0 +1,221 @@
+import Charts
+import SwiftUI
+import WidgetKit
+
+/// Draws a widget from its snapshot, with the elements WidgetKit allows. One
+/// that needs a finger, a file from the web or the app's own Swift draws
+/// nothing.
+struct WidgetNodeView: View {
+    let node: Node
+    var size = WidgetSize.small
+    /// The app's URL scheme, for a row's link.
+    var scheme = ""
+    @Environment(\.theme) private var theme
+
+    /// The modifiers a widget can have. Those for gestures, controls, lists
+    /// and motion mean nothing here, and glass is not drawn.
+    static let modifiers: Set<String> = [
+        "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "scale", "truncate",
+        "padding", "padding-x", "padding-y", "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-width", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z",
+        "color", "background", "tint", "corner", "border", "shadow", "opacity", "clip", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient",
+        "rotate", "zoom", "hidden", "label", "value", "heading", "decorative", "redacted", "private", "rendering", "number", "scheme",
+    ]
+
+    var body: some View {
+        let with = Modified.parse(node.prop("with")).filter { Self.modifiers.contains($0.name) }
+        if with.isEmpty { drawn } else { drawn.modifier(Modified(list: with) { _ in }) }
+    }
+
+    @ViewBuilder private var drawn: some View {
+        switch node.kind {
+        // One line or a whole widget: what it holds decides.
+        case "screen", "navigation", "section", "list":
+            if size == .accessoryInline { children } else { VStack(alignment: .leading, spacing: 4) { children } }
+        case "row": row
+        case "stack":
+            if node.prop("axis") == "horizontal" { HStack(alignment: .center, spacing: 6) { children } } else { VStack(alignment: .leading, spacing: 3) { children } }
+        case "spacer": Spacer(minLength: 0)
+        case "text": Lines(words: Text(node.text).modifier(Said(node: node)), lines: Int(node.prop("lines")))
+        case "date": date
+        case "image": Image(systemName: Icons.symbol(node.text)).modifier(Said(node: node)).accessibilityHidden(Icons.spoken(node.text).isEmpty).accessibilityLabel(Icons.spoken(node.text))
+        case "label": Label(node.text, systemImage: Icons.symbol(node.prop("image")))
+        case "labeled": LabeledContent(node.text) { Text(node.prop("value")) }
+        case "gauge": gauge
+        case "progress": progress
+        case "divider": Divider()
+        case "grid": LazyVGrid(columns: [GridItem(.adaptive(minimum: max(16, amount("width"))), spacing: 6)], spacing: 6) { children }
+        case "layers": ZStack(alignment: node.prop("align") == "bottom" ? .bottom : node.prop("align") == "top" ? .top : .center) { children }
+        case "fit": ViewThatFits { children }
+        case "card", "group": VStack(alignment: .leading, spacing: 4) { children }.padding(8).background(.gray.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+        case "shape": shape.frame(width: side("width"), height: side("height"))
+        case "gradient": WidgetColors(colors: node.prop("colors"), style: node.prop("style"), theme: theme).frame(height: side("height"))
+        case "chart": chart
+        case "countdown": countdown
+        case "countup": if let from = Moment.date(node.prop("value")) { Text(min(from, .now), style: .timer).monospacedDigit() }
+        case "table": table
+        case "avatar": avatar
+        default: EmptyView()
+        }
+    }
+
+    private var children: some View {
+        ForEach(node.keyed) { WidgetNodeView(node: $0.node, size: size, scheme: scheme) }
+    }
+
+    // iOS lets a link inside a widget be tapped in the larger sizes only.
+    @ViewBuilder private var row: some View {
+        let content = VStack(alignment: .leading, spacing: 2) { ForEach(node.keyed.filter { $0.node.kind != "swipe" }) { WidgetNodeView(node: $0.node, size: size, scheme: scheme) } }
+        if [.medium, .large, .extraLarge].contains(size), let url = DeepLink.url(Route(node.prop("link"), node.params), scheme: scheme) {
+            Link(destination: url) { content }
+        } else {
+            content
+        }
+    }
+
+    // As of when it is drawn, so the day is always said with the time.
+    @ViewBuilder private var date: some View {
+        if let date = Moment.date(node.text) {
+            Text(date, format: size == .accessoryCircular ? .dateTime.hour().minute() : .dateTime.month(.abbreviated).day().hour().minute())
+                .modifier(Said(node: node)).lineLimit(1).minimumScaleFactor(0.6)
+        } else {
+            Text(node.text).modifier(Said(node: node))
+        }
+    }
+
+    @ViewBuilder private var countdown: some View {
+        if let end = Moment.date(node.prop("value")) {
+            // A clock of hundreds of hours says nothing.
+            if end.timeIntervalSinceNow > 24 * 3600 {
+                Text(end, style: .relative)
+            } else {
+                Text(timerInterval: Date.now...max(end, .now), countsDown: true).monospacedDigit()
+            }
+        }
+    }
+
+    private var progress: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if !node.text.isEmpty { Text(node.text).lineLimit(1) }
+            GeometryReader { room in
+                Capsule().fill(.tint.opacity(0.2)).overlay(alignment: .leading) { Capsule().fill(.tint).frame(width: room.size.width * portion) }
+            }
+            .frame(height: 6)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(node.text)
+        .accessibilityValue(Text(portion, format: .percent.precision(.fractionLength(0))))
+    }
+
+    @ViewBuilder private var gauge: some View {
+        if [.accessoryCircular, .accessoryRectangular, .accessoryInline].contains(size) {
+            Gauge(value: portion) { Text(node.text) } currentValueLabel: { Text(node.prop("value")) }
+                .gaugeStyle(.accessoryCircularCapacity)
+        } else {
+            ZStack {
+                Circle().stroke(.tint.opacity(0.2), lineWidth: 10)
+                Circle().trim(from: 0, to: portion).stroke(.tint, style: StrokeStyle(lineWidth: 10, lineCap: .round)).rotationEffect(.degrees(-90))
+                Text(node.text).font(.headline).lineLimit(1).minimumScaleFactor(0.5).padding(16)
+            }
+            .padding(6)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(node.text)
+        }
+    }
+
+    private struct Point: Identifiable {
+        let id: Int
+        let label: String
+        let value: Double
+        let series: String
+    }
+
+    private var chart: some View {
+        let points = node.children(of: "point").prefix(200).enumerated().map { Point(id: $0, label: $1.text, value: Double($1.prop("value")).flatMap { $0.isFinite ? $0 : nil } ?? 0, series: $1.prop("series")) }
+        let pie = node.prop("style") == "pie"
+        let series = points.contains { !$0.series.isEmpty }
+        let chart = Chart(points) { point in
+            let x = PlottableValue.value("", point.label), y = PlottableValue.value("", point.value)
+            switch node.prop("style") {
+            case "line": LineMark(x: x, y: y, series: .value("", point.series))
+            case "area": AreaMark(x: x, y: y, series: .value("", point.series)).opacity(0.6)
+            case "point": PointMark(x: x, y: y)
+            case "pie": SectorMark(angle: .value("", max(0, point.value)), innerRadius: .ratio(0.5)).foregroundStyle(by: .value("", point.label))
+            default: if series { BarMark(x: x, y: y).foregroundStyle(by: .value("", point.series)) } else { BarMark(x: x, y: y) }
+            }
+        }
+        .chartXAxis(size == .small ? .hidden : .automatic)
+        .chartYAxis(size == .small ? .hidden : .automatic)
+        .chartLegend(position: .trailing)
+        .chartLegend((pie && size != .small) || (series && !pie) ? .visible : .hidden)
+        return Group {
+            if node.prop("height") == "fill" { chart.frame(maxWidth: .infinity, maxHeight: .infinity) } else { chart.frame(height: side("height") ?? 60) }
+        }
+    }
+
+    private var table: some View {
+        Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 3) {
+            ForEach(Array(node.children(of: "line").enumerated()), id: \.offset) { n, line in
+                GridRow { ForEach(Node.keyed(line.children)) { WidgetNodeView(node: $0.node, size: size, scheme: scheme) } }
+                if n == 0, node.prop("head") == "true" { Divider() }
+            }
+        }
+    }
+
+    // A widget loads nothing from the web, so a person is their initials.
+    private var avatar: some View {
+        let side = side("width") ?? 40
+        let initials = node.text.split(separator: " ").prefix(2).compactMap(\.first).map(String.init).joined()
+        return Text(initials).font(.system(size: side * 0.4, weight: .semibold)).foregroundStyle(.tint).frame(width: side, height: side)
+            .background(.tint.opacity(0.18), in: Circle())
+            .accessibilityLabel(node.text)
+    }
+
+    @ViewBuilder private var shape: some View {
+        let fill = WidgetColors.color(node.prop("color"), theme: theme)
+        switch node.prop("style") {
+        case "circle": Circle().fill(fill)
+        case "capsule": Capsule().fill(fill)
+        case "ellipse": Ellipse().fill(fill)
+        case "rounded": RoundedRectangle(cornerRadius: 12, style: .continuous).fill(fill)
+        default: Rectangle().fill(fill)
+        }
+    }
+
+    private func amount(_ name: String) -> Double { Double(node.prop(name)).flatMap { $0.isFinite ? $0 : nil } ?? 0 }
+    private func side(_ name: String) -> CGFloat? { amount(name) > 0 ? min(amount(name), 1000) : nil }
+    private var portion: Double { min(max(amount("value") / (amount("total") > 0 ? amount("total") : 1), 0), 1) }
+}
+
+/// The style and tone Ruby gave. Without one, what is around it decides:
+/// a font or a colour set here would win over one from `styled`.
+private struct Said: ViewModifier {
+    let node: Node
+    @Environment(\.theme) private var theme
+
+    func body(content: Content) -> some View {
+        let named = Set(Modified.parse(node.prop("with")).map(\.name))
+        let font = named.contains("font") ? nil : Modified.font(node.prop("style"))
+        let tone: Color? = named.contains("color") ? nil : ["secondary": theme.muted, "accent": theme.tint][node.prop("tone")]
+        if let font, let tone { content.font(font).foregroundStyle(tone) } else if let font { content.font(font) } else if let tone { content.foregroundStyle(tone) } else { content }
+    }
+}
+
+/// Colours by name, one or several.
+struct WidgetColors: View {
+    let colors: String
+    var style = ""
+    let theme: Theme
+
+    var body: some View {
+        let colors = colors.split(separator: " ").map { Self.color(String($0), theme: theme) }
+        switch style {
+        case "radial": RadialGradient(colors: colors, center: .center, startRadius: 0, endRadius: 200)
+        case "angular": AngularGradient(colors: colors, center: .center)
+        default: LinearGradient(colors: colors.count == 1 ? colors + colors : colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+    }
+
+    static func color(_ name: String, theme: Theme) -> Color {
+        Modified.color(name, theme: theme) ?? (name == "fill" ? .gray.opacity(0.3) : theme.tint)
+    }
+}

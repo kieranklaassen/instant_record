@@ -25,6 +25,9 @@ struct <%= app_name %>App: App {
         let host = AppHost(engine: engine, root: Route("<%= options[:screen] %>"), views: views, store: { _ in
             AppHost.Store(database: folder.appending(path: "app.sqlite3").path, endpoint: server + "<%= mount_path %>")
         }<% if standalone? %>, syncs: false<% end %>)
+<% if widgets? -%>
+        host.widgets = appWidgets
+<% end -%>
         host.start()
         _host = StateObject(wrappedValue: host)
     }

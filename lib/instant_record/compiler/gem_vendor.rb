@@ -35,6 +35,7 @@ module InstantRecord
         lib/instant_record/branch.rb
         lib/instant_record/native/node.rb
         lib/instant_record/native/screen.rb
+        lib/instant_record/native/widget_kit.rb
       ].freeze
 
       COPY_DIRS = COPY.map { |rel| File.dirname(rel) }.uniq.freeze

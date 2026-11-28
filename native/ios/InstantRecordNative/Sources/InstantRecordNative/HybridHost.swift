@@ -26,6 +26,12 @@ public final class HybridHost: ObservableObject {
     /// The app whose Ruby draws screens, when there is one.
     let app: AppHost?
     let views: Screens
+    /// The app's widgets. Those of `app`, unless it has none.
+    public var widgets: Widgets? {
+        get { ownWidgets ?? app?.widgets }
+        set { ownWidgets = newValue }
+    }
+    private var ownWidgets: Widgets?
     private let screens: Set<String>
     private let store: HybridConfigStore
     private let releases: Releases?
@@ -90,6 +96,42 @@ public final class HybridHost: ObservableObject {
             await site.retire(releases, mount: mount, prepare: prepare)
             update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app] in app?.status.pending ?? 0 })
         }
+    }
+
+    /// Open the place a widget's tap names (DeepLink): in the tab Ruby draws
+    /// for a Ruby screen, if there is one, and otherwise over the page on
+    /// show. False, and nothing happens, for a URL that names no place links
+    /// may open.
+    @discardableResult
+    public func open(_ url: URL) -> Bool {
+        guard let widgets else { return false }
+        // What links may open, of what the app can draw.
+        let drawn = app.map { screens.union([$0.home]) } ?? []
+        guard let route = DeepLink.route(url, scheme: widgets.scheme, opens: widgets.opens.union(app.map { [$0.home] } ?? []), views: views, server: site.server),
+              !route.isScreen || drawn.contains(route.screen) else { return false }
+        // Nothing stays over what is opened.
+        app?.sheet = nil
+        for tab in shown.compactMap(\.page) where tab.sheet != nil {
+            tab.sheet = nil
+            app?.visited(tab.path, in: ObjectIdentifier(tab))
+        }
+        let ruby = shown.first { if case .screen = $0.kind { true } else { false } }
+        let page = shown.first { $0.id == selected && $0.page != nil } ?? shown.first { $0.page != nil }
+        if let app, let ruby, route.isScreen || page == nil {
+            selected = ruby.id
+            app.go(to: route)
+        } else if let page, let tab = page.page {
+            selected = page.id
+            if tab.path.last != route {
+                app?.comesByLink(route)
+                tab.path.append(route)
+                // The tab may not have been on show, and have no view to say so.
+                app?.visited(tab.path, in: ObjectIdentifier(tab))
+            }
+        } else {
+            return false
+        }
+        return true
     }
 
     func refresh() async {

@@ -8,6 +8,7 @@ public struct AppView: View {
     @Environment(\.scenePhase) private var phase
     private let waiting: String
     private let theme: Theme
+    private let links: Bool
 
     /// `waiting` is what the first screen says while a database that has
     /// never synced is being filled, such as "Getting your mail". `theme`
@@ -16,6 +17,16 @@ public struct AppView: View {
         self.host = host
         self.waiting = waiting
         self.theme = theme
+        links = true
+        theme.styleBars()
+    }
+
+    /// `links` is false where a HybridView opens them.
+    init(host: AppHost, theme: Theme, links: Bool) {
+        self.host = host
+        waiting = "Loading"
+        self.theme = theme
+        self.links = links
         theme.styleBars()
     }
 
@@ -39,6 +50,7 @@ public struct AppView: View {
         .environment(\.theme, theme)
         .environment(\.opens, Opens(push: { host.path.append($0) }, sheet: { host.sheet = $0 }))
         .onChange(of: phase, initial: true) { _, now in host.front(now == .active) }
+        .onOpenURL { if links { host.open($0) } }
         .onChange(of: host.status.message) { _, now in
             if let now { AccessibilityNotification.Announcement(now).post() }
         }
@@ -249,7 +261,7 @@ struct NodeView: View {
         case "row": row
         case "stack": stack
         case "spacer": Spacer(minLength: 8)
-        case "text": Text(node.text).font(font).fontDesign(face).foregroundStyle(tone).lineLimit(Int(node.prop("lines")))
+        case "text": text
         case "date": Text(Moment.written(node.text)).font(font).fontDesign(theme.ui).foregroundStyle(tone)
         case "image": image
         case "button": button
@@ -270,6 +282,16 @@ struct NodeView: View {
 
     private func keyed(except kinds: String...) -> [Node.Keyed] {
         node.keyed.filter { !kinds.contains($0.node.kind) }
+    }
+
+    // What a style names is left to it: of two, SwiftUI takes the inner.
+    private var text: some View {
+        let named = Set(Modified.parse(node.prop("with")).map(\.name))
+        var words = Text(node.text)
+        if !named.contains("font") { words = words.font(font) }
+        if !named.contains("design") { words = words.fontDesign(face) }
+        if !named.contains("color") { words = words.foregroundStyle(tone) }
+        return Lines(words: words, lines: named.contains("lines") ? nil : Int(node.prop("lines")))
     }
 
     /// What a field shows: what was typed, or else what the screen gave it.
@@ -557,4 +579,11 @@ enum Moment {
         if calendar.isDate(date, inSameDayAs: now) { return date.formatted(date: .omitted, time: .shortened) }
         return date.formatted(.dateTime.month(.abbreviated).day())
     }
+}
+
+/// A text of at most so many lines, and of any other as what is around it says.
+struct Lines<Words: View>: View {
+    let words: Words
+    let lines: Int?
+    var body: some View { if let lines { words.lineLimit(lines) } else { words } }
 }

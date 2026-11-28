@@ -139,6 +139,31 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
     end
   end
 
+  test "widgets are a target of their own that the app carries, and without them the project is as it was" do
+    Dir.mktmpdir do |folder|
+      %w[Shop ShopWidgets].each { |name| FileUtils.mkdir_p(File.join(folder, name)) }
+      File.write(File.join(folder, "Shop/ShopApp.swift"), "")
+      File.write(File.join(folder, "ShopWidgets/ShopWidgets.swift"), "")
+      given = { folder: folder, name: "Shop", bundle_id: "com.example.Shop", package: "../pkg" }
+      without = InstantRecord::Native::XcodeProject.new(**given).pbxproj
+      project = InstantRecord::Native::XcodeProject.new(**given, widgets: "ShopWidgets")
+      pbxproj = project.pbxproj
+
+      assert_no_match(/Widgets|entitlements/, without)
+      assert_empty without.lines - pbxproj.lines, "a line of the app's own was changed"
+      assert_equal ["ShopWidgets.swift"], project.widget_sources
+      assert_unique_object_ids(pbxproj)
+      referenced = pbxproj.scan(/\b1D\h{22}\b/).uniq
+      defined = pbxproj.scan(/^\t\t(1D\h{22}) /).flatten
+      assert_empty referenced - defined, "an object that is not there is named"
+      assert_includes section(pbxproj, "PBXNativeTarget"), "com.apple.product-type.app-extension"
+      assert_includes section(pbxproj, "PBXCopyFilesBuildPhase"), "dstSubfolderSpec = 13;"
+      assert_includes pbxproj, %(PRODUCT_BUNDLE_IDENTIFIER = "com.example.Shop.widgets";)
+      assert_includes pbxproj, %("CODE_SIGN_ENTITLEMENTS[sdk=iphone*]" = "Shop/Shop.entitlements";)
+      assert_includes pbxproj, %(CODE_SIGN_ENTITLEMENTS = "ShopWidgets/ShopWidgets.entitlements";)
+    end
+  end
+
   test "unknown object kind in id raises KeyError rather than TypeError" do
     project = InstantRecord::Native::XcodeProject.new(folder: INBOX, name: "Inbox", bundle_id: "dev.instantrecord.Inbox", package: "../pkg", headers: "../h", libraries: "../lib")
 

@@ -38,6 +38,7 @@ module InstantRecord
       NATIVE_SEAM = <<~RUBY
         require "instant_record/native/node"
         require "instant_record/native/screen"
+        require "instant_record/native/widget_kit"
       RUBY
 
       SPINEL_SYNC_ACTIONS_STUB = <<~'RUBY'
