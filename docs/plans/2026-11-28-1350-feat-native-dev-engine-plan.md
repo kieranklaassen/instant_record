@@ -76,15 +76,15 @@ An edit to a Ruby screen needs a build of 8 to 30 minutes, or `-dev YES`, which 
 
 ### Key Technical Decisions
 
-- KTD1. **A second Rails process, booted as the client.** `InstantRecord.browser?` is decided as classes load (`server_only`, `client_only`), so one process cannot be both the server and the phone. The process sets `InstantRecord::Host` before `initialize!`, as the compiled app's host adapter does.
-- KTD2. **The bridge is the compiled one.** `EntryBuilder.bridge` gives the Ruby that Spinel compiles. The process evaluates that same text, with its slots in memory, and replaces only what names the compiled web server and SQLite adapter (`handle_request`, the outbox export and import, `open`). Sync cannot drift from the compiled app, and an edit another branch makes to the bridge is in both.
+- KTD1. **A second Rails process, booted as the client, with no way to the server's database.** `InstantRecord.browser?` is decided as classes load (`server_only`, `client_only`), so one process cannot be both the server and the phone. Before `initialize!` the process sets `InstantRecord::Host`, as the compiled app's host adapter does, drops every `DATABASE_URL`, and replaces all the app's database configurations with SQLite files of its own. A database other than the primary one is an empty file, so its tables are missing and never the server's.
+- KTD2. **The bridge is the compiled one.** `EntryBuilder.bridge` gives the Ruby that Spinel compiles. The process evaluates that same text, with its slots in memory, and replaces only what names the compiled web server and SQLite adapter (`handle_request`, the outbox export and import, `open`). Sync cannot drift from the compiled app, and an edit another branch makes to the bridge is in both. As the compiled `open` does, it compares the synced models with `compiled_models` and forgets the cursor when they differ, on open and after each reload.
 - KTD3. **The app makes every network request.** `sync` asks for the network in the middle of a call. The call is then answered with the request, and the app sends the answer in a second message, so `AppHost` keeps its rule that a pass is answered from what was fetched.
 - KTD4. **One Ruby thread runs everything.** Calls, reloads and database changes are jobs on it, as the app has one engine thread. State `Client` holds in memory is kept for each session and put back before its call.
 - KTD5. **A small HTTP server of its own, on 127.0.0.1, on a free port.** No server gem is certain to be in an app's bundle, and the connection kept open must not hold one of Rails' threads.
-- KTD6. **Found through Rails, opened with a key.** The engine writes its address and a random key to a file only the developer can read. `POST <mount>/native/dev` hands them out. That ties an app to its own project, with no port to agree on. The compiled app asks it only at a loopback address.
-- KTD7. **What a browser always sends is refused.** Both doors refuse a request with `Origin`, `Referer`, `Cookie` or any `Sec-` header, and one whose `Host` is not a loopback name. Both require a header a page cannot send without a preflight, and answer no preflight. The engine's door also needs the key, compared in constant time. The `Host` rule is what stops DNS rebinding.
-- KTD8. **The replica is named by a marker beside the phone's database path.** The marker holds a random name. Deleting the app or its folder loses the marker, so the next launch gets an empty replica, as the phone's file would be.
-- KTD9. **The schema is `db/schema.rb`, read for SQLite.** PostgreSQL-only words are mapped. A changed schema rebuilds the replica and puts the queued writes back, which is the browser's documented recovery.
+- KTD6. **Found through Rails, opened with a key only a file holds.** The engine writes its address and a random key to a 0600 file in a 0700 folder under `tmp`. `POST <mount>/native/dev` answers with the file's path and nothing else. An app in the simulator runs as the developer and reads it. That ties an app to its own project, with no port to agree on, and no other user of the Mac and no web page is handed the key. The app asks only a loopback server.
+- KTD7. **What a browser always sends is refused.** Both doors refuse a request with `Origin`, `Referer`, `Cookie`, `Forwarded`, or any `Sec-` or `X-Forwarded-` header, and one whose raw `Host` is not a loopback name. Both require a header a page cannot send without a preflight, and answer no preflight. The engine's door also needs the key, compared in constant time. The `Host` rule is what stops DNS rebinding.
+- KTD8. **The replica is named by the phone's own file.** The app makes sure a file is at the database path, empty when the library never wrote one, and keeps a random name on it as an extended attribute. A file that is deleted takes its name with it, so the next open gets an empty replica. An empty file is a new database to the library. The simulator's identifier is part of the name, so a cloned simulator has its own.
+- KTD9. **The schema is `db/schema.rb`, read for SQLite.** PostgreSQL-only words are mapped, and it is only ever loaded into a new file. A changed schema builds a new file beside the old, copies every row of every table on the columns both have, then swaps them and keeps the old one as a backup. That keeps held writes, notices and rows with no server. The file carries `schema_version` and `compiled_models` as the compiled app writes them.
 - KTD10. **An unparsable save keeps the old classes.** A syntax error is found before anything is unloaded, so sync goes on. An error on load is kept and every screen answers with it until a save is good.
 - KTD11. **The app says when it has drawn.** It answers a redraw's number after the frame that shows it, so the command prints the time from the file's own modification to the screen.
 - KTD12. **Sample params are in `config/native_samples.yml`, not in the screens.** A hash in a screen's file is compiled and can loosen the type of every screen's params.
@@ -97,7 +97,7 @@ sequenceDiagram
   participant Rails as Rails (port 3000)
   participant Eng as Development engine (127.0.0.1)
   App->>Rails: POST native/dev (JSON, loopback)
-  Rails-->>App: address and key
+  Rails-->>App: where the key file is
   App->>Eng: POST /call boot
   App->>Eng: GET /events (kept open)
   App->>Eng: POST /call sync
@@ -142,6 +142,7 @@ flowchart TB
 ### Risks
 
 - CRuby takes Ruby the compiler refuses. R13 and the static linter are the answer, and the guide says to run them.
+- Client code that enqueues a job or sends mail can do so here, and cannot in the compiled app. Mail is not delivered from this process.
 - Another branch edits `AppHost`, `LocalPages` or the generator templates. Edits there are a few lines.
 
 ## Implementation Units
@@ -161,7 +162,9 @@ flowchart TB
   - Opening another database shows its rows and not the first's. One that will not open leaves the first open.
   - Two sessions with a half-received stream frame each do not mix.
   - An unknown entry and an unknown screen give the library's error text.
-  - A schema with `jsonb`, `uuid`, an extension and a foreign key to an unsynced table loads. A changed schema keeps the queued writes.
+  - A schema with `jsonb`, `uuid`, an extension and a foreign key to an unsynced table loads. A changed schema keeps queued and held writes, notices and rows.
+  - A server database that is configured is neither read nor written, also by a model with `connects_to`.
+  - A model that begins to sync makes the next pass a bootstrap.
 - **Verification:** The unit tests, and the demo's screens through a real process.
 
 ### U2. The server and the watcher
@@ -204,8 +207,9 @@ flowchart TB
   - An answer: calls go to the engine, and a wanted request is answered from what the host fetched.
   - A redraw keeps the path, the sheet and the typed values.
   - An error is published, and a good draw clears it.
-  - Offline: a pass reports offline, the stream stops, and both come back.
-  - An engine that was started again is found again, and an action that may have run is not run twice.
+  - Offline: a pass reports offline, the stream stops, history and file transfers fail, and all come back.
+  - An engine that was started again is found again. After a lost answer, an `action`, a `request` that is not a GET, and a `notices` that is not a list are not sent again.
+  - A deleted database file gets another replica, and a copy of one on another simulator does too.
 - **Verification:** `swift test`, a simulator build, a release build searched for the names, and the running app.
 
 ### U5. Parity
@@ -219,6 +223,7 @@ flowchart TB
   - Equal trees report nothing and exit 0. A text, a missing child and an error on one side are each named by path and exit 1.
   - A screen with no samples is drawn with no params.
   - A missing library, and one older than a screen, are said.
+  - A replica's `schema_version` stops the library from running old migrations on it.
 - **Verification:** The demo's screens against its compiled host.
 
 ### U6. Guide and measurement
