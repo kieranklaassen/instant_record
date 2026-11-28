@@ -34,10 +34,19 @@ struct <%= app_name %>App: App {
         let app = AppHost(engine: engine, root: Route("<%= options[:screen] %>"), views: views, store: { _ in
             AppHost.Store(database: folder.appending(path: "app.sqlite3").path, endpoint: address + "<%= mount_path %>")
         }<% if standalone? %>, syncs: false<% end %>)
+<% if widgets? -%>
+        app.widgets = appWidgets
+<% end -%>
         app.start()
         _host = StateObject(wrappedValue: HybridHost(server: server, mount: "<%= mount_path %>", app: app, screens: rubyScreens, capabilities: capabilities))
 <% else -%>
+<% if widgets? -%>
+        let host = HybridHost(server: server, mount: "<%= mount_path %>", views: views, capabilities: capabilities)
+        host.widgets = appWidgets
+        _host = StateObject(wrappedValue: host)
+<% else -%>
         _host = StateObject(wrappedValue: HybridHost(server: server, mount: "<%= mount_path %>", views: views, capabilities: capabilities))
+<% end -%>
 <% end -%>
     }
 

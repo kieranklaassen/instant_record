@@ -82,5 +82,58 @@ module InstantRecord
       def media: (InstantRecord::Native::Node node, String url, String label, String height) -> InstantRecord::Native::Node
       def act: (InstantRecord::Native::Node node, String label, String action, Hash[String, String] args, String role) -> nil
     end
+
+    class Widget < Screen
+      def tile_size: () -> String
+      def lock_screen_tile?: () -> bool
+      def wide_tile?: () -> bool
+      def tile_room: () -> Integer
+      def tile_opens: (String place, ?params: Hash[String, String]) -> InstantRecord::Native::Node
+      def tile_backdrop: (String colors) -> InstantRecord::Native::Node
+      def count_up: (String from) -> InstantRecord::Native::Node
+      def stat_tile: (String title, String value, ?note: String, ?icon: String, ?color: String) -> InstantRecord::Native::Node
+      def trend_tile: (String title, String value, String points, ?style: String, ?color: String) -> InstantRecord::Native::Node
+      def ring_tile: (String title, String value, ?total: String, ?color: String) -> InstantRecord::Native::Node
+      def list_tile: (String title, String rows, ?icon: String, ?color: String) -> InstantRecord::Native::Node
+      def countdown_tile: (String title, String moment, ?icon: String, ?color: String) -> InstantRecord::Native::Node
+      def quote_tile: (String words, ?author: String, ?color: String) -> InstantRecord::Native::Node
+      def weather_tile: (String place, String degrees, String sky, ?icon: String, ?high: String, ?low: String, ?hours: String) -> InstantRecord::Native::Node
+      def event_tile: (String title, String moment, ?place: String, ?color: String) -> InstantRecord::Native::Node
+      def streak_tile: (String title, String count, ?days: String, ?color: String) -> InstantRecord::Native::Node
+      def checklist_tile: (String title, String rows, ?color: String) -> InstantRecord::Native::Node
+      def two_stat_tile: (String title, String value, String other_title, String other_value, ?color: String, ?other_color: String) -> InstantRecord::Native::Node
+      def leaderboard_tile: (String title, String rows, ?color: String) -> InstantRecord::Native::Node
+      def profile_tile: (String name, ?role: String, ?note: String, ?color: String) -> InstantRecord::Native::Node
+      def battery_tile: (String title, String value, ?total: String, ?icon: String, ?color: String) -> InstantRecord::Native::Node
+      def pie_tile: (String title, String parts) -> InstantRecord::Native::Node
+      def timer_tile: (String title, String started, ?note: String, ?icon: String, ?color: String) -> InstantRecord::Native::Node
+      def bars_tile: (String title, String rows, ?total: String, ?color: String) -> InstantRecord::Native::Node
+      def month_tile: (String title, ?days: String, ?starts: String, ?today: String, ?marked: String, ?color: String) -> InstantRecord::Native::Node
+      def goal_tile: (String title, String value, String goal, ?unit: String, ?color: String) -> InstantRecord::Native::Node
+      def ticker_tile: (String symbol, String price, String change, ?points: String) -> InstantRecord::Native::Node
+      def status_tile: (String title, String rows) -> InstantRecord::Native::Node
+      def number_tile: (String value, ?label: String, ?color: String) -> InstantRecord::Native::Node
+      def link_tile: (String title, String place, ?params: Hash[String, String], ?icon: String, ?color: String) -> InstantRecord::Native::Node
+      def table_tile: (String title, String left, String right, String rows) -> InstantRecord::Native::Node
+      def tile_head: (String title, String icon, String color) -> InstantRecord::Native::Node
+      def tile_value: (String value, String color) -> InstantRecord::Native::Node
+      def tile_note: (String note) -> InstantRecord::Native::Node?
+      def tile_dot: (String color) -> InstantRecord::Native::Node
+      def tile_chart: (String points, String style, String color) -> InstantRecord::Native::Node
+      def tile_rows: (String rows) -> Array[String]
+      def tile_columns: (String rows) -> InstantRecord::Native::Node
+      def tile_percent: (String value, String total) -> String
+      def tile_half: (String title, String value, String color) -> InstantRecord::Native::Node
+      def tile_gauge: (String title, String value, String total) -> InstantRecord::Native::Node
+      def lock_tile: (String title, String value, String note) -> InstantRecord::Native::Node
+      def lock_rows: (String title, String rows) -> InstantRecord::Native::Node
+      def lock_icon: (String icon) -> InstantRecord::Native::Node
+      def month_day: (Integer day, Integer last, String today, String marked, String color) -> InstantRecord::Native::Node?
+      def status_color: (String word) -> String
+      def row_lines: (String rows) -> Array[String]
+      def row_mark: (String line) -> Integer
+      def row_name: (String line) -> String
+      def row_value: (String line) -> String
+    end
   end
 end

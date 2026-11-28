@@ -1,5 +1,6 @@
 require "instant_record/native/node"
 require "instant_record/native/screen"
+require "instant_record/native/widget_kit"
 require "instant_record/native/contract"
 
 module InstantRecord
@@ -14,8 +15,9 @@ module InstantRecord
       found.new(params)
     end
 
+    # Every screen of the app's. Widget is the gem's own and draws nothing.
     def self.screens(base = Screen)
-      base.subclasses.flat_map { |screen| [screen] + screens(screen) }
+      base.subclasses.flat_map { |screen| (screen == Widget ? [] : [screen]) + screens(screen) }
     end
 
     def self.screen_name(screen)
