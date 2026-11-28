@@ -49,7 +49,8 @@ public final class HybridSite {
     }
 
     private var taking = false
-    private var opening: Releases?
+    var opening: Releases?
+    var heeding = false
 
     /// The release in use at launch, watched until a page of it has opened.
     func start(with releases: Releases) async {
@@ -62,7 +63,7 @@ public final class HybridSite {
     func saw() {
         guard let releases = opening, local?.release != nil else { return }
         opening = nil
-        Task { await releases.opened() }
+        Task { await releases.wasSeen() }
     }
 
     /// The app's own library is as new as the release: send what waits in
@@ -96,6 +97,7 @@ public final class HybridSite {
             case .untried: return .failure(Releases.Trouble.untried)
             case .broken:
                 await releases.refuse(release.list.number)
+                await releases.note(release.list.number, .refused, "trial")
                 return .failure(Releases.Trouble.refused)
             }
             guard !first || waiting() == 0 else { return .failure(Releases.Trouble.old) }
@@ -111,6 +113,9 @@ public final class HybridSite {
         local?.turn(to: release, before: before)
         tabs.forEach { $0.tab?.tellRoutes() }
     }
+
+    /// Say again which addresses the device draws.
+    func tellRoutes() { tabs.forEach { $0.tab?.tellRoutes() } }
 
     private struct Held { weak var tab: HybridTab? }
     private var tabs: [Held] = []

@@ -93,8 +93,10 @@ public final class HybridHost: ObservableObject {
         Task {
             await refresh()
             guard let releases else { return }
+            await site.heed(releases, mount: mount, prepare: prepare)
             await site.retire(releases, mount: mount, prepare: prepare)
             update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app] in app?.status.pending ?? 0 })
+            await releases.tell()
         }
     }
 
