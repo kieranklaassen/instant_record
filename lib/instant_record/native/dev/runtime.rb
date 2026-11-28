@@ -14,7 +14,7 @@ module InstantRecord
       # leaves nothing to go on with, and every call says so until a good save.
       class Runtime
         # One app on one phone, since its launch.
-        Session = Struct.new(:id, :label, :path, :memory, keyword_init: true)
+        Session = Struct.new(:id, :path, :memory, keyword_init: true)
 
         # What draws. The others sync, and go on with the classes before.
         DRAWS = %w[render action request].freeze
@@ -42,11 +42,11 @@ module InstantRecord
 
         # One call. `input` of "boot" and "open" is a replica's name. A block
         # answers when the app asks for the network.
-        def call(id, entry, input, label: "", &exchange)
+        def call(id, entry, input, &exchange)
           return failed(@trouble) if @trouble && (@serious || DRAWS.include?(entry))
           return failed(UNKNOWN, unknown: true) unless entry == "boot" || @sessions[id]
 
-          session = @sessions[id] ||= Session.new(id: id, label: label, memory: {})
+          session = @sessions[id] ||= Session.new(id: id, memory: {})
           case entry
           when "boot", "open" then open(session, input)
           else

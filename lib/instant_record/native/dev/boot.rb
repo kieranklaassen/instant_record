@@ -171,9 +171,9 @@ module InstantRecord
         def call(input, network, &answer)
           id, entry = input["session"].to_s, input["entry"].to_s
           @runner.run do
-            known = entry != "boot"
-            said = @app.executor.wrap { @runtime.call(id, entry, input["input"].to_s, label: input["label"].to_s, &network) }
-            say "#{input["label"]} connected." if !known && said.ok
+            said = @app.executor.wrap { @runtime.call(id, entry, input["input"].to_s, &network) }
+            # It is printed, so it is one line of plain words.
+            say "#{input["label"].to_s.gsub(/[^[:print:]]/, "")[0, 80]} connected." if entry == "boot" && said.ok
             answer.call({ "ok" => said.ok, "out" => said.out, "notice" => said.notice, "reads" => said.reads, "error" => said.error })
           rescue Exception => error # rubocop:disable Lint/RescueException -- the phone waits for an answer
             answer.call({ "ok" => false, "error" => "#{error.class}: #{error.message}" })
