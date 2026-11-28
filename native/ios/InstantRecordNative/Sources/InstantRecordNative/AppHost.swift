@@ -121,6 +121,10 @@ public final class AppHost: ObservableObject {
     private var open: Store?
     private var prepared: [String: String]?
     private var unanswered = false
+    private var widgetsDue = false
+    // Whether what the widgets show is another account's.
+    private var widgetsAfresh = false
+    private var keptWidgets: Widgets?
 
     /// `store` says where the first screen's data lives. It is asked again
     /// when a menu item puts another screen in the first one's place.
@@ -168,6 +172,7 @@ public final class AppHost: ObservableObject {
             DispatchQueue.main.async { self.fetchingFirst = first }
             self.loadNoticesIfNeeded(from: pos)
             self.draw()
+            self.widgetsChanged()
         }
         schedule.request()
     }
@@ -184,6 +189,8 @@ public final class AppHost: ObservableObject {
         schedule.front(on)
         inFront = on
         follow()
+        // iOS may stop the app before they are due.
+        if !on { drawWidgets() }
     }
 
     /// A pull on a list: sync now, and return when that pass has ended and
@@ -244,6 +251,54 @@ public final class AppHost: ObservableObject {
         return text.flatMap(HTTPText.reply)
     }
 
+    /// The app's widgets, if it has any. Given before `start`, they are drawn
+    /// from the database as it opens, and after each change to its data.
+    public var widgets: Widgets? {
+        get { lock.withLock { keptWidgets } }
+        set { lock.withLock { keptWidgets = newValue } }
+    }
+
+    /// Open the place a widget's tap names (DeepLink). False, and nothing
+    /// happens, for a URL that names none this app lets links open.
+    @MainActor @discardableResult
+    public func open(_ url: URL) -> Bool {
+        guard let widgets, let route = DeepLink.route(url, scheme: widgets.scheme, screens: widgets.opens.union([home]), views: views, server: site?.server) else { return false }
+        go(to: route)
+        return true
+    }
+
+    /// Show a place over the first screen, with nothing over it.
+    func go(to route: Route) {
+        sheet = nil
+        if route == root { path = []; return }
+        guard path.last != route else { return }
+        // Emptied first, so that the one pushed is told it opened.
+        path = []
+        path.append(route)
+    }
+
+    /// Draw the widgets that wait to be drawn, and do not wait longer.
+    func drawWidgets() {
+        thread.run { self.drawDueWidgets() }
+    }
+
+    // On the engine's thread, as the next two are. Many changes are one drawing.
+    private func widgetsChanged(afresh: Bool = false) {
+        guard let widgets else { return }
+        widgetsAfresh = widgetsAfresh || afresh
+        guard !widgetsDue else { return }
+        widgetsDue = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + widgets.wait) { [weak self] in self?.drawWidgets() }
+    }
+
+    private func drawDueWidgets() {
+        guard widgetsDue, let widgets else { return }
+        let afresh = widgetsAfresh
+        widgetsDue = false
+        widgetsAfresh = false
+        widgets.draw(afresh: afresh) { engine.call("render", $0.input()) }
+    }
+
     /// What the device can do, for this app's screens and pages.
     public var capabilities: Capabilities?
 
@@ -284,8 +339,9 @@ public final class AppHost: ObservableObject {
         thread.run {
             let leaving = self.open
             if leaving?.database == next.database || !self.engine.syncs {
+                let another = leaving?.database != next.database
                 self.open = next
-                return self.arrive(at: route)
+                return self.arrive(at: route, another: another)
             }
             var changed = false
             let change = {
@@ -293,7 +349,7 @@ public final class AppHost: ObservableObject {
                 changed = true
                 if self.engine.open(database: next.database) {
                     self.open = next
-                    self.arrive(at: route)
+                    self.arrive(at: route, another: true)
                 } else {
                     // The app has gone back to the database it had, so the
                     // screen stays where it was.
@@ -583,6 +639,7 @@ public final class AppHost: ObservableObject {
                     return self.run(store, allowShell: false, then: then)
                 }
                 self.draw()
+                self.widgetsChanged()
                 // Hydrated and drawn; schedule an immediate catch-up pass from the shell's cursor.
                 then(Outcome(ok: true, pending: self.pending(), offline: false, outdated: true, error: nil, nextRelease: self.nextRelease()))
             }
@@ -642,11 +699,12 @@ public final class AppHost: ObservableObject {
     // from the database now open, and shown together with the change, so
     // its rows are on screen before anything is fetched. Only a database
     // that has never synced has nothing to show yet.
-    private func arrive(at route: Route) {
+    private func arrive(at route: Route, another: Bool) {
         let drawn = engine.call("render", route.input()).flatMap { try? Node(json: $0) }
         let pos = engine.syncs ? position() : [:]
         let first = engine.syncs && syncsWithServer && pos["bootstrap"] == "needed"
         loadNoticesIfNeeded(from: pos)
+        if another { widgetsChanged(afresh: true) }
         DispatchQueue.main.async {
             self.root = route
             self.switched?()
@@ -696,7 +754,10 @@ public final class AppHost: ObservableObject {
     // A screen that cannot be drawn keeps the last one that could, and the
     // reason is shown.
     private func draw() {
-        if engine.notice().hasPrefix("records_changed") { DispatchQueue.main.async { self.changed?() } }
+        let recordsChanged = engine.notice().hasPrefix("records_changed")
+        if recordsChanged { DispatchQueue.main.async { self.changed?() } }
+        // An engine that keeps nothing on the phone does not say.
+        if recordsChanged || !engine.syncs { widgetsChanged() }
         let routes = lock.withLock { visible }
         var drawn: [Route: Node] = [:]
         var problem: String?

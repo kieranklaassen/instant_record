@@ -5,7 +5,7 @@ How common iOS design patterns are reached from this package, and why. Every Vie
 - **Built in**: use it from Ruby or a page now. Coverage calls it covered.
 - **Add**: a few lines with `capabilities.add`. It answers with values.
 - **View**: a SwiftUI view you register. It draws.
-- **Target**: needs an extension target of its own. The generator writes none yet.
+- **Target**: needs an extension target of its own. The generator writes one for widgets.
 - **Entitlement**: as Add or View, and the app must carry an entitlement, which Apple grants for some only when asked.
 
 ## Design patterns
@@ -39,7 +39,7 @@ How common iOS design patterns are reached from this package, and why. Every Vie
 
 ## Widgets
 
-None yet. A widget is another process. It cannot load the compiled Ruby library in the memory iOS gives it, and it cannot share the app's SQLite file safely while the app writes to it. So it must be drawn from a snapshot: Ruby describes it with the elements above, the app writes the JSON to a shared App Group, and one generic extension draws it. With that, a hundred widgets are a hundred short Ruby files. It needs an App Group, a second target in the generated project, and a signing team.
+Built in: a widget is a short Ruby class, drawn from a snapshot by a process of its own. [Widgets](widgets.md) has the gallery.
 
 ## Why not every API by name
 

@@ -30,6 +30,7 @@ public struct HybridView: View {
         .modifier(Roomy())
         .tint(tint)
         .environment(\.theme, theme)
+        .onOpenURL { host.open($0) }
         .onChange(of: phase, initial: true) { _, now in
             if now == .active { host.front() }
             // Also where no Ruby tab has been on show: a page may open a screen.
@@ -39,7 +40,7 @@ public struct HybridView: View {
 
     @ViewBuilder private func content(_ shown: HybridHost.Shown) -> some View {
         switch shown.kind {
-        case .screen(let app): AppView(host: app, theme: theme)
+        case .screen(let app): AppView(host: app, theme: theme, links: false)
         case .view(let name):
             NavigationStack { PlaceView(route: .view(name), host: host.app, site: host.site, views: host.views, pushed: false) }
         case .page(let page):

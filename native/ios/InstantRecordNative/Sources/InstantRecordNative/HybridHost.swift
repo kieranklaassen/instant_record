@@ -26,6 +26,12 @@ public final class HybridHost: ObservableObject {
     /// The app whose Ruby draws screens, when there is one.
     let app: AppHost?
     let views: Screens
+    /// The app's widgets. Those of `app`, unless it has none.
+    public var widgets: Widgets? {
+        get { ownWidgets ?? app?.widgets }
+        set { ownWidgets = newValue }
+    }
+    private var ownWidgets: Widgets?
     private let screens: Set<String>
     private let store: HybridConfigStore
     private let releases: Releases?
@@ -90,6 +96,34 @@ public final class HybridHost: ObservableObject {
             await site.retire(releases, mount: mount, prepare: prepare)
             update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app] in app?.status.pending ?? 0 })
         }
+    }
+
+    /// Open the place a widget's tap names (DeepLink): in the tab Ruby draws
+    /// for a Ruby screen, if there is one, and otherwise over the page on
+    /// show. False, and nothing happens, for a URL that names no place links
+    /// may open.
+    @discardableResult
+    public func open(_ url: URL) -> Bool {
+        guard let widgets else { return false }
+        // What the app can draw, and its first screen.
+        let drawn = app.map { screens.union([$0.home]) } ?? []
+        guard let route = DeepLink.route(url, scheme: widgets.scheme, screens: drawn, views: views, server: site.server) else { return false }
+        let ruby = shown.first { if case .screen = $0.kind { true } else { false } }
+        let page = shown.first { $0.id == selected && $0.page != nil } ?? shown.first { $0.page != nil }
+        if let app, let ruby, route.isScreen || page == nil {
+            selected = ruby.id
+            app.go(to: route)
+        } else if let page, let tab = page.page {
+            selected = page.id
+            if tab.sheet != nil {
+                tab.sheet = nil
+                app?.visited(tab.path, in: ObjectIdentifier(tab))
+            }
+            if tab.path.last != route { tab.path.append(route) }
+        } else {
+            return false
+        }
+        return true
     }
 
     func refresh() async {

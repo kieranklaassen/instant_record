@@ -1,0 +1,9 @@
+import InstantRecordNative
+
+/// The app's widgets: where they are kept, their sizes, and what a tap on one
+/// may open. Written by instant_record:ios.
+let appWidgets = Widgets(group: "<%= widget_group %>", scheme: "<%= widget_scheme %>", kinds: [
+<% widgets.each do |name, sizes| -%>
+    "<%= name %>": <%= swift_sizes(sizes) %>,
+<% end -%>
+]<% if compiled? %>, opens: rubyScreens<% end %>)

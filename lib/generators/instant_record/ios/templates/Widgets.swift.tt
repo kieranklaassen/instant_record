@@ -1,0 +1,31 @@
+import InstantRecordNative
+import SwiftUI
+import WidgetKit
+
+/// <%= app_name %>'s widgets. Each shows what the app last drew for it with
+/// app/screens/<name>_widget_screen.rb. Written by instant_record:ios.
+@main
+struct <%= extension %>: WidgetBundle {
+    var body: some Widget {
+<% groups = widgets.each_slice(8).to_a -%>
+<% groups.size.times do |n| -%>
+        <%= extension %><%= n + 1 %>().body
+<% end -%>
+    }
+}
+
+private func widget(_ name: String, _ title: String, _ sizes: [WidgetSize]) -> InstantWidget {
+    InstantWidget(name, title: title, sizes: sizes, group: "<%= widget_group %>", scheme: "<%= widget_scheme %>")
+}
+
+// A bundle lists ten at most, so they are in groups.
+<% groups.each_with_index do |group, n| -%>
+private struct <%= extension %><%= n + 1 %>: WidgetBundle {
+    @WidgetBundleBuilder var body: some Widget {
+<% group.each do |name, sizes| -%>
+        widget("<%= name %>", "<%= name.humanize %>", <%= swift_sizes(sizes) %>)
+<% end -%>
+    }
+}
+
+<% end -%>

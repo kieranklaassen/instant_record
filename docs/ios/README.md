@@ -23,8 +23,9 @@ Start with Rails pages when you want to ship often. Write a Ruby screen where a 
 5. [Mixing the three](mixing.md): tabs, links and embedding
 6. [The device](capabilities.md): sound, haptics, location and any other API
 7. [iPhone, iPad, Mac and iPhone Duo](platforms.md)
-8. [Updates without an app build](updates.md)
-9. [Audit](audit.md): iOS's patterns, and how you reach each
-10. [Coverage](coverage.md): every view, modifier and framework of the SDK, and what covers it
+8. [Widgets](widgets.md): the home and lock screen, in Ruby
+9. [Updates without an app build](updates.md)
+10. [Audit](audit.md): iOS's patterns, and how you reach each
+11. [Coverage](coverage.md): every view, modifier and framework of the SDK, and what covers it
 
 [native/ios/README.md](../../native/ios/README.md) is the reference for the renderer, themes, sync and the Inbox demo.
