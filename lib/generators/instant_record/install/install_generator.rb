@@ -5,14 +5,6 @@ module InstantRecord
     class InstallGenerator < Rails::Generators::Base
       source_root File.expand_path("templates", __dir__)
 
-      def self.source_paths
-        [source_root, File.expand_path("../../../../compiled", __dir__)]
-      end
-
-      def install_toolchain_config
-        copy_file "toolchain.env.example", "config/instant_record_toolchain.env"
-      end
-
       def install_initializer
         copy_file "instant_record.rb", "config/initializers/instant_record.rb"
       end
@@ -22,12 +14,14 @@ module InstantRecord
 
           Next steps for InstantRecord:
 
-            1. Fill in tool paths in config/instant_record_toolchain.env
-               (see compiled/README.md for Roundhouse, Spinel, WASI SDK, SQLite, and npm setup).
+            1. Make the compiler toolchain ready:
+                 bin/rails instant_record:setup
+               (tools you built yourself go in config/instant_record_toolchain.env:
+                compiled/README.md and compiled/toolchain.env.example in the gem).
             2. Include InstantRecord::Syncable in your synced models. Each table needs:
                  id: :string, server_version: :integer (default: 0, null: false),
                  sync_state: :string (default: "synced", null: false)
-            3. Run migrations, check your toolchain, and compile:
+            3. Run migrations, check the toolchain, and compile:
                  bin/rails db:migrate
                  bin/rails instant_record:doctor
                  bin/rails instant_record:compile

@@ -199,6 +199,7 @@ module InstantRecord
       # Steps 1 to 3, shared with NativeBuild: staged app, Roundhouse emit, and
       # single-threaded tree with its Wasm reactor entry.
       def emit_tree(native: false)
+        @toolchain.check!
         FileUtils.mkdir_p(@build_dir)
         app = File.join(@build_dir, "app-src")
         emit = File.join(@build_dir, "emit")
@@ -206,6 +207,7 @@ module InstantRecord
 
         stage = stage_app(app, native: native)
         manifest = stage.manifest
+        stamp_toolchain(manifest)
         plan = resolve_migration_plan(stage)
         vendor_and_lint(app, native: native)
         emit_roundhouse(app, emit)
@@ -341,6 +343,11 @@ module InstantRecord
         )
       end
 
+      def stamp_toolchain(manifest)
+        manifest.data["toolchain"] = @toolchain.identity
+        File.write(File.join(@build_dir, Manifest::FILENAME), manifest.to_json)
+      end
+
       def resolve_migration_plan(stage)
         return DEMO_MIGRATION_PLAN if @demo
 
@@ -411,7 +418,8 @@ module InstantRecord
           @mount_path,
           @island.to_s,
           JSON.generate(@overrides || {}),
-          @shell_snapshot
+          @shell_snapshot,
+          JSON.generate(@toolchain.identity)
         ].each do |part|
           digest.update(part)
           digest.update(NULL_BYTE)
@@ -719,17 +727,20 @@ module InstantRecord
 
       def sqlite_library
         shim = File.join(@pipeline_dir, "sqlite/rh_shim.c")
-        key = Digest::SHA256.hexdigest(SQLITE_CFLAGS.join(" ") + File.read(shim))[0, 16]
+        sqlite_src = @toolchain.fetch("SQLITE_SRC")
+        inputs = [File.join(sqlite_src, "sqlite3.c"), @toolchain.join("WASI_SDK", "VERSION")].select { |path| File.file?(path) }
+        key = Digest::SHA256.hexdigest(SQLITE_CFLAGS.join(" ") + File.read(shim) + inputs.map { |path| Digest::SHA256.file(path).hexdigest }.join)[0, 16]
         out = File.join(@toolchain.fetch("CACHE"), "sqlite-#{key}")
         archive = File.join(out, "libsqlite3.a")
 
         unless File.exist?(archive)
           FileUtils.mkdir_p(out)
           clang = @toolchain.join("WASI_SDK", "bin/clang")
-          sqlite_src = @toolchain.fetch("SQLITE_SRC")
           @runner.run([clang, *WASI_CFLAGS, *SQLITE_CFLAGS, "-c", File.join(sqlite_src, "sqlite3.c"), "-o", File.join(out, "sqlite3.o")])
           @runner.run([clang, *WASI_CFLAGS, WASM_OPT_LEVEL, "-I#{sqlite_src}", "-c", shim, "-o", File.join(out, "rh_shim.o")])
-          @runner.run([@toolchain.join("WASI_SDK", "bin/llvm-ar"), "rcs", archive, File.join(out, "sqlite3.o"), File.join(out, "rh_shim.o")])
+          partial = "#{archive}.#{Process.pid}"
+          @runner.run([@toolchain.join("WASI_SDK", "bin/llvm-ar"), "rcs", partial, File.join(out, "sqlite3.o"), File.join(out, "rh_shim.o")])
+          File.rename(partial, archive)
         end
 
         out
@@ -813,6 +824,8 @@ module InstantRecord
             raise BuildError, "WEB_NODE_MODULES is missing (#{configured || 'unset'}). Install the web dependencies from compiled/web/package.json with `npm ci` and set WEB_NODE_MODULES in #{@toolchain.path}."
           end
           File.symlink(configured, modules)
+        elsif @toolchain.own_web_modules?
+          raise BuildError, "#{modules} would be used in place of the toolchain's packages, which the build is named by. Remove it."
         end
       end
 

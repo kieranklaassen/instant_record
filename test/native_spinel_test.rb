@@ -13,7 +13,7 @@ class NativeSpinelTest < ActiveSupport::TestCase
 
   test "a screen compiled with Spinel prints what CRuby prints" do
     spinel = spinel_binary
-    skip "Set INSTANT_RECORD_TOOLCHAIN to a toolchain file that names SPINEL_HOME to run this." unless spinel
+    skip "Install the toolchain gem, or set INSTANT_RECORD_TOOLCHAIN to a toolchain file that names SPINEL_HOME, to run this." unless spinel
 
     expected, status = Open3.capture2(RbConfig.ruby, SAMPLE, binmode: true)
     assert status.success?
@@ -36,11 +36,12 @@ class NativeSpinelTest < ActiveSupport::TestCase
   private
 
   def spinel_binary
-    file = ENV["INSTANT_RECORD_TOOLCHAIN"]
-    return unless file && File.file?(file)
+    toolchain = InstantRecord::Compiler::Toolchain.find
+    return unless toolchain
 
-    toolchain = InstantRecord::Compiler::Toolchain.load(file)
     binary = File.join(toolchain["SPINEL_HOME"].to_s, "bin/spinel")
     binary if File.executable?(binary)
+  rescue InstantRecord::Compiler::BuildError
+    nil
   end
 end
