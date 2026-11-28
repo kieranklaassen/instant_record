@@ -137,6 +137,8 @@ export class SharedHandle {
     }
     const numbers = [...this.settled.keys()].filter(number => number <= size).sort((a, b) => a - b);
     const counter = word(first, 24);
+    // With the journal the phone's file has, which is also how it is kept here.
+    first.set(this.journal, 18);
     const body = new Uint8Array(8 + numbers.length * (4 + this.pageSize));
     setWord(body, 0, size);
     setWord(body, 4, numbers.length);
@@ -145,7 +147,6 @@ export class SharedHandle {
       setWord(body, at, number);
       const page = this.settled.get(number);
       body.set(page, at + 4);
-      if (number === 1) body.set(this.journal, at + 4 + 18);
       at += 4 + this.pageSize;
     }
     this.token = null;

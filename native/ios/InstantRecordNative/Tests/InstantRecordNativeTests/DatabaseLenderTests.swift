@@ -1,4 +1,5 @@
 @testable import InstantRecordNative
+import WebKit
 import XCTest
 
 /// Pages in memory, which say when they are used out of turn.
@@ -182,5 +183,98 @@ final class DatabaseLenderTests: XCTestCase {
         let made = await lender.copy(to: copy)
         XCTAssertTrue(made)
         XCTAssertTrue(FileManager.default.fileExists(atPath: copy))
+    }
+}
+
+/// Who may reach the database through the device's scheme.
+@MainActor
+final class LendingTests: XCTestCase {
+    private final class Task: NSObject, WKURLSchemeTask {
+        let request: URLRequest
+        let done: XCTestExpectation
+        var status = 0, body = Data(), error: Error?
+        init(_ request: URLRequest, _ done: XCTestExpectation) {
+            self.request = request
+            self.done = done
+        }
+        func didReceive(_ response: URLResponse) { status = (response as? HTTPURLResponse)?.statusCode ?? 0 }
+        func didReceive(_ data: Data) { body += data }
+        func didFinish() { done.fulfill() }
+        func didFailWithError(_ error: Error) {
+            self.error = error
+            done.fulfill()
+        }
+    }
+
+    private let thread = EngineThread()
+    private var pages: LocalPages!
+    private let web = WKWebView()
+
+    override func setUp() {
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try? Data("x".utf8).write(to: file)
+        pages = LocalPages(app: nil, server: URL(string: "http://localhost:1")!, bundled: nil)
+        pages.lender = DatabaseLender(run: thread.run, path: { file.path }, open: { _ in MemoryPages() }, idle: 0.3, most: 0.9)
+        pages.turn(to: (file, .init(number: 1, requires: 1, routes: [], files: [:])), shares: true)
+    }
+
+    private func ask(_ path: String, method: String = "POST", _ headers: [String: String] = ["Origin": "instant-record://app"]) async -> Task {
+        var request = URLRequest(url: URL(string: "instant-record://app\(path)")!)
+        request.httpMethod = method
+        headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+        let task = Task(request, expectation(description: path))
+        pages.webView(web, start: task)
+        await fulfillment(of: [task.done], timeout: 3)
+        return task
+    }
+
+    private func opened() async -> String {
+        let said = await ask("/instant_record_database/open")
+        return ((try? JSONSerialization.jsonObject(with: said.body)) as? [String: Any])?["database"] as? String ?? ""
+    }
+
+    func testOnlyThisAppsOwnPagesAreLentTo() async {
+        for headers in [[:], ["Origin": "https://evil.test"], ["Origin": "null"], ["Referer": "https://evil.test/"], ["Origin": "instant-record://app.evil"]] as [[String: String]] {
+            for path in ["open", "lease?database=x", "read?token=x&first=1&count=1", "commit?token=x", "end?token=x", "sync"] {
+                let said = await ask("/instant_record_database/\(path)", headers)
+                XCTAssertEqual(said.status, 403, "\(path) \(headers)")
+            }
+        }
+        let get = await ask("/instant_record_database/open", method: "GET")
+        XCTAssertEqual(get.status, 403)
+        let id = await opened()
+        XCTAssertFalse(id.isEmpty)
+        let lease = await ask("/instant_record_database/lease?database=\(id)")
+        XCTAssertEqual(lease.status, 200)
+        let none = await ask("/instant_record_database/else")
+        XCTAssertEqual(none.status, 404)
+    }
+
+    func testAReleaseWithADatabaseOfItsOwnIsToldSo() async {
+        pages.turn(to: pages.release, shares: false)
+        let said = await ask("/instant_record_database/open")
+        XCTAssertEqual(String(decoding: said.body, as: UTF8.self), #"{"shared":false}"#)
+    }
+
+    func testAPageLeftBehindByAnotherAccountAsksTheServerNothing() async {
+        let id = await opened()
+        let left = await ask("/instant_record/records?id=1", method: "GET", ["X-Instant-Record-Database": "another"])
+        XCTAssertEqual((left.error as? URLError)?.code, .userAuthenticationRequired)
+        let own = await ask("/instant_record/records?id=1", method: "GET", ["X-Instant-Record-Database": id])
+        XCTAssertNotEqual((own.error as? URLError)?.code, .userAuthenticationRequired)
+    }
+
+    func testAnAppWithNoServerIsNotAskedToSendAnything() async {
+        let app = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "d", endpoint: "e") }, syncs: false, exchange: { _ in
+            XCTFail("asked")
+            return "0\n"
+        }, reachability: ManualReachability())
+        app.start()
+        let said = await app.passed()
+        XCTAssertEqual(said["pending"] as? Int, 0)
+        XCTAssertEqual(said["offline"] as? Bool, false)
+        // An engine that has no pages to lend shares nothing.
+        let shares = await app.shares(.init(number: 1, requires: 1, routes: [], files: [:], database: "1-x"))
+        XCTAssertFalse(shares)
     }
 }

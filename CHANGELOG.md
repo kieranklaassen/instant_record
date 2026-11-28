@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Over-the-air releases of pages drawn on the device.** `instant_record:release` signs the WebAssembly site; an app with `Releases` takes it, verifies every file, tries it in a hidden web view and uses it with or without a network (`docs/ios/updates.md`).
+- **One database per device.** A release of the library's schema reads and writes the phone's own SQLite file, so Ruby screens, the library's pages and a release's pages see the same rows with no network, in apps with several accounts and with no server too. The library's SQLite writes the file and the library syncs it. Any other release keeps a database of its own, as before. An app needs its `LibraryEngine.swift` written again, and a new build (`docs/ios/updates.md`).
 - **Kinds of app.** `--standalone` for an app with no server. The styles and scripts of device pages are carried in the app. 34 more Ruby elements, and SwiftUI's modifiers on any of them with `styled`. Two panes on iPad, Mac and iPhone Duo.
 - **The device, by name, from Ruby, pages and SwiftUI.** `Capabilities` calls sound, speech, haptics, location, Face ID, keychain, local notifications and more as `native:haptics.play`, `InstantRecord.call("haptics.play")` or `capabilities.call`. What asks the person is added by group, and any other API with `capabilities.add`.
 - **Controls, charts, maps, video and 3D in Ruby screens**, 24 new methods (`docs/ios/ruby-screens.md`).

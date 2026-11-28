@@ -38,6 +38,26 @@ class NativeReleaseTest < ActiveSupport::TestCase
     end
   end
 
+  test "a release says which database it can use, when its site does" do
+    in_site do |dir, site, out|
+      Release.write_key(File.join(dir, "key"))
+      write = lambda do |number|
+        Release.new(site: site, out: out, key: File.read(File.join(dir, "key")), number: number).write
+        JSON.parse(JSON.parse(File.read(File.join(out, "release.json")))["list"])
+      end
+      refute write.call(1).key?("database")
+      File.write(File.join(site, "instant-record-release.json"), JSON.generate("version" => "a"))
+      refute write.call(2).key?("database")
+      File.write(File.join(site, "instant-record-release.json"), JSON.generate("version" => "a", "schema" => "abc"))
+      assert_equal "#{Release::DATABASE}-abc", write.call(3)["database"]
+    end
+  end
+
+  test "the Swift package and the gem agree on how records are kept" do
+    swift = File.read(File.expand_path("../native/ios/InstantRecordNative/Sources/InstantRecordNative/Releases.swift", __dir__))
+    assert_equal Release::DATABASE, swift[/static let database = (\d+)/, 1].to_i
+  end
+
   test "a key is not written over, and a site that is not there is said" do
     in_site do |dir, _site, out|
       Release.write_key(File.join(dir, "key"))
