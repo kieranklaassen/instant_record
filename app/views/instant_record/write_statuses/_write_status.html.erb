@@ -22,10 +22,7 @@
       <% if amendable.any? %>
         <details class="ir-write-status__amend">
           <summary>Amend</summary>
-          <form action="<%= base_path %>/amend" method="post" data-write-action="amend">
-            <% if respond_to?(:form_authenticity_token) && respond_to?(:protect_against_forgery?) && protect_against_forgery? %>
-              <input type="hidden" name="authenticity_token" value="<%= form_authenticity_token %>">
-            <% end %>
+          <%= form_with url: "#{base_path}/amend", method: :post, data: { write_action: "amend" } do %>
             <input type="hidden" name="record_type" value="<%= status.record_type %>">
             <input type="hidden" name="record_id" value="<%= status.record_id %>">
             <input type="hidden" name="return_to" value="<%= return_to %>">
@@ -33,30 +30,24 @@
               <label><%= name %> <textarea name="overrides[<%= name %>]" rows="2"><%= status.wrote[name].to_s %></textarea></label>
             <% end %>
             <button type="submit">Send</button>
-          </form>
+          <% end %>
         </details>
       <% end %>
       <% if status.actions.include?("retry") %>
-        <form action="<%= base_path %>/retry" method="post" data-write-action="retry">
-          <% if respond_to?(:form_authenticity_token) && respond_to?(:protect_against_forgery?) && protect_against_forgery? %>
-            <input type="hidden" name="authenticity_token" value="<%= form_authenticity_token %>">
-          <% end %>
+        <%= form_with url: "#{base_path}/retry", method: :post, data: { write_action: "retry" } do %>
           <input type="hidden" name="record_type" value="<%= status.record_type %>">
           <input type="hidden" name="record_id" value="<%= status.record_id %>">
           <input type="hidden" name="return_to" value="<%= return_to %>">
           <button type="submit">Retry</button>
-        </form>
+        <% end %>
       <% end %>
       <% if status.actions.include?("let_go") %>
-        <form action="<%= base_path %>/let_go" method="post" data-write-action="let_go">
-          <% if respond_to?(:form_authenticity_token) && respond_to?(:protect_against_forgery?) && protect_against_forgery? %>
-            <input type="hidden" name="authenticity_token" value="<%= form_authenticity_token %>">
-          <% end %>
+        <%= form_with url: "#{base_path}/let_go", method: :post, data: { write_action: "let_go" } do %>
           <input type="hidden" name="record_type" value="<%= status.record_type %>">
           <input type="hidden" name="record_id" value="<%= status.record_id %>">
           <input type="hidden" name="return_to" value="<%= return_to %>">
           <button type="submit"><%= status.held? ? "Undo" : "Let go" %></button>
-        </form>
+        <% end %>
       <% end %>
     </div>
   <% end %>

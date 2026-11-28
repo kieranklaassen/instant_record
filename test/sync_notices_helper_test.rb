@@ -73,4 +73,56 @@ class SyncNoticesHelperTest < Minitest::Test
     refute_includes html, "Note (update)"
     assert_includes html, 'action="/sync/sync_notices/'
   end
+
+  # -- How one write stands.
+
+  def test_a_returned_write_shows_its_reason_what_was_written_and_what_can_be_done
+    model = syncable_model("Note")
+    InstantRecord.sync(model)
+    html = in_browser do
+      note = model.create!(title: "Offline <draft>", state: "open")
+      InstantRecord::Client.apply_results([{ "mutation_id" => InstantRecord::OutboxMutation.sole.id, "status" => "rejected", "reason" => "Too <long>" }])
+      @view.instant_record_write_status(InstantRecord.write_status("Note", note.id), amend: %w[title body], mount_path: "/sync/", return_to: "/notes")
+    end
+    assert_includes html, 'data-write-state="returned"'
+    assert_includes html, "Too &lt;long&gt;"
+    assert_includes html, "Offline &lt;draft&gt;</textarea>"
+    assert_includes html, 'name="overrides[title]"'
+    refute_includes html, "overrides[body]", "only what was written is offered"
+    %w[amend retry let_go].each { |action| assert_includes html, %(action="/sync/sync_notices/writes/#{action}") }
+    assert_includes html, 'name="record_type" value="Note"'
+    assert_includes html, 'name="return_to" value="/notes"'
+    refute_match(/seen|everyone|others|delivered/i, html)
+  ensure
+    InstantRecord.sync
+  end
+
+  def test_a_settled_write_shows_only_where_asked_and_claims_no_more_than_that_the_server_has_it
+    model = syncable_model("Note")
+    in_browser do
+      note = model.create!(title: "Mine")
+      waiting = @view.instant_record_write_status(note.write_status, amend: [:title])
+      assert_includes waiting, "Waiting for the server."
+      assert_includes waiting, "writes/amend"
+      refute_includes waiting, "writes/let_go"
+
+      InstantRecord::Client.apply_results([{ "mutation_id" => InstantRecord::OutboxMutation.sole.id, "status" => "applied", "version" => 1 }])
+      quiet = @view.instant_record_write_status(note.write_status)
+      assert_includes quiet, "hidden"
+      refute_includes quiet, "The server has it."
+      shown = @view.instant_record_write_status(note.write_status, settled: true)
+      assert_includes shown, "The server has it."
+      refute_includes shown, "<form"
+    end
+  end
+
+  def test_the_server_shows_nothing_for_a_record
+    model = syncable_model("Note")
+    on_server do
+      note = model.create!(title: "Served")
+      html = @view.instant_record_write_status(note.write_status, amend: ["title"], settled: true)
+      assert_includes html, "hidden"
+      refute_includes html, "<form"
+    end
+  end
 end

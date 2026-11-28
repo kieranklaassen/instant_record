@@ -250,6 +250,7 @@ public final class AppHost: ObservableObject {
             thread.run {
                 let text = self.engine.call("request", request)
                 if text == nil { self.report() } else if !reading { self.draw() }
+                if let text, WriteForm.shown(in: Data(text.utf8)) { self.pageShowsUnsettled = true }
                 done.resume(returning: text)
             }
         }
@@ -424,6 +425,55 @@ public final class AppHost: ObservableObject {
         resolveNotice("dismiss", id: id, overrides: [:])
     }
 
+    /// Amend a record's own last write, send it again or let it go
+    /// (InstantRecord::WriteStatus).
+    public func changeWrite(_ action: WriteAction, type: String, id: String, overrides: [String: String] = [:]) {
+        thread.run { self.change(action, type: type, id: id, overrides: overrides) }
+        if action.sends { schedule.request() }
+    }
+
+    /// The same from a page's form. Answers what was wrong, or nil.
+    func take(_ form: WriteForm) async -> String? {
+        let problem: String? = await withCheckedContinuation { done in
+            thread.run { done.resume(returning: self.change(form.action, type: form.type, id: form.id, overrides: form.overrides)) }
+        }
+        if form.action.sends { await MainActor.run { schedule.request() } }
+        return problem
+    }
+
+    // On the engine's thread.
+    @discardableResult
+    private func change(_ action: WriteAction, type: String, id: String, overrides: [String: String]) -> String? {
+        let payload: [String: Any] = ["action": "write_" + action.rawValue, "type": type, "id": id, "overrides": overrides]
+        let input = (try? JSONSerialization.data(withJSONObject: payload)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        guard let raw = engine.call("notices", input) else {
+            report()
+            return engine.error()
+        }
+        let response = try? JSONDecoder().decode(SyncNoticesResponse.self, from: Data(raw.utf8))
+        let problem = response?.ok == false ? response?.error ?? "The write could not be changed." : nil
+        DispatchQueue.main.async {
+            if let list = response?.notices { self.notices = list }
+            if let problem {
+                self.status.error = problem
+                self.undrawn = false
+            }
+        }
+        draw()
+        return problem
+    }
+
+    // Whether a page the library drew shows a write the server has yet to
+    // answer. Screens are drawn after every pass, and a page when records
+    // changed, which an accepted write does not. The engine's thread's.
+    private var pageShowsUnsettled = false
+
+    private func followWrites() {
+        guard pageShowsUnsettled else { return }
+        pageShowsUnsettled = false
+        DispatchQueue.main.async { self.changed?() }
+    }
+
     // Follow the server's events while in front, from the database now open.
     // Called again when another database opens, which drops the request
     // held for the one that was left.
@@ -585,7 +635,7 @@ public final class AppHost: ObservableObject {
                 if synced == nil { outcome.error = self.engine.error() }
                 let signal = NoticeSignal.parse(self.engine.notice())
                 if !signal.syncNotices.isEmpty { self.mergeNotices(signal.syncNotices) }
-                if signal.recordsChanged { self.draw() }
+                if signal.recordsChanged { self.draw() } else if !push.isEmpty { self.followWrites() }
                 let state = self.position()
                 outcome.pending = Int(state["pending"] ?? "") ?? 0
                 outcome.nextRelease = Self.releaseDelay(from: state)

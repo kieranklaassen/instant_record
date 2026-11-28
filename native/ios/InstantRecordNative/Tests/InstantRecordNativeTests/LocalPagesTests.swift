@@ -16,6 +16,10 @@ private final class PageEngine: Engine {
     func onExchange(_ answer: @escaping (String) -> String) {}
     func call(_ entry: String, _ input: String) -> String? {
         if entry == "routes" { return "GET /orders\nPATCH /orders\nGET /orders/:id\nPOST /pay\nPOST /out" }
+        if entry == "notices" {
+            lock.withLock { kept.append("notices " + input) }
+            return input.contains("blank") ? "{\"ok\":false,\"error\":\"Title can't be blank\"}" : "{\"ok\":true,\"notices\":[]}"
+        }
         guard entry == "request" else { return "" }
         lock.withLock { kept.append(input) }
         let line = input.components(separatedBy: "\r\n")[0]
@@ -37,6 +41,7 @@ final class LocalPagesTests: XCTestCase {
     private var engine: PageEngine!
     private var app: AppHost!
     private var site: HybridSite!
+    private var pages: LocalPages!
     private var folder: URL!
 
     override func setUp() {
@@ -48,7 +53,36 @@ final class LocalPagesTests: XCTestCase {
         try? FileManager.default.createDirectory(at: folder.appending(path: "Pages/assets"), withIntermediateDirectories: true)
         try? Data("body{}".utf8).write(to: folder.appending(path: "Pages/assets/a.css"))
         try? Data("secret".utf8).write(to: folder.appending(path: "secret.css"))
-        site.draw(with: app, pages: LocalPages(app: app, server: server, bundled: folder.appending(path: "Pages"), copies: folder.appending(path: "copies")))
+        pages = LocalPages(app: app, server: server, bundled: folder.appending(path: "Pages"), copies: folder.appending(path: "copies"))
+        site.draw(with: app, pages: pages)
+    }
+
+    private func post(_ path: String, _ body: String, origin: String = "instant-record://app") async -> LocalPages.Answer {
+        var request = URLRequest(url: URL(string: "instant-record://app" + path)!)
+        request.httpMethod = "POST"
+        request.setValue(origin, forHTTPHeaderField: "Origin")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(body.utf8)
+        return await pages.answer(request)
+    }
+
+    // The gem's engine is not compiled, so the host takes these.
+    func testAFormThatChangesAWriteReachesTheLibraryAndGoesBackToItsPage() async {
+        let fields = "record_type=Order&record_id=o-1&return_to=%2Forders"
+        let answer = await post("/instant_record/sync_notices/writes/amend", fields + "&overrides%5Btitle%5D=tea+%26+milk")
+        XCTAssertEqual(200, answer.status)
+        XCTAssertTrue(String(decoding: answer.body, as: UTF8.self).contains("two orders"))
+        let told = engine.asked.first { $0.hasPrefix("notices ") } ?? ""
+        XCTAssertTrue(told.contains("\"action\":\"write_amend\"") && told.contains("\"type\":\"Order\"") && told.contains("\"id\":\"o-1\"") && told.contains("tea & milk"), told)
+
+        let refused = await post("/instant_record/sync_notices/writes/amend", fields + "&overrides%5Btitle%5D=blank")
+        XCTAssertEqual(422, refused.status)
+        XCTAssertEqual("Title can't be blank", String(decoding: refused.body, as: UTF8.self))
+
+        let foreign = await post("/instant_record/sync_notices/writes/let_go", fields, origin: "null")
+        XCTAssertEqual(403, foreign.status)
+        let unknown = await post("/instant_record/sync_notices/writes/destroy", fields)
+        XCTAssertEqual(404, unknown.status)
     }
 
     private func wait(_ what: String, _ until: () async throws -> Bool) async throws {

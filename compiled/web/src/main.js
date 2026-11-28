@@ -5,6 +5,7 @@ import { isLocalRoute, parseManifest } from "./manifest.js";
 import { watchRelease } from "./release-updates.js";
 import { isLocalUrl } from "./server-request.js";
 import { resolveSyncContext } from "./sync-context.js";
+import { watchWriteStates } from "./write-states.js";
 import workerUrl from "./worker.js?worker&url";
 const manifest = parseManifest(import.meta.env.VITE_MANIFEST);
 let releaseRequired;
@@ -139,6 +140,10 @@ worker.onmessage = (event) => {
     notifications.push(note);
     if (notifications.length > 150) notifications.shift();
     window.dispatchEvent(new CustomEvent("instant-record:notification", { detail: note }));
+    if (marks.rendered) {
+      writeStates.heard(note.name);
+      writeStates.drawn();
+    }
     return;
   }
   if (type === "instant_record.role") {
@@ -416,6 +421,14 @@ function redraw() {
   turbo.refresh(document.baseURI, { method: "morph", scroll: "preserve" });
 }
 
+// A page that shows how a write stands follows it to its end.
+const writeStates = watchWriteStates({ redraw: () => recordsChanged(null, null) });
+function bindWriteStates() {
+  document.addEventListener("turbo:load", writeStates.drawn);
+  document.addEventListener("turbo:render", writeStates.drawn);
+  writeStates.drawn();
+}
+
 let redrawing = false;
 function keepTyping(event) {
   const field = event.target;
@@ -587,6 +600,7 @@ async function openApp() {
     document.close();
     window.addEventListener("submit", submitLocalForm);
     bindVisibility();
+    bindWriteStates();
     window.dispatchEvent(new Event("instant-record:dom-written"));
   }
   window.addEventListener("submit", submitLocalForm);
