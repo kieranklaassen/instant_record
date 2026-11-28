@@ -10,7 +10,23 @@ import SwiftUI
 struct Modified: ViewModifier {
     let list: [(name: String, value: String)]
     let act: (String) -> Void
+    /// The element, whose every change `animate` is for. A widget has none.
+    var node: Node?
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    /// What an animated element is drawn from.
+    private struct Drawn: Equatable {
+        let styles: [String]
+        let node: Node?
+    }
+
+    /// The styles an element names, also those it names for some of the time.
+    static func named(_ text: String) -> Set<String> {
+        Set(parse(text).flatMap { one in
+            one.name == "when" ? [one.name] + one.value.split(separator: " ", maxSplits: 3).dropFirst(2).prefix(1).map(String.init) : [one.name]
+        })
+    }
 
     /// "name value" a line, as Node#styled writes them.
     static func parse(_ text: String) -> [(name: String, value: String)] {
@@ -199,9 +215,9 @@ struct Modified: ViewModifier {
         case "long-press": view.onLongPressGesture { act(value) }
         case "button": button(view, value)
         case "size": view.controlSize(["mini": .mini, "small": .small, "large": .large, "extraLarge": .extraLarge][value] ?? .regular)
-        case "symbol": symbol(view, value)
+        case "symbol": if reduced { view } else { symbol(view, value) }
         case "rendering": view.symbolRenderingMode(["hierarchical": .hierarchical, "palette": .palette, "multicolor": .multicolor][value] ?? .monochrome)
-        case "animate": view.animation(value == "spring" ? .spring : .default, value: list.map { $0.name + $0.value })
+        case "animate": view.animation(reduced ? nil : Motion.curve(value), value: Drawn(styles: list.map { $0.name + " " + $0.value }, node: node))
         case "number": view.contentTransition(.numericText())
         case "separator": view.listRowSeparator(value == "hidden" ? .hidden : .visible)
         case "row-background": view.listRowBackground(color(value))

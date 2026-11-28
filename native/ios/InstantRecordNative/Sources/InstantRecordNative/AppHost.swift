@@ -61,6 +61,8 @@ public final class AppHost: ObservableObject {
     @Published public private(set) var paging: [String: Paging] = [:]
     /// What has been typed into each screen's fields and not yet sent.
     @Published public var typed: [Route: [String: String]] = [:]
+    /// What each screen keeps to itself (LocalState.swift).
+    let locals = Locals()
     /// The first screen.
     @Published public private(set) var root: Route
     /// The screens pushed over the first one.
@@ -217,8 +219,9 @@ public final class AppHost: ObservableObject {
     public func perform(_ action: String, args: [String: String] = [:], values: [String: String] = [:], on route: Route) {
         guard route.isScreen else { return }
         if action.hasPrefix("native:") { return performNative(action, args: args, on: route) }
+        if performLocal(action, on: route) { return }
         let fieldValues = typed[route] ?? [:]
-        let mergedValues = values.isEmpty ? fieldValues : fieldValues.merging(values) { _, explicit in explicit }
+        let mergedValues = locals.values(route).merging(fieldValues) { _, typed in typed }.merging(values) { _, explicit in explicit }
         thread.run {
             let performed = self.act(action, args, mergedValues, on: route)
             if performed, !self.engine.syncs { self.widgetsChanged() }
@@ -459,6 +462,7 @@ public final class AppHost: ObservableObject {
 
     private func tellOpened(_ route: Route) {
         guard route.isScreen else { return }
+        if screens[route] == nil { locals.forget(route) }
         let args = linked == route ? ["from": "link"] : [:]
         linked = nil
         thread.run { self.act("open", args, [:], on: route) }
@@ -471,6 +475,8 @@ public final class AppHost: ObservableObject {
         lock.withLock { visible = showing }
         screens = screens.filter { showing.contains($0.key) }
         typed = typed.filter { showing.contains($0.key) }
+        // A screen on its way out is still seen.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self.map { $0.locals.forget(except: $0.showing) } }
         thread.run { self.draw() }
     }
 
@@ -735,7 +741,10 @@ public final class AppHost: ObservableObject {
         DispatchQueue.main.async {
             self.root = route
             self.switched?()
-            if let drawn { self.screens[route] = drawn }
+            if let drawn {
+                self.locals.declare(drawn, on: route)
+                self.screens[route] = drawn
+            }
             self.fetchingFirst = first
             self.sheet = nil
             self.path = []
@@ -798,6 +807,7 @@ public final class AppHost: ObservableObject {
         DispatchQueue.main.async {
             let showing = self.showing
             for (route, node) in drawn where showing.contains(route) && self.screens[route] != node {
+                self.locals.declare(node, on: route)
                 self.screens[route] = node
             }
             if let problem {

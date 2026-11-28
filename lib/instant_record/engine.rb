@@ -37,6 +37,16 @@ module InstantRecord
       end
     end
 
+    # A style a screen misspells is told of while it is written, once each.
+    # The phone's Node has no such check, and neither has a server.
+    config.after_initialize do
+      if Rails.env.local?
+        require "instant_record/native/vocabulary"
+        root = Rails.root.to_s + "/"
+        InstantRecord::Native::Vocabulary.watch { |said, at| Rails.logger&.warn("[instant_record] #{said}#{at && " (#{at.path.delete_prefix(root)}:#{at.lineno})"}") }
+      end
+    end
+
     # A record that declares sync_file takes its file with it when it goes.
     config.to_prepare { InstantRecord::Files.forget_on_destroy }
 
