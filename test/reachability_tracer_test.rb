@@ -73,6 +73,7 @@ class ReachabilityTracerTest < ActiveSupport::TestCase
       assert_equal %w[a/row a/row.d/deep.erb a/row.html.erb a/row.json], rendered_views("row")
       assert_equal %w[a/row.html.erb], rendered_views("row.html")
       assert_equal %w[b/row.erb], rendered_views("b/row")
+      assert_equal %w[b/row.erb], rendered_views("/b/row")
       assert_match "Missing template \"ro\"", assert_raises(InstantRecord::Compiler::BuildError) { rendered_views("ro") }.message
     end
   end
@@ -81,6 +82,12 @@ class ReachabilityTracerTest < ActiveSupport::TestCase
     with_views("a/é.erb", "a/row.erb") do
       assert_equal %w[a/row.erb], rendered_views("row", encoding: "ISO-8859-1")
       assert_raises(Encoding::CompatibilityError) { rendered_views("\xE9", encoding: "ISO-8859-1") }
+
+      write_app("config/routes.rb", "Rails.application.routes.draw { post 'a', to: 'a#create' }")
+      routes = InstantRecord::Compiler::RouteAnalyzer.analyze(source_root: @app)
+      assert_raises(Encoding::CompatibilityError) do
+        InstantRecord::Compiler::ReachabilityTracer.trace(source_root: @app, route_analysis: routes)
+      end
     end
   end
 
@@ -111,6 +118,12 @@ class ReachabilityTracerTest < ActiveSupport::TestCase
       missing << "  - Explicit include.files entry \"nope\" does not exist inside #{@app}."
       error = assert_raises(InstantRecord::Compiler::BuildError) { trace(**kinds.transform_values { "nope" }, files: "nope") }
       assert_equal missing, error.message.lines(chomp: true).drop(1)
+
+      # A list takes nothing from under another list's folder, by path or by name.
+      { models: "app/jobs/mail_job.rb", controllers: "Extra", helpers: "Extra", views: "app/jobs/mail_job.rb" }.each do |kind, entry|
+        error = assert_raises(InstantRecord::Compiler::BuildError) { trace(kind => [entry]) }
+        assert_match "Explicit include.#{kind} entry #{entry.inspect} was not found", error.message
+      end
     end
   end
 
@@ -432,6 +445,220 @@ class ReachabilityTracerTest < ActiveSupport::TestCase
     end
   end
 
+  test "a constant is found from the innermost namespace outwards, and by its full path before a shorter one" do
+    with_views do
+      write_app("app/models/admin/blog/entry.rb", "")
+      write_app("app/models/admin/entry.rb", "")
+      write_app("app/models/entry.rb", "")
+      write_app("app/models/slack.rb", "")
+      write_app("app/models/top__level_2fa.rb", "")
+      write_app("app/jobs/slack/post_job.rb", "")
+      write_app("app/jobs/entry.rb", "")
+      write_app("app/controllers/concerns/authed.rb", "Slack")
+
+      assert_equal %w[admin/blog/entry], traced_models("module Admin; module Blog; Entry; end; end")
+      assert_equal %w[admin/blog/entry], traced_models("module Admin::Blog; Entry; end")
+      assert_equal %w[admin/blog/entry], traced_models("class Admin::X; Blog::Entry; end")
+      assert_equal %w[admin/entry], traced_models("module Admin; class X < Entry; end; end")
+      assert_equal %w[entry], traced_models("module Admin; ::Entry; end")
+      assert_equal %w[entry], traced_models("module Admin; end\nEntry")
+      assert_equal %w[entry], traced_models("class Admin::X; end\nEntry")
+      assert_equal %w[entry], traced_models("module x::Admin; Entry; end")
+      assert_equal %w[admin/blog/entry], traced_models("::Admin::Blog::Entry")
+      assert_equal %w[slack], traced_models("include Authed")
+      assert_equal %w[slack], traced_models("Slack::Missing::Deep")
+      assert_equal %w[top__level_2fa], traced_models("TopLevel2fa")
+      assert_equal [], traced_models("class X < Struct.new(Entry); end; server_only { Entry }")
+      assert_equal %w[entry], traced_models("load(Entry)::THING; browser_only { }")
+      assert_equal "Missing symbol Slack::PostJob referenced at app/controllers/a_controller.rb:2 — " \
+        "defined in app/jobs/slack/post_job.rb (outside local-first island). Wrap server-only code in " \
+        "`server_only do ... end` or add it to `include: { files: [\"app/jobs/slack/post_job.rb\"] }`.",
+        traced_error("\nSlack::PostJob")
+    end
+  end
+
+  test "code outside the island is an error from wherever under app or lib it is, unless included" do
+    with_views("a/_form.rb") do
+      %w[app/jobs/a_job.rb app/services/a_job.rb app/loose.rb app/screens/home.rb lib/tool.rb lib/tasks/chore.rb app/.hidden/ghost.rb]
+        .each { |rel| write_app(rel, "") }
+
+      assert_match "defined in app/jobs/a_job.rb", traced_error("AJob")
+      assert_match "defined in app/loose.rb", traced_error("App::Loose")
+      assert_match "defined in app/screens/home.rb", traced_error("Home")
+      assert_match "defined in app/views/a/_form.rb", traced_error("A::Form")
+      assert_match "defined in lib/tool.rb", traced_error("Tool")
+      assert_equal [], traced_models("Tasks::Chore; Ghost; Hidden::Ghost")
+
+      write_controller("Tool")
+      assert_equal %w[lib/tool.rb], trace_app(include: { files: %w[lib/tool.rb] }).extra_files
+      write_controller("Home")
+      assert_equal %w[app/screens/home.rb], trace_app(native: true).screens
+    end
+  end
+
+  test "each missing association, template, layout and helper is named with where it was asked for" do
+    with_views("layouts/plain.html.erb") do
+      write_app("app/models/user.rb", "")
+      write_app("app/helpers/tag_helper.rb", "")
+      write_controller(<<~RUBY)
+        belongs_to :user
+        has_many :blogs
+        has_many :gone, through: :user
+        has_many :posts, through: :user, source: :blog
+        belongs_to :owner, polymorphic: some ? true : false
+        belongs_to :thing, polymorphic: true
+        has_one :ghost, class_name: "::Admin::Ghost"
+        has_one :spook, class_name: ""
+        render "x/nope"
+        render partial: "nope"
+        layout "plain"
+        layout :none
+        helper :tag, TagHelper
+        helper :lost, "tag_helper", User
+      RUBY
+
+      error = assert_raises(InstantRecord::Compiler::BuildError) { trace_app }
+      at = "app/controllers/a_controller.rb"
+      assert_equal <<~TEXT.chomp, error.message
+        Local-first island reachability check failed (9 errors):
+          - Missing model Blog for association :blogs at #{at}:2 (expected app/models/blog.rb).
+          - Missing model Owner for association :owner at #{at}:5 (expected app/models/owner.rb).
+          - Missing model Admin::Ghost for association :ghost at #{at}:7 (expected app/models/admin/ghost.rb).
+          - Missing model Spook for association :spook at #{at}:8 (expected app/models/spook.rb).
+          - Missing template "x/nope" rendered at #{at}:9 (searched under app/views/a). Add the file or declare include: { views: [...] }.
+          - Missing partial "nope" rendered at #{at}:10 (searched under app/views/a). Add the file or declare include: { partials: [...] }.
+          - Missing layout "none" declared at #{at}:12 (expected app/views/layouts/none.html.erb).
+          - Missing helper "lost" declared at #{at}:14.
+          - Missing helper "User" declared at #{at}:14.
+      TEXT
+
+      write_app("app/models/blog.rb", "")
+      assert_equal %w[blog], traced_models("has_many :posts, through: :user, source: :blog")
+    end
+  end
+
+  test "a model's table, sync settings and ancestry are read from its source" do
+    with_views do
+      write_app("app/models/application_record.rb", "class ApplicationRecord < ActiveRecord::Base; end")
+      write_app("app/models/base_item.rb", "class BaseItem < ApplicationRecord\n  self.abstract_class = true\n  include Mixy\nend")
+      write_app("app/models/concerns/mixy.rb", "module Mixy\n  include Syncable\nend")
+      write_app("app/models/item.rb", "class Item < BaseItem\n  self.table_name = 'things'\n  sync_window limit: 5, partition_by: :user_id\n  sync_scope :user_id\nend")
+      write_app("app/models/top_item.rb", "class TopItem < ApplicationRecord; end")
+      write_app("app/models/mid_item.rb", "class MidItem < TopItem\n  sync_scope x\n  writable_by :all\n  other.table_name = 'x'\nend\nclass Other < Item; end")
+      write_app("app/models/low_item.rb", "class LowItem < MidItem\n  sync_window limit: 2, partition_by: ''\nend")
+      write_app("app/models/small_item.rb", "class SmallItem < Item\n  server_only do\n    self.syncable_to(1)\n    [writable_by(:x)]\n  end\nend")
+      write_app("app/models/plain.rb", "class Plain\n  table_name = 'x'\n  sync_window limit: 0\n  self.abstract_class = false\n  server_only { self.syncable_to 1 }\n  sync_file :a\nend")
+      metadata = trace_app(include: { models: %w[ApplicationRecord BaseItem Mixy Item SmallItem TopItem MidItem LowItem Plain] }).model_metadata
+      picked = metadata.transform_values { |m| m.values_at(*%w[table superclass abstract_class active_record syncable sync_window sync_scope sync_file]) }
+
+      window = { "limit" => 5, "partition_by" => "user_id" }
+      assert_equal({
+        "ApplicationRecord" => [nil, "ActiveRecord::Base", true, true, false, nil, nil, false],
+        "BaseItem" => [nil, "ApplicationRecord", true, true, true, nil, nil, false],
+        "Item" => ["things", "BaseItem", false, true, true, window, { "column" => "user_id", "policy" => false }, false],
+        "SmallItem" => ["things", "Item", false, true, true, nil, { "column" => nil, "policy" => true }, false],
+        "TopItem" => ["top_items", "ApplicationRecord", false, true, false, nil, nil, false],
+        "MidItem" => ["top_items", "TopItem", false, true, false, nil, { "column" => nil, "policy" => true }, false],
+        "LowItem" => ["top_items", "MidItem", false, true, false, { "limit" => 2, "partition_by" => nil }, nil, false],
+        "Plain" => [nil, nil, false, false, false, nil, nil, true]
+      }, picked)
+    end
+  end
+
+  test "only a helper's public methods outside server_only bring it in" do
+    with_views do
+      write_app("app/helpers/h_helper.rb", <<~RUBY)
+        module HHelper
+          def open_one = 1
+          private
+          def hidden_one = 1
+          browser_only { def hidden_two = 1 }
+          module Inner
+            def open_two = 1
+          end
+          public
+          def open_three = 1
+          browser_only { def open_four = 1 }
+          def self.own = 1
+          protected
+          def hidden_three = 1
+          server_only { def hidden_four = 1 }
+        end
+      RUBY
+      calls = %w[open_one open_two open_three open_four hidden_one hidden_two hidden_three hidden_four own].select do |name|
+        write_controller("def create = #{name}")
+        trace_app.helpers.any?
+      end
+      assert_equal %w[open_one open_two open_three open_four], calls
+      write_controller("def create = self.open_one")
+      assert_equal [], trace_app.helpers
+
+      write_app("app/models/item.rb", "open_one")
+      write_controller("Item")
+      assert_equal [], trace_app.helpers
+
+      write_app("app/helpers/h_helper.rb", "=begin\n=end\nmodule HHelper\n  def self.own = 1\nend")
+      write_controller("def create = own")
+      assert_equal [], trace_app.helpers
+    end
+  end
+
+  test "ERB keeps every line where it was, whatever is trimmed around its tags" do
+    [
+      "\n\n<%= render @a %>", "\r\n<% x %>\r\n<%- y -%>\n  <%= render @a %>", "<%# a\nb %>\n<%= render @a %>",
+      "é\n<%%\n%><%= render @a -%>\n", " <% x %> \n\n<%== render @a %>", "<%\nx\n%>\n<% render @a %>x",
+      "a <%# c %> b\n  <% if x -%>\n<%= render @a %><% end %>", "<%= f do |x| %>\n\n<%= render @a %>\n<% end %>\n"
+    ].each do |erb|
+      with_views do
+        write_app("app/views/a/create.html.erb", erb)
+        warning = trace_app.diagnostics.sole
+        assert_equal erb[0, erb.index("render")].count("\n") + 1, warning["line"], erb
+      end
+    end
+  end
+
+  test "an included migration is named by version, file, path or prefix, and tables count only in calls on the migration" do
+    with_views do
+      write_app("app/models/task.rb", "class Task < ApplicationRecord; end")
+      {
+        1 => "x", 2 => "x", 3 => "x", 40 => "x", 5 => "drop_table 'tasks'", 6 => "t.drop_table :tasks", 7 => "add_index x, :tasks",
+        8 => "rename_table x, 'tasks'", 9 => "execute \"select 1 from `tasks`\"", 10 => "execute 'tasks'", 11 => "up { [remove_index(:tasks)] }",
+        12 => "server_only { create_table }"
+      }.each { |version, code| write_app("db/migrate/#{version}_m#{version}.rb", code) }
+
+      result = trace_app(include: { models: ["Task"], migrations: %w[1 2_m2.rb db/migrate/3_m3.rb 40] })
+      assert_equal %w[1_m1 2_m2 3_m3 5_m5 8_m8 9_m9 11_m11 40_m40], result.manifest_migrations.map { |label| File.basename(label, ".rb") }
+
+      Dir.mktmpdir do |outside|
+        File.write(File.join(outside, "7_far.rb"), "add_column :tasks, :a")
+        assert_equal %w[db/migrate/7_far.rb], trace_app(include: { models: ["Task"] }, migration_paths: [outside]).manifest_migrations
+      end
+
+      error = assert_raises(InstantRecord::Compiler::BuildError) { trace_app(include: { migrations: %w[4 m1] }) }
+      assert_equal %w[4 m1], error.message.scan(/include\.migrations entry "(\w+)"/).flatten
+    end
+  end
+
+  test "an overlay's file is traced in place of the one it replaces, and a broken file is named" do
+    with_views("a/_old.html.erb", "a/_new.html.erb") do
+      write_app("app/helpers/fmt_helper.rb", "module FmtHelper\n  def fmt = render('old')\nend")
+      write_controller("def create = fmt")
+      assert_equal %w[app/views/a/_old.html.erb], trace_app(files: { "helpers/fmt_helper.rb" => "render('a/old')" }).views
+      assert_equal %w[app/views/a/_new.html.erb], trace_app(files: { "helpers/fmt_helper.rb" => "render('a/new')" }).views
+
+      write_app("app/helpers/fmt_helper.rb", "module FmtHelper\n  def fmt = (\nend")
+      error = assert_raises(InstantRecord::Compiler::BuildError) { trace(helpers: ["FmtHelper"]) }
+      assert_match(/\(1 error\):\n  - Syntax error in app\/helpers\/fmt_helper\.rb: line 3: .+; line/, error.message)
+    end
+  end
+
+  test "chains far deeper than anyone writes are read" do
+    {
+      "a#{'.b' * 2000}(Item)" => 1, "#{'f { ' * 600}Item#{' }' * 600}" => 1, "#{'class K; ' * 600}Item; #{'end; ' * 600}" => 1,
+      "#{'module M; ' * 600}Item; #{'end; ' * 600}" => 601, "Item#{'::B' * 4000}" => 1, "#{'[' * 600}Item#{']' * 600}" => 1
+    }.each { |code, count| assert_equal count, visit(code).constants.size, code[0, 20] }
+  end
+
   private
 
   def with_views(*views)
@@ -453,6 +680,33 @@ class ReachabilityTracerTest < ActiveSupport::TestCase
     write_app("app/controllers/a_controller.rb", "")
     routes = InstantRecord::Compiler::RouteAnalyzer.analyze(source_root: @app)
     InstantRecord::Compiler::ReachabilityTracer.trace(source_root: @app, route_analysis: routes, overrides: { include: include })
+  end
+
+  def write_controller(code)
+    write_app("app/controllers/a_controller.rb", code)
+  end
+
+  # Traces an app whose one route is a#create. +files+ are an overlay's.
+  def trace_app(include: {}, files: {}, **options)
+    write_app("config/routes.rb", "Rails.application.routes.draw { local_first { post 'a', to: 'a#create' } }")
+    write_controller("") unless File.exist?(File.join(@app, "app/controllers/a_controller.rb"))
+    files.each { |rel, content| write_app("overlay/#{rel}", content) }
+    routes = InstantRecord::Compiler::RouteAnalyzer.analyze(source_root: @app)
+    InstantRecord::Compiler::ReachabilityTracer.trace(
+      source_root: @app, route_analysis: routes, overrides: { include: include }, **options,
+      overlay_dir: (File.join(@app, "overlay") if files.any?)
+    )
+  end
+
+  def traced_models(code)
+    write_controller(code)
+    trace_app.models.map { |rel| rel.delete_prefix("app/models/").delete_suffix(".rb") }
+  end
+
+  def traced_error(code)
+    write_controller(code)
+    error = assert_raises(InstantRecord::Compiler::BuildError) { trace_app }
+    error.message.lines.drop(1).join.delete_prefix("  - ")
   end
 
   # The views staged when a controller without views of its own renders +name+.
