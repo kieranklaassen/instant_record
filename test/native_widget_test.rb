@@ -40,6 +40,10 @@ class NativeWidgetTest < ActiveSupport::TestCase
     JSON.parse(GalleryWidgetScreen.new({ "layout" => layout, "family" => size }).json)
   end
 
+  def drawn(layout, size)
+    JSON.parse(Class.new(Widget) { define_method(:body) { layout.call(self) } }.new({ "family" => size }).json)
+  end
+
   def flat(node) = [node] + node["children"].flat_map { |child| flat(child) }
   def words(node) = flat(node).map { |each| each["text"] }.reject(&:empty?)
 
@@ -82,6 +86,50 @@ class NativeWidgetTest < ActiveSupport::TestCase
     assert_includes words(tree("list", "large")), "Rice"
     names = Class.new(Widget) { def body = list_tile("T", "a=b=1\nplain") }
     assert_equal %w[T a=b 1 plain], words(JSON.parse(names.new({}).json))
+  end
+
+  test "every layout of rows ends where the size does" do
+    rows = (1..12).map { |n| "Row#{n}=#{n}" }.join("\n\n")
+    shown = { "small" => 3, "medium" => 3, "large" => 9, "extraLarge" => 9 }
+    layouts = {
+      "list" => ->(w) { w.list_tile "T", rows },
+      "checklist" => ->(w) { w.checklist_tile "T", rows },
+      "leaderboard" => ->(w) { w.leaderboard_tile "T", rows },
+      "bars" => ->(w) { w.bars_tile "T", rows },
+      "status" => ->(w) { w.status_tile "T", rows },
+      "table" => ->(w) { w.table_tile "T", "L", "R", rows }
+    }
+    layouts.each do |name, layout|
+      shown.each do |size, room|
+        # The line of a table's two names takes the place of a row.
+        room -= 1 if name == "table"
+        assert_equal (1..room).map { |n| "Row#{n}" }, words(drawn(layout, size)).grep(/\ARow/), "#{name}, #{size}"
+      end
+      next if name == "checklist"
+
+      assert_equal %w[Row1 Row2], words(drawn(layout, "accessoryRectangular")).grep(/\ARow/), name
+      assert_equal ["Row1 1"], words(drawn(layout, "accessoryInline")), name
+      assert_equal %w[1 Row1], words(drawn(layout, "accessoryCircular")), name
+    end
+    assert_equal ["12/12", "T"], words(drawn(layouts["checklist"], "accessoryCircular"))
+  end
+
+  test "a layout of rows draws each as its own" do
+    ticks = flat(tree("checklist", "small")).select { |node| node["kind"] == "image" }.drop(1)
+    assert_equal ["checklist", "Today 1/3", "checkmark.circle.fill", "Milk", "circle", "Tea", "circle", "Call Rae"], words(tree("checklist", "small"))
+    assert_equal ["color green", "color secondary", "color secondary"], ticks.map { |node| node["props"]["with"] }
+    assert_equal %w[trophy.fill Top 1 Rae 120 2 Sam 90 3 Jo 80], words(tree("leaderboard", "small"))
+    bars = flat(tree("bars", "small")).select { |node| node["kind"] == "progress" }
+    assert_equal [%w[Read 40 100], %w[Write 70 100], %w[Run 10 100]], bars.map { |node| [node["text"], *node["props"].values_at("value", "total")] }
+    assert_equal %w[Systems API ok Mail slow Jobs down], words(tree("status", "small"))
+    assert_equal %w[green orange red], flat(tree("status", "small")).filter_map { |node| node["props"]["color"] if node["kind"] == "shape" }
+    assert_equal %w[Hours Day Open Mon 8:00 Tue 9:30], words(tree("table", "small"))
+  end
+
+  test "tile_rows answers with every row, also those that do not fit" do
+    answer = nil
+    drawn(->(w) { answer = w.tile_rows("a=1\n\nb\nc=3\nd") }, "small")
+    assert_equal %w[a=1 b c=3 d], answer
   end
 
   test "a share is between none and all, whatever it is given" do

@@ -152,6 +152,7 @@ module InstantRecord
       def month_day: (Integer day, Integer last, String today, String marked, String color) -> InstantRecord::Native::Node?
       def status_color: (String word) -> String
       def row_lines: (String rows) -> Array[String]
+      def each_tile_row: (String rows, Integer room) { (String, String) -> void } -> Array[String]
       def row_mark: (String line) -> Integer
       def row_name: (String line) -> String
       def row_value: (String line) -> String
