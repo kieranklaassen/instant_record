@@ -268,6 +268,153 @@ class TraceTest < Minitest::Test
     assert_equal "", redactor.pseudonymize("", "email")
   end
 
+  def test_ruby_redactor_scrubs_identity_and_outbox_payloads_and_leaves_framework_tables
+    redactor = InstantRecord::Trace::Redactor.new(pii_columns: { "users" => ["nickname"] }, salt: "test")
+    raw = build_sqlite_bytes do |db|
+      db.execute("CREATE TABLE ar_internal_metadata (key TEXT, token TEXT)")
+      db.execute("CREATE TABLE schema_migrations (version TEXT, token TEXT)")
+      db.execute("CREATE TABLE instant_record_outbox (id TEXT, record_type TEXT, changes_payload TEXT)")
+      db.execute("CREATE TABLE instant_record_sync_metadata (key TEXT, value TEXT)")
+      db.execute("INSERT INTO ar_internal_metadata VALUES ('environment', 'kept')")
+      db.execute("INSERT INTO schema_migrations VALUES ('1', 'kept')")
+      db.execute("INSERT INTO instant_record_outbox VALUES ('m-1', 'User', ?)", [JSON.generate("nickname" => "Bo", "phone" => "0100")])
+      db.execute("INSERT INTO instant_record_outbox VALUES ('m-3', 'User', NULL)")
+      db.execute("INSERT INTO instant_record_outbox VALUES ('m-4', 'User', '{broken')")
+      db.execute("INSERT INTO instant_record_outbox VALUES ('m-5', 'User', ?)", [JSON.generate("nickname" => "Cy")])
+      db.execute("INSERT INTO instant_record_sync_metadata VALUES ('cursor', 'kept'), ('identity', 'bob')")
+    end
+
+    result = redactor.redact_database(raw)
+
+    assert_equal(
+      { "instant_record_outbox" => %w[changes_payload], "instant_record_sync_metadata" => %w[identity] },
+      result[:redacted_columns]
+    )
+    read_sqlite_bytes(result[:bytes]) do |db|
+      assert_equal [["environment", "kept"]], db.execute("SELECT * FROM ar_internal_metadata")
+      assert_equal [["1", "kept"]], db.execute("SELECT * FROM schema_migrations")
+      metadata = db.execute("SELECT key, value FROM instant_record_sync_metadata ORDER BY key")
+      assert_equal [["cursor", "kept"], ["identity", redactor.pseudonymize("bob", "identity")]], metadata
+      phone = redactor.pseudonymize("0100", "phone")
+      assert_equal(
+        [
+          JSON.generate("nickname" => redactor.pseudonymize("Bo", "nickname"), "phone" => phone),
+          nil,
+          "{broken",
+          JSON.generate("nickname" => redactor.pseudonymize("Cy", "nickname"))
+        ],
+        db.execute("SELECT changes_payload FROM instant_record_outbox ORDER BY id").flatten
+      )
+    end
+  end
+
+  def test_ruby_redactor_reports_no_columns_when_no_outbox_payload_changes
+    raw = build_sqlite_bytes do |db|
+      db.execute("CREATE TABLE instant_record_outbox (id TEXT, record_type TEXT, changes_payload TEXT)")
+      db.execute("INSERT INTO instant_record_outbox VALUES ('m-1', 'Note', ?)", [JSON.generate("title" => "kept")])
+    end
+
+    assert_empty InstantRecord::Trace::Redactor.new(salt: "test").redact_database(raw)[:redacted_columns]
+  end
+
+  def test_ruby_redactor_redacts_each_kind_of_pii_value
+    redactor = InstantRecord::Trace::Redactor.new(salt: "test")
+
+    redacted = redactor.redact_attributes(
+      nil,
+      email: "bob@private.example",
+      token: "",
+      password: nil,
+      secret: [{ "a" => 1 }, 7, false],
+      auth: false,
+      nested: { deeper: { phone: 1 } },
+      contacts: ["plain", { "cookie" => "c" }]
+    )
+
+    assert_equal(
+      {
+        email: redactor.pseudonymize("bob@private.example", "email"),
+        token: "",
+        password: nil,
+        secret: [{ "a" => 1 }, 7, false].map { |value| redactor.pseudonymize(value, "secret") },
+        auth: redactor.pseudonymize(false, "auth"),
+        nested: { deeper: { phone: redactor.pseudonymize(1, "phone") } },
+        contacts: ["plain", { "cookie" => redactor.pseudonymize("c", "cookie") }]
+      },
+      redacted
+    )
+    assert_equal "redacted-", redacted[:email][0, 9]
+    assert_equal "[redacted:", redacted[:auth][0, 10]
+    assert_equal "text", redactor.redact_attributes("users", "text")
+  end
+
+  def test_ruby_redactor_answers_the_same_after_its_caches_overflow
+    redactor = InstantRecord::Trace::Redactor.new(salt: "test")
+    first = redactor.redact_attributes("users", "email" => "e", "title" => "t")
+    plain = 5_000.times.to_h { |i| ["attr_#{i}", "t"] }
+    assert_equal plain, redactor.redact_attributes("notes", plain)
+    secret = 5_000.times.to_h { |i| ["attr_#{i}_token", "t"] }
+    refute_includes redactor.redact_attributes("notes", secret).values, "t"
+    # Apart, so that each kind of answer is the one at hand when a cache is emptied.
+    5_000.times { |i| refute redactor.pii_column?("users", "column_#{i}") }
+    5_000.times { |i| assert redactor.pii_column?("users", "column_#{i}_token") }
+    5_000.times { |i| redactor.redact_attributes("table_#{i}", "field_#{i}_token" => "x") }
+    assert_equal first, redactor.redact_attributes("users", "email" => "e", "title" => "t")
+    assert redactor.pii_column?("users", "email")
+    assert redactor.pii_column?("users", :email)
+    refute redactor.pii_column?("users", "title")
+  end
+
+  def test_ruby_redactor_keeps_earlier_redaction_details_and_the_caller_trace
+    redactor = InstantRecord::Trace::Redactor.new(salt: "test")
+    trace = {
+      "checkpoint" => {
+        "mode" => "sqlite3",
+        "data" => Base64.strict_encode64(build_sample_sqlite_bytes),
+        "originalDigest" => "first",
+        "env" => { "API_KEY" => "k", "EMPTY_TOKEN" => "", "PATH" => "/bin" },
+        "cookies" => { "email" => "c" }
+      },
+      "redaction" => { "by" => "browser", "redactedColumns" => { "other" => ["x"] } }
+    }
+    before = Marshal.load(Marshal.dump(trace))
+
+    redacted = redactor.redact_trace(trace)
+
+    assert_equal before, trace
+    checkpoint = redacted["checkpoint"]
+    columns = {
+      "instant_record_outbox" => %w[changes_payload],
+      "instant_record_sync_metadata" => %w[identity],
+      "users" => %w[email phone]
+    }
+    assert_equal "first", checkpoint["originalDigest"]
+    assert_equal Base64.strict_decode64(checkpoint["data"]).bytesize, checkpoint["byteLength"]
+    assert_equal columns, checkpoint["redactedColumns"]
+    assert_equal({ "API_KEY" => redactor.pseudonymize("k", "API_KEY"), "EMPTY_TOKEN" => "", "PATH" => "/bin" }, checkpoint["env"])
+    assert_equal({ "email" => redactor.pseudonymize("c", "cookie:email") }, checkpoint["cookies"])
+    assert_equal(
+      {
+        "by" => "browser",
+        "redactedColumns" => { "other" => ["x"] }.merge(columns),
+        "enabled" => true,
+        "strategy" => "deterministic_pseudonym"
+      },
+      redacted["redaction"]
+    )
+  end
+
+  def test_ruby_redactor_leaves_a_trace_without_a_sqlite_checkpoint_as_it_is
+    redactor = InstantRecord::Trace::Redactor.new(salt: "test")
+    [
+      {},
+      { "checkpoint" => [] },
+      { "checkpoint" => { "mode" => "empty", "data" => "x" } },
+      { "checkpoint" => { "mode" => "sqlite3", "data" => "" } },
+      { "checkpoint" => { "mode" => "sqlite3", "data" => nil } }
+    ].each { |trace| assert_equal trace, redactor.redact_trace(trace) }
+  end
+
   def test_replayer_runs_deterministic_node_replay_and_reproduces_wasm_trap
     Dir.mktmpdir("irtrace-replay-") do |dir|
       wasm_path = File.join(dir, "app-test.wasm")
