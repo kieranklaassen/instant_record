@@ -76,10 +76,7 @@ module InstantRecord
           @serious = false
           @reload.call(paths)
           load_app
-          if paths.any? { |path| path.end_with?("db/schema.rb") }
-            @connected = nil
-            @current = nil
-          end
+          @connected = nil if paths.any? { |path| path.end_with?("db/schema.rb") }
           settle_models if @connected
           @waiting = []
           true
@@ -148,8 +145,12 @@ module InstantRecord
 
         def enter(session)
           resume(session)
+          return if @connected == session.path
+
           # The schema may have changed since.
-          connect(prepared(File.basename(session.path, ".sqlite3"))) unless @connected == session.path
+          connect(prepared(File.basename(session.path, ".sqlite3")))
+          # The end of a half event would write the cursor that asks for a bootstrap by its absence.
+          InstantRecord::Client.reset_stream unless InstantRecord::Client.bootstrapped?
         end
 
         # Put back what the client held in memory for this phone.
