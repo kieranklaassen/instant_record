@@ -1,6 +1,7 @@
 require "test_helper"
 require "instant_record/mcp"
 require "json"
+require "shellwords"
 require "sqlite3"
 require "stringio"
 require "tmpdir"
@@ -393,7 +394,9 @@ class McpServerCliTest < ActiveSupport::TestCase
 
   def write_sqlite_backed_host(dir)
     path = File.join(dir, "sqlite_host")
-    File.write(path, "#!#{RbConfig.ruby}\n" + <<~'RUBY')
+    # The host needs this load path and nothing else of Bundler, which RUBYOPT
+    # would set up again in each host a test starts.
+    File.write(path, "#!/bin/sh\nunset RUBYOPT\nexec #{RbConfig.ruby.shellescape} --disable-gems -x \"$0\" \"$@\"\n#!ruby\n$LOAD_PATH.replace(#{$LOAD_PATH.map(&:to_s).inspect})\n" + <<~'RUBY')
       require "json"
       require "securerandom"
       require "sqlite3"
