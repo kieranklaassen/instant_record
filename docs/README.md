@@ -1,11 +1,13 @@
 # InstantRecord documentation
 
-New here? The [README](../README.md) says what it is and gets one model syncing. Then read [models](guides/models.md), [sync](guides/sync.md) and [security](guides/security.md).
+New here? The [README](../README.md) says what it is. Then read [getting started](guides/getting-started.md), [models](guides/models.md), [sync](guides/sync.md) and [security](guides/security.md).
 
 ## Build an app
 
 | | |
 |---|---|
+| [Getting started](guides/getting-started.md) | from a Rails app to a synced model in the browser |
+| [How it works](guides/how-it-works.md) | why, the two runtimes, what is proven and what is not planned |
 | [Models, controllers and runtimes](guides/models.md) | what runs in the browser, on the phone and on the server |
 | [Sync](guides/sync.md) | how writes travel, what is sent, scaling the stream |
 | [Conflicts](guides/conflicts.md) | two edits of one record |
