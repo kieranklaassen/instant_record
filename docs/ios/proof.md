@@ -4,7 +4,7 @@ Written by `bundle exec rake native:prove` from `native/ios/proof/results.json`.
 
 46 passed, 2 failed, 0 did not run. A commit with a `+` had changes that were not committed.
 
-The checks are of 2 commits: f95344a, 0c9c140. What came after a line's commit was not seen by it.
+The checks are of 2 commits: a25d457, 0c9c140. What came after a line's commit was not seen by it.
 
 Nothing here ran on a real iPhone unless a line names one. A check that passed was seen in that place, on that commit, and no more than that.
 
@@ -14,20 +14,20 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| Tabs come from the servers config | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| Styles and scripts are present | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| A bars button follows its address | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| A menus line clicks an element the page hides | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| A form shows its toast and back passes over it | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| Segments change the page | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| A confirmed delete and a cancelled one | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | **fail**: XCTAssertTrue failed - Not there to tap: "Cancel" Button |
-| A link leads to another page and back | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| A link opens a Ruby screen with SwiftUI and a page in it | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| A link opens a Ruby screen as a sheet | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| A link opens a SwiftUI view | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| A Ruby tab opens a page a view and a sheet | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| A SwiftUI tab is drawn | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
-| A lost server offers a retry | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | f95344a | pass |
+| Tabs come from the servers config | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| Styles and scripts are present | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A bars button follows its address | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A menus line clicks an element the page hides | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A form shows its toast and back passes over it | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| Segments change the page | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A confirmed delete and a cancelled one | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | **fail**: XCTAssertTrue failed - Not there to tap: "Cancel" Button |
+| A link leads to another page and back | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A link opens a Ruby screen with SwiftUI and a page in it | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A link opens a Ruby screen as a sheet | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A link opens a SwiftUI view | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A Ruby tab opens a page a view and a sheet | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A SwiftUI tab is drawn | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A lost server offers a retry | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
 
 ## Controls in Ruby screens
 
@@ -35,21 +35,21 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| Controls in order can be scrolled to | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| A toggle and a stepper reach Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| A picker reaches Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| Typed words reach Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| A confirmation is asked and heard | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| Controls in order can be scrolled to | iPad | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| A toggle and a stepper reach Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| A picker reaches Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| Typed words reach Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| A confirmation is asked and heard | iPad | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| Controls in order can be scrolled to | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-29 | 0c9c140 | pass |
-| A toggle and a stepper reach Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-29 | 0c9c140 | pass |
-| A picker reaches Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-29 | 0c9c140 | pass |
-| Typed words reach Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-29 | 0c9c140 | pass |
-| A confirmation is asked and heard | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-29 | 0c9c140 | pass |
+| Controls in order can be scrolled to | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A toggle and a stepper reach Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A picker reaches Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| Typed words reach Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A confirmation is asked and heard | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| Controls in order can be scrolled to | iPad | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A toggle and a stepper reach Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A picker reaches Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| Typed words reach Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| A confirmation is asked and heard | iPad | iOS 27.2 (24B8117) | 2026-11-29 | a25d457 | pass |
+| Controls in order can be scrolled to | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-29 | a25d457 | pass |
+| A toggle and a stepper reach Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-29 | a25d457 | pass |
+| A picker reaches Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-29 | a25d457 | pass |
+| Typed words reach Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-29 | a25d457 | pass |
+| A confirmation is asked and heard | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-29 | a25d457 | pass |
 
 ## The Mac app
 
@@ -57,8 +57,8 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| The Mac app builds | Mac | macOS 27.0 | 2026-11-29 | 0c9c140 | pass |
-| The Mac app launches and loads its first page | Mac | macOS 27.0 | 2026-11-29 | 0c9c140 | pass: its first page and script were asked for; nothing was tapped |
+| The Mac app builds | Mac | macOS 27.0 | 2026-11-29 | a25d457 | pass |
+| The Mac app launches and loads its first page | Mac | macOS 27.0 | 2026-11-29 | a25d457 | pass: its first page and script were asked for; nothing was tapped |
 
 ## A compiled app with no server
 
