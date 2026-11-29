@@ -154,7 +154,7 @@ module InstantRecord
 
         # Put back what the client held in memory for this phone.
         def resume(session)
-          return if @current == session
+          return if @current.equal?(session)
 
           @current.memory = remembered if @current
           forget
