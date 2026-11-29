@@ -90,6 +90,64 @@ class NativeDevTest < ActiveSupport::TestCase
     end
   end
 
+  test "what is added to a folder that is there, to a new one and where there was none is found by the next look" do
+    Dir.mktmpdir do |root|
+      said = nil
+      watcher = Dev::Watcher.new(root) { |paths| said = paths.map { |path| path.delete_prefix("#{root}/") } }
+      watcher.instance_variable_set(:@seen, watcher.send(:look))
+      %w[app/models/a.rb app/models/b.rb app/models/in/here/c.rb config/routes.rb config/routes/api.rb config/locales/en.yml db/schema.rb].each do |path|
+        FileUtils.mkdir_p(File.dirname(File.join(root, path)))
+        File.write(File.join(root, path), "1")
+        watcher.check
+        assert_equal [path], said
+        File.write(File.join(root, path), "22")
+        said = nil
+        watcher.check
+        assert_equal [path], said
+      end
+    end
+  end
+
+  test "what is added on a file system whose times are coarse is found within a second" do
+    Dir.mktmpdir do |root|
+      folder = File.join(root, "app/models")
+      FileUtils.mkdir_p(folder)
+      then_ = File.mtime(folder)
+      said = nil
+      watcher = Dev::Watcher.new(root) { |paths| said = paths }
+      watcher.instance_variable_set(:@seen, watcher.send(:look))
+      File.write(File.join(folder, "a.rb"), "1")
+      File.utime(then_, then_, folder)
+      Dev::Watcher::LISTED.times { watcher.check }
+      assert_equal [File.join(folder, "a.rb")], said
+    end
+  end
+
+  test "a folder made while folders are listed is watched from then on" do
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, "app"))
+      said = nil
+      made = 0
+      # One, and then more than one listing waits for.
+      [1, 5].each do |count|
+        watcher = Dev::Watcher.new(root) { |paths| said = paths }
+        wanted = made + count
+        watcher.define_singleton_method(:changed_at) do |folder|
+          FileUtils.mkdir_p(File.join(root, "app/late#{made += 1}/in")) if folder == "app" && made < wanted
+          super(folder)
+        end
+        watcher.instance_variable_set(:@seen, watcher.send(:look))
+        watcher.send(:look) until made == wanted
+        watcher.send(:look)
+        file = File.join(root, "app/late#{made}/in/a.rb")
+        File.write(file, "1")
+        said = nil
+        watcher.check
+        assert_equal [file], said
+      end
+    end
+  end
+
   test "a job that fails is not the next one's failure" do
     runner = Dev::Runner.new
     assert_raises(RuntimeError) { runner.wait { raise "no" } }
