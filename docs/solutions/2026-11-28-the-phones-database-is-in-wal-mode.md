@@ -12,4 +12,4 @@ Four more that cost time:
 - The WASM SQLite locks with a directory, `development.sqlite3.lock`, in its memory file system, and removes it as each transaction ends. In `locking_mode = NORMAL` that says exactly which page writes are whole.
 - In WAL mode the change counter in page 1 does not say that someone wrote. `PRAGMA data_version` does, for writes of other connections only.
 - Another copy of SQLite in one process (Apple's `libsqlite3` beside the library's) is not safe on one file: closing a file there drops the other's POSIX locks.
-- A web view in a test with no window can stop running its page after some seconds on iOS. The same scenario passed in an app with a window, and failed without one.
+- A web view that is not in a window may be put to sleep with its worker, in the simulator and on a Mac. What it asked for has been answered, and nothing reads the answer until a script is run in it. `WKPreferences.inactiveSchedulingPolicy = .none` did not prevent it. So no page may depend on another web view's worker: each page that shares the phone's database has its own.

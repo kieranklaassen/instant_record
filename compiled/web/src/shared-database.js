@@ -71,6 +71,8 @@ export class SharedHandle {
     this.counter = null;
     this.journal = null;
     this.lost = false;
+    // Another database is open now, and this page's never will be again.
+    this.gone = false;
   }
 
   get leased() { return this.token !== null; }
@@ -79,6 +81,7 @@ export class SharedHandle {
     const answer = this.request(path, body);
     if (answer.status === 200) return answer.bytes;
     this.lost = true;
+    if (answer.status === 410) this.gone = true;
     throw new LostLease(answer.status === 410 ? "This page's database is no longer open." :
       answer.status === 503 ? "The phone's database is busy." : `The phone's database did not answer (${answer.status}).`);
   }

@@ -8,6 +8,8 @@ import { resolveSyncContext } from "./sync-context.js";
 import workerUrl from "./worker.js?worker&url";
 const manifest = parseManifest(import.meta.env.VITE_MANIFEST);
 let releaseRequired;
+// The database this page shared is not the one open now (shared-database.js).
+let databaseGone = false;
 // A built shell has already started the worker from its first inline script (WasmBuild#inject_preloads).
 const worker = window.__worker || new Worker(workerUrl, { type: "module" });
 // A worker that cannot load answers nothing, so the boot would wait forever behind "Loading…".
@@ -99,6 +101,14 @@ function renderFaultBanner(detail) {
 worker.onmessage = (event) => {
   const { id, result, error, type } = event.data;
   if (type === "release_required") return releaseRequired?.();
+  if (type === "instant_record.database_gone") {
+    if (databaseGone) return;
+    databaseGone = true;
+    window.location.reload();
+    // Whatever is drawn meanwhile may have stopped that load.
+    setInterval(() => window.location.reload(), 2000);
+    return;
+  }
   if (type === "storage_upgrade_blocked") {
     document.body.textContent = "Close or reload other tabs running the previous version of this app. Your saved changes will be kept.";
     return;
@@ -243,7 +253,12 @@ window.__spinel = {
   circuit: circuitState,
   notifications,
   // The app around this page changed the records it shares with it.
-  changed: () => { if (marks.rendered) recordsChanged(null); },
+  changed: () => {
+    if (!marks.rendered) return;
+    recordsChanged(null);
+    // A visit under way may have read what it draws before the change.
+    if (window.Turbo?.session?.navigator?.currentVisit) setTimeout(() => recordsChanged(null), 500);
+  },
   resetCircuit: () => call("instant_record.reset_circuit"),
   trace: traceApi,
 };
@@ -582,6 +597,7 @@ async function openApp() {
       location.assign(response.finalPath);
       return;
     }
+    if (databaseGone) return window.location.reload();
     const html = response.result.status >= 400 ? (response.result.body || "<p>Request failed</p>") : response.result.body;
     if (response.result.reads) window.__spinel.reads = response.result.reads;
     document.open();

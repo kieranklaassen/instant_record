@@ -209,6 +209,7 @@ export function createWorkerRuntime({
     if (isDatabaseExit(fault.exit)) {
       console.warn(`[instant_record] ${fault.exportName}: ${fault.message}`);
       report({ kind: "fault", path: `${fault.exportName}: ${fault.message}`, status: "failed", exit: fault.exit });
+      if (storage?.handle?.gone) postMessage({ type: "instant_record.database_gone" });
       return;
     }
     const { trippedNow, snapshot } = breaker.recordFault(fault);
@@ -1539,8 +1540,10 @@ export function createWorkerRuntime({
     ensureStreamLeader();
 
     coordinator = createCoordinator({
-      // Pages of one release that share one of the phone's databases.
-      scope: sharedId ? `phone/${sharedId}/${sourceVersion}` : currentScope,
+      // Each page that shares the phone's database has a worker of its own:
+      // one led from a web view that is not on show would stop with it, since
+      // that view's process is put to sleep. Leases keep them apart.
+      scope: sharedId ? `phone/${sharedId}/${randomHex(8)}` : currentScope,
       sourceVersion,
       targetSchema,
       locks,

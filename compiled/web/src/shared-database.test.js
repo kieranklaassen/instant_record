@@ -172,7 +172,7 @@ test("only a page of the device's own asks, and a host that fails is not taken f
 });
 
 // A runtime whose module is a stand-in: what it was asked, and what it holds.
-function worker({ held = 0, pending = null, identities = ["me", "me"], own = null, importFails = false } = {}) {
+function worker({ held = 0, pending = null, identities = ["me", "me"], own = null, importFails = false, createCoordinator, gone = false } = {}) {
   const log = [];
   const files = new Map(own ? [["storage_backend", "opfs"], ["snapshot_revision", 4]] : []);
   let hosts = 0;
@@ -195,6 +195,7 @@ function worker({ held = 0, pending = null, identities = ["me", "me"], own = nul
     syncPlan() { assert.fail("the library syncs"); }
   }
   const fetches = [];
+  const posted = [];
   const runtime = createWorkerRuntime({
     AppHost: FakeHost,
     PagedSyncOPFSFile: class {},
@@ -202,18 +203,19 @@ function worker({ held = 0, pending = null, identities = ["me", "me"], own = nul
     withFiles: async (_mode, op) => op(async key => files.get(key), (key, value) => files.set(key, value), key => files.delete(key)),
     openStorage: async () => ({ mode: own ? "opfs" : "indexeddb", hasDatabase: () => true, readAllBytes: () => new Uint8Array(8), close() { log.push("closed"); }, async wipe() { log.push("wiped"); } }),
     findShared: async () => "phone-db",
-    shareStorage: database => ({ mode: "shared", database, fillBudgetBytes: 0, close() {}, async sync() { log.push("sync"); return { pending: 2 }; } }),
+    shareStorage: database => ({ mode: "shared", database, handle: { gone }, fillBudgetBytes: 0, close() {}, async sync() { log.push("sync"); return { pending: 2 }; } }),
     fetchImpl: async (url, options) => {
       fetches.push([url, options.headers]);
       return new Response("{}", { status: 503 });
     },
     compileWasm: async () => ({}),
-    postMessage() {},
+    postMessage: message => posted.push(message),
     locks: undefined,
+    ...(createCoordinator ? { createCoordinator } : {}),
     storageApi: undefined,
     createChannel: () => null,
   });
-  return { runtime, log, files, made, fetches };
+  return { runtime, log, files, made, fetches, posted };
 }
 
 test("a worker that shares the phone's database boots on it, syncs nothing itself and opens no stream", async () => {
@@ -226,6 +228,33 @@ test("a worker that shares the phone's database boots on it, syncs nothing itsel
   await new Promise(done => setTimeout(done, 60));
   assert.deepEqual(fetches, []);
   runtime.shutdown();
+});
+
+test("no page waits for another's worker", async () => {
+  const scopes = [];
+  for (let n = 0; n < 2; n++) {
+    const { runtime } = worker({ createCoordinator: options => { scopes.push(options.scope); throw new Error("enough"); } });
+    await assert.rejects(runtime.boot({ path: "/todo" }));
+  }
+  assert.equal(new Set(scopes).size, 2);
+  assert.ok(scopes.every(scope => scope.startsWith("phone/phone-db/")));
+});
+
+test("a page whose database is gone is told to load again, and one that is busy is not", async () => {
+  for (const gone of [true, false]) {
+    const { runtime, made, posted } = worker({ gone });
+    await runtime.boot({ path: "/todo" });
+    made[0].options.onFault({ exportName: "wasm_request", exit: "database: x", message: "x" });
+    assert.equal(posted.some(message => message.type === "instant_record.database_gone"), gone);
+    runtime.shutdown();
+  }
+  const it = phone();
+  const handle = new SharedHandle("db", it);
+  for (const status of [503, 410]) {
+    it.refuse = () => status;
+    assert.throws(() => handle.begin(), { name: "LostLease" });
+    assert.equal(handle.gone, status === 410);
+  }
 });
 
 test("a module whose memory the phone did not take is left for a fresh one", async () => {

@@ -113,6 +113,17 @@ final class SharedReleaseTests: XCTestCase {
         holds(!(await library("GET", "/todo").contains("trial")))
 
         let tab = HybridTab(site: site, path: "/todo"), other = HybridTab(site: site, path: "/todo")
+        // A web view in no window is put to sleep.
+        #if os(macOS)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 400), styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        for (n, one) in [tab, other].enumerated() {
+            one.web.frame = NSRect(x: 0, y: n * 200, width: 400, height: 200)
+            window.contentView?.addSubview(one.web)
+        }
+        if ProcessInfo.processInfo.environment["SHARED_NO_WINDOW"] == nil { window.orderFrontRegardless() }
+        defer { window.close() }
+        #endif
         tab.load()
         other.load()
         func js(_ script: String, in tab: HybridTab) async throws -> Any? { try await tab.web.callAsyncJavaScript(script, contentWorld: .page) }
@@ -170,7 +181,7 @@ final class SharedReleaseTests: XCTestCase {
         await start("B", 60, in: other)
         for n in 0..<60 { _ = await library("POST", "/todo/issues", "issue%5Btitle%5D=L\(n)") }
         for each in [tab, other] {
-            try await wait("all written") { try await js("return window.wrote.done", in: each) as? Bool == true }
+            try await wait("all written \(each === tab)") { try await js("return window.wrote.done", in: each) as? Bool == true }
             let failed = try await js("return window.wrote.failed", in: each) as? Int
             let why = try await js("return window.wrote.why ?? ''", in: each) as? String
             XCTAssertEqual(failed, 0, why ?? "")
@@ -224,7 +235,10 @@ final class SharedReleaseTests: XCTestCase {
         if noors != unread { holds(noors.hasPrefix("ok\n1|1\n")) }
         app.replace(with: Route("todo", ["who": "maya"]))
         app.settle()
-        try await wait("back again") { try await text(tab).contains("from-the-library") }
+        do { try await wait("back again") { try await text(tab).contains("from-the-library") } } catch {
+            let shown = try? await js("return JSON.stringify([location.href, document.readyState, window.__spinel?.role, window.__spinel?.storage, window.__spinel?.faults, document.body?.innerText?.slice(0, 400)])", in: tab)
+            return XCTFail("\(shown ?? "nothing") \(tab.failure ?? "") \(tab.web.isLoading) \(site.local?.lender?.database ?? "none")")
+        }
         holds(try await !text(tab).contains("noors-own"))
 
         // The next release has another schema: it keeps a database of its own,
