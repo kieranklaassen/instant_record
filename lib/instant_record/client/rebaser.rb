@@ -23,12 +23,32 @@ module InstantRecord
         end
 
         def confirmed_snapshot(record_type, record_id)
-          raw = SyncMetadata.get(snapshot_key(record_type, record_id))
+          parse_snapshot(SyncMetadata.get(snapshot_key(record_type, record_id)))
+        end
+
+        def parse_snapshot(raw)
           return nil if raw.nil? || raw.empty?
 
           JSON.parse(raw)
         rescue JSON::ParserError
           nil
+        end
+
+        # What SyncMetadata keeps under an acknowledged write's keys, by key: one
+        # read in the acknowledgement's transaction for what it asks for in turn.
+        def kept_for(mutation)
+          kept = {}
+          return kept if mutation.mutator?
+
+          keys = [
+            "#{Client::RETRY_PREFIX}#{mutation.id}",
+            WriteStatus.settled_key(mutation.record_type, mutation.record_id),
+            snapshot_key(mutation.record_type, mutation.record_id),
+            HLC.mutation_key(mutation.id),
+            HLC.row_key(mutation.record_type, mutation.record_id)
+          ]
+          SyncMetadata.where(key: keys).each { |entry| kept[entry.key] = entry }
+          kept
         end
 
         def write_confirmed_snapshot(record_type, record_id, snapshot)
@@ -89,11 +109,12 @@ module InstantRecord
 
         # Reconcile one resolved outbox mutation against its row without
         # clobbering newer unacked local edits on the same row.
-        def reconcile_mutation_result(mutation, result, record_delta: false)
+        # +kept+ is what kept_for read in this transaction.
+        def reconcile_mutation_result(mutation, result, kept, record_delta: false)
           record_type = mutation.record_type
           record_id = mutation.record_id
           model = InstantRecord.synced_model(record_type)
-          snapshot = confirmed_snapshot(record_type, record_id)
+          snapshot = parse_snapshot(kept[snapshot_key(record_type, record_id)]&.value)
 
           HLC.receive(result["hlc"]) if HLC.valid?(result["hlc"])
           authoritative = result["skipped"] || result["merged"] || result["status"] == "rejected" || result["server_attributes"].present?
@@ -119,12 +140,13 @@ module InstantRecord
               snapshot
             end
 
-          mutation_hlc = mutation.hlc
+          mutation_hlc = kept[HLC.mutation_key(mutation.id)]&.value
+          mutation.clock_apart = true
           mutation.destroy!
           remaining = pending_for(record_type, record_id)
 
           if remaining.empty?
-            clear_confirmed_snapshot(record_type, record_id)
+            SyncMetadata.delete([snapshot_key(record_type, record_id), HLC.mutation_key(mutation.id)])
             return false unless model
 
             if plain && !overtaken
@@ -138,7 +160,7 @@ module InstantRecord
                 # would look stale. A server change that came in before this ack is in the
                 # row too, so its clock in the snapshot counts; one of this client's own,
                 # never clamped, does not. A newer clock the row got since is kept.
-                own_stamp = HLC.row_hlc(record_type, record_id) == mutation_hlc
+                own_stamp = kept[HLC.row_key(record_type, record_id)]&.value == mutation_hlc
                 server_hlc = result["hlc"]
                 if own_stamp && updated_snapshot
                   confirmed_hlc = updated_snapshot["hlc"]
@@ -153,6 +175,7 @@ module InstantRecord
               !!materialize_state(model, record_id, updated_snapshot, remaining: [], force_hlc: true, record_delta: record_delta)
             end
           else
+            HLC.delete_mutation_hlc(mutation.id)
             write_confirmed_snapshot(record_type, record_id, updated_snapshot) if updated_snapshot
             return false unless model && updated_snapshot
 

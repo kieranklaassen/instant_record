@@ -275,7 +275,8 @@ module InstantRecord
     end
 
     # The server accepted this mutation. A record that is gone keeps no mark.
-    def self.settle(mutation)
+    # +kept+ holds the entries read in this transaction, by key (Rebaser.kept_for).
+    def self.settle(mutation, kept)
       at = Time.now.utc.iso8601(TIME_PRECISION)
       if mutation.mutator?
         mutation.touched_records.each do |entry|
@@ -288,7 +289,13 @@ module InstantRecord
       elsif mutation.operation == "destroy"
         forget(mutation.record_type, mutation.record_id)
       else
-        SyncMetadata.set(settled_key(mutation.record_type, mutation.record_id), at)
+        key = settled_key(mutation.record_type, mutation.record_id)
+        mark = kept[key]
+        if mark
+          mark.update!(value: at)
+        else
+          SyncMetadata.create!(key: key, value: at)
+        end
       end
     end
 

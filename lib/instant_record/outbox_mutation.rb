@@ -8,7 +8,10 @@ module InstantRecord
     serialize :rollback_payload, coder: JSON
 
     before_create { self.id ||= self.class.next_monotonic_id }
-    after_destroy { InstantRecord::HLC.delete_mutation_hlc(id) }
+    # Set by a caller that deletes the write's clock itself, in the same transaction.
+    attr_accessor :clock_apart
+
+    after_destroy { InstantRecord::HLC.delete_mutation_hlc(id) unless clock_apart }
 
     scope :ordered, -> { order(:created_at, :id) }
 

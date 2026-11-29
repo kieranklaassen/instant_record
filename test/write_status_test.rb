@@ -674,6 +674,94 @@ class WriteStatusTest < Minitest::Test
     end
   end
 
+  # -- What an acknowledgement costs, and a death inside one.
+
+  def test_an_acknowledgement_reads_what_is_kept_for_it_once
+    in_browser do
+      notes = Array.new(2) { |i| @model.create!(title: "Note #{i}") }
+      ids = InstantRecord::OutboxMutation.ordered.map(&:id)
+      results = ids.map { |id| { "mutation_id" => id, "status" => "applied", "version" => 1 } }
+      assert_operator queries("instant_record_sync_metadata") { InstantRecord::Client.apply_results(results) }, :<=, 6
+      assert_equal %w[settled settled], notes.map { |note| note.write_status.state }
+      %w[hlc_mut: confirmed_row: outbox_5xx:].each do |prefix|
+        assert_empty InstantRecord::SyncMetadata.where("key LIKE ?", "#{prefix}%").pluck(:key)
+      end
+    end
+  end
+
+  def test_the_first_of_two_edits_acknowledged_leaves_the_clock_of_the_second_alone
+    in_browser do
+      note = settled_note
+      note.update!(title: "Two")
+      note.update!(title: "Three")
+      second = InstantRecord::OutboxMutation.ordered.last
+      clock = second.hlc
+      assert InstantRecord::HLC.valid?(clock)
+      accept(note)
+      assert_equal({ "hlc_mut:#{second.id}" => clock },
+        InstantRecord::SyncMetadata.where("key LIKE ?", "hlc_mut:%").pluck(:key, :value).to_h)
+    end
+  end
+
+  def test_an_acknowledgement_takes_the_retry_count_along
+    in_browser do
+      note = @model.create!(title: "Mine")
+      key = "outbox_5xx:#{InstantRecord::OutboxMutation.sole.id}"
+      InstantRecord::SyncMetadata.set(key, 2)
+      accept(note)
+      assert_nil InstantRecord::SyncMetadata.get(key)
+    end
+  end
+
+  def test_the_mark_moves_when_a_settled_record_is_written_again
+    in_browser do
+      note = settled_note
+      InstantRecord::SyncMetadata.set(InstantRecord::WriteStatus.settled_key("Note", note.id), (Time.now.utc - 3600).iso8601(6))
+      note.update!(title: "Second")
+      accept(note)
+      assert_in_delta Time.now.to_f, note.write_status.at.to_f, 60
+      assert_equal 1, marks
+    end
+  end
+
+  def test_a_row_clock_newer_than_the_writes_stays_where_no_snapshot_is_left
+    in_browser do
+      key = InstantRecord::Client::Rebaser.snapshot_key("Note", (note = settled_note).id)
+      [-> { InstantRecord::SyncMetadata.delete(key) }, -> { InstantRecord::SyncMetadata.set(key, "null") }].each_with_index do |lose, i|
+        note.update!(title: "Mine #{i}")
+        newer = InstantRecord::HLC.from_time(Time.now.utc + 2 + i, node: InstantRecord::HLC::SERVER_NODE)
+        InstantRecord::HLC.set_row_hlc("Note", note.id, newer, force: true)
+        lose.call
+        apply(note, "status" => "applied", "version" => 2, "hlc" => InstantRecord::OutboxMutation.sole.hlc)
+        assert_equal newer, InstantRecord::HLC.row_hlc("Note", note.id)
+        note.reload
+      end
+    end
+  end
+
+  def test_an_acknowledgement_that_dies_leaves_those_before_it_and_itself_whole
+    in_browser do
+      notes = Array.new(3) { |i| @model.create!(title: "Note #{i}") }
+      ids = InstantRecord::OutboxMutation.ordered.map(&:id)
+      results = ids.map { |id| { "mutation_id" => id, "status" => "applied", "version" => 1 } }
+      clocks = ids.map { |id| InstantRecord::HLC.mutation_hlc(id) }
+      rebaser = InstantRecord::Client::Rebaser.singleton_class
+      calls = 0
+      real = InstantRecord::Client::Rebaser.method(:pending_for)
+      rebaser.define_method(:pending_for) { |type, id| (calls += 1) == 2 ? raise("died") : real.call(type, id) }
+      begin
+        assert_raises(RuntimeError) { InstantRecord::Client.apply_results(results) }
+      ensure
+        rebaser.define_method(:pending_for, real.unbind)
+      end
+      assert_equal ids.drop(1), InstantRecord::OutboxMutation.ordered.map(&:id)
+      assert_equal [nil, *clocks.drop(1)], ids.map { |id| InstantRecord::HLC.mutation_hlc(id) }
+      assert_equal %w[settled waiting waiting], notes.map { |note| note.write_status.state }
+      InstantRecord::Client.apply_results(results)
+      assert_equal %w[settled] * 3, notes.map { |note| note.reload.write_status.state }
+    end
+  end
+
   private
 
   def settled_note(model = @model)
@@ -711,9 +799,9 @@ class WriteStatusTest < Minitest::Test
     InstantRecord::SyncMetadata.all.count { |entry| entry.key.start_with?("settled:") }
   end
 
-  def queries
+  def queries(on = "")
     count = 0
-    counter = ->(*, payload) { count += 1 unless payload[:name] == "SCHEMA" || payload[:cached] }
+    counter = ->(*, payload) { count += 1 unless payload[:name] == "SCHEMA" || payload[:cached] || !payload[:sql].include?(on) }
     ActiveSupport::Notifications.subscribed(counter, "sql.active_record") { yield }
     count
   end

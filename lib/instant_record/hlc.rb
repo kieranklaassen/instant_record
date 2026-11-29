@@ -268,8 +268,12 @@ module InstantRecord
 
       # --- SyncMetadata storage helpers -------------------------------------
 
+      def row_key(record_type, record_id)
+        "#{ROW_PREFIX}#{record_type}:#{record_id}"
+      end
+
       def row_hlc(record_type, record_id)
-        metadata_get("#{ROW_PREFIX}#{record_type}:#{record_id}")
+        metadata_get(row_key(record_type, record_id))
       end
 
       def set_row_hlc(record_type, record_id, hlc, force: false)
@@ -327,6 +331,10 @@ module InstantRecord
           result[id_str.to_i] = entry.value if valid?(entry.value)
         end
         result
+      end
+
+      def mutation_key(mutation_id)
+        "#{MUTATION_PREFIX}#{mutation_id}"
       end
 
       def mutation_hlc(mutation_id)
