@@ -32,7 +32,7 @@ class Mailbox < ApplicationRecord
   # with their replies and marks, and the change-log cursor to follow the feed from.
   def first_sync
     cursor = InstantRecord::Change.maximum(:id) || 0
-    records = MailEntry.instant_record_sync_shape.bootstrap_records(mail_entries)
+    records = MailEntry.instant_record_sync_shape.bootstrap_records(mail_entries, asker: nil)
     { cursor: cursor, records: records.map { |entry| InstantRecord.record_payload(entry) } }
   end
 

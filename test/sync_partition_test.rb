@@ -182,23 +182,23 @@ class SyncPartitionTest < Minitest::Test
     base = InstantRecord::SyncScope.visible(shaped, nil, partition: "owner:acme")
     shape = shaped.instant_record_sync_shape
 
-    boot = shape.bootstrap_records(base)
+    boot = shape.bootstrap_records(base, asker: nil)
     assert_equal %w[m3 m2 r3], boot.map(&:id)
 
-    page1 = shape.page(base, limit: 2)
+    page1 = shape.page(base, limit: 2, asker: nil)
     assert_equal %w[m3 m2 r3], page1[:records].map(&:id)
     assert_equal true, page1[:has_more]
     assert_equal "m2", page1[:next_before][:id]
 
-    page2 = shape.page(base, before_at: Time.parse(page1[:next_before][:created_at]), before_id: page1[:next_before][:id], limit: 2)
+    page2 = shape.page(base, before_at: Time.parse(page1[:next_before][:created_at]), before_id: page1[:next_before][:id], limit: 2, asker: nil)
     assert_equal %w[m1], page2[:records].map(&:id)
     assert_equal false, page2[:has_more]
 
-    found = shape.page(base, search: "INVOICE")
+    found = shape.page(base, search: "INVOICE", asker: nil)
     assert_equal %w[m3 m1 r3], found[:records].map(&:id)
     assert_equal false, found[:has_more]
 
-    looked = shape.lookup(base, "m3")
+    looked = shape.lookup(base, "m3", asker: nil)
     assert_equal %w[m3 r3], looked.map(&:id)
 
     assert_equal({ type: "ShapedMail", page_size: 4, partition: "acme" }, shape.fill_descriptor(partition: "acme"))

@@ -414,6 +414,65 @@ class SyncActionsTest < Minitest::Test
     end
   end
 
+  def test_an_action_s_rules_hold_in_a_nested_action_and_not_for_what_the_app_does_as_a_consequence
+    kid = syncable_model("Kid") { sync_operations :create }
+    item = syncable_model("Item") do
+      sync_operations :create, :destroy
+      after_create { update!(owner: "slug") }
+      before_destroy { kid.where(owner: id).each(&:destroy!) }
+    end
+    item.define_singleton_method(:inner) { |args| find(args["id"]).update!(title: "edited") }
+    item.define_singleton_method(:outer) { |args| perform_sync_action(:inner, args, mutation_id: "fixed") }
+    item.define_singleton_method(:make) { |args| create!(id: args["id"], title: "a").update!(title: "b") }
+    item.define_singleton_method(:same) { |args| find(args["id"]).save! }
+    item.define_singleton_method(:drop) { |args| find(args["id"]).destroy! }
+    item.define_singleton_method(:take) { |args| kid.find(args["id"]).destroy! }
+    %i[inner outer make same drop take].each { |name| item.sync_action(name) }
+    InstantRecord.sync(item, kid)
+    on_server do
+      item.create!(id: "one", title: "kept")
+      kid.create!(id: "k", title: "kid", owner: "one")
+      ask = ->(name, id) { InstantRecord::MutationApplier.apply({ mutator: "Item.#{name}", args: { id: id }, mutation_id: "#{name}-#{id}" }, Person.new("ada"))[:status] }
+      assert_equal "rejected", ask.(:inner, "one")
+      assert_equal "rejected", ask.(:outer, "one"), "also under an id of its own"
+      assert_equal "rejected", ask.(:take, "k")
+      assert_equal "kept", item.find("one").title
+      assert_equal "applied", ask.(:make, "two"), "the rest of making a record, and its callbacks"
+      assert_equal %w[b slug], item.find("two").then { |row| [row.title, row.owner] }
+      assert_equal "applied", ask.(:same, "one")
+      assert_equal "applied", ask.(:drop, "one"), "its dependents go with it, as by a plain destroy"
+      refute kid.exists?(id: "k")
+    end
+  end
+
+  def test_a_subclass_has_the_rules_of_the_class_above_it
+    ActiveRecord::Schema.define { create_table(:stis, id: :string, force: true) { |t| t.string :type; t.string :title; t.string :owner; t.integer :server_version, null: false, default: 0; t.string :sync_state, default: "synced"; t.timestamps } }
+    base = Class.new(ActiveRecord::Base) do
+      self.table_name = "stis"
+      include InstantRecord::Syncable
+      sync_scope :owner
+      sync_operations :create
+      def self.edit(args) = find(args["id"]).update!(title: "edited")
+    end
+    Object.const_set(:RuledBase, base)
+    Object.const_set(:RuledLeaf, Class.new(base))
+    base.sync_action(:edit)
+    InstantRecord.sync(base)
+    on_server do
+      RuledLeaf.create!(id: "ben", title: "secret", owner: "ben")
+      said = InstantRecord::MutationApplier.apply({ mutator: "RuledBase.edit", args: { id: "ben" }, mutation_id: "sti-1" }, "ada")
+      assert_equal ["rejected", []], said.values_at(:status, :records)
+      assert_equal "secret", base.find("ben").title
+      assert_equal "ben", InstantRecord::Change.last.scope
+      assert_empty InstantRecord::SyncScope::Asker.new("ada").permitted(RuledLeaf.all)
+      assert_equal %w[ben], InstantRecord::SyncScope::Asker.new("ben").permitted(base.all).map(&:id)
+    end
+  ensure
+    InstantRecord.sync
+    %i[RuledLeaf RuledBase].each { |name| Object.send(:remove_const, name) if Object.const_defined?(name) }
+    ActiveRecord::Base.connection.drop_table(:stis, if_exists: true)
+  end
+
   def test_unified_sync_scope_and_writable_by_enforced_across_multi_row_mutator
     scoped_item = scoped_model("Item")
     scoped_item.sync_action(:swap_and_create)

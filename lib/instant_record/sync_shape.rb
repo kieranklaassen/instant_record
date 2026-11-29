@@ -57,7 +57,7 @@ module InstantRecord
     end
 
     # First-sync bootstrap page: newest `limit` root rows plus any related rows.
-    def bootstrap_records(base, asker: nil)
+    def bootstrap_records(base, asker:)
       pk = @model.primary_key
       roots = root_scope(base).order(created_at: :desc, pk => :desc).limit(@limit).to_a
       expand(base, roots, asker)
@@ -65,7 +65,7 @@ module InstantRecord
 
     # Keyset page below (before_at, before_id) — or from newest when omitted —
     # optionally narrowed by `search`. Returns { records:, has_more:, next_before: }.
-    def page(base, before_at: nil, before_id: nil, limit: nil, search: nil, asker: nil)
+    def page(base, before_at: nil, before_id: nil, limit: nil, search: nil, asker:)
       pk = @model.primary_key
       size = (limit ? limit.to_i : @limit).clamp(@min_limit, @max_limit)
       relation = root_scope(base)
@@ -103,7 +103,7 @@ module InstantRecord
 
     # Single-root lookup (e.g. deep link to a record outside the bootstrap window),
     # expanded with its related rows.
-    def lookup(base, id, asker: nil)
+    def lookup(base, id, asker:)
       relation = @lookup ? base.instance_exec(id, &@lookup) : base.where(@model.primary_key => id)
       expand(base, relation.to_a, asker)
     end
@@ -122,7 +122,7 @@ module InstantRecord
     private
 
     # `asker` says which rows of a model may be sent (SyncScope::Asker). Code of
-    # the server's own that gives none is sent what the block answers.
+    # the server's own says nil, and is given what the block answers.
     def expand(base, roots, asker)
       return roots if roots.empty? || @include.nil?
 

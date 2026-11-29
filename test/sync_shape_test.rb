@@ -51,7 +51,7 @@ class SyncShapeTest < Minitest::Test
       before_at = nil
       before_id = nil
       loop do
-        res = shape.page(model.all, before_at: before_at, before_id: before_id, limit: 2)
+        res = shape.page(model.all, before_at: before_at, before_id: before_id, limit: 2, asker: nil)
         seen.concat(res[:records].map(&:id))
         break unless res[:has_more]
 
@@ -86,7 +86,7 @@ class SyncShapeTest < Minitest::Test
         seen << [payload[:sql], payload[:type_casted_binds]] if payload[:sql].match?(/\ASELECT.*FROM "items".*ORDER BY/)
       end
       begin
-        run = -> { shape.page(model.all, before_at: tie + 10, before_id: "zzz", limit: 2) }
+        run = -> { shape.page(model.all, before_at: tie + 10, before_id: "zzz", limit: 2, asker: nil) }
         unprepared ? connection.unprepared_statement(&run) : run.call
       ensure
         ActiveSupport::Notifications.unsubscribe(subscriber)
@@ -134,6 +134,13 @@ class SyncShapeTest < Minitest::Test
       assert_empty sent.(->(_roots) { unsynced.where(id: "mine") })
       assert_empty sent.(->(_roots) { unsynced.where(id: "mine").to_a })
       assert_empty sent.(->(_roots) { nil })
+
+      # They are what the block made of them, and are not read again.
+      hidden = scoped.where(id: "mine").load.each { |row| row.title = "[hidden]" }
+      assert_equal ["[hidden]"], asker.permitted(hidden).map(&:title)
+      newest = syncable_model("Newest") { syncable_to { |_who| order(id: :desc).limit(1) } }
+      InstantRecord.sync(newest)
+      assert_equal %w[theirs], asker.permitted(newest.all).map(&:id), "a rule's own limit stays"
     end
   ensure
     InstantRecord.sync
@@ -219,7 +226,7 @@ class SyncShapeTest < Minitest::Test
       "VALUES ('nil-1', 'no timestamp', 1, 'synced', NULL, NULL)"
     )
 
-    page = model.instant_record_sync_shape.page(model.all, limit: 2)
+    page = model.instant_record_sync_shape.page(model.all, limit: 2, asker: nil)
     assert_equal %w[nil-1], page[:records].map(&:id)
     assert_equal false, page[:has_more]
     assert_nil page[:next_before]
@@ -261,7 +268,7 @@ class SyncShapeTest < Minitest::Test
       "VALUES ('nil-2', 'second null', 1, 'synced', NULL, NULL)"
     )
 
-    page = model.instant_record_sync_shape.page(model.all, limit: 2)
+    page = model.instant_record_sync_shape.page(model.all, limit: 2, asker: nil)
     assert_equal %w[stamped-1 nil-2], page[:records].map(&:id)
     assert_nil page[:records].last.created_at
     assert_equal false, page[:has_more]

@@ -175,9 +175,23 @@ module InstantRecord
         @touched_seen = {}
         @applied_order = []
         @applied = {}
+        @made = {}
+        @writing = []
       end
 
       def enforcing? = @enforcing
+
+      # A record's save or destroy, with its callbacks.
+      def writing(record)
+        return yield if @writing.last.equal?(record)
+
+        begin
+          @writing << record
+          yield
+        ensure
+          @writing.pop
+        end
+      end
 
       def next_uuid
         uuid = SyncActions.deterministic_uuid(@mutation_id, @seq)
@@ -210,7 +224,7 @@ module InstantRecord
       def authorize_create!(record)
         model = record.class
         note_ref(model.name, record.id)
-        permit_operation!(model, "create")
+        permit_operation!(record, "create")
 
         if (part = model.instant_record_sync_partition)
           part_value = part.extract(@partition)
@@ -239,6 +253,7 @@ module InstantRecord
 
       def finalize_create!(record)
         model = record.class
+        @made["#{model.name}:#{record.id}"] = true
         permit_writable!(model, record.id)
         log_change(record, "create")
         record_applied(model.name, record.id, {
@@ -253,7 +268,7 @@ module InstantRecord
       def authorize_update_before!(record)
         model = record.class
         note_ref(model.name, record.id)
-        permit_operation!(model, "update")
+        permit_operation!(record, "update")
 
         if (part = model.instant_record_sync_partition)
           part_value = part.extract(@partition)
@@ -291,7 +306,7 @@ module InstantRecord
       def authorize_destroy!(record)
         model = record.class
         note_ref(model.name, record.id)
-        permit_operation!(model, "destroy")
+        permit_operation!(record, "destroy")
 
         if (part = model.instant_record_sync_partition)
           part_value = part.extract(@partition)
@@ -335,10 +350,20 @@ module InstantRecord
           !SyncScope.visible(model, @identity, partition: @partition).exists?(id: id)
       end
 
-      # What no client may do to a model, none may have an action do.
-      def permit_operation!(model, operation)
-        allowed = model.instant_record_writable_operations
-        raise MutationApplier::NotPermitted if allowed && !allowed.include?(operation)
+      # What no client may do to a model, none may have an action do. What the
+      # app's own callbacks and dependents do as a consequence is theirs, as it
+      # is for a client's plain write, and so is the rest of making a record.
+      def permit_operation!(record, operation)
+        allowed = record.class.instant_record_writable_operations
+        return if allowed.nil? || allowed.include?(operation) || consequence?(record) || @made["#{record.class.name}:#{record.id}"]
+        return if operation == "update" && !record.has_changes_to_save?
+
+        raise MutationApplier::NotPermitted
+      end
+
+      # Inside another record's save or destroy.
+      def consequence?(record)
+        @writing.any? { |outer| !outer.equal?(record) } || @writing.count { |outer| outer.equal?(record) } > 1
       end
 
       def permit_writable!(model, id)
@@ -490,6 +515,11 @@ module InstantRecord
       def server_finalize_destroy!(record) = server_frame&.finalize_destroy!(record)
       def server_note_read(record) = server_frame&.note_read(record)
 
+      def writing(record, &block)
+        frame = server_frame
+        frame&.enforcing? ? frame.writing(record, &block) : yield
+      end
+
       def with_server_frame(frame)
         previous = ActiveSupport::IsolatedExecutionState[:instant_record_server_mutator_frame]
         ActiveSupport::IsolatedExecutionState[:instant_record_server_mutator_frame] = frame
@@ -500,7 +530,8 @@ module InstantRecord
 
       def execute_on_server(name, normalized, mutation_id)
         with_savepoint do
-          if mutation_id && !mutation_id.to_s.empty?
+          # Inside a client's action it is that action's, and held to its rules.
+          if mutation_id && !mutation_id.to_s.empty? && !enforcing_server_mutator?
             with_server_frame(ServerFrame.new(mutation_id: mutation_id.to_s, enforcing: false)) do
               dispatch(name, normalized)
             end
