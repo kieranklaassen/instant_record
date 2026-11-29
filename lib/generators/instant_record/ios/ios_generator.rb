@@ -6,14 +6,12 @@ module InstantRecord
     # Writes an iPhone app for this Rails app's screens (app/screens):
     #
     #   bin/rails generate instant_record:ios Shop --screen catalog
-    #
     #   bin/rails generate instant_record:ios Shop --hybrid
     #   bin/rails generate instant_record:ios Shop --hybrid --screen catalog
     #
     # With --hybrid the app's tabs and pages come from Rails, through
     # config/native.yml and the native helpers, and a --screen beside it lets
     # Ruby screens be tabs and the places links open.
-    #
     #
     # With --widgets the app carries home screen widgets, each drawn by the
     # screen app/screens/<name>_widget_screen.rb. Sizes follow a colon:
@@ -32,7 +30,6 @@ module InstantRecord
       class_option :standalone, type: :boolean, default: false, desc: "An app with no server: its data is the phone's alone (with --screen)"
       class_option :server, type: :string, default: "http://localhost:3000", desc: "Where the Rails app answers"
       class_option :bundle_id, type: :string, desc: "The app's bundle identifier (com.example.<Name>)"
-
       class_option :widgets, type: :string, desc: "Home screen widgets, as app/screens names them (stock,orders for StockWidgetScreen and OrdersWidgetScreen)"
 
       WIDGET_SIZES = %w[small medium large extraLarge accessoryCircular accessoryRectangular accessoryInline].freeze
@@ -49,38 +46,36 @@ module InstantRecord
       # The app's own file is the developer's once written: it holds their
       # views and their token. The rest is written again.
       def write_app
-        app = "#{folder}/#{app_name}/#{app_name}App.swift"
-        template(hybrid? ? "HybridApp.swift.tt" : "App.swift.tt", app) unless File.exist?(File.join(destination_root, app))
-        template "Info.plist.tt", "#{folder}/#{app_name}/Info.plist"
+        template(hybrid? ? "HybridApp.swift.tt" : "App.swift.tt", app_file) unless mine?(app_file)
+        template "Info.plist.tt", "#{app_folder}/Info.plist"
         return unless compiled?
 
-        create_file "#{folder}/#{app_name}/RubyScreens.swift", <<~SWIFT if hybrid? || widgets?
+        create_file "#{app_folder}/RubyScreens.swift", <<~SWIFT if hybrid? || widgets?
           /// The Ruby screens a route may open: those in app/screens when the
           /// generator last ran. Written by instant_record:ios.
           let rubyScreens: Set<String> = #{screen_names.inspect}
         SWIFT
-        copy_file "LibraryEngine.swift", "#{folder}/#{app_name}/LibraryEngine.swift"
-        create_file "#{folder}/#{app_name}/#{app_name}-Bridging-Header.h", %(#include "instant_record_native.h"\n)
+        copy_file "LibraryEngine.swift", "#{app_folder}/LibraryEngine.swift"
+        create_file "#{app_folder}/#{app_name}-Bridging-Header.h", %(#include "instant_record_native.h"\n)
       end
 
       # The widgets' files follow from the options, and are written again.
       def write_widgets
         return unless widgets?
 
-        template "AppWidgets.swift.tt", "#{folder}/#{app_name}/AppWidgets.swift"
+        template "AppWidgets.swift.tt", "#{app_folder}/AppWidgets.swift"
         template "Widgets.swift.tt", "#{folder}/#{extension}/#{extension}.swift"
         copy_file "Widgets.plist", "#{folder}/#{extension}/Info.plist"
         # Xcode writes the app's other capabilities in the first, and the
         # developer what links may open in the last.
-        unless mine?("#{folder}/#{app_name}/#{app_name}.entitlements")
-          template "entitlements.tt", "#{folder}/#{app_name}/#{app_name}.entitlements"
+        [app_name, extension].each do |target|
+          entitlements = "#{folder}/#{target}/#{target}.entitlements"
+          template "entitlements.tt", entitlements unless mine?(entitlements)
         end
-        unless mine?("#{folder}/#{extension}/#{extension}.entitlements")
-          template "entitlements.tt", "#{folder}/#{extension}/#{extension}.entitlements"
-        end
-        return if mine?("#{folder}/#{app_name}/WidgetLinks.swift")
+        links = "#{app_folder}/WidgetLinks.swift"
+        return if mine?(links)
 
-        create_file "#{folder}/#{app_name}/WidgetLinks.swift", <<~SWIFT
+        create_file links, <<~SWIFT
           /// What a widget's tap, or anyone's link to this app, may open beside its
           /// first screen: a Ruby screen ("product"), a view ("swift:MapView"), or a
           /// page and those under it ("page:/orders"). Yours to edit.
@@ -89,7 +84,7 @@ module InstantRecord
       end
 
       def write_config
-        return if !hybrid? || File.exist?(File.join(destination_root, "config/native.yml"))
+        return if !hybrid? || mine?("config/native.yml")
 
         create_file "config/native.yml", <<~YAML
           # The app's tabs. A deploy changes them, with no new build.
@@ -104,16 +99,22 @@ module InstantRecord
       # generator again, with --force, after adding a Swift file.
       def write_project
         return if options[:pretend]
-        create_file "#{folder}/#{app_name}.xcodeproj/project.pbxproj", project.pbxproj
-        create_file "#{folder}/#{app_name}.xcodeproj/xcshareddata/xcschemes/#{app_name}.xcscheme", project.scheme
+
+        xcode = project
+        create_file "#{xcodeproj}/project.pbxproj", xcode.pbxproj
+        create_file "#{xcodeproj}/xcshareddata/xcschemes/#{app_name}.xcscheme", xcode.scheme
       end
 
       def show_next_steps
+        commands = [
+          (%(bin/rails "instant_record:native[iphonesimulator]") if compiled?),
+          "xcodebuild -project #{xcodeproj} -scheme #{app_name} -destination 'platform=iOS Simulator,name=iPhone 17' build"
+        ]
         say <<~MSG
           #{"List your tabs in config/native.yml.\n" if hybrid?}
           Build the #{"libraries, then the " if compiled?}app:
 
-            #{%(bin/rails "instant_record:native[iphonesimulator]"\n  ) if compiled?}xcodebuild -project #{folder}/#{app_name}.xcodeproj -scheme #{app_name} -destination 'platform=iOS Simulator,name=iPhone 17' build
+            #{commands.compact.join("\n  ")}
 
           #{widget_steps if widgets?}See the guides in docs/ios: https://github.com/kieranklaassen/instant_record/tree/main/docs/ios
         MSG
@@ -121,12 +122,17 @@ module InstantRecord
 
       private
 
+      def folder = "native/ios/#{app_name}"
+      def app_folder = "#{folder}/#{app_name}"
+      def app_file = "#{app_folder}/#{app_name}App.swift"
+      def xcodeproj = "#{folder}/#{app_name}.xcodeproj"
+
       def mine?(path) = File.exist?(File.join(destination_root, path))
       def standalone? = options[:standalone]
       def hybrid? = options[:hybrid]
       def compiled? = options[:screen].present?
-
       def widgets? = !options[:widgets].nil?
+
       def extension = "#{app_name}Widgets"
       def bundle_id = options[:bundle_id] || "com.example.#{app_name}"
       def widget_group = "group.#{bundle_id}"
@@ -170,7 +176,7 @@ module InstantRecord
       end
 
       def app_names_widgets?
-        app = File.join(destination_root, folder, app_name, "#{app_name}App.swift")
+        app = File.join(destination_root, app_file)
         File.file?(app) && File.read(app).include?("appWidgets")
       end
 
@@ -181,28 +187,23 @@ module InstantRecord
         (found | [options[:screen]]).sort
       end
 
-      def folder = "native/ios/#{app_name}"
-
-      # Xcode wants the folder there before the first build fills it.
-      def pages_folder(from)
-        folder = Pathname(destination_root).realpath.join("tmp/instant_record/compiled/.build-native/Pages")
-        FileUtils.mkdir_p(folder)
-        from.(folder)
-      end
-
       def mount_path = Rails.application.config.instant_record.mount_path || InstantRecord::DEFAULT_MOUNT_PATH
 
       def project
         gem_root = Pathname(__dir__).join("../../../..").realpath
         here = Pathname(destination_root).join(folder)
-        FileUtils.mkdir_p(here)
-        from = ->(path) { Pathname(path).relative_path_from(here.realpath).to_s }
+        here.mkpath
+        from = ->(path) { path.relative_path_from(here.realpath).to_s }
+        libraries = Pathname(destination_root).realpath.join("tmp/instant_record/compiled/.build-native")
+        pages = libraries.join("Pages") if compiled? && hybrid?
+        # Xcode wants the folder there before the first build fills it.
+        pages&.mkpath
         InstantRecord::Native::XcodeProject.new(
           folder: here, name: app_name, bundle_id: bundle_id,
           package: from.(gem_root.join("native/ios/InstantRecordNative")),
           headers: (from.(gem_root.join("compiled/pipeline/native")) if compiled?),
-          libraries: (from.(Pathname(destination_root).realpath.join("tmp/instant_record/compiled/.build-native")) if compiled?),
-          pages: (pages_folder(from) if compiled? && hybrid?),
+          libraries: (from.(libraries) if compiled?),
+          pages: (from.(pages) if pages),
           widgets: (extension if widgets?)
         )
       end
