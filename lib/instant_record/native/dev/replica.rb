@@ -22,6 +22,7 @@ module InstantRecord
         STAMP = "dev_schema".freeze
         # Counted up when what is made of a schema changes.
         FORMAT = 1
+        KEPT = 5
         KEPT_BY_RAILS = %w[schema_migrations ar_internal_metadata].freeze
         TYPES = (ActiveRecord::ConnectionAdapters::SQLite3Adapter::NATIVE_DATABASE_TYPES.keys.map(&:to_s) + %w[bigint timestamp numeric virtual]).freeze
         FOREIGN_KEY = /^\s*add_foreign_key\s+["'](\w+)["'],\s*["'](\w+)["'].*\n?/
@@ -164,12 +165,13 @@ module InstantRecord
             db.transaction do
               db.execute("DELETE FROM instant_record_sync_metadata")
               filled = (tables(db) & tables(db, "before") - KEPT_BY_RAILS).map { |table| copy(db, table) }
-              # A column was filled with nothing in particular. The server has
-              # the rows as they are.
+              # What a column or a table that is new would hold, the server has.
+              filled << true if (@synced_tables - tables(db, "before")).any?
               db.execute("DELETE FROM instant_record_sync_metadata WHERE key = 'cursor'") if filled.any?
               stamps.each { |key, value| put(db, key, value) }
             end
           end
+          keep_before
           File.rename(@path, "#{@path}.before")
           remove_companions(@path)
           File.rename(building, @path)
@@ -177,7 +179,16 @@ module InstantRecord
           raise Unreadable, "The replica could not take the new schema, and was left as it was: #{error.message}. Run bin/rails instant_record:dev:reset to begin with an empty one."
         end
 
-        # True when a column that must hold something had nothing to take.
+        # The ones before that one too: going back a schema, they may hold what
+        # no server has.
+        def keep_before
+          return unless File.exist?("#{@path}.before")
+
+          File.rename("#{@path}.before", "#{@path}.before-#{Time.now.utc.strftime("%Y%m%d%H%M%S%6N")}")
+          FileUtils.rm_f(Dir["#{@path}.before-*"].sort[0...-KEPT])
+        end
+
+        # True when a synced table's rows are there without all they hold.
         def copy(db, table)
           now, before = %w[main before].map { |schema| db.execute("PRAGMA #{schema}.table_info(#{quote(table)})") }
           had = before.map { |column| column[1] }
@@ -188,7 +199,7 @@ module InstantRecord
           names = (shared + bare).map { |column| quote(column[1]) }.join(", ")
           values = (shared.map { |column| quote(column[1]) } + bare.map { |column| nothing(column[2]) }).join(", ")
           db.execute("INSERT INTO main.#{quote(table)} (#{names}) SELECT #{values} FROM before.#{quote(table)}")
-          bare.any? && db.changes > 0
+          db.changes > 0 && added.any? && @synced_tables.include?(table)
         end
 
         def nothing(type)

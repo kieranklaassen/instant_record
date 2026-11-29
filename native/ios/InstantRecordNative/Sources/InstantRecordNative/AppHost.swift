@@ -462,12 +462,21 @@ public final class AppHost: ObservableObject {
     }
 
     #if DEBUG
+    /// Once the engine has booted: whether that is the Mac's.
+    func develops() async -> Bool {
+        await withCheckedContinuation { done in thread.run { done.resume(returning: self.developing) } }
+    }
+
+    private var heardOffline = Development.offline
+
     // Files were saved, or the developer turned the network off or on.
     private func heard(_ news: DevelopmentEngine.News) {
         DispatchQueue.main.async {
             switch news {
             case .offline(let on):
-                guard Development.offline != on else { return }
+                // The engine's answer to a boot may have said so already.
+                guard self.heardOffline != on || Development.offline != on else { return }
+                self.heardOffline = on
                 Development.offline = on
                 self.follow()
                 self.schedule.reachable()

@@ -83,6 +83,11 @@ module InstantRecord
           def enqueue(*) = false
         end
 
+        # These go to the queue without asking each job.
+        module NoBulkJobs
+          def perform_all_later(*) = nil
+        end
+
         module_function
 
         def run
@@ -110,8 +115,14 @@ module InstantRecord
         # Mail, jobs, caches and cables of a server's reach others.
         def keep_to_itself
           ActionMailer::Base.perform_deliveries = false if defined?(ActionMailer::Base)
-          ActiveJob::Base.prepend(NoJobs) if defined?(ActiveJob::Base)
+          if defined?(ActiveJob::Base)
+            ActiveJob::Base.prepend(NoJobs)
+            ActiveJob.singleton_class.prepend(NoBulkJobs)
+          end
+          # Also where an app set it itself, and where it was read from.
           Rails.cache = ActiveSupport::Cache::MemoryStore.new
+          ActionController::Base.cache_store = Rails.cache if defined?(ActionController::Base)
+          ActionView::PartialRenderer.collection_cache = Rails.cache if defined?(ActionView::PartialRenderer)
           ActionCable.server.config.cable = { "adapter" => "async" } if defined?(ActionCable) && ActionCable.respond_to?(:server)
         end
 
@@ -122,6 +133,7 @@ module InstantRecord
           ENV.delete_if { |name, _| name == "DATABASE_URL" || name.end_with?("_DATABASE_URL") }
           InstantRecord::Host.define_singleton_method(:browser?) { true }
           app.config.define_singleton_method(:database_configuration) { safe }
+          app.config.define_singleton_method(:cache_store) { :memory_store }
           app.config.paths["log"] = "log/instant_record_dev.log"
           UNNEEDED.each { |name| app.config.middleware.delete(name.safe_constantize) if name.safe_constantize }
           ActiveSupport.on_load(:active_record) { OnlyReplicas.in(folder) }
@@ -239,6 +251,7 @@ module InstantRecord
             said = @app.executor.wrap { @runtime.call(id, entry, input["input"].to_s, &network) }
             # It is printed, so it is one line of plain words.
             say "#{input["label"].to_s.gsub(/[^[:print:]]/, "")[0, 80]} connected." if entry == "boot" && said.ok
+            say "The app uses its compiled library: #{said.error}" if said.reads == "none"
             answer.call({ "ok" => said.ok, "out" => said.out, "notice" => said.notice, "reads" => said.reads, "error" => said.error, "offline" => @server.offline })
           rescue Exception => error # rubocop:disable Lint/RescueException -- the phone waits for an answer
             answer.call({ "ok" => false, "error" => "#{error.class}: #{error.message}" })

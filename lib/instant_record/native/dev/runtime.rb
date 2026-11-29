@@ -21,6 +21,8 @@ module InstantRecord
         DRAWS = %w[render action request].freeze
         FAILURES = [StandardError, ScriptError, SystemStackError, Runner::Stuck].freeze
         LOADED = %w[app/models app/screens app/widgets].freeze
+        # There is no database for the app here, and its library has one.
+        NO_REPLICA = [Replica::Unreadable, Errno::ENOENT].freeze
         UNKNOWN = "The development engine was started again.".freeze
 
         attr_reader :trouble
@@ -45,7 +47,7 @@ module InstantRecord
         # answers when the app asks for the network.
         def call(id, entry, input, &exchange)
           return failed(@trouble) if @trouble && (@serious || DRAWS.include?(entry))
-          return failed(UNKNOWN, unknown: true) unless entry == "boot" || @sessions[id]
+          return failed(UNKNOWN, reads: "unknown") unless entry == "boot" || @sessions[id]
 
           session = @sessions[id] ||= Session.new(id: id, memory: {})
           case entry
@@ -57,7 +59,7 @@ module InstantRecord
         rescue *FAILURES => error
           # A phone that could not boot has no session to speak of.
           @sessions.delete(id) if entry == "boot"
-          failed(describe(error))
+          failed(describe(error), reads: entry == "boot" && NO_REPLICA.any? { |kind| kind === error } ? "none" : "")
         end
 
         # Files were saved. True when every screen can be asked for again.
@@ -116,8 +118,8 @@ module InstantRecord
 
         private
 
-        def failed(message, unknown: false)
-          Bridge::Answer.new(ok: false, out: "", notice: "", reads: unknown ? "unknown" : "", error: message.to_s)
+        def failed(message, reads: "")
+          Bridge::Answer.new(ok: false, out: "", notice: "", reads: reads, error: message.to_s)
         end
 
         def open(session, name)

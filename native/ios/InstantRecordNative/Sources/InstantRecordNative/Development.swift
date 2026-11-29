@@ -117,7 +117,7 @@ public final class DevelopmentEngine: Engine {
             }
             link = nil
         }
-        if looks { NSLog("[instant_record] The compiled library draws this app: no development engine answered for %@.", server) }
+        if looks { NSLog("[instant_record] The compiled library draws this app: %@.", problem.isEmpty ? "no development engine answered for \(server)" : problem) }
         return library.boot(database: database)
     }
 
@@ -149,6 +149,7 @@ public final class DevelopmentEngine: Engine {
     }
 
     private func start() -> Bool {
+        problem = ""
         let device = ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] ?? "This Mac"
         let name = Bundle.main.infoDictionary?["CFBundleName"] as? String ?? "An app"
         guard case .answered(200, let data)? = send(["session": session, "entry": "boot", "input": Self.replica(of: database), "label": "\(name) on \(device)"]),
@@ -156,6 +157,8 @@ public final class DevelopmentEngine: Engine {
         problem = answer.error ?? ""
         // Before anything is sent.
         if let offline = answer.offline { Development.offline = offline }
+        // It has no database for this app, which no save puts right.
+        if answer.reads == "none" { return false }
         // One that is there, and whose app does not load yet, is there.
         return answer.ok == true || !problem.isEmpty
     }
@@ -205,7 +208,7 @@ public final class DevelopmentEngine: Engine {
         }
         if let found = find(server) { link = found }
         guard start() else {
-            problem = Self.gone
+            if problem.isEmpty { problem = Self.gone }
             return nil
         }
         return ask(entry, input, again: false)

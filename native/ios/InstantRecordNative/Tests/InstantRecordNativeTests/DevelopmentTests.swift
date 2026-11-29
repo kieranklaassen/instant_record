@@ -76,6 +76,15 @@ final class DevelopmentTests: XCTestCase {
         XCTAssertEqual(1, library.calls.count)
     }
 
+    func testOneWithNoDatabaseForTheAppLeavesTheLibraryAndOneThatDoesNotLoadDoesNot() {
+        for (reads, develops) in [("none", false), ("", true)] {
+            fails["boot"] = .answered(200, try! JSONSerialization.data(withJSONObject: ["ok": false, "reads": reads, "error": "No db/schema.rb"]))
+            let engine = engine()
+            _ = engine.boot(database: folder + "/app.sqlite3")
+            XCTAssertEqual(develops, engine.developing)
+        }
+    }
+
     func testItAnswersInTheLibrarysPlaceAndIsGivenWhatTheHostFetched() {
         let host = host(engine(wants: ["GET http://example.test/ir/events?after=7&window=0\n", "GET http://example.test/ir/unfetched\n"]))
 

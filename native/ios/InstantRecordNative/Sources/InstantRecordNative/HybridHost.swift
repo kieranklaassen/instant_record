@@ -75,7 +75,13 @@ public final class HybridHost: ObservableObject {
         }
         // A release in use is there before the first page is asked for.
         if let releases {
-            site.hold(until: Task { [weak site] in await site?.start(with: releases) })
+            site.hold(until: Task { [weak site, weak app] in
+                #if DEBUG
+                // The pages are the Mac's while it draws the app.
+                if await app?.develops() == true { return }
+                #endif
+                await site?.start(with: releases)
+            })
         }
         show(config)
     }
@@ -99,6 +105,10 @@ public final class HybridHost: ObservableObject {
             guard let releases, !releasing else { return }
             releasing = true
             defer { releasing = false }
+            #if DEBUG
+            // And what waits to be sent is counted in the Mac's database.
+            if await app?.develops() == true { return }
+            #endif
             await site.heed(releases, mount: mount, prepare: prepare)
             await site.retire(releases, mount: mount, prepare: prepare)
             update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app] in app?.status.pending ?? 0 })

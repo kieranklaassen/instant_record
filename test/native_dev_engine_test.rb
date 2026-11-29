@@ -65,6 +65,7 @@ class NativeDevEngineTest < ActiveSupport::TestCase
       require "rails"
       require "active_record/railtie"
       require "action_controller/railtie"
+      require "active_job/railtie"
       require "instant_record"
       module Small
         class Application < Rails::Application
@@ -74,6 +75,9 @@ class NativeDevEngineTest < ActiveSupport::TestCase
           config.enable_reloading = true
           config.secret_key_base = "x" * 64
           config.hosts = ["only.example"]
+          config.active_job.queue_adapter = :inline
+          config.cache_store = :file_store, File.expand_path("../shared_cache", __dir__)
+          config.action_controller.perform_caching = true
         end
       end
     RUBY
@@ -89,6 +93,17 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     "app/models/note.rb" => "class Note < ApplicationRecord\n  include InstantRecord::Syncable\n  validates :title, presence: true\nend\n",
     "app/models/elsewhere.rb" => "class Elsewhere < ActiveRecord::Base\n  self.abstract_class = true\n  connects_to database: { writing: :other }\nend\nclass Elsewhere::Row < Elsewhere\n  self.table_name = 'server_rows'\nend\n",
     "app/models/warehouse.rb" => "class Warehouse < ActiveRecord::Base\n  establish_connection 'postgresql://127.0.0.1:9/none'\nend\n",
+    "config/initializers/escape.rb" => <<~RUBY,
+      module Escape
+        def self.run
+          MarkJob.perform_later
+          ActiveJob.perform_all_later(MarkJob.new)
+          Rails.cache.write("x", 1)
+          ActionController::Base.cache_store.write("y", 1)
+        end
+      end
+    RUBY
+    "app/jobs/mark_job.rb" => "class MarkJob < ActiveJob::Base\n  def perform = File.write(Rails.root.join('job_ran'), '1')\nend\n",
     "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::Base\n  protect_from_forgery with: :exception\nend\n",
     "app/controllers/notes_controller.rb" => <<~RUBY,
       class NotesController < ApplicationController
@@ -119,6 +134,7 @@ class NativeDevEngineTest < ActiveSupport::TestCase
           when "rename" then Note.find(args["id"]).update!(title: values["title"])
           when "elsewhere" then Elsewhere::Row.create!(name: "x")
           when "warehouse" then Warehouse.connection.execute("SELECT * FROM notes")
+          when "jobs" then Escape.run
           when "held" then InstantRecord.hold_for(600) { Note.create!(title: "held") }
           end
         end
@@ -426,6 +442,42 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     news&.pop(timeout: 10)
   end
 
+  test "jobs and caches stay in it, also in bulk and where a framework keeps its own" do
+    ready
+    assert act("jobs")["ok"]
+    refute File.exist?(File.join(@app.root, "job_ran"))
+    refute Dir.exist?(File.join(@app.root, "shared_cache"))
+  end
+
+  test "an app with no schema here keeps its library, and one whose code does not load does not" do
+    schema = File.join(@app.root, "db/schema.rb")
+    File.rename(schema, "#{schema}.away")
+    said = call("boot", "sim-#{SecureRandom.hex(8)}", phone: "other")
+    assert_equal [false, "none"], said.values_at("ok", "reads")
+  ensure
+    File.rename("#{schema}.away", schema)
+    sleep 1.5
+    until_true { call("cursor")["ok"] }
+  end
+
+  test "a column that comes or comes back is fetched, and each file before is kept" do
+    ready
+    news = listen
+    file = File.join(@app.root, "db/schema.rb")
+    File.write(file, SCHEMA.sub(%q(t.string "owner_id"), %q(t.string "headline")).sub("2026_11_28_000001", "2026_11_28_000002").sub('add_foreign_key "notes", "owners"', ""))
+    news.pop(timeout: 10)
+    assert_equal "needed", position["bootstrap"]
+    ready
+    assert_equal "ready", position["bootstrap"]
+    File.write(file, SCHEMA)
+    news.pop(timeout: 10)
+    assert_equal "needed", position["bootstrap"]
+    assert_equal 2, Dir[File.join(InstantRecord::Native::Dev.replicas(@app.root), "#{@name}.sqlite3.before*")].size
+  ensure
+    File.write(file, SCHEMA) if file
+    nil while news&.pop(timeout: 1.5)
+  end
+
   test "a model that begins to sync asks for a bootstrap" do
     ready
     news = listen
@@ -439,8 +491,9 @@ class NativeDevEngineTest < ActiveSupport::TestCase
   ensure
     File.write(page, FILES["app/controllers/notes_controller.rb"]) if page
     FileUtils.rm_f(file) if file
-    until_true { !InstantRecord::Native::Dev::Command.switch(@app.root, offline: false).nil? && call("cursor")["ok"] }
-    news&.pop(timeout: 5)
+    # The saves above are each told. The next test begins when the last was.
+    nil while news&.pop(timeout: 1.5)
+    until_true { call("cursor")["ok"] }
   end
 
   test "the network is turned off and on from the terminal" do

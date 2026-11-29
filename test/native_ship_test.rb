@@ -461,6 +461,11 @@ class NativeShipTest < ActiveSupport::TestCase
     end
   end
 
+  test "what development alone reads reaches no phone" do
+    classifier = InstantRecord::Native::Ship::Classifier.new(staged: nil, compiles: true, screens: true, releases: true, rules: nil)
+    assert_equal :none, classifier.place("config/native_samples.yml").route
+  end
+
   test "a key that is in git, or is about to be, signs nothing" do
     in_shop do |root|
       shipping = InstantRecord::Native::Ship.new(root: root)
