@@ -347,7 +347,11 @@ class ShellTest < ActiveSupport::TestCase
     opened = SQLite3::Database.method(:new)
     SQLite3::Database.define_singleton_method(:new) { |*args, **options| opened.call(*args, **options).extend(count) }
     begin
-      read_shell([record.("a"), record.("b", "title" => "t"), record.("c"), record.("d", "title" => "u")])
+      turned = record.("e", "title" => "v")
+      turned[:attributes] = turned[:attributes].to_a.reverse.to_h
+      named = record.("f", "unknown" => 1)
+      named[:attributes] = named[:attributes].transform_keys(&:to_sym)
+      read_shell([record.("a"), record.("b", "title" => "t"), record.("c"), record.("d", "title" => "u"), turned, named])
     ensure
       SQLite3::Database.singleton_class.remove_method(:new)
     end
@@ -432,9 +436,75 @@ class ShellTest < ActiveSupport::TestCase
     ], rows
     assert_equal "2026-01-15T12:34:56.123456Z", frozen_ts
 
-    # Missing type on the very first record must fail in insert_plan, not via nil sentinel match.
+    # Missing type on the very first record must fail in insert_layout, which looks the type up.
     err = assert_raises(NameError) { read_shell([{ attributes: { "id" => "no-type" } }]) }
     refute_instance_of NoMethodError, err
+  end
+
+  test "each record is read by its own attribute names, in whatever order and form they come" do
+    with_shell_rows_table do |rows|
+      InstantRecord.sync(syncable_model("NamedItem"), rows)
+      stamps = { "created_at" => "2026-01-01T00:00:00Z", "updated_at" => "2026-01-01T00:00:00Z" }
+      name = Struct.new(:to_s)
+      item = ->(id, attributes, **record) { { type: "NamedItem", attributes: { **stamps, "id" => id, **attributes }, **record } }
+
+      built = read_shell([
+        { type: "ShellRow", attributes: nil, "attributes" => { "id" => "r-str", "at" => "2026-01-01T00:00:00Z" } },
+        { type: "ShellRow", attributes: { "at" => nil, "flag" => nil, "day" => nil, "ratio" => nil, "amount" => nil, "big" => nil, "bytes" => nil, "data" => nil, "id" => "r-nil" } },
+        { type: "ShellRow", attributes: { "day" => "2026-03-04", "at" => nil, "id" => "r-day", "big" => 5 } },
+        { type: "ShellRow", attributes: { "id" => "r-bare" } },
+        { type: "ShellRow", attributes: { "id" => "r-bin", "at" => "2026-01-01T00:00:00.123456Z".b } },
+        item.("a", { "title" => "t", "owner" => "o" }),
+        item.("b", { "owner" => "o2", "title" => "t2" }),
+        item.("c", { name.new("title") => "named", nil => 1, 7 => 2, "nowhere" => Object.new }),
+        item.("d", { "server_version" => 3, :server_version => 4, "sync_state" => "dirty", :sync_state => "dirty" }),
+        item.("e", { :server_version => 4, "server_version" => 3 }),
+        item.("f", { "server_version" => 3, :server_version => nil }),
+        item.("g", { "server_version" => 3 }, version: 8)
+      ]) do |db|
+        [
+          db.execute("SELECT id, at, day, big, typeof(at) FROM shell_rows ORDER BY rowid"),
+          db.execute("SELECT id, title, owner, server_version, sync_state FROM items ORDER BY id")
+        ]
+      end
+
+      assert_equal [
+        ["r-str", "2026-01-01 00:00:00.000000", nil, nil, "text"],
+        ["r-nil", nil, nil, nil, "null"],
+        ["r-day", nil, "2026-03-04", 5, "null"],
+        ["r-bare", nil, nil, nil, "null"],
+        ["r-bin", "2026-01-01 00:00:00.123456", nil, nil, "text"]
+      ], built[0]
+      assert_equal [
+        ["a", "t", "o", 0, "synced"],
+        ["b", "t2", "o2", 0, "synced"],
+        ["c", "named", nil, 0, "synced"],
+        ["d", nil, nil, 4, "synced"],
+        ["e", nil, nil, 3, "synced"],
+        ["f", nil, nil, 0, "synced"],
+        ["g", nil, nil, 8, "synced"]
+      ], built[1]
+      assert_raises(SQLite3::SQLException) { read_shell([{ type: "ShellRow" }]) }
+      assert_raises(SQLite3::SQLException) { read_shell([{ type: "ShellRow", "attributes" => false }]) }
+    end
+  end
+
+  test "types whose records have the same attribute names keep their own tables and column types" do
+    with_shell_rows_table do |rows|
+      rows.connection.create_table(:shell_twins, id: :string) { |t| t.string :at }
+      twins = Class.new(ActiveRecord::Base) do
+        self.table_name = "shell_twins"
+        define_singleton_method(:name) { "ShellTwin" }
+      end
+      InstantRecord.sync(rows, twins)
+
+      built = read_shell(%w[ShellRow ShellTwin ShellRow].each_with_index.map do |type, i|
+        { type: type, attributes: { "id" => i.to_s, "at" => "2026-01-01T00:00:00Z" } }
+      end) { |db| %w[shell_rows shell_twins].map { |table| db.execute("SELECT id, at FROM #{table} ORDER BY id") } }
+
+      assert_equal [["0", "2026-01-01 00:00:00.000000"], ["2", "2026-01-01 00:00:00.000000"]], built[0]
+      assert_equal [["1", "2026-01-01T00:00:00Z"]], built[1]
+    end
   end
 
   test "built shell database keeps 1024-byte pages, delete journal mode, no freelist, and cursor last" do
@@ -458,6 +528,7 @@ class ShellTest < ActiveSupport::TestCase
         journal_mode: db.get_first_value("PRAGMA journal_mode"),
         freelist_count: db.get_first_value("PRAGMA freelist_count"),
         integrity_check: db.get_first_value("PRAGMA integrity_check"),
+        meta_times: db.execute("SELECT DISTINCT created_at, updated_at FROM instant_record_sync_metadata").flatten,
         meta_keys: db.execute("SELECT key FROM instant_record_sync_metadata ORDER BY rowid").flatten
       }
     end
@@ -467,6 +538,9 @@ class ShellTest < ActiveSupport::TestCase
     assert_equal 0, info[:freelist_count]
     assert_equal "ok", info[:integrity_check]
     assert_equal "cursor", info[:meta_keys].last
+    assert_equal 2, info[:meta_times].size
+    assert_equal 1, info[:meta_times].uniq.size
+    assert_match(/\A\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6}\z/, info[:meta_times].first)
   end
 
   test "the schema comes from portable migrations, or else from the connection" do
