@@ -16,6 +16,8 @@ module InstantRecord
     module Rebaser
       CONFIRMED_PREFIX = "confirmed_row:".freeze
       SKIP_REPLAY_COLUMNS = %w[id server_version sync_state created_at updated_at].freeze
+      TIME_TEXT = /\A\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?\z/
+      NAMES_ZONE = /(?:Z|[+-]\d\d:?\d\d)\z/
 
       class << self
         def snapshot_key(record_type, record_id)
@@ -469,7 +471,7 @@ module InstantRecord
             next if SKIP_REPLAY_COLUMNS.include?(col)
 
             server_changed_col = initial_attrs.nil? || confirmed_attrs.nil? ||
-              normalized_value(confirmed_attrs[col]) != normalized_value(initial_attrs[col])
+              value_changed?(initial_attrs[col], confirmed_attrs[col])
             next if server_newer && server_changed_col
 
             state_attrs[col] = val
@@ -614,6 +616,19 @@ module InstantRecord
           return a unless b_valid
 
           HLC.compare(a, b) >= 0 ? a : b
+        end
+
+        # A compiled client's snapshot writes a time as its column stores it, and the
+        # server as ISO 8601: one time in both forms is no change. Two texts of one form
+        # are compared as written, as a text column may hold them.
+        def value_changed?(was, now)
+          return false if normalized_value(was) == normalized_value(now)
+          return true unless was.is_a?(String) && now.is_a?(String)
+          return true unless was.match?(TIME_TEXT) && now.match?(TIME_TEXT)
+          return true if was.match?(NAMES_ZONE) == now.match?(NAMES_ZONE)
+
+          was_at = parse_timestamp(was)
+          was_at.nil? || was_at != parse_timestamp(now)
         end
 
         def normalized_value(val)

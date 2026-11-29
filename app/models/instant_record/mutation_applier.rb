@@ -33,6 +33,10 @@ module InstantRecord
     NON_DATA_COLUMNS = ColumnMerge::NON_DATA_COLUMNS
     MERGE_PREFIX = ColumnMerge::Notes::PREFIX
 
+    # A date and a time of day that name no zone.
+    ZONELESS_TIME = /\A\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?\z/
+    TIME_COLUMN_TYPES = %i[datetime timestamp timestamptz].freeze
+
     # `identity` is the sender (SyncScope.identity). `partition` is the active
     # multi-tenant partition (SyncScope.partition), required by models that
     # declare `sync_partition`.
@@ -77,6 +81,7 @@ module InstantRecord
       return record_result(status: "rejected", reason: "unknown record type") unless model
 
       @changes = OutboxUpcaster.apply_for_model(model, @changes, @mutation)
+      @changes = with_zones(model, @changes)
 
       # Its own savepoint when a caller holds a transaction open, so a write
       # that is refused after it was made is undone either way.
@@ -111,6 +116,27 @@ module InstantRecord
     def normalize_mutation(mutation)
       hash = mutation.respond_to?(:to_unsafe_h) ? mutation.to_unsafe_h : mutation.to_h
       hash.symbolize_keys
+    end
+
+    # A compiled client sends a time as its column stores it, in UTC with no zone, and
+    # the model would read it in the app's own. An action's arguments name no column,
+    # and stay as they were sent.
+    def with_zones(model, changes)
+      zoneless = changes.select do |name, value|
+        value.is_a?(String) && ZONELESS_TIME.match?(value) && time_column?(model, name)
+      end
+      zoneless.empty? ? changes : changes.merge(zoneless.transform_values { |value| "#{value}Z" })
+    end
+
+    # A column of times that Rails itself reads: a type of the app's own, an encrypted
+    # or a serialized attribute gets the text as it was sent.
+    def time_column?(model, name)
+      column = model.columns_hash[name]
+      return false unless column && TIME_COLUMN_TYPES.include?(column.type)
+
+      type = model.type_for_attribute(name)
+      type = type.__getobj__ while type.class.name.to_s.end_with?("::TimeZoneConverter", "::NormalizedValueType")
+      type.is_a?(ActiveModel::Type::DateTime) && type.class.name.to_s.start_with?("ActiveRecord::")
     end
 
     def mutator_intent?
@@ -319,12 +345,14 @@ module InstantRecord
         clamped_time = HLC.physical_time(reference_hlc) || server_now
         changes.merge("updated_at" => clamped_time.utc.iso8601(InstantRecord::TIME_PRECISION))
       else
-        changes
+        # Written out with its zone, or the model would read it in the app's own.
+        changes.merge("updated_at" => parsed.iso8601(InstantRecord::TIME_PRECISION))
       end
     end
 
+    # A compiled client's times name no zone and are UTC, whatever the app's zone is.
     def parse_timestamp(value)
-      Time.zone.parse(value.to_s)
+      Time.find_zone!("UTC").parse(value.to_s)
     rescue ArgumentError
       nil
     end

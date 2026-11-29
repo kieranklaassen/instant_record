@@ -26,7 +26,7 @@ InstantRecord.mutate("Account.transfer", { from_id: a.id, to_id: b.id, amount: 2
 - **On the server** it runs in one transaction, once for each id it is sent under. Jobs it enqueues wait for the commit.
 - **Refused on the device**, by `MutationRejected` or a validation, it raises there and nothing is kept. **Refused by the server**, what it did on the device is undone, and the reason is a notice.
 - Records it creates have the same ids on both sides.
-- In a compiled app write it as `def self.name(args)`, with no block. Arguments are plain JSON values.
+- In a compiled app write it as `def self.name(args)`, with no block. Arguments are plain JSON values. A time sent as text names its zone: the server reads one that does not in `config.time_zone`.
 
 ## Who may run one
 
