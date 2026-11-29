@@ -59,6 +59,16 @@ public final class AppHost: ObservableObject {
     /// synced has ended: there is nothing to show yet, and that is not "empty".
     @Published public private(set) var fetchingFirst = false
     @Published public private(set) var paging: [String: Paging] = [:]
+    #if DEBUG
+    /// What is wrong with the Ruby that is being written (DevelopmentEngine).
+    public var trouble: String? { screenTrouble ?? pageTrouble }
+    @Published private var screenTrouble: String?
+    // A page's, which the next page that can be drawn takes away.
+    @Published private var pageTrouble: String?
+    /// Told when what draws pages was saved.
+    var redrawn: (() -> Void)?
+    var developing: Bool { (engine as? DevelopmentEngine)?.developing ?? false }
+    #endif
     /// What has been typed into each screen's fields and not yet sent.
     @Published public var typed: [Route: [String: String]] = [:]
     /// What each screen keeps to itself (LocalState.swift).
@@ -158,6 +168,9 @@ public final class AppHost: ObservableObject {
     /// wait for the network.
     public func start() {
         let store = store(root)
+        #if DEBUG
+        (engine as? DevelopmentEngine)?.heard = { [weak self] in self?.heard($0) }
+        #endif
         thread.run {
             // During a pass the app is answered from what was fetched for it,
             // and anything else is "offline": the network is never asked here.
@@ -245,8 +258,9 @@ public final class AppHost: ObservableObject {
     var switched: (() -> Void)?
 
     /// The pages the library draws, "VERB /path/:param" a line.
-    func routes() async -> String {
-        await withCheckedContinuation { done in thread.run { done.resume(returning: self.engine.call("routes", "") ?? "") } }
+    /// Nil when the app could not say.
+    func routes() async -> String? {
+        await withCheckedContinuation { done in thread.run { done.resume(returning: self.engine.call("routes", "")) } }
     }
 
     /// One request through the app's own router, controllers and views.
@@ -256,6 +270,12 @@ public final class AppHost: ObservableObject {
             thread.run {
                 let text = self.engine.call("request", request)
                 if text == nil { self.report() } else if !reading { self.draw() }
+                #if DEBUG
+                if self.developing {
+                    let trouble = text == nil ? self.engine.error() : nil
+                    DispatchQueue.main.async { self.pageTrouble = trouble }
+                }
+                #endif
                 done.resume(returning: text)
             }
         }
@@ -435,8 +455,55 @@ public final class AppHost: ObservableObject {
     // held for the one that was left.
     private func follow() {
         stream.stop()
+        #if DEBUG
+        if Development.offline { return }
+        #endif
         if inFront && engine.syncs && follows { stream.start() }
     }
+
+    #if DEBUG
+    /// Once the engine has booted: whether that is the Mac's.
+    func develops() async -> Bool {
+        await withCheckedContinuation { done in thread.run { done.resume(returning: self.developing) } }
+    }
+
+    private var heardOffline = Development.offline
+
+    // Files were saved, or the developer turned the network off or on.
+    private func heard(_ news: DevelopmentEngine.News) {
+        DispatchQueue.main.async {
+            switch news {
+            case .offline(let on):
+                // The engine's answer to a boot may have said so already.
+                guard self.heardOffline != on || Development.offline != on else { return }
+                self.heardOffline = on
+                Development.offline = on
+                self.follow()
+                self.schedule.reachable()
+            case .lost:
+                self.screenTrouble = DevelopmentEngine.gone
+            case .redraw(let number):
+                // What a tap or a pass met with may be what was just put right.
+                self.status.error = ""
+                self.status.syncError = ""
+                self.undrawn = false
+                self.pageTrouble = nil
+                self.thread.run {
+                    self.draw()
+                    self.widgetsChanged()
+                    // What was drawn is published on the main queue by now,
+                    // and is on the screen a frame or two later.
+                    DispatchQueue.main.async {
+                        if self.screenTrouble == nil { self.redrawn?() }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 30) { (self.engine as? DevelopmentEngine)?.drew(number) }
+                    }
+                }
+                // Other models may sync now.
+                self.schedule.request()
+            }
+        }
+    }
+    #endif
 
     /// Returns when everything asked of the app so far has run and its
     /// results have been published. For tests.
@@ -556,7 +623,12 @@ public final class AppHost: ObservableObject {
         let needsBootstrap = plan["bootstrap"] as? Bool == true
         let planFingerprint = (plan["fingerprint"] as? String) ?? ""
         let fingerprint = planFingerprint.isEmpty ? shellFingerprint : planFingerprint
-        if allowShell, needsBootstrap, push.isEmpty, !fingerprint.isEmpty {
+        var shell = allowShell && needsBootstrap && push.isEmpty && !fingerprint.isEmpty
+        #if DEBUG
+        // It would be a file of the phone's, and the database is on the Mac.
+        if developing { shell = false }
+        #endif
+        if shell {
             return hydrateFromShell(store, fingerprint: fingerprint, then: then)
         }
         let position = position()
@@ -688,6 +760,9 @@ public final class AppHost: ObservableObject {
                 }
             }
             try fm.moveItem(atPath: staged, toPath: target)
+            #if DEBUG
+            if hadTarget { DevelopmentEngine.carry(from: backup, to: target) }
+            #endif
             guard engine.open(database: target) else {
                 try? fm.removeItem(atPath: target)
                 if hadTarget { try? fm.moveItem(atPath: backup, toPath: target) }
@@ -820,6 +895,12 @@ public final class AppHost: ObservableObject {
                 self.locals.declare(node, on: route)
                 self.screens[route] = node
             }
+            #if DEBUG
+            if self.developing {
+                if self.screenTrouble != problem { self.screenTrouble = problem }
+                return
+            }
+            #endif
             if let problem {
                 self.status.error = problem
                 self.undrawn = true

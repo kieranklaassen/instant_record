@@ -10,7 +10,7 @@ import SwiftUI
 ///   -server http://localhost:3000   the Rails demo
 ///   -member maya -inbox support     who is reading which inbox
 ///   -token <token>                  from bin/rails 'inbox:token[maya]'
-///   -dev YES                        ask Rails for each screen: no rebuild after an edit
+///   -dev NO                         in a debug build, do not use bin/rails instant_record:dev
 ///   -follow NO                      do not follow the server's events while in front
 ///   -reset YES                      start from an empty local database
 ///   -relay http://localhost:8787    where the feedback form sends its notes
@@ -51,7 +51,11 @@ struct InboxApp: App {
         if defaults.bool(forKey: "reset") { try? FileManager.default.removeItem(at: folder) }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
-        let engine: Engine = defaults.bool(forKey: "dev") ? HTTPEngine(server: server + "/instant_record", transport: transport) : LibraryEngine()
+        #if DEBUG
+        let engine: Engine = DevelopmentEngine(server: server + "/instant_record", library: LibraryEngine())
+        #else
+        let engine: Engine = LibraryEngine()
+        #endif
         // Each member's inbox has its own SQLite file (via ir_open) and syncs
         // through the core /instant_record engine using partition & member headers.
         let host = AppHost(engine: engine, root: first, views: views, store: { route in

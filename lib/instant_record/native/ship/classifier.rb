@@ -12,7 +12,8 @@ module InstantRecord
           [%r{\A(test|spec|docs|doc|tmp|log|coverage|features|\.github|\.vscode|\.idea|\.claude)/}, "reaches no phone"],
           [%r{\A[^/]+\.(md|txt)\z|\A(LICENSE|CHANGELOG|README)[^/]*\z|\A\.(gitignore|gitattributes|rubocop.*|editorconfig|dockerignore)\z}, "reaches no phone"],
           [%r{\Alib/tasks/|\Adb/seeds(\.rb|/)}, "run by hand, and on no phone"],
-          [%r{\Aconfig/instant_record_shipped\.json\z}, "the record of what was shipped"]
+          [%r{\Aconfig/instant_record_shipped\.json\z}, "the record of what was shipped"],
+          [%r{\Aconfig/native_samples\.yml\z}, "read in development alone"]
         ].freeze
 
         DEPLOY = [

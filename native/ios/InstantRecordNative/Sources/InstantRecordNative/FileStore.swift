@@ -116,6 +116,9 @@ public final class TransportFileHTTPClient: FileHTTPClient, @unchecked Sendable 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         var prepared = request
         transport.prepareRequest(&prepared)
+        #if DEBUG
+        if Development.offline { throw URLError(.notConnectedToInternet) }
+        #endif
         let (data, response) = try await session.data(for: prepared)
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)

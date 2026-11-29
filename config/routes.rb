@@ -34,4 +34,7 @@ InstantRecord::Engine.routes.draw do
   # config.instant_record.native_dev, in a local environment, to this machine.
   post "native/render", to: "native_screens#show"
   post "native/action", to: "native_screens#perform"
+  # Where a debug build of the app finds the development engine, while
+  # bin/rails instant_record:dev runs on this machine.
+  post "native/dev", to: "native_dev#show"
 end
