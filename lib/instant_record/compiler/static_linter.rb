@@ -51,19 +51,13 @@ module InstantRecord
 
       SERVER_ONLY = "server_only".b.freeze
       BEGIN_COMMENT = "=begin".b.freeze
-      BROWSER_Q = "browser?".b.freeze
       SCREEN_B = "Screen".b.freeze
       HASH_B = "Hash".b.freeze
       LBRACE_B = "{".b.freeze
-      STAR_B = "*".b.freeze
       LSHIFT_B = "<<".b.freeze
-      PLUS_B = "+".b.freeze
-      MINUS_B = "-".b.freeze
-      PIPE_B = "|".b.freeze
-      CARET_B = "^".b.freeze
-      AMP_B = "&".b.freeze
-      EQ_B = "=".b.freeze
       NUL_B = "\0".b.freeze
+      # The lines that can hold a magic comment.
+      MAGIC_COMMENTS_RE = /\A(?:\xEF\xBB\xBF)?(?:[ \t\r\f\v]*#[^\n]*+\n?){0,2}/n
       CODING_RE = /coding[ \t\r\f\v]*[:=][ \t\r\f\v]*["']?([A-Za-z0-9_\-]*)/in
       ASCII_COMPAT_ENC_RE = /\A(?:utf-?8|us-?ascii|ascii|ascii-?8bit|binary|iso-?8859-\d+|latin\d*|windows-?125\d)\z/i
       HEREDOC_START_RE = /<<[~\-'"`A-Za-z0-9_\x80-\xFF\\]/n
@@ -73,6 +67,19 @@ module InstantRecord
       HWS = "(?:[ \\t\\r\\f\\v]|\\\\\\r?\\n)*"
       WS_CMT = "(?:[ \\t\\r\\n\\f\\v\\\\]|#[^\\n]*\\n)*"
 
+      # Binary integer operators: those that can overflow in one step, and those
+      # that take large operands or many steps. What follows must be able to be
+      # an operand, and int_operand_before? checks what precedes.
+      INT_RHS = "(?=#{WS_CMT}(?:[0-9(+\\-~A-Z\\x80-\\xFF]|::))"
+      FAST_GROWTH_RE = Regexp.new("(?:\\*\\*?|<<)#{INT_RHS}", Regexp::NOENCODING)
+      SLOW_GROWTH_RE = Regexp.new("[+\\-^|&]#{INT_RHS}", Regexp::NOENCODING)
+      INT_ASSIGN_RE = Regexp.new("=(?!~)(?=#{WS_CMT}[0-9(+\\-~])", Regexp::NOENCODING)
+      INT_LHS_RE = /(?:(?:[0-9)@~]|(?<![A-Za-z0-9_\x80-\xFF])(?:[A-Z\x80-\xFF]|0[xX])[A-Za-z0-9_\x80-\xFF]*)[ \t\r\f\v]*|\n[ \t\r\f\v]*(?=[&.:]))(?:(?:&?\.|::)[ \t\r\f\v]*)?\z/n
+      # Stops at every operator, so that a long line is not read once for each.
+      BEFORE_INT_LHS_RE = /[^A-Za-z0-9_\x80-\xFF \t\r\f\v.&:]|&(?!\.)/n
+      CODE_LINE_RE = /^[ \t\r\f\v]*[^#\s]/n
+      # Ends in a call dot or a backslash, or may before a comment.
+      UNFINISHED_LINE_RE = /(?:\.|::|\\)[ \t\r\f\v]*\z|(?:\.|::).*#|#.*(?:\.|::)/n
       DIGIT_RE = /[0-9]/n
       BIG_LIT_RE = /(?:[0-9](?:_?[0-9]){9,}|0[xX][0-9a-fA-F](?:_?[0-9a-fA-F]){7,}|0[oO0-7](?:_?[0-7]){9,}|0[bB][01](?:_?[01]){30,})/n
       MED_LIT_RE = /(?:[1-9](?:_?[0-9]){4,}|0[xX][0_]*[1-9a-fA-F](?:_?[0-9a-fA-F]){3,}|0[oO]?[0_]*[1-7](?:_?[0-7]){5,}|0[bB][0_]*1(?:_?[01]){14,})/n
@@ -92,25 +99,18 @@ module InstantRecord
         :/ => true, :** => true, :<< => true
       }.merge(BYTE_MULTIPLIERS.transform_values { true }).freeze
 
-      SCREEN_HASH_KEYS_MAP = { params: true, args: true, props: true }.freeze
-      SCREEN_HASH_SETTERS_MAP = { :link_params= => true, :args= => true, :props= => true }.freeze
-      SCREEN_HASH_IVARS_MAP = { :@link_params => true, :@args => true, :@props => true }.freeze
-      HASH_MUTATION_OPS = { :[]= => true, store: true, merge!: true, update: true }.freeze
-      SCREEN_SUPERCLASSES = {
-        "InstantRecord::Native::Screen" => true,
-        "Native::Screen" => true,
-        "Screen" => true
-      }.freeze
+      HASH_MUTATION_OPS = %i[[]= store merge! update].freeze
+      SCREEN_SUPERCLASSES = %w[InstantRecord::Native::Screen Native::Screen Screen].freeze
 
-      private_constant :SERVER_ONLY, :BEGIN_COMMENT, :BROWSER_Q, :SCREEN_B, :HASH_B,
-                       :LBRACE_B, :STAR_B, :LSHIFT_B, :PLUS_B, :MINUS_B, :PIPE_B, :CARET_B, :AMP_B, :EQ_B, :NUL_B,
-                       :CODING_RE, :ASCII_COMPAT_ENC_RE, :HEREDOC_START_RE,
+      private_constant :SERVER_ONLY, :BEGIN_COMMENT, :SCREEN_B, :HASH_B, :LBRACE_B, :LSHIFT_B, :NUL_B,
+                       :MAGIC_COMMENTS_RE, :CODING_RE, :ASCII_COMPAT_ENC_RE, :HEREDOC_START_RE,
                        :HWS, :WS_CMT,
+                       :INT_RHS, :FAST_GROWTH_RE, :SLOW_GROWTH_RE, :INT_ASSIGN_RE, :INT_LHS_RE,
+                       :BEFORE_INT_LHS_RE, :CODE_LINE_RE, :UNFINISHED_LINE_RE,
                        :DIGIT_RE, :BIG_LIT_RE, :MED_LIT_RE, :BYTE_MULT_WORD_RE, :BYTE_MULT_RE,
                        :BEGIN_COMMENT_RE, :SCREEN_INHERIT_RE, :EMPTY_HASH_LIT_RE,
                        :SERVER_ONLY_BLOCK_RE, :ANY_CONST_DEF_RE,
-                       :OVERFLOW_OPS, :SCREEN_HASH_KEYS_MAP, :SCREEN_HASH_SETTERS_MAP,
-                       :SCREEN_HASH_IVARS_MAP, :HASH_MUTATION_OPS, :SCREEN_SUPERCLASSES
+                       :OVERFLOW_OPS, :HASH_MUTATION_OPS, :SCREEN_SUPERCLASSES
 
       NON_COMPILED_PREFIXES = %w[
         db/
@@ -169,6 +169,29 @@ module InstantRecord
       end
       private_constant :SourceEntry
 
+      # Which of these constants the bytes of a file can name or define.
+      class NameFilter
+        def initialize(names)
+          @names = names.map { |name| name.split("::").map(&:b).uniq }
+          @words = names.map { |name| Regexp.escape(name.rpartition("::").last.b) }.uniq.join("|")
+          @words_re = Regexp.new(@words, Regexp::NOENCODING)
+        end
+
+        # A file that names a constant spells each segment of its name.
+        def spelled_in?(bytes)
+          @words_re.match?(bytes) && @names.any? { |segments| segments.all? { |segment| bytes.include?(segment) } }
+        end
+
+        def defined_in?(bytes)
+          @def_re ||= Regexp.new(
+            "(?<![A-Za-z0-9_\\x80-\\xFF])(?:(?:class|module)(?![A-Za-z0-9_\\x80-\\xFF])#{WS_CMT}(?:::#{WS_CMT})?(?:[A-Z\\x80-\\xFF][A-Za-z0-9_\\x80-\\xFF]*#{WS_CMT}::#{WS_CMT})*(?:#{@words})(?![A-Za-z0-9_\\x80-\\xFF])|(?:#{@words})(?![A-Za-z0-9_\\x80-\\xFF])#{HWS}(?:(?:\\|\\||&&|[+\\-*\\/%&|^]|<<|>>|\\*\\*)=|=(?![=>~])))",
+            Regexp::NOENCODING
+          )
+          @def_re.match?(bytes)
+        end
+      end
+      private_constant :NameFilter
+
       def self.lint(root, staged: false, server_only_constants: nil, exclude: [], only_files: nil)
         new(root: root, staged: staged, server_only_constants: server_only_constants, exclude: exclude, only_files: only_files).run
       end
@@ -209,8 +232,7 @@ module InstantRecord
         entries = load_entries(files)
 
         server_only_defs = @precollected_server_only || collect_server_only_defs(entries)
-        names = server_only_defs.empty? ? SERVER_ONLY_GEM_CONSTANTS.to_a : (server_only_defs.keys + SERVER_ONLY_GEM_CONSTANTS.to_a)
-        client_defs = collect_client_defs(entries, names)
+        client_defs = collect_client_defs(entries, server_only_defs.keys + SERVER_ONLY_GEM_CONSTANTS.to_a)
 
         # Constant name => where it is defined, nil for a gem constant.
         server_only = {}
@@ -221,18 +243,8 @@ module InstantRecord
           server_only[name] ||= nil unless client_defs.include?(name)
         end
 
-        so_leaf_syms = {}
-        so_last_words = []
-        so_key_segments = []
-        server_only.each_key do |full_name|
-          segs = full_name.split("::")
-          last = segs.last
-          so_leaf_syms[last.to_sym] = true
-          so_last_words << last.b
-          so_key_segments << segs.map(&:b).uniq
-        end
-        so_last_words.uniq!
-        so_last_re = so_last_words.empty? ? nil : build_union_regex(so_last_words)
+        so_leaf_syms = server_only.to_h { |name, _| [name.split("::").last.to_sym, true] }
+        so_names = NameFilter.new(server_only.keys)
 
         diagnostics = []
         visitor = LintVisitor.new(diagnostics, server_only, so_leaf_syms)
@@ -246,23 +258,19 @@ module InstantRecord
 
           need_int = may_overflow_int?(entry)
           need_screen = may_have_untyped_screen_hash?(entry, in_screen_path)
-          need_so = may_ref_server_only?(entry, so_last_re, so_key_segments)
+          need_so = may_ref_server_only?(entry, so_names)
           next unless need_int || need_screen || need_so
 
           parsed = entry.parsed
           next unless parsed.success?
 
-          bytes = entry.bytes
-          ascii = entry.ascii_compat
           visitor.lint_file(
             rel,
             parsed.value,
             in_screen_path: in_screen_path,
             need_int: need_int,
             need_screen: need_screen,
-            need_so: need_so,
-            has_browser: !ascii || bytes.include?(BROWSER_Q),
-            has_server_only: !ascii || bytes.include?(SERVER_ONLY)
+            need_so: need_so
           )
         end
 
@@ -323,45 +331,7 @@ module InstantRecord
       def ascii_compatible_source?(bytes)
         return false if bytes.include?(NUL_B)
 
-        pos = 0
-        len = bytes.bytesize
-        if len >= 3 && bytes.getbyte(0) == 0xEF && bytes.getbyte(1) == 0xBB && bytes.getbyte(2) == 0xBF
-          pos = 3
-        end
-        pos = skip_leading_hws(bytes, pos, len)
-        return true unless pos < len && bytes.getbyte(pos) == 35
-
-        nl1 = bytes.byteindex("\n".b, pos)
-        line1 = bytes.byteslice(pos, (nl1 || len) - pos)
-        return false unless ascii_compatible_coding_line?(line1)
-
-        if nl1
-          pos2 = skip_leading_hws(bytes, nl1 + 1, len)
-          if pos2 < len && bytes.getbyte(pos2) == 35
-            nl2 = bytes.byteindex("\n".b, pos2)
-            line2 = bytes.byteslice(pos2, (nl2 || len) - pos2)
-            return false unless ascii_compatible_coding_line?(line2)
-          end
-        end
-
-        true
-      end
-
-      def skip_leading_hws(bytes, pos, len)
-        while pos < len && ((b = bytes.getbyte(pos)) == 32 || b == 9 || b == 13 || b == 12 || b == 11)
-          pos += 1
-        end
-        pos
-      end
-
-      def ascii_compatible_coding_line?(line)
-        scan_pos = 0
-        while (m = CODING_RE.match(line, scan_pos))
-          return false unless ASCII_COMPAT_ENC_RE.match?(m[1])
-
-          scan_pos = m.end(0)
-        end
-        true
+        bytes[MAGIC_COMMENTS_RE].scan(CODING_RE).all? { |(name)| ASCII_COMPAT_ENC_RE.match?(name) }
       end
 
       def rails_layout?
@@ -419,15 +389,14 @@ module InstantRecord
         ANY_CONST_DEF_RE.match?(bytes, m.end(0))
       end
 
-      def may_define_any_const?(entry, words_re, def_re, key_segments)
+      def may_define_any_const?(entry, names)
         return true unless entry.ascii_compat
 
         bytes = entry.bytes
-        return false unless words_re.match?(bytes)
-        return false unless key_segments.any? { |segs| segs.all? { |s| bytes.include?(s) } }
+        return false unless names.spelled_in?(bytes)
         return true if has_begin_comment?(bytes) || has_heredoc?(bytes)
 
-        def_re.match?(bytes)
+        names.defined_in?(bytes)
       end
 
       def may_overflow_int?(entry)
@@ -439,235 +408,43 @@ module InstantRecord
         return true if has_begin_comment?(bytes) || has_heredoc?(bytes)
         return true if BIG_LIT_RE.match?(bytes)
         return true if BYTE_MULT_WORD_RE.match?(bytes) && BYTE_MULT_RE.match?(bytes)
-        return true if has_const_op?(bytes, STAR_B, allow_double: true)
-        return true if has_const_op?(bytes, LSHIFT_B, allow_double: false)
+        return true if int_ops(bytes, FAST_GROWTH_RE, limit: 1) == 1
 
         # Without `*`, `**`, `<<`, byte multipliers, or `BIG_LIT_RE`, each binary
         # `+`/`-`/`|`/`^`/`&` at most doubles the maximum reachable magnitude even
         # across constant chains (including `-~x == x + 1` bit-extension chains).
         # When every literal is `< 2^15` (no `MED_LIT_RE`) and `bytesize < 200_000`,
         # <= 13 such binary ops cannot exceed `(32_767 + 200_000) * 2^13 < 2^31 - 1`.
-        grow_ops = count_const_ops(bytes, PLUS_B, limit: 14)
-        grow_ops += count_const_ops(bytes, MINUS_B, limit: 14 - grow_ops) if grow_ops < 14
-        grow_ops += count_const_ops(bytes, PIPE_B, limit: 14 - grow_ops, reject_double: true) if grow_ops < 14
-        grow_ops += count_const_ops(bytes, CARET_B, limit: 14 - grow_ops) if grow_ops < 14
-        grow_ops += count_const_ops(bytes, AMP_B, limit: 14 - grow_ops, reject_double: true) if grow_ops < 14
-        return false if grow_ops == 0
-        return true if MED_LIT_RE.match?(bytes)
+        ops = int_ops(bytes, SLOW_GROWTH_RE, limit: 14)
+        return false if ops == 0
 
-        grow_ops >= 14 && has_first_int_const_assign?(bytes)
+        # Only constants can carry a value from one step to the next.
+        MED_LIT_RE.match?(bytes) || (ops == 14 && int_ops(bytes, INT_ASSIGN_RE, limit: 1) == 1)
       end
 
-      # Operator-anchored scan for binary `*`, `**`, `<<` between
-      # valid constant-integer LHS and RHS token boundaries.
-      def has_const_op?(bytes, op, allow_double:)
+      def int_ops(bytes, operator_re, limit:)
+        ops = 0
         pos = 0
-        op_len = op.bytesize
-        op_byte = allow_double ? op.getbyte(0) : nil
-        while (idx = bytes.byteindex(op, pos))
-          rhs_pos = idx + op_len
-          rhs_pos += 1 if op_byte && bytes.getbyte(rhs_pos) == op_byte
-          pos = rhs_pos
-          next unless valid_const_rhs_at?(bytes, rhs_pos, allow_const: true)
-          return true if valid_const_lhs_before?(bytes, idx)
+        while ops < limit && (pos = bytes.byteindex(operator_re, pos))
+          ops += 1 if int_operand_before?(bytes, pos)
+          pos += 1
         end
-        false
+        ops
       end
 
-      def count_const_ops(bytes, op, limit:, reject_double: false)
-        count = 0
-        pos = 0
-        op_len = op.bytesize
-        op_byte = reject_double ? op.getbyte(0) : nil
-        while (idx = bytes.byteindex(op, pos))
-          rhs_pos = idx + op_len
-          if op_byte && bytes.getbyte(rhs_pos) == op_byte
-            pos = rhs_pos + 1
-            next
-          end
-          pos = rhs_pos
-          next if op_byte && idx > 0 && bytes.getbyte(idx - 1) == op_byte
-          next unless valid_const_rhs_at?(bytes, rhs_pos, allow_const: true)
-          if valid_const_lhs_before?(bytes, idx)
-            count += 1
-            return count if count >= limit
-          end
-        end
-        count
-      end
+      def int_operand_before?(bytes, pos)
+        return false if pos == 0
 
-      # Checks whether the file has any `CONST = <int-expr>` that could seed
-      # `@const_ints` (when `@const_ints` starts empty, the first constant's RHS
-      # must begin with a digit, `(`, `+`, `-`, or `~`, never another constant).
-      def has_first_int_const_assign?(bytes)
-        pos = 0
-        while (idx = bytes.byteindex(EQ_B, pos))
-          pos = idx + 1
-          nxt = bytes.getbyte(pos)
-          # Skip ==, =>, =~
-          next if nxt == 61 || nxt == 62 || nxt == 126
+        start = bytes.byterindex(BEFORE_INT_LHS_RE, pos - 1) || 0
+        before = bytes.byteslice(start, pos - start)
+        return true if INT_LHS_RE.match?(before)
+        return false unless start > 0 && before.strip.empty?
 
-          # Skip !=, <=, >=, +=, -=, *=, /=, %=, &=, |=, ^=, ||= , &&=
-          prev = idx > 0 ? bytes.getbyte(idx - 1) : nil
-          next if prev == 33 || prev == 60 || prev == 62 || prev == 61 ||
-                  prev == 43 || prev == 45 || prev == 42 || prev == 47 ||
-                  prev == 37 || prev == 38 || prev == 124 || prev == 94
+        # The operator starts its line: the line of code before may go on here.
+        return true if bytes.byteslice([start - 2, 0].max...start).match?(/\\\r?\z/n)
 
-          next unless valid_const_rhs_at?(bytes, pos, allow_const: false)
-          return true if valid_const_target_before?(bytes, idx)
-        end
-        false
-      end
-
-      def valid_const_rhs_at?(bytes, pos, allow_const:)
-        len = bytes.bytesize
-        while pos < len
-          b = bytes.getbyte(pos)
-          if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11 || b == 92
-            pos += 1
-          elsif b == 35 # `#` comment to EOL
-            nl = bytes.byteindex("\n".b, pos + 1)
-            return false unless nl
-
-            pos = nl + 1
-          else
-            return true if (b >= 48 && b <= 57) || b == 40 || b == 43 || b == 45 || b == 126
-            if allow_const
-              return true if (b >= 65 && b <= 90) || b >= 128
-              return true if b == 58 && bytes.getbyte(pos + 1) == 58
-            end
-            return false
-          end
-        end
-        false
-      end
-
-      def valid_const_lhs_before?(bytes, idx)
-        j = skip_hws_backward(bytes, idx - 1)
-        return false if j < 0
-
-        b = bytes.getbyte(j)
-        # Operator at start of line (`1.\n  +(2)` or `1 \\\n + 2`): return
-        # conservatively on backslash-terminated lines (which may be a line
-        # continuation or a comment ending in `\`), else check whether the
-        # preceding non-comment line could end in a dot/scope call operator.
-        if b == 10
-          return true if backslash_continuation_nl?(bytes, j)
-
-          return preceding_line_ends_with_call_dot?(bytes, j)
-        end
-
-        # Handle dot-call operators (`1.+(2)`, `1&.+(2)`, `1::+(2)`).
-        if b == 46 # `.`
-          j -= 1
-          j -= 1 if j >= 0 && bytes.getbyte(j) == 38 # `&.`
-          j = skip_hws_backward(bytes, j)
-          return false if j < 0
-          return true if bytes.getbyte(j) == 10 # multiline dot call: conservative
-
-          b = bytes.getbyte(j)
-        elsif b == 58 && j > 0 && bytes.getbyte(j - 1) == 58 # `::`
-          j = skip_hws_backward(bytes, j - 2)
-          return false if j < 0
-          return true if bytes.getbyte(j) == 10
-
-          b = bytes.getbyte(j)
-        end
-
-        return true if (b >= 48 && b <= 57) || b == 41 || b == 64 || b == 126 # `0-9`, `)`, `@`, `~`
-
-        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
-          k = j
-          while k > 0
-            pb = bytes.getbyte(k - 1)
-            break unless (pb >= 65 && pb <= 90) || (pb >= 97 && pb <= 122) || (pb >= 48 && pb <= 57) || pb == 95 || pb >= 128
-
-            k -= 1
-          end
-          first = bytes.getbyte(k)
-          return true if (first >= 65 && first <= 90) || first >= 128
-          return true if first == 48 && k < j && ((nb = bytes.getbyte(k + 1)) == 120 || nb == 88)
-        end
-
-        false
-      end
-
-      def preceding_line_ends_with_call_dot?(bytes, nl_idx)
-        line_end = nl_idx
-        while line_end > 0
-          prev_nl = bytes.rindex("\n".b, line_end - 1)
-          line_start = prev_nl ? prev_nl + 1 : 0
-          # Skip leading horizontal whitespace on the previous line.
-          first = line_start
-          while first < line_end && ((fb = bytes.getbyte(first)) == 32 || fb == 9 || fb == 13 || fb == 12 || fb == 11)
-            first += 1
-          end
-          # Blank or full-line comment: keep looking at earlier lines.
-          if first >= line_end || bytes.getbyte(first) == 35
-            return false unless prev_nl
-
-            line_end = prev_nl
-            next
-          end
-          # Strip trailing whitespace and check for trailing `.` or `::`.
-          last = line_end - 1
-          last -= 1 while last >= first && ((lb = bytes.getbyte(last)) == 32 || lb == 9 || lb == 13 || lb == 12 || lb == 11)
-          return true if bytes.getbyte(last) == 46 || bytes.getbyte(last) == 92 # `.` or `\`
-          return true if bytes.getbyte(last) == 58 && last > first && bytes.getbyte(last - 1) == 58 # `::`
-
-          # If the line contains `#` (possibly an inline comment after `.` or `::`,
-          # or `#` inside a string before a real comment), fall back conservatively
-          # whenever `.` or `::` also appears on the line.
-          hash_idx = bytes.byteindex("#".b, first)
-          if hash_idx && hash_idx < line_end
-            dot_idx = bytes.byteindex(".".b, first)
-            return true if dot_idx && dot_idx < line_end
-
-            colon_idx = bytes.byteindex("::".b, first)
-            return true if colon_idx && colon_idx < line_end
-          end
-          return false
-        end
-        false
-      end
-
-      def valid_const_target_before?(bytes, idx)
-        j = skip_hws_backward(bytes, idx - 1)
-        return false if j < 0
-
-        b = bytes.getbyte(j)
-        return true if b == 10 && backslash_continuation_nl?(bytes, j)
-        return false unless (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b >= 128
-
-        k = j
-        while k > 0
-          pb = bytes.getbyte(k - 1)
-          break unless (pb >= 65 && pb <= 90) || (pb >= 97 && pb <= 122) || (pb >= 48 && pb <= 57) || pb == 95 || pb >= 128
-
-          k -= 1
-        end
-        first = bytes.getbyte(k)
-        return false unless (first >= 65 && first <= 90) || first >= 128
-
-        # `Foo::BAR = 1` is ConstantPathWriteNode, which does not populate @const_ints.
-        !(k >= 2 && bytes.getbyte(k - 1) == 58 && bytes.getbyte(k - 2) == 58)
-      end
-
-      def skip_hws_backward(bytes, j)
-        while j >= 0
-          b = bytes.getbyte(j)
-          break unless b == 32 || b == 9 || b == 13 || b == 12 || b == 11
-
-          j -= 1
-        end
-        j
-      end
-
-      def backslash_continuation_nl?(bytes, nl_idx)
-        return false if nl_idx <= 0
-
-        prev = bytes.getbyte(nl_idx - 1)
-        prev == 92 || (prev == 13 && nl_idx > 1 && bytes.getbyte(nl_idx - 2) == 92)
+        line = bytes.byterindex(CODE_LINE_RE, start - 1)
+        line && UNFINISHED_LINE_RE.match?(bytes.byteslice(line...bytes.byteindex("\n", line)))
       end
 
       def may_have_untyped_screen_hash?(entry, in_screen_path)
@@ -682,14 +459,8 @@ module InstantRecord
         EMPTY_HASH_LIT_RE.match?(bytes)
       end
 
-      def may_ref_server_only?(entry, so_last_re, so_key_segments)
-        return false unless so_last_re
-        return true unless entry.ascii_compat
-
-        bytes = entry.bytes
-        return false unless so_last_re.match?(bytes)
-
-        so_key_segments.any? { |segs| segs.all? { |s| bytes.include?(s) } }
+      def may_ref_server_only?(entry, names)
+        !entry.ascii_compat || names.spelled_in?(entry.bytes)
       end
 
       # --- Constant definitions ---
@@ -704,11 +475,7 @@ module InstantRecord
           parsed = entry.parsed
           next unless parsed.success?
 
-          offsets =
-            if entry.ascii_compat && entry.bytes.bytesize >= 1024 && !HEREDOC_START_RE.match?(entry.bytes)
-              collect_literal_offsets(entry.bytes, SERVER_ONLY)
-            end
-          visitor.scan(entry.rel, parsed.value, offsets)
+          visitor.scan(entry.rel, parsed.value)
         end
 
         defs
@@ -719,76 +486,25 @@ module InstantRecord
         return defs if names.empty?
 
         remaining = Set.new(names)
-        words = last_segments(remaining)
-        words_re = build_union_regex(words)
-        def_re = build_const_def_regex(words)
-        key_segments = remaining.map { |name| name.split("::").map(&:b).uniq }
         visitor = ClientDefVisitor.new(defs, remaining)
+        filter = NameFilter.new(remaining)
 
         entries.each do |entry|
-          next unless may_define_any_const?(entry, words_re, def_re, key_segments)
+          next unless may_define_any_const?(entry, filter)
 
           parsed = entry.parsed
           next unless parsed.success?
 
-          before_size = defs.size
-          bytes = entry.bytes
-          offsets =
-            if entry.ascii_compat && bytes.bytesize >= 1024 && !HEREDOC_START_RE.match?(bytes)
-              collect_regex_offsets(bytes, words_re)
-            end
-          visitor.scan(parsed.value, offsets, has_server_only: !entry.ascii_compat || bytes.include?(SERVER_ONLY))
+          visitor.scan(parsed.value)
+          next unless remaining.intersect?(defs)
 
-          if defs.size > before_size
-            remaining.subtract(defs)
-            break if remaining.empty?
+          remaining.subtract(defs)
+          break if remaining.empty?
 
-            words = last_segments(remaining)
-            words_re = build_union_regex(words)
-            def_re = build_const_def_regex(words)
-            key_segments = remaining.map { |name| name.split("::").map(&:b).uniq }
-          end
+          filter = NameFilter.new(remaining)
         end
 
         defs
-      end
-
-      # A definition spells the last segment of its name, so a file without the
-      # word holds none.
-      def last_segments(names)
-        names.map { |name| name.rpartition("::").last.b }.uniq
-      end
-
-      def build_union_regex(words)
-        Regexp.new(words.map { |w| Regexp.escape(w) }.join("|"), Regexp::NOENCODING)
-      end
-
-      def build_const_def_regex(words)
-        alt = words.map { |w| Regexp.escape(w) }.join("|")
-        Regexp.new(
-          "(?<![A-Za-z0-9_\\x80-\\xFF])(?:(?:class|module)(?![A-Za-z0-9_\\x80-\\xFF])#{WS_CMT}(?:::#{WS_CMT})?(?:[A-Z\\x80-\\xFF][A-Za-z0-9_\\x80-\\xFF]*#{WS_CMT}::#{WS_CMT})*(?:#{alt})(?![A-Za-z0-9_\\x80-\\xFF])|(?:#{alt})(?![A-Za-z0-9_\\x80-\\xFF])#{HWS}(?:(?:\\|\\||&&|[+\\-*\\/%&|^]|<<|>>|\\*\\*)=|=(?![=>~])))",
-          Regexp::NOENCODING
-        )
-      end
-
-      def collect_literal_offsets(bytes, needle)
-        offsets = []
-        pos = 0
-        while (idx = bytes.byteindex(needle, pos))
-          offsets << idx
-          pos = idx + needle.bytesize
-        end
-        offsets
-      end
-
-      def collect_regex_offsets(bytes, regex)
-        offsets = []
-        pos = 0
-        while (idx = bytes.byteindex(regex, pos))
-          offsets << idx
-          pos = idx + 1
-        end
-        offsets
       end
 
       # Shared helper methods mixed into AST visitors.
@@ -818,38 +534,6 @@ module InstantRecord
             name
           else
             "#{namespace.join('::')}::#{name}"
-          end
-        end
-
-        def has_candidate_in?(start_off, end_off)
-          return false if end_off <= @cand_min || start_off > @cand_max
-          return true if @cand_single
-
-          offsets = @candidate_offsets
-          lo = 0
-          hi = offsets.length - 1
-          while lo <= hi
-            mid = (lo + hi) >> 1
-            off = offsets[mid]
-            if off < start_off
-              lo = mid + 1
-            elsif off >= end_off
-              hi = mid - 1
-            else
-              return true
-            end
-          end
-          false
-        end
-
-        def set_candidate_offsets(offsets)
-          if offsets && !offsets.empty?
-            @candidate_offsets = offsets
-            @cand_min = offsets[0]
-            @cand_max = offsets[-1]
-            @cand_single = offsets.length == 1
-          else
-            @candidate_offsets = nil
           end
         end
       end
@@ -897,22 +581,15 @@ module InstantRecord
         def visit_keyword_hash_node(node)
           node.elements.each { |e| e.accept(self) }
         end
-
-        def visit_hash_node(node)
-          node.elements.each { |e| e.accept(self) }
-        end
-
-        def visit_array_node(node)
-          node.elements.each { |e| e.accept(self) }
-        end
+        alias visit_hash_node visit_keyword_hash_node
+        alias visit_array_node visit_keyword_hash_node
 
         def visit_local_variable_write_node(node)
           node.value.accept(self)
         end
-
-        def visit_instance_variable_write_node(node)
-          node.value.accept(self)
-        end
+        alias visit_instance_variable_write_node visit_local_variable_write_node
+        alias visit_optional_parameter_node visit_local_variable_write_node
+        alias visit_optional_keyword_parameter_node visit_local_variable_write_node
 
         def visit_interpolated_string_node(node)
           node.parts.each { |p| p.accept(self) }
@@ -921,6 +598,8 @@ module InstantRecord
         def visit_embedded_statements_node(node)
           node.statements&.accept(self)
         end
+        alias visit_else_node visit_embedded_statements_node
+        alias visit_ensure_node visit_embedded_statements_node
 
         def visit_parentheses_node(node)
           node.body&.accept(self)
@@ -934,11 +613,7 @@ module InstantRecord
           node.left.accept(self)
           node.right.accept(self)
         end
-
-        def visit_or_node(node)
-          node.left.accept(self)
-          node.right.accept(self)
-        end
+        alias visit_or_node visit_and_node
 
         def visit_begin_node(node)
           node.statements&.accept(self)
@@ -954,17 +629,27 @@ module InstantRecord
           node.subsequent&.accept(self)
         end
 
-        def visit_else_node(node)
-          node.statements&.accept(self)
-        end
-
-        def visit_ensure_node(node)
-          node.statements&.accept(self)
-        end
-
         def visit_block_node(node)
           node.parameters&.accept(self)
           node.body&.accept(self)
+        end
+
+        def visit_call_node(node)
+          node.receiver&.accept(self)
+          node.arguments&.accept(self)
+          node.block&.accept(self)
+        end
+
+        def visit_if_node(node)
+          node.predicate.accept(self)
+          node.statements&.accept(self)
+          node.subsequent&.accept(self)
+        end
+
+        def visit_unless_node(node)
+          node.predicate.accept(self)
+          node.statements&.accept(self)
+          node.else_clause&.accept(self)
         end
 
         def visit_block_parameters_node(node)
@@ -975,147 +660,53 @@ module InstantRecord
           node.optionals.each { |o| o.accept(self) }
           node.keywords.each { |k| k.accept(self) }
         end
-
-        def visit_optional_parameter_node(node)
-          node.value.accept(self)
-        end
-
-        def visit_optional_keyword_parameter_node(node)
-          node.value.accept(self)
-        end
       end
       private_constant :FastVisitor
 
-      # Shared constant-definition scanner with candidate-offset subtree pruning.
+      # Shared constant-definition scanner. Subclasses set @namespace and record.
       class DefVisitor < FastVisitor
         def visit_integer_node(_); end
         def visit_constant_read_node(_); end
 
-        def visit_def_node(node)
-          return if prune_node?(node)
-
-          node.receiver&.accept(self)
-          node.parameters&.accept(self)
-          node.body&.accept(self)
-        end
-
         def visit_class_node(node)
-          return if prune_node?(node)
-
           name = defined_name(node, @namespace)
-          record_named_const(name, node) if name
+          record(name, node) if name
           outer = @namespace
-          @namespace = name ? name.split("::") : outer
+          @namespace = name.split("::") if name
           node.body&.accept(self)
           @namespace = outer
         end
-
-        def visit_module_node(node)
-          return if prune_node?(node)
-
-          name = defined_name(node, @namespace)
-          record_named_const(name, node) if name
-          outer = @namespace
-          @namespace = name ? name.split("::") : outer
-          node.body&.accept(self)
-          @namespace = outer
-        end
+        alias visit_module_node visit_class_node
 
         def visit_constant_write_node(node)
-          record_const(node)
-          node.value.accept(self)
+          name = defined_name(node, @namespace)
+          record(name, node) if name
+          visit_child_nodes(node)
         end
-
-        def visit_constant_or_write_node(node)
-          record_const(node)
-          node.value.accept(self)
-        end
-
-        def visit_constant_and_write_node(node)
-          record_const(node)
-          node.value.accept(self)
-        end
-
-        def visit_constant_operator_write_node(node)
-          record_const(node)
-          node.value.accept(self)
-        end
-
-        def visit_constant_path_write_node(node)
-          record_const(node)
-          node.target.accept(self)
-          node.value.accept(self)
-        end
-
-        def visit_constant_path_or_write_node(node)
-          record_const(node)
-          node.target.accept(self)
-          node.value.accept(self)
-        end
-
-        def visit_constant_path_and_write_node(node)
-          record_const(node)
-          node.target.accept(self)
-          node.value.accept(self)
-        end
-
-        def visit_constant_path_operator_write_node(node)
-          record_const(node)
-          node.target.accept(self)
-          node.value.accept(self)
-        end
-
-        def visit_if_node(node)
-          return if prune_node?(node)
-
-          node.predicate.accept(self)
-          node.statements&.accept(self)
-          node.subsequent&.accept(self)
-        end
-
-        def visit_unless_node(node)
-          return if prune_node?(node)
-
-          node.predicate.accept(self)
-          node.statements&.accept(self)
-          node.else_clause&.accept(self)
-        end
-
-        def visit_begin_node(node)
-          return if prune_node?(node)
-
-          super
-        end
-
-        def visit_block_node(node)
-          return if prune_node?(node)
-
-          super
-        end
+        alias visit_constant_or_write_node visit_constant_write_node
+        alias visit_constant_and_write_node visit_constant_write_node
+        alias visit_constant_operator_write_node visit_constant_write_node
+        alias visit_constant_path_write_node visit_constant_write_node
+        alias visit_constant_path_or_write_node visit_constant_write_node
+        alias visit_constant_path_and_write_node visit_constant_write_node
+        alias visit_constant_path_operator_write_node visit_constant_write_node
       end
       private_constant :DefVisitor
 
-      # Fast Prism::Visitor for collecting constant definitions inside `server_only` blocks.
+      # Collects constant definitions inside `server_only` blocks.
       class ServerOnlyDefVisitor < DefVisitor
         def initialize(defs)
           @defs = defs
-          @rel = nil
-          @namespace = []
-          @in_server_only = false
-          @candidate_offsets = nil
         end
 
-        def scan(rel, root, candidate_offsets)
+        def scan(rel, root)
           @rel = rel
           @namespace = []
           @in_server_only = false
-          set_candidate_offsets(candidate_offsets)
           root.accept(self)
         end
 
         def visit_call_node(node)
-          return if prune_node?(node)
-
           if server_only_call?(node)
             outer = @in_server_only
             @in_server_only = true
@@ -1131,46 +722,26 @@ module InstantRecord
 
         private
 
-        def prune_node?(node)
-          return false if @in_server_only || !@candidate_offsets
-
-          loc = node.location
-          !has_candidate_in?(loc.start_offset, loc.end_offset)
-        end
-
-        def record_const(node)
-          return unless @in_server_only
-
-          name = defined_name(node, @namespace)
-          record_named_const(name, node) if name
-        end
-
-        def record_named_const(name, node)
+        def record(name, node)
           @defs[name] ||= "#{@rel}:#{node.location.start_line}" if @in_server_only
         end
       end
       private_constant :ServerOnlyDefVisitor
 
-      # Fast Prism::Visitor for collecting client-side definitions matching target constants.
+      # Collects client-side definitions of the target constants.
       class ClientDefVisitor < DefVisitor
         def initialize(defs, target_set)
           @defs = defs
           @target_set = target_set
-          @namespace = []
-          @candidate_offsets = nil
-          @has_server_only = false
         end
 
-        def scan(root, candidate_offsets, has_server_only:)
+        def scan(root)
           @namespace = []
-          @has_server_only = has_server_only
-          set_candidate_offsets(candidate_offsets)
           root.accept(self)
         end
 
         def visit_call_node(node)
-          return if prune_node?(node)
-          return if @has_server_only && server_only_call?(node)
+          return if server_only_call?(node)
 
           node.receiver&.accept(self)
           node.arguments&.accept(self)
@@ -1179,19 +750,7 @@ module InstantRecord
 
         private
 
-        def prune_node?(node)
-          return false unless @candidate_offsets
-
-          loc = node.location
-          !has_candidate_in?(loc.start_offset, loc.end_offset)
-        end
-
-        def record_const(node)
-          name = defined_name(node, @namespace)
-          record_named_const(name, node) if name
-        end
-
-        def record_named_const(name, _node)
+        def record(name, _node)
           @defs.add(name) if @target_set.include?(name)
         end
       end
@@ -1205,7 +764,7 @@ module InstantRecord
           @server_only_leaf_syms = server_only_leaf_syms
         end
 
-        def lint_file(rel, root, in_screen_path:, need_int:, need_screen:, need_so:, has_browser:, has_server_only:)
+        def lint_file(rel, root, in_screen_path:, need_int:, need_screen:, need_so:)
           @rel = rel
           @namespace = []
           @namespace_so_hit = nil
@@ -1214,8 +773,6 @@ module InstantRecord
           @need_screen = need_screen
           @need_so = need_so
           @track_namespace = need_int || need_so
-          @has_browser = has_browser
-          @has_server_only = has_server_only
           @const_ints = {}
           @empty_hash_helpers = nil
           @empty_hash_locals = nil
@@ -1227,13 +784,14 @@ module InstantRecord
 
         # Semantic rule visitors
         def visit_call_node(node)
-          return if @has_server_only && server_only_call?(node)
+          return if server_only_call?(node)
 
           if @need_int && OVERFLOW_OPS[node.name] && node.block.nil? && int_receiver_candidate?(node.receiver)
             check_int_call(node)
           end
           check_screen_call(node) if @in_screen
 
+          # Not super: a frame less per call, so a longer chain can be read.
           node.receiver&.accept(self)
           node.arguments&.accept(self)
           node.block&.accept(self)
@@ -1243,7 +801,7 @@ module InstantRecord
           return unless @need_int
 
           val = node.value
-          return if val <= INT32_MAX && val >= INT32_MIN
+          return if int32?(val)
           return if @reported_int_nodes&.include?(node)
 
           (@reported_int_nodes ||= Set.new.compare_by_identity).add(node)
@@ -1251,37 +809,22 @@ module InstantRecord
         end
 
         def visit_if_node(node)
-          if @has_browser
-            case browser_predicate(node.predicate)
-            when true
-              node.statements&.accept(self)
-              return
-            when false
-              node.subsequent&.accept(self)
-              return
-            end
+          case browser_predicate(node.predicate)
+          when true then node.statements&.accept(self)
+          when false then node.subsequent&.accept(self)
+          else
+            node.predicate.accept(self)
+            node.statements&.accept(self)
+            node.subsequent&.accept(self)
           end
-
-          node.predicate.accept(self)
-          node.statements&.accept(self)
-          node.subsequent&.accept(self)
         end
 
         def visit_unless_node(node)
-          if @has_browser
-            case browser_predicate(node.predicate)
-            when true
-              node.else_clause&.accept(self)
-              return
-            when false
-              node.statements&.accept(self)
-              return
-            end
+          case browser_predicate(node.predicate)
+          when true then node.else_clause&.accept(self)
+          when false then node.statements&.accept(self)
+          else super
           end
-
-          node.predicate.accept(self)
-          node.statements&.accept(self)
-          node.else_clause&.accept(self)
         end
 
         def visit_class_node(node)
@@ -1324,7 +867,7 @@ module InstantRecord
         end
 
         def visit_instance_variable_write_node(node)
-          if @in_screen && SCREEN_HASH_IVARS_MAP[node.name] && empty_hash_literal?(node.value)
+          if @in_screen && SCREEN_HASH_IVARS.include?(node.name) && empty_hash_literal?(node.value)
             report_untyped_hash(node, "#{node.name} = {}")
           end
           node.value.accept(self)
@@ -1333,7 +876,7 @@ module InstantRecord
         def visit_constant_write_node(node)
           if @need_int
             value = eval_const_int(node.value)
-            if value.is_a?(Integer) && value >= INT32_MIN && value <= INT32_MAX
+            if int32?(value)
               name = defined_name(node, @namespace)
               @const_ints[name] = value if name
             end
@@ -1345,21 +888,9 @@ module InstantRecord
           node.target.parent&.accept(self)
           node.value.accept(self)
         end
-
-        def visit_constant_path_or_write_node(node)
-          node.target.parent&.accept(self)
-          node.value.accept(self)
-        end
-
-        def visit_constant_path_and_write_node(node)
-          node.target.parent&.accept(self)
-          node.value.accept(self)
-        end
-
-        def visit_constant_path_operator_write_node(node)
-          node.target.parent&.accept(self)
-          node.value.accept(self)
-        end
+        alias visit_constant_path_or_write_node visit_constant_path_write_node
+        alias visit_constant_path_and_write_node visit_constant_path_write_node
+        alias visit_constant_path_operator_write_node visit_constant_path_write_node
 
         def visit_constant_path_node(node)
           if @need_so
@@ -1467,23 +998,19 @@ module InstantRecord
         def check_int_call(node)
           return if @reported_int_nodes&.include?(node)
 
-          args_node = node.arguments
-          if args_node.nil?
-            lhs = eval_const_int(node.receiver)
-            return unless lhs.is_a?(Integer) && lhs >= INT32_MIN && lhs <= INT32_MAX
+          args = node.arguments&.arguments
+          return if args && args.length != 1
 
-            value = eval_unary(node.name, lhs)
-          else
-            args = args_node.arguments
-            return unless args.length == 1
+          lhs = eval_const_int(node.receiver)
+          return unless int32?(lhs)
 
-            lhs = eval_const_int(node.receiver)
-            return unless lhs.is_a?(Integer) && lhs >= INT32_MIN && lhs <= INT32_MAX
-
+          if args
             rhs = eval_const_int(args[0])
-            return unless rhs.is_a?(Integer) && rhs >= INT32_MIN && rhs <= INT32_MAX
+            return unless int32?(rhs)
 
             value = eval_binary(node.name, lhs, rhs)
+          else
+            value = eval_unary(node.name, lhs)
           end
 
           return unless overflow?(value)
@@ -1506,8 +1033,12 @@ module InstantRecord
           node.compact_child_nodes.each { |child| mark_subtree_reported(child) }
         end
 
+        def int32?(value)
+          value.is_a?(Integer) && INT32_RANGE.cover?(value)
+        end
+
         def overflow?(value)
-          value == :overflow || (value.is_a?(Integer) && (value > INT32_MAX || value < INT32_MIN))
+          !value.nil? && !int32?(value)
         end
 
         def eval_const_int(node)
@@ -1546,21 +1077,19 @@ module InstantRecord
 
         def find_const_int(node)
           name = AstLowerer.constant_name(node)
-          return unless name
+          lookup(name) { |full_name| @const_ints[full_name] } if name
+        end
 
-          if name.start_with?("::")
-            return @const_ints[name.delete_prefix("::")]
+        # What the block gives for the innermost full name that a constant
+        # written as `name` can have here.
+        def lookup(name)
+          return yield(name.delete_prefix("::")) if name.start_with?("::")
+
+          @namespace.length.downto(1) do |depth|
+            found = yield("#{@namespace.first(depth).join('::')}::#{name}")
+            return found if found
           end
-          return @const_ints[name] if @namespace.empty?
-
-          depth = @namespace.length
-          while depth > 0
-            full = "#{@namespace.first(depth).join('::')}::#{name}"
-            return @const_ints[full] if @const_ints.key?(full)
-
-            depth -= 1
-          end
-          @const_ints[name]
+          yield(name)
         end
 
         def eval_unary(name, value)
@@ -1604,8 +1133,7 @@ module InstantRecord
           name = AstLowerer.constant_name(superclass)
           return false unless name
 
-          name = name.delete_prefix("::") if name.start_with?("::")
-          SCREEN_SUPERCLASSES.key?(name)
+          SCREEN_SUPERCLASSES.include?(name.delete_prefix("::"))
         end
 
         def collect_empty_hash_helpers(class_node)
@@ -1636,13 +1164,13 @@ module InstantRecord
         end
 
         def check_screen_default(param, snippet)
-          return unless SCREEN_HASH_KEYS_MAP[param.name] && empty_hash_literal?(param.value)
+          return unless SCREEN_HASH_KEYS.include?(param.name) && empty_hash_literal?(param.value)
 
           report_untyped_hash(param, snippet)
         end
 
         def check_screen_call(call_node)
-          if @empty_hash_locals && HASH_MUTATION_OPS[call_node.name] && call_node.receiver.is_a?(Prism::LocalVariableReadNode)
+          if @empty_hash_locals && HASH_MUTATION_OPS.include?(call_node.name) && call_node.receiver.is_a?(Prism::LocalVariableReadNode)
             @empty_hash_locals.delete(call_node.receiver.name)
           end
 
@@ -1650,7 +1178,7 @@ module InstantRecord
           return unless args_node
 
           args = args_node.arguments
-          if SCREEN_HASH_SETTERS_MAP[call_node.name]
+          if SCREEN_HASH_SETTERS.include?(call_node.name)
             report_untyped_hash(args[0], "#{call_node.name} {}") if untyped_hash_expr?(args[0])
             return
           end
@@ -1662,7 +1190,7 @@ module InstantRecord
               next unless assoc.is_a?(Prism::AssocNode) && assoc.key.is_a?(Prism::SymbolNode)
 
               key = assoc.key.unescaped.to_sym
-              if SCREEN_HASH_KEYS_MAP[key] && untyped_hash_expr?(assoc.value)
+              if SCREEN_HASH_KEYS.include?(key) && untyped_hash_expr?(assoc.value)
                 report_untyped_hash(assoc.value, "#{key}: #{assoc.value.slice}")
               end
             end
@@ -1690,10 +1218,10 @@ module InstantRecord
 
           case node
           when Prism::LocalVariableReadNode
-            @empty_hash_locals ? @empty_hash_locals.include?(node.name) : false
+            @empty_hash_locals&.include?(node.name)
           when Prism::CallNode
             node.receiver.nil? && node.arguments.nil? && node.block.nil? &&
-              (@empty_hash_helpers ? @empty_hash_helpers.include?(node.name) : false)
+              @empty_hash_helpers&.include?(node.name)
           when Prism::IfNode
             untyped_hash_expr?(node.statements) || untyped_hash_expr?(node.subsequent)
           when Prism::UnlessNode
@@ -1723,7 +1251,7 @@ module InstantRecord
           name = AstLowerer.constant_name(node)
           return unless name
 
-          matched = find_matching_server_only_constant(name)
+          matched = lookup(name) { |full_name| matching_server_only_constant(full_name) }
           return unless matched
 
           defined_at = @server_only[matched]
@@ -1733,23 +1261,6 @@ module InstantRecord
             node: node,
             message: "Shared/client code references server_only constant `#{matched}`#{origin}; wrap in `server_only` or define a client counterpart."
           )
-        end
-
-        def find_matching_server_only_constant(name)
-          if name.start_with?("::")
-            return matching_server_only_constant(name.delete_prefix("::"))
-          end
-          return matching_server_only_constant(name) if @namespace.empty?
-
-          depth = @namespace.length
-          while depth > 0
-            full = "#{@namespace.first(depth).join('::')}::#{name}"
-            matched = matching_server_only_constant(full)
-            return matched if matched
-
-            depth -= 1
-          end
-          matching_server_only_constant(name)
         end
 
         # The name itself or the closest namespace around it that is server_only:
