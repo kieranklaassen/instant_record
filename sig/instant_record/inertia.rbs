@@ -24,6 +24,7 @@ module InstantRecord
       def self.for_request: (String component, ActionDispatch::Request? request, ?version: String) -> InstantRecord::Inertia::Page
       def self.header_list: (String value) -> Array[String]
       def self.quote: (String value) -> String
+      def self.escape: (String char) -> String
       def self.json_strings: (Array[String] values) -> String
 
       def initialize: (String component, String url, bool inertia, String partial_component, String partial_data, String partial_except, ?String version) -> void

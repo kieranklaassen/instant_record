@@ -20,6 +20,10 @@ module InstantRecord
     class Page
       HEX = "0123456789abcdef".freeze
 
+      # What JSON does not take as it is. A copy of Native::Node's: each file
+      # loads without the other.
+      ESCAPED = /["\\\x00-\x1f]/
+
       attr_reader :component, :url, :version
 
       def self.for_request(component, request, version: "")
@@ -51,28 +55,28 @@ module InstantRecord
         out
       end
 
+      # Broken UTF-8 goes through character by character: the compiled app
+      # writes it as it is, and a regular expression refuses it.
       def self.quote(value)
+        return "\"" + value.gsub(ESCAPED) { |char| escape(char) } + "\"" if value.valid_encoding?
+
         out = +"\""
-        value.each_char do |char|
-          code = char.ord
-          if char == "\""
-            out << "\\\""
-          elsif char == "\\"
-            out << "\\\\"
-          elsif char == "\n"
-            out << "\\n"
-          elsif char == "\r"
-            out << "\\r"
-          elsif char == "\t"
-            out << "\\t"
-          elsif code < 32
-            out << "\\u00" << HEX[code / 16] << HEX[code % 16]
-          else
-            out << char
-          end
-        end
+        value.each_char { |char| out << escape(char) }
         out << "\""
         out
+      end
+
+      def self.escape(char)
+        case char
+        when "\"" then "\\\""
+        when "\\" then "\\\\"
+        when "\n" then "\\n"
+        when "\r" then "\\r"
+        when "\t" then "\\t"
+        else
+          code = char.ord
+          code < 32 ? "\\u00" + HEX[code / 16] + HEX[code % 16] : char
+        end
       end
 
       def self.json_strings(values)
