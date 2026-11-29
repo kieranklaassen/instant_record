@@ -37,6 +37,10 @@ class MailAccess
     def reply(parent, words)
       Mailbox.open_demo(@inbox).append!(id: SecureRandom.uuid, author: @member, attributes: { kind: "reply", parent_id: parent, body: words })
     end
+
+    def write(subject, words)
+      Mailbox.open_demo(@inbox).append!(id: SecureRandom.uuid, author: @member, attributes: { kind: "message", address: address, subject: subject, body: words })
+    end
   end
 
   client_only do
@@ -47,5 +51,14 @@ class MailAccess
     def reply(parent, words)
       MailEntry.create!(mailbox_id: @inbox, author: @member, kind: "reply", parent_id: parent, body: words)
     end
+
+    def write(subject, words)
+      MailEntry.create!(mailbox_id: @inbox, author: @member, kind: "message", address: address, subject: subject, body: words)
+    end
   end
+
+  private
+
+  # A persona has no address of its own.
+  def address = @member + "@example.test"
 end

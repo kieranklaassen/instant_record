@@ -8,8 +8,7 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
 
   test "the Inbox's project is what the generator writes for the files in its folder" do
     project = InstantRecord::Native::XcodeProject.new(folder: INBOX, name: "Inbox", bundle_id: "dev.instantrecord.Inbox",
-      package: "../InstantRecordNative", headers: "../../../compiled/pipeline/native", libraries: "../../../compiled/.build-native",
-      packages: { "Feedback" => "../../../../swift-libraries/feedback" })
+      package: "../InstantRecordNative", headers: "../../../compiled/pipeline/native", libraries: "../../../compiled/.build-native")
 
     expected_pbxproj = File.read(File.join(INBOX, "Inbox.xcodeproj/project.pbxproj"))
     expected_scheme = File.read(File.join(INBOX, "Inbox.xcodeproj/xcshareddata/xcschemes/Inbox.xcscheme"))
@@ -64,12 +63,12 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
       FileUtils.mkdir_p(File.join(folder, "Shop"))
       File.write(File.join(folder, "Shop/ShopApp.swift"), "")
       pbxproj = InstantRecord::Native::XcodeProject.new(folder: folder, name: "Shop", bundle_id: "com.example.Shop", package: "../pkg", headers: "../h", libraries: "../lib",
-        packages: { "Feedback" => "../../feedback" }).pbxproj
+        packages: { "Maps" => "../../maps" }).pbxproj
 
       assert_includes pbxproj, "relativePath = ../pkg;"
-      assert_includes pbxproj, "relativePath = ../../feedback;"
-      assert_includes pbxproj, "productName = Feedback;"
-      assert_includes pbxproj, "/* Feedback in Frameworks */,"
+      assert_includes pbxproj, "relativePath = ../../maps;"
+      assert_includes pbxproj, "productName = Maps;"
+      assert_includes pbxproj, "/* Maps in Frameworks */,"
       assert_equal pbxproj.scan(/^\t\t(1D\h{22}) /).flatten.size, pbxproj.scan(/^\t\t(1D\h{22}) /).flatten.uniq.size, "two objects share an id"
     end
   end
@@ -193,11 +192,11 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
       pbxproj = InstantRecord::Native::XcodeProject.new(
         folder: folder, name: "Shop", bundle_id: "com.example.Shop",
         package: "../pkg", headers: "../h", libraries: "../lib",
-        packages: { "Feedback" => "../../feedback", "Analytics" => "../../analytics", "Logging" => "../logging" }
+        packages: { "Maps" => "../../maps", "Analytics" => "../../analytics", "Logging" => "../logging" }
       ).pbxproj
 
-      expected_products = %w[InstantRecordNative Feedback Analytics Logging]
-      expected_paths = %w[../pkg ../../feedback ../../analytics ../logging]
+      expected_products = %w[InstantRecordNative Maps Analytics Logging]
+      expected_paths = %w[../pkg ../../maps ../../analytics ../logging]
 
       assert_equal expected_products, section(pbxproj, "PBXFrameworksBuildPhase").scan(%r{/\* (\S+) in Frameworks \*/}).flatten
       assert_equal expected_products, section(pbxproj, "XCSwiftPackageProductDependency").scan(/productName = (\S+);/).flatten

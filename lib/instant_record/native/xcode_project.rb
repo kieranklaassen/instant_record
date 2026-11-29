@@ -21,7 +21,7 @@ module InstantRecord
     # instant_record_native.h, and the folder whose `iphonesimulator`
     # subfolder holds the built libraries. `packages` are other Swift
     # packages the app links, each product's name with its path from
-    # `folder`: `packages: { "Feedback" => "../../feedback" }`. With no
+    # `folder`: `packages: { "Maps" => "../../maps" }`. With no
     # `libraries` the app holds no compiled Ruby: its pages come from a server.
     # `pages` is a folder whose files the app carries as `Pages`: the styles
     # and scripts of pages drawn on the device.
