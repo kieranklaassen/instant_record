@@ -136,6 +136,28 @@ class DualRuntimeParityTest < Minitest::Test
     end
   end
 
+  def test_select_runtimes_names_the_missing_artifact_of_a_requested_runtime
+    missing = InstantRecord::Testing::Artifacts.new
+    library = InstantRecord::Testing.shared_library_name
+
+    wasm = assert_raises(InstantRecord::Testing::Error) do
+      InstantRecord::Testing.select_runtimes(requested: "cruby, WASM", artifacts: missing)
+    end
+    assert_equal "Wasm runtime requested but app.wasm or WEB_NODE_MODULES is missing " \
+      "(wasm=nil, web_node_modules=nil). Build with `rake compile` or pass WASM_PATH=...", wasm.message
+
+    native = assert_raises(InstantRecord::Testing::Error) do
+      InstantRecord::Testing.select_runtimes(requested: :native, artifacts: missing)
+    end
+    assert_equal "Native C ABI runtime requested but #{library} is missing (native=nil). " \
+      "Build with `rake compile:native` or pass NATIVE_LIB_PATH=...", native.message
+
+    assert_equal [:cruby], InstantRecord::Testing.select_runtimes(requested: " ", artifacts: missing)
+    assert_raises(InstantRecord::Testing::Error) do
+      InstantRecord::Testing.select_runtimes(requested: " ", artifacts: missing, require_compiled: true)
+    end
+  end
+
   def test_parity_suite_passes_end_to_end_on_cruby
     io = StringIO.new
     result = InstantRecord::Testing.verify_parity(runtimes: "cruby", out: io)
