@@ -822,6 +822,178 @@ class StaticLinterTest < ActiveSupport::TestCase
     end
   end
 
+  test "a constant defined in any form is server_only, and shared once client code defines it in any form" do
+    forms = [
+      "class X; end", "module X; end", "X = 1", "X ||= 1", "X &&= 1", "X += 1",
+      "class ::Outer::X; end", "module ::Outer::X; end", "::Outer::X = 1", "::Outer::X ||= 1", "::Outer::X &&= 1", "::Outer::X += 1"
+    ]
+    padding = "def pad = [:a, :b]\n" * 80
+
+    Dir.mktmpdir do |dir|
+      client = File.join(dir, "client.rb")
+      forms.each do |form|
+        File.write(client, padding)
+        File.write(File.join(dir, "server.rb"), "#{padding}module Outer\n  server_only do\n    #{form}\n  end\nend\n")
+        assert_equal({ "Outer::X" => "server.rb:83" }, StaticLinter.collect_server_only_constants(dir), form)
+
+        File.write(client, "#{padding}module Outer\n  if pad\n    begin\n      unless pad then each { #{form} } end\n    end\n  end\nend\n")
+        assert_empty StaticLinter.collect_server_only_constants(dir), form
+      end
+    end
+  end
+
+  test "constants keep server_only definitions by the block they stand in" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "defs.rb"), <<~RUBY)
+        module Outer
+          if server?
+            server_only { A = [B = 1, -> { C = 2 }] }
+          end
+          load(server_only { D = 1 })
+          each { unless client? then server_only { class E; F = 1; end } end }
+          Out = server_only(1) { G = 1 }
+          server_only
+          other.server_only { H = 1 }
+          server_only do
+            server_only { I = 1 }
+            J = 1
+          end
+          K = 1
+        end
+        L = 1
+      RUBY
+
+      assert_equal(
+        { "Outer::A" => 3, "Outer::B" => 3, "Outer::C" => 3, "Outer::D" => 5, "Outer::E" => 6, "Outer::E::F" => 6, "Outer::I" => 11, "Outer::J" => 12 },
+        StaticLinter.collect_server_only_constants(dir).transform_values { |at| at.delete_prefix("defs.rb:").to_i }
+      )
+    end
+  end
+
+  test "integers come from the innermost constant of that name" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "lookup.rb"), <<~RUBY)
+        N = 30_000
+        ZERO = 70_000
+        module Outer
+          N = 2
+          ZERO = 0
+          module Inner
+            A = N * 70_000
+            B = ::N * 80_000
+            C = ZERO * 70_000
+            D = ::ZERO * 70_000
+            E = Outer::N * 70_000
+            N = 60_000
+            F = N * 70_000
+          end
+          G = Inner::N * 70_000
+          H = Gone * 70_000
+        end
+      RUBY
+
+      assert_equal [8, 10, 13, 15], StaticLinter.lint(dir, staged: true).diagnostics.map(&:line)
+    end
+  end
+
+  test "an overflowing operand is reported alone, and a call with other arguments is no arithmetic" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "operands.rb"), "[2_147_483_648 + 1,\n 1 + 2_147_483_648,\n 2_147_483_647.+(1, 2),\n 2_147_483_647.+(1) { }]\n")
+
+      assert_equal ["2_147_483_648"] * 2, StaticLinter.lint(dir, staged: true).diagnostics.map { |d| d.message[/Integer "(.+?)"/, 1] }
+    end
+  end
+
+  test "integers grow through operators at the start of a line, and through fourteen small steps" do
+    chain = ->(steps, start: "C0 = 9_999") { "#{start}\n" + (1..steps).map { |i| "C#{i} = C#{i - 1} + C#{i - 1}\n" }.join }
+    sources = {
+      "continued" => "X = 100_000 \\\n  * 30_000\n",
+      "continued_crlf" => "X = 100_000 \\\r\n  * 30_000\r\n",
+      "dot_line" => "X = 100_000.\n\n  # why.\n  *(30_000)\n",
+      "dot_next_line" => "X = 100_000\n  # why\n  .*(30_000)\n",
+      "safe_dot_next_line" => "X = 100_000\n  &.*(30_000)\n",
+      "spaced_dot" => "X = 100_000 . *(30_000)\n",
+      "scope" => "X = 100_000 :: *(30_000)\n",
+      "constant" => "A = 100_000\nX = A * 30_000\n",
+      "unicode_constant" => "É = 100_000\nX = É * 30_000\n",
+      "hex" => "X = 0XFFFFa * 0xffff\n",
+      "root_constant" => "A = 100_000\nX = 30_000 *\n # why\n ::A\n",
+      "comment_like_string" => "foo(\"\n# \"); 100_000 \\\n  * 30_000\n",
+      "comment_like_string_crlf" => "foo(\"\r\n# \"); 100_000 \\\r\n  * 30_000\r\n",
+      "comment_like_line" => "a.b = \"x #\n# \"; 100_000.\n  *(30_000)\n",
+      "eighteen_steps" => chain.call(18),
+      "continued_start" => chain.call(18, start: "C0 \\\n  = # why\n  (9_999)"),
+      "few_steps" => "X = 999_999_999 + 999_999_999 + 999_999_999\n",
+      "few_steps_down" => "X = -999_999_999 - 999_999_999 - 999_999_999\n",
+      "unicode_constant_last" => "É = 100_000\nX = 30_000 * É\n",
+      "parentheses" => "X = (100_000) * 30_000\n"
+    }
+    unchecked = {
+      "seventeen_steps" => chain.call(17),
+      "splat" => "row 1,\n  *ROWS, *(2)\n",
+      "logic" => "A = 30_000 && 30_000 || 30_000\n"
+    }
+
+    Dir.mktmpdir do |dir|
+      sources.merge(unchecked).each { |name, source| File.binwrite(File.join(dir, "#{name}.rb"), source) }
+
+      diagnostics = StaticLinter.lint(dir, staged: true).diagnostics
+      assert_equal sources.keys.sort, diagnostics.map { |d| d.file.delete_suffix(".rb") }
+    end
+  end
+
+  test "reads the encoding of the first two lines, and only there" do
+    ascii = ->(source) { StaticLinter.new(root: ".").send(:ascii_compatible_source?, source.b) }
+
+    ["", "\n# coding: shift_jis\n", "x\n# coding: shift_jis\n", "# a\nx # coding: shift_jis", "# a\n# b\n# coding: shift_jis\n",
+     "# coding: utf-8\n# coding = 'latin1'", "# -*- encoding: US-ASCII -*-", "\xEF\xBB\xBF\t# coding: windows-1252\n"].each { |source| assert ascii.call(source), source.inspect }
+    ["# coding: shift_jis", "#\n # coding: utf-16le", "# coding:\n", "\xEF\xBB\xBF # CODING=euc-jp\n", "# coding: utf-8 coding: big5\n",
+     "x\0"].each { |source| refute ascii.call(source), source.inspect }
+  end
+
+  test "a Screen's untyped hashes are those its own class and method hold" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "scopes.rb"), <<~RUBY)
+        class Scopes < ::InstantRecord::Native::Screen
+          def blank = {}
+          def optional(params = {}, other = {}, args: {}, more: {}, props:) = nil
+          def first
+            local = Hash.new
+            @link_params = ::Hash.new
+            def inner = row(params: local)
+            row "params" => {}, params: local
+            local.store("a", "1")
+            row params: local
+            row({ params: {} }, **{}, args: Hash.new(1))
+            row.args = blank
+            row.params = {}
+          end
+          def second = row(params: local, args: blank, other: {})
+        end
+        class Other < Native::Screen
+          def body = row(args: blank, props: {})
+        end
+        class Plain < Base
+          def body = row(props: {})
+        end
+      RUBY
+
+      assert_equal [[3, "params"], [3, "args"], [6, "@link_params"], [8, "params"], [12, "args="], [15, "args"], [18, "props"]],
+                   StaticLinter.lint(dir, staged: true).diagnostics.map { |d| [d.line, d.message[/\((\S+?)[ :]/, 1]] }
+    end
+  end
+
+  test "constants given by the caller, and files that are not plain ASCII, find the same references" do
+    Dir.mktmpdir do |dir|
+      File.binwrite(File.join(dir, "sjis.rb"), "# coding: shift_jis\nif InstantRecord.browser? then Outer::KEY else Outer::KEY end\nunless !InstantRecord.browser? then Outer::KEY else Outer::KEY end\nserver_only { Outer::KEY }\n")
+      File.write(File.join(dir, "ref.rb"), "module Outer\n  KEY\n  OTHER\nend\nKEY\n")
+
+      found = StaticLinter.lint(dir, staged: true, server_only_constants: { "Outer::KEY" => "x.rb:1" }).diagnostics
+      assert_equal [["ref.rb", 2], ["sjis.rb", 2], ["sjis.rb", 3]], found.map { |d| [d.file, d.line] }
+      assert_empty StaticLinter.lint(dir, staged: true, server_only_constants: {}).diagnostics
+    end
+  end
+
   test "FastVisitor visits every Prism child slot on overridden container nodes" do
     fast_visitor = StaticLinter.const_get(:FastVisitor)
     probe_code = <<~RUBY
