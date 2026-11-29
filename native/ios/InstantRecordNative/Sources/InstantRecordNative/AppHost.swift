@@ -599,7 +599,8 @@ public final class AppHost: ObservableObject {
     private func hydrateFromShell(_ store: Store, fingerprint: String, then: @escaping (Outcome) -> Void) {
         let grantRequest = "GET \(store.endpoint)/shell?fingerprint=\(fingerprint)\n"
         network.async {
-            let grantReply = Reply(self.exchange(grantRequest))
+            // Whose shell it is follows from the account's headers.
+            let grantReply = Reply(self.exchange(Self.withHeaders(grantRequest, store.headers)))
             if grantReply.status == 0 {
                 return self.thread.run { then(Outcome(offline: true)) }
             }
@@ -609,7 +610,7 @@ public final class AppHost: ObservableObject {
                   filePath.hasPrefix("/shell/file"),
                   let cursor = grant["cursor"] as? Int,
                   cursor >= 0,
-                  let fetched = self.download(store.endpoint + filePath),
+                  let fetched = self.download(store.headers.isEmpty ? store.endpoint + filePath : Self.withHeaders(store.endpoint + filePath + "\n", store.headers)),
                   fetched.status == 200,
                   fetched.data.count >= Self.sqliteHeader.count,
                   fetched.data.prefix(Self.sqliteHeader.count) == Self.sqliteHeader

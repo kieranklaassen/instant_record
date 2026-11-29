@@ -697,6 +697,32 @@ final class AppHostTests: XCTestCase {
         XCTAssertEqual(["GET /maya-support/shell?fingerprint=\(fp)", "GET /maya-support/events?after=42&window=0&identity=id-ada"], fetched)
     }
 
+    func testAShellIsAskedForAndFetchedAsTheAccountTheStoreIsFor() {
+        engine.bootstrapped = false
+        engine.shellFingerprint = "fp1"
+        var asked: [String] = []
+        let host = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/nowhere/anna.sqlite3", endpoint: self.support, headers: ["X-Instant-Record-Scope": "anna"]) },
+            exchange: { request in
+                self.lock.withLock { asked.append(request) }
+                return request.contains("/shell?") ? "200\n{\"cursor\":1,\"identity\":\"a\",\"path\":\"/shell/file?token=t\"}" : "200\n"
+            },
+            download: { address in
+                self.lock.withLock { asked.append(address) }
+                return nil
+            },
+            clock: clock,
+            reachability: network
+        )
+        host.start()
+        pass(host)
+
+        XCTAssertEqual(["GET \(support)/shell?fingerprint=fp1", "\(support)/shell/file?token=t", "GET \(support)/bootstrap"], asked.map { String($0.prefix { $0 != "\n" }) })
+        XCTAssertTrue(asked.allSatisfy { $0.contains("\nX-Instant-Record-Scope: anna\n\n") }, "\(asked)")
+    }
+
     func testColdStartFallsBackToBootstrapWhenShellIsMissingOrInvalid() {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ir-shell-fallback-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
