@@ -35,14 +35,9 @@ module InstantRecord
       LINE_TEXT_OPEN = '</span><span class="source-text">'
 
       TABLE_LIMIT = 2048
-      LINE_OPEN_FIRST = '<div class="source-line"><span class="source-ln">1</span><span class="source-text">'
-      MARKED_LINE_OPEN_FIRST = '<div class="source-line instant-record"><span class="source-ln">1</span><span class="source-text">'
-      LINE_SEP = Array.new(TABLE_LIMIT) do |i|
-        i == 0 ? LINE_OPEN_FIRST : %(</span></div><div class="source-line"><span class="source-ln">#{i + 1}</span><span class="source-text">).freeze
-      end.freeze
-      MARKED_LINE_SEP = Array.new(TABLE_LIMIT) do |i|
-        i == 0 ? MARKED_LINE_OPEN_FIRST : %(</span></div><div class="source-line instant-record"><span class="source-ln">#{i + 1}</span><span class="source-text">).freeze
-      end.freeze
+      LINE_SEP, MARKED_LINE_SEP = [LINE_OPEN, MARKED_LINE_OPEN].map do |open|
+        Array.new(TABLE_LIMIT) { |i| "#{LINE_CLOSE if i > 0}#{open}#{i + 1}#{LINE_TEXT_OPEN}".freeze }.freeze
+      end
       LINE_NUMS = Array.new(TABLE_LIMIT + 1) { |i| i.to_s.freeze }.freeze
 
       MARKER_RE_IR = /InstantRecord[.:]/
@@ -59,71 +54,45 @@ module InstantRecord
         16 => ["on_discarded_change", MARKER_RE_DISC].freeze
       }.freeze
 
-      UNDER_SINGLE = {
-        1 => ["_only", MARKER_RE_ONLY].freeze,
-        2 => ["sync_", MARKER_RE_SYNC].freeze,
-        4 => ["pending_count", MARKER_RE_PEND].freeze,
-        8 => ["on_discarded_change", MARKER_RE_DISC].freeze
-      }.freeze
-
-      # Precomputed per-page file specs: [filename, [[label, root_kind, rel_path, cache_key], ...]]
+      # Per-page file specs: [filename, [[label, root_kind, rel_path, shared], ...]]
+      # shared: another page shows the file too.
       PAGE_SPECS = begin
-        raw_specs = {}
-        counts = Hash.new(0)
-
-        PAGES.each do |key, (controller, action, models)|
-          files = models.map do |model|
-            rel = "app/models/#{model}.rb".freeze
-            [rel, :app, rel]
-          end
-          ctrl = "app/controllers/#{controller}_controller.rb".freeze
-          view = "app/views/#{controller}/#{action}.html.erb".freeze
-          files << [ctrl, :app, ctrl]
-          files << [view, :app, view]
+        pages = PAGES.map do |key, (controller, action, models)|
+          app = models.map { |model| "app/models/#{model}.rb" }
+          app << "app/controllers/#{controller}_controller.rb" << "app/views/#{controller}/#{action}.html.erb"
+          demo = []
 
           case key
           when "email"
-            rel = "app/frontend/pages/Email/Inbox.jsx"
-            files << [rel, :demo, rel]
+            demo << "app/frontend/pages/Email/Inbox.jsx"
           when "assistant"
-            %w[
-              app/javascript/controllers/assistant_chat_controller.js
-              app/views/assistant/turns/_turns.html.erb
-              app/javascript/controllers/assistant_local_model.js
-            ].each { |part| files << [part.freeze, :app, part.freeze] }
-            %w[app/jobs/assistant/reply_job.rb app/models/assistant/reply.rb].each do |server|
-              files << [server.freeze, :demo, server.freeze]
-            end
+            app.push(
+              "app/javascript/controllers/assistant_chat_controller.js",
+              "app/views/assistant/turns/_turns.html.erb",
+              "app/javascript/controllers/assistant_local_model.js"
+            )
+            demo.push("app/jobs/assistant/reply_job.rb", "app/models/assistant/reply.rb")
           when "auth"
-            js = "app/javascript/controllers/auth_controller.js"
-            files << [js, :app, js]
-            %w[app/controllers/auth/sessions_controller.rb config/initializers/instant_record.rb].each do |server|
-              files << [server.freeze, :demo, server.freeze]
-            end
-          when "migrate"
-            files[1] = ["compiled/pipeline/sqlite_release.rb", :pipeline, "sqlite_release.rb"]
+            app << "app/javascript/controllers/auth_controller.js"
+            demo.push("app/controllers/auth/sessions_controller.rb", "config/initializers/instant_record.rb")
           end
 
-          files.each { |triple| counts[triple] += 1 }
-          raw_specs[key] = files
+          files = app.map { |rel| [rel.freeze, :app, rel] } + demo.map { |rel| [rel.freeze, :demo, rel] }
+          files[1] = ["compiled/pipeline/sqlite_release.rb", :pipeline, "sqlite_release.rb"] if key == "migrate"
+          ["#{key}.html".freeze, files]
         end
-
-        raw_specs.map do |key, files|
-          specs = files.map do |triple|
-            label, root_kind, rel_path = triple
-            cache_key = counts[triple] > 1 ? [label, root_kind, rel_path].freeze : nil
-            [label, root_kind, rel_path, cache_key].freeze
-          end.freeze
-          ["#{key}.html".freeze, specs].freeze
+        uses = pages.flat_map(&:last).tally
+        pages.map do |filename, files|
+          [filename, files.map { |file| [*file, uses[file] > 1].freeze }.freeze].freeze
         end.freeze
       end
 
       private_constant :SOURCE_NOTE, :SECTION_OPEN, :SECTION_MID1, :SECTION_MID2, :SECTION_MID3,
                        :SECTION_CLOSE, :LINE_CLOSE, :LINE_END_SECTION_CLOSE, :LINE_OPEN,
-                       :MARKED_LINE_OPEN, :LINE_TEXT_OPEN, :TABLE_LIMIT, :LINE_OPEN_FIRST,
-                       :MARKED_LINE_OPEN_FIRST, :LINE_SEP, :MARKED_LINE_SEP, :LINE_NUMS,
+                       :MARKED_LINE_OPEN, :LINE_TEXT_OPEN, :TABLE_LIMIT,
+                       :LINE_SEP, :MARKED_LINE_SEP, :LINE_NUMS,
                        :MARKER_RE_IR, :MARKER_RE_ONLY, :MARKER_RE_SYNC, :MARKER_RE_PEND,
-                       :MARKER_RE_DISC, :SINGLE_FAMILY, :UNDER_SINGLE, :PAGE_SPECS
+                       :MARKER_RE_DISC, :SINGLE_FAMILY, :PAGE_SPECS
 
       module_function
 
@@ -138,11 +107,12 @@ module InstantRecord
 
         PAGE_SPECS.each do |filename, specs|
           parts = [SOURCE_NOTE]
-          specs.each do |label, root_kind, rel_path, cache_key|
-            rendered = if cache_key
-                         section_cache[cache_key] ||= render_section(label, resolve_path(root_kind, rel_path, app_root, demo_root, pipeline_root))
+          specs.each do |label, root_kind, rel_path, shared|
+            path = resolve_path(root_kind, rel_path, app_root, demo_root, pipeline_root)
+            rendered = if shared
+                         section_cache[path] ||= render_section(label, path)
                        else
-                         render_section(label, resolve_path(root_kind, rel_path, app_root, demo_root, pipeline_root))
+                         render_section(label, path)
                        end
             parts << rendered[0]
             body = rendered[1]
@@ -164,11 +134,7 @@ module InstantRecord
 
       def render_section(label, path)
         raw = File.read(path)
-        if raw.empty?
-          empty_section = String.new(capacity: label.bytesize + 160)
-          empty_section << SECTION_OPEN << label << SECTION_MID1 << "0" << SECTION_MID2 << "0" << SECTION_MID3 << SECTION_CLOSE
-          return [empty_section, ""]
-        end
+        return [build_header(label, 0, 0) << SECTION_CLOSE, ""] if raw.empty?
 
         has_ir = raw.include?("InstantRecord")
         umask = 0
@@ -222,7 +188,7 @@ module InstantRecord
               end
               i += 1
             end
-          elsif has_ir && (usingle = UNDER_SINGLE[umask])
+          elsif has_ir && (usingle = SINGLE_FAMILY[umask << 1])
             ulit, ure = usingle
             escaped.each_line(chomp: true) do |line|
               if (line.include?("InstantRecord") && MARKER_RE_IR.match?(line)) ||
