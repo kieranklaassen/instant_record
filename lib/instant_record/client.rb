@@ -1010,8 +1010,10 @@ module InstantRecord
 
           notice = nil
           OutboxMutation.transaction do
-            SyncMetadata.delete("#{RETRY_PREFIX}#{mutation.id}")
-            WriteStatus.settle(mutation) if result["status"] == "applied" && !result["skipped"]
+            kept = Rebaser.kept_for(mutation)
+            retry_key = "#{RETRY_PREFIX}#{mutation.id}"
+            SyncMetadata.delete(retry_key) if mutation.mutator? || kept.key?(retry_key)
+            WriteStatus.settle(mutation, kept) if result["status"] == "applied" && !result["skipped"]
             if mutation.mutator?
               changed_visible = applying_remote do
                 HLC.receive(result["hlc"]) if HLC.valid?(result["hlc"])
@@ -1051,7 +1053,7 @@ module InstantRecord
                 )
               end
               changed_visible = applying_remote do
-                Rebaser.reconcile_mutation_result(mutation, result, record_delta: true)
+                Rebaser.reconcile_mutation_result(mutation, result, kept, record_delta: true)
               end
               reconciled = true if changed_visible
             end
