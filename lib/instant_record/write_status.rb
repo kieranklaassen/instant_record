@@ -511,7 +511,7 @@ module InstantRecord
 
         if last.operation == "mutator"
           same = changes.empty? && unconfirmed.include?(last.mutation_id.to_s) ? last.mutation_id.to_s : nil
-          last.retry!(changes, mutation_id: same)
+          last.retry!(changes, same)
         else
           rows = notices.reject { |notice| notice.operation == "mutator" }
           base = last

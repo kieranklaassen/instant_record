@@ -100,7 +100,7 @@ module InstantRecord
     # mutation with a new timestamp and mutation_id, then mark this notice done.
     # An action sent again as it was may keep its `mutation_id`, so that a server
     # that took it after all does not take it twice.
-    def retry!(overrides = {}, mutation_id: nil)
+    def retry!(overrides = {}, mutation_id = nil)
       model = synced_model!
       record = nil
 
