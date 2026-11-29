@@ -304,6 +304,14 @@ def handle_history(client, cmd)
   end
 end
 
+def handle_notices(client, cmd)
+  reply_as(client, notifier: RecordingNotifier.new) do
+    { notices: InstantRecord::WriteStatus.answer(cmd["input"]) }
+  rescue ArgumentError, ActiveRecord::RecordInvalid => e
+    { notices: { "ok" => false, "error" => e.message } }
+  end
+end
+
 def handle_local_write(client, cmd)
   skew = cmd["clockSkew"].to_f
   stamp = Time.now.utc + skew
@@ -351,6 +359,7 @@ while (cmd = read_msg)
     when "consume_stream" then handle_consume_stream(client_for.(cmd), cmd)
     when "sync_state"     then handle_sync_state(client_for.(cmd))
     when "history"        then handle_history(client_for.(cmd), cmd)
+    when "notices"        then handle_notices(client_for.(cmd), cmd)
     when "local_write"    then handle_local_write(client_for.(cmd), cmd)
     when "shutdown"
       write_msg({ type: "result", ok: true })

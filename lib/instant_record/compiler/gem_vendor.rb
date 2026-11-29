@@ -27,6 +27,8 @@ module InstantRecord
         lib/instant_record/sync_partition.rb
         lib/instant_record/hlc.rb
         lib/instant_record/sync_notice.rb
+        lib/instant_record/write_status.rb
+        lib/instant_record/write_status_part.rb
         lib/instant_record/sync_window.rb
         lib/instant_record/client.rb
         lib/instant_record/client/rebaser.rb
@@ -227,6 +229,7 @@ module InstantRecord
         end
 
         copy_optional_gem_file("app/views/instant_record/sync_notices/_notices.html.erb")
+        copy_optional_gem_file("app/views/instant_record/write_statuses/_write_status.html.erb")
       end
 
       def copy_gem_files
@@ -246,6 +249,7 @@ module InstantRecord
         copy_optional_gem_file("app/helpers/instant_record/sync_notices_helper.rb")
         copy_optional_gem_file("app/helpers/instant_record/native_helper.rb")
         copy_optional_gem_file("app/views/instant_record/sync_notices/_notices.html.erb")
+        copy_optional_gem_file("app/views/instant_record/write_statuses/_write_status.html.erb")
       end
 
       def copy_optional_gem_file(rel)

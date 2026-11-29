@@ -39,6 +39,11 @@ module InstantRecord
           @runtime.execute_history(self, key, response)
         end
 
+        # The "notices" bridge: sync notices, and how writes stand.
+        def notices(input)
+          @runtime.execute_notices(self, input)
+        end
+
         def local_write(model:, operation:, id: nil, attributes: {})
           @runtime.execute_local_write(self, model: model, operation: operation, id: id, attributes: attributes)
         end

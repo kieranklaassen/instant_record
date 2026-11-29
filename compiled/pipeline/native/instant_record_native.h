@@ -38,6 +38,7 @@ int ir_open(const char *database_path);
      "routes"     no input   the pages this library draws, "VERB /path/:param" a line
      "open"       input a database path                 what ir_open calls
      "notices"    input {"action":"list"|"retry"|"fork"|"dismiss",...}  quarantined sync notices
+                 or {"action":"write_statuses"|"write_amend"|"write_retry"|"write_let_go",...}  how writes stand
      "branch_outbox"  input {"exclude_ids":[...]}       staged OutboxMutations summary
      "branch_replay"  input {"mutations":[...],"conflict":"lww"}  replay onto active DB
      "sync_plan", "cursor", "history", "request"       as the browser host uses them */

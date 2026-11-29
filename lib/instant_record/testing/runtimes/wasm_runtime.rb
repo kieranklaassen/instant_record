@@ -156,6 +156,10 @@ module InstantRecord
           clean_rpc("history", client.id, key: key.to_s, response: response.to_s)["history"]
         end
 
+        def execute_notices(client, input)
+          clean_rpc("notices", client.id, input: input)["notices"]
+        end
+
         def execute_verify_frontend_http(client)
           http_path = File.join(InstantRecord::Testing.gem_root.to_s, "frontend/http.js")
           clean_rpc("verify_frontend_http", client.id, context: "frontend/http.js(#{client.id})", httpPath: http_path)

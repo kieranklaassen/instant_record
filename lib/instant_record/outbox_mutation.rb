@@ -64,6 +64,11 @@ module InstantRecord
       Array(changes_payload["touched"])
     end
 
+    # The records that learn of it when this comes back.
+    def returned_records
+      mutator? ? touched_records : [{ "type" => record_type, "id" => record_id }]
+    end
+
     def as_mutation
       if mutator?
         {

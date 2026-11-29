@@ -66,6 +66,7 @@ module InstantRecord
       def avatar_image: (String name, ?url: String, ?width: String) -> InstantRecord::Native::Node
       def chip: (String label, ?action: String, ?args: Hash[String, String], ?selected: bool) -> InstantRecord::Native::Node
       def notice_banner: (String text, ?image: String, ?color: String) -> InstantRecord::Native::Node
+      def write_standing: (Hash[String, String] facts, ?amend: String, ?settled: bool) -> InstantRecord::Native::Node
       def skeleton: (?lines: String) -> InstantRecord::Native::Node
       def signature_pad: (String name, ?height: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def copy_button: (String label, String value) -> InstantRecord::Native::Node

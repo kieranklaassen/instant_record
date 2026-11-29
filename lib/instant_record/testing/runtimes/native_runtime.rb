@@ -246,6 +246,10 @@ module InstantRecord
           }
         end
 
+        def execute_notices(client, input)
+          JSON.parse(call_entry(client, "notices", JSON.generate(input))[:out])
+        end
+
         def execute_history(client, key, response)
           JSON.parse(call_entry(client, "history", JSON.generate({ key: key.to_s, response: response.to_s }))[:out])
         end

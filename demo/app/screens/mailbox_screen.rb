@@ -22,6 +22,7 @@ class MailboxScreen < InstantRecord::Native::Screen
     shown = messages
     waiting = shown.count { |entry| unread.key?(entry.id) }
     older = older?
+    standings = InstantRecord.write_statuses(shown)
     navigation title: inbox.capitalize do
       list refreshable: true do
         # One view among the rows that the app wrote in SwiftUI. The unread
@@ -44,6 +45,8 @@ class MailboxScreen < InstantRecord::Native::Screen
             end
             text entry.subject.to_s, lines: 1
             text entry.body.to_s, style: "subheadline", tone: "secondary", lines: 2
+            standing = standings[entry.id.to_s]
+            write_standing standing.facts if standing && standing.state != "none"
             swipe "Archive", action: "archive", args: { "id" => entry.id.to_s }, role: "destructive", image: "archive"
           end
         end

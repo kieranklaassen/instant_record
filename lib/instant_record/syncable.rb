@@ -52,6 +52,8 @@ module InstantRecord
       after_validation { @hold_for = nil if errors.any? } if respond_to?(:after_validation)
       after_save       { @hold_for = nil }
       after_destroy    { @hold_for = nil }
+      # One of this device's own is forgotten once the server accepts it: it may yet be undone.
+      after_destroy    { InstantRecord::WriteStatus.forget(self.class.name, id) if InstantRecord.browser? && InstantRecord::Client.applying_remote? }
       after_rollback   { @hold_for = nil } if respond_to?(:after_rollback)
 
       # Server-originated writes (jobs, console, seeds) are change-logged so
@@ -154,6 +156,17 @@ module InstantRecord
 
     def last_outbox_mutation_id
       @last_outbox_mutation_id
+    end
+
+    # How this record's last local write stands: an InstantRecord::WriteStatus.
+    # For a list use InstantRecord.write_statuses(records), which asks once.
+    def write_status
+      InstantRecord::WriteStatus.find(self.class.name, id)
+    end
+
+    # The next save changes this held write in place of queuing another. :nodoc:
+    def amend_outbox_mutation(mutation)
+      @amends_mutation = mutation
     end
 
     def destroy(hold_for: nil)
@@ -268,6 +281,19 @@ module InstantRecord
         @instant_record_discarded_change_handler
       end
 
+      # Hear of a write that came back: refused by the server, overwritten by a
+      # newer change, or set aside after server errors. The block runs on the
+      # client only, once for each, with the record's InstantRecord::WriteStatus,
+      # and never on the server. The record itself may be gone, as a refused
+      # create is. A write made in the block syncs like any other.
+      def on_returned_write(&block)
+        @instant_record_returned_write_handler = block
+      end
+
+      def instant_record_returned_write_handler
+        @instant_record_returned_write_handler
+      end
+
       # Transform queued client outbox payloads before MutationApplier writes
       # them on the server. Handles rolling-deploy schema skew (N-1 -> N
       # upcasts and N+1 -> N downcasts) without rejecting offline writes.
@@ -358,6 +384,13 @@ module InstantRecord
         end
 
       hlc = InstantRecord::HLC.tick
+      amended = @amends_mutation
+      @amends_mutation = nil
+      if amended && operation == "update"
+        rewrite_outbox_mutation(amended, changes_payload, hlc)
+        return
+      end
+
       hold = consume_hold_for
       release_at = hold ? Time.now.utc + hold : nil
       rollback_payload = release_at ? capture_rollback_payload(operation) : nil
@@ -383,6 +416,25 @@ module InstantRecord
         changed_cols = operation == "update" ? saved_changes.keys : nil
         InstantRecord::Client.note_record_change(self, operation, changed_columns: changed_cols)
       end
+    end
+
+    # A held write takes the changes of this save into itself. It keeps its
+    # place, its release and the snapshot that undoing it goes back to. A column
+    # that a newer server change has since taken over is let go of: with its new
+    # clock this write would win it back.
+    def rewrite_outbox_mutation(mutation, changes, hlc)
+      kept = mutation.changes_payload || {}
+      if mutation.operation == "update"
+        current = InstantRecord.wire_attributes(attributes)
+        kept = kept.select { |name, value| current[name] == value }
+      end
+      mutation.update!(changes_payload: kept.merge(changes))
+      InstantRecord::HLC.set_mutation_hlc(mutation.id, hlc)
+      InstantRecord::HLC.set_row_hlc(self.class.name, id, hlc, force: true)
+      @last_outbox_mutation_id = mutation.id
+      return unless InstantRecord::Client.capturing_changes?
+
+      InstantRecord::Client.note_record_change(self, "update", changed_columns: saved_changes.keys)
     end
 
     def consume_hold_for

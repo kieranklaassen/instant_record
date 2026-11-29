@@ -21,6 +21,10 @@ InstantRecord::Engine.routes.draw do
   end
   # Quarantined conflict and rejection notices: list and resolve (retry, fork, dismiss).
   get "sync_notices", to: "sync_notices#index"
+  # How a record's last write stands: amend it, send it again or let it go.
+  post "sync_notices/writes/amend", to: "sync_notices#write", defaults: { write: "write_amend" }
+  post "sync_notices/writes/retry", to: "sync_notices#write", defaults: { write: "write_retry" }
+  post "sync_notices/writes/let_go", to: "sync_notices#write", defaults: { write: "write_let_go" }
   post "sync_notices/:id/retry", to: "sync_notices#retry"
   post "sync_notices/:id/fork", to: "sync_notices#fork"
   post "sync_notices/:id/dismiss", to: "sync_notices#dismiss"

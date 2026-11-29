@@ -211,6 +211,13 @@ module InstantRecord
     def sync_notices_count = SyncNotice.active.count
     def resolve_sync_notice(id, action:, overrides: {}) = SyncNotice.resolve(id, action: action, overrides: overrides)
 
+    # How each record's last local write stands, by id: InstantRecord::WriteStatus.
+    # The records are of one model, and the queries as many for 200 as for one.
+    def write_statuses(records) = WriteStatus.of(records)
+
+    # The same for one record by name and id, which may be gone by now.
+    def write_status(record_type, record_id) = WriteStatus.find(record_type, record_id)
+
     # Hold local outbox writes created inside the block for `seconds` before they
     # mature for sync, recording a pre-mutation snapshot so cancel_pending can
     # restore local SQLite and drop the outbox row before release.
@@ -418,6 +425,8 @@ ActiveSupport.on_load(:active_record) do
   require "instant_record/syncable"
   require "instant_record/outbox_mutation"
   require "instant_record/sync_notice"
+  require "instant_record/write_status"
+  require "instant_record/write_status_part"
   require "instant_record/client"
   require "instant_record/branch"
   InstantRecord::Host.load_branch_store

@@ -5,6 +5,7 @@ import { isLocalRoute, parseManifest } from "./manifest.js";
 import { watchRelease } from "./release-updates.js";
 import { isLocalUrl } from "./server-request.js";
 import { resolveSyncContext } from "./sync-context.js";
+import { OPEN_FORM, OPEN_FORM_HOLDER, showFailure, watchWriteStates } from "./write-states.js";
 import workerUrl from "./worker.js?worker&url";
 const manifest = parseManifest(import.meta.env.VITE_MANIFEST);
 let releaseRequired;
@@ -139,6 +140,10 @@ worker.onmessage = (event) => {
     notifications.push(note);
     if (notifications.length > 150) notifications.shift();
     window.dispatchEvent(new CustomEvent("instant-record:notification", { detail: note }));
+    if (marks.rendered) {
+      writeStates.heard(note.name);
+      writeStates.drawn();
+    }
     return;
   }
   if (type === "instant_record.role") {
@@ -416,9 +421,20 @@ function redraw() {
   turbo.refresh(document.baseURI, { method: "morph", scroll: "preserve" });
 }
 
+// A page that shows how a write stands follows it to its end.
+const writeStates = watchWriteStates({ redraw: () => recordsChanged(null, null) });
+function bindWriteStates() {
+  document.addEventListener("turbo:load", writeStates.drawn);
+  document.addEventListener("turbo:render", writeStates.drawn);
+  document.addEventListener("toggle", writeStates.toggled, true);
+  writeStates.drawn();
+}
+
 let redrawing = false;
 function keepTyping(event) {
   const field = event.target;
+  // Nor is a write being amended taken from under the person.
+  if (field.matches?.(OPEN_FORM_HOLDER) && field.querySelector(OPEN_FORM)) return event.preventDefault();
   if (redrawing && field === document.activeElement && field.matches?.("input, textarea, select, [contenteditable]")) event.preventDefault();
 }
 
@@ -470,6 +486,9 @@ async function submitInPlace(event) {
   const path = new URL(answer.url).pathname + new URL(answer.url).search;
   if (type.includes("turbo-stream")) return turbo.renderStreamMessage(body);
   if (answer.redirected && path !== location.pathname + location.search) return turbo.visit(path);
+  // A write that could not be changed says why beside its form, which keeps what was typed.
+  if (answer.status === 422 && form.dataset.writeAction) return showFailure(form, body);
+  form.closest("details")?.removeAttribute("open");
   if (!type.includes("html")) return redraw();
 
   // The page as the app draws it has the form's fields as new. What the person typed into the
@@ -532,6 +551,7 @@ async function openApp() {
     document.write(result.status === 200 ? result.body : `<pre>${result.status}\n${(result.errors || []).join("\n")}</pre>`);
     document.close();
     bindVisibility();
+    bindWriteStates();
     document.addEventListener("turbo:before-morph-element", keepTyping);
     document.addEventListener("turbo:render", () => { redrawing = false; });
     document.addEventListener("submit", submitInPlace);
@@ -587,6 +607,7 @@ async function openApp() {
     document.close();
     window.addEventListener("submit", submitLocalForm);
     bindVisibility();
+    bindWriteStates();
     window.dispatchEvent(new Event("instant-record:dom-written"));
   }
   window.addEventListener("submit", submitLocalForm);

@@ -68,6 +68,8 @@ final class FakeEngine: Engine {
     var noticeAfter: [String: String] = [:]
     var noticesCount = 0
     var noticesResponses: [String: String] = [:]
+    /// What every page request is answered with.
+    var pageBody = ""
     var raises: Set<String> = []
     var unreadable = false
     var bootstrapped = true
@@ -139,6 +141,7 @@ final class FakeEngine: Engine {
             let who = identityValue.isEmpty ? "" : "&identity=\(identityValue)"
             if ask(bootstrapped ? "GET \(input)/events?after=\(cursorValue)&window=0\(who)\n" : "GET \(input)/bootstrap\n").hasPrefix("2") { bootstrapped = true }
             return "changed"
+        case "request" where !pageBody.isEmpty: return "200\n\n" + pageBody
         default:
             note(entry + " " + input)
             return raises.contains(entry) ? nil : ""
