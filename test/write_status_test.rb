@@ -516,6 +516,20 @@ class WriteStatusTest < Minitest::Test
     end
   end
 
+  def test_an_action_counts_once_on_each_row_it_touched
+    touched = %w[a a b].map { |id| { "type" => "Note", "id" => id, "op" => "update" } } << { "type" => "Other", "id" => "c", "op" => "update" }
+    payload = { "mutator" => "m", "args" => {}, "touched" => touched }
+    in_browser do
+      InstantRecord::OutboxMutation.create!(record_type: "instant_record/mutator", record_id: "m", operation: "mutator", base_version: 0, changes_payload: payload)
+      [payload, {}].each do |changes|
+        InstantRecord::SyncNotice.record!(kind: "rejected", record_type: "instant_record/mutator", record_id: "m", operation: "mutator",
+          reason: "No", attempted_changes: changes, mutation_id: InstantRecord::OutboxMutation.next_monotonic_id)
+      end
+      statuses = InstantRecord.write_statuses(%w[a b c].map { |id| @model.new(id: id) })
+      assert_equal [[1, 1], [1, 1], [0, 0]], statuses.values.map { |status| [status.queued, status.returned] }
+    end
+  end
+
   def test_an_action_s_notice_goes_when_a_row_it_touched_belongs_to_someone_else_now
     secret = syncable_model("Secret")
     InstantRecord.sync(@model, secret)
