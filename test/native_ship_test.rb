@@ -349,6 +349,48 @@ class NativeShipTest < ActiveSupport::TestCase
     end
   end
 
+  test "what differs is said in order: what is gone or changed, what is new, and the rules" do
+    in_schema do |root|
+      sql(root, 2, "Rules", <<~SQL)
+        CREATE TABLE tags (id varchar PRIMARY KEY);
+        CREATE TABLE n2 (id varchar NOT NULL PRIMARY KEY, title varchar, body varchar NOT NULL, rank text, owner varchar NOT NULL, color varchar, tag_id varchar REFERENCES tags(id));
+        INSERT INTO n2 SELECT id, title, '', rank, '', NULL, NULL FROM notes;
+        DROP TABLE notes;
+        ALTER TABLE n2 RENAME TO notes;
+        CREATE UNIQUE INDEX by_title ON notes (title) WHERE rank IS NOT NULL;
+        CREATE UNIQUE INDEX by_lower ON notes (lower(body), id);
+      SQL
+      second = migration(root, 2, "Rules", "execute 'x'")
+      rule = ->(text) { "notes now asks for #{text}, which rows and queued writes of schema #{FIRST} may not keep" }
+      found = problems(root, FIRST)
+      assert_equal [
+        "notes.title may now be empty, and a build with schema #{FIRST} cannot store such a row",
+        "notes.body is now required: a write a build with schema #{FIRST} has queued may have none",
+        "notes.rank was integer in schema #{FIRST} and is text",
+        "notes.owner is new and required, with no default: a write a build with schema #{FIRST} has queued lacks it"
+      ], found.first(4)
+      assert_equal ["a tags for tag_id", "one row for each an expression, id", "one row for each title of some"].map(&rule), found.drop(4).sort
+
+      sql(root, 3, "NoRules", "DROP INDEX by_title; DROP INDEX by_lower;")
+      migration(root, 3, "NoRules", "execute 'x'")
+      assert_equal ["one row for each an expression, id", "one row for each title of some"].map { |text| "notes no longer asks for #{text}, which a build with schema #{second} still does of what it is sent" }, problems(root, second).sort
+    end
+  end
+
+  class GoneNote < UpcastedNote
+    def self.instant_record_outbox_upcasters = [{ from: nil, to: nil, operation: nil, transform: ->(_) { {} } }]
+  end
+
+  test "a table that is gone is refused, with an upcaster too" do
+    in_schema do |root|
+      sql(root, 2, "Tags", "CREATE TABLE tags (id varchar PRIMARY KEY);")
+      second = migration(root, 2, "Tags", "execute 'x'")
+      sql(root, 3, "NoNotes", "DROP TABLE notes;")
+      migration(root, 3, "NoNotes", "execute 'x'")
+      assert_equal ["Schema #{second} has the table notes, which is gone"], problems(root, second, models: [GoneNote.name])
+    end
+  end
+
   # ---- The tasks
 
   def run_task(root, task, env = {}, stub: "")
