@@ -163,10 +163,8 @@ public actor Releases {
         // A list read meanwhile may have recalled it.
         guard !refused().contains(number) else { throw Trouble.refused }
         reached(number)
-        if shares {
-            let all = sharers().union([number]).sorted().map(String.init).joined(separator: "\n")
-            try Data(all.utf8).write(to: folder.appending(path: "shares"), options: .atomic)
-        }
+        let known = sharers(), sharing = shares ? known.union([number]) : known.subtracting([number])
+        if sharing != known { try Data(sharing.sorted().map(String.init).joined(separator: "\n").utf8).write(to: folder.appending(path: "shares"), options: .atomic) }
         let before = self.number("current")
         if let before, before != number { try Data(String(before).utf8).write(to: folder.appending(path: "previous"), options: .atomic) }
         try Data("0".utf8).write(to: folder.appending(path: "opening"), options: .atomic)

@@ -306,17 +306,19 @@ export function createAppHostClass({ WASI, File, OpenFile, Directory, PreopenDir
       this.hostDir.contents.set("events", this.eventsFile);
 
       if (this.poisoned) {
+        // Lost with its database, it is no trap: the next call has a fresh one.
+        const lost = String(this.lastFault?.exit ?? "").startsWith("database:");
         const fault = buildFault({
           exportName,
-          exit: "trap: instance poisoned after previous fatal trap",
+          exit: lost ? this.lastFault.exit : "trap: instance poisoned after previous fatal trap",
           errors: this.lastFault?.errors || [],
-          trapped: true,
-          fatal: true,
+          trapped: !lost,
+          fatal: !lost,
           at: this.clock(),
         });
         this.lastFault = fault;
         this.onFault?.(fault);
-        return { exit: fault.exit, out: new Uint8Array(), errors: fault.errors.slice(), events: [], trapped: true, fault };
+        return { exit: fault.exit, out: new Uint8Array(), errors: fault.errors.slice(), events: [], trapped: !lost, fault };
       }
 
       this.ensureBooted();

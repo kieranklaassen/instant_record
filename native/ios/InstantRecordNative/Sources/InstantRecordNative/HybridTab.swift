@@ -351,7 +351,10 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
     }
 
     // Before the page's images have come: it is already there to be tapped.
-    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { moved() }
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        site.local?.committed(webView)
+        moved()
+    }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         failure = nil

@@ -210,6 +210,7 @@ export function createWorkerRuntime({
     if (isDatabaseExit(fault.exit)) {
       console.warn(`[instant_record] ${fault.exportName}: ${fault.message}`);
       report({ kind: "fault", path: `${fault.exportName}: ${fault.message}`, status: "failed", exit: fault.exit });
+      postMessage({ type: "instant_record.database_lost" });
       if (storage?.handle?.gone) postMessage({ type: "instant_record.database_gone" });
       return;
     }

@@ -40,7 +40,10 @@ export default class extends Controller {
 
   // instant-record:records-changed@window — same signal the chat page uses.
   async sync() {
-    if (this.busy) return
+    if (this.busy) {
+      this.again = true
+      return
+    }
     this.busy = true
     try {
       const response = await fetch(withFragment(window.location.pathname))
@@ -51,6 +54,11 @@ export default class extends Controller {
       // keep current DOM until next signal
     } finally {
       this.busy = false
+      // What was fetched may be older than the signal that came meanwhile.
+      if (this.again) {
+        this.again = false
+        this.sync()
+      }
     }
   }
 

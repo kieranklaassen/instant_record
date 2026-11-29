@@ -71,6 +71,15 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         return parts?.url ?? server
     }
 
+    // The database each web view's document was drawn from. A document is
+    // loaded anew for another account.
+    private let documents = NSMapTable<WKWebView, NSString>.weakToStrongObjects()
+    func committed(_ web: WKWebView) {
+        documents.setObject(app.map { $0.shownDatabase as NSString }, forKey: web)
+        // The document before had a worker, which may have had a lease.
+        lender?.revoke(from: web)
+    }
+
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         let id = ObjectIdentifier(task)
         running.insert(id)
@@ -79,7 +88,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         // is one origin with its pages and carries the app's token.
         if release != nil, let url = task.request.url, url.host == "app", url.path == mount || url.path.hasPrefix(mount + "/") { return proxy(task, id) }
         Task {
-            let answer = await self.answer(task.request)
+            let answer = await self.answer(task.request, of: self.documents.object(forKey: webView) as String?)
             // A task that was stopped must not be answered.
             guard self.running.remove(id) != nil, let url = answer.url,
                   let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: answer.headers) else { return }
@@ -209,7 +218,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
                       body: Data("<!doctype html><script>window.InstantRecord.visit(\(json), { replace: true })</script>".utf8))
     }
 
-    func answer(_ request: URLRequest) async -> Answer {
+    func answer(_ request: URLRequest, of database: String? = nil) async -> Answer {
         guard let url = request.url, url.host == "app" else { return plain(request.url, 400, "Not this app's.") }
         guard Self.own(request) else { return plain(url, 403, "A write comes from this app's own pages.") }
         let get = request.httpMethod == nil || request.httpMethod == "GET"
@@ -233,7 +242,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         // How a write stands is changed by a form of the gem's, and not by a
         // route of the app's. Then back to the page it stood on.
         if !drawn, method == "POST", let app, let form = WriteForm(path: url.path, mount: mount, body: text) {
-            if let problem = await app.take(form) {
+            if let problem = await app.take(form, of: database) {
                 if turbo { return Answer(url: url, status: 422, headers: ["Content-Type": "text/vnd.turbo-stream.html; charset=utf-8"], body: Data(form.failureStream(problem).utf8)) }
                 return Answer(url: url, status: 422, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(form.failure(problem).utf8))
             }
@@ -246,7 +255,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         }
         // A redirect is followed here: a web view follows none of a scheme's.
         for _ in 0..<5 {
-            let said = await app?.page(HTTPText.request(method: method, path: Self.path(at), headers: request.allHTTPHeaderFields ?? [:], body: body, host: Self.root.host!, cookies: cookies))
+            let said = await app?.page(HTTPText.request(method: method, path: Self.path(at), headers: request.allHTTPHeaderFields ?? [:], body: body, host: Self.root.host!, cookies: cookies), of: get ? nil : database)
             guard let said else { return plain(at, 500, "The app could not draw this page.") }
             keep(said.cookies)
             guard [301, 302, 303, 307, 308].contains(said.status), let to = said.headers["location"].flatMap({ URL(string: $0, relativeTo: at)?.absoluteURL }) else {

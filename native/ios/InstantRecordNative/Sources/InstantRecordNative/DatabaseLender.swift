@@ -147,6 +147,9 @@ final class DatabaseLender: @unchecked Sendable {
         letGo()
         guard let fresh = open(now) else { return false }
         pages = fresh
+        // A connection counts others' changes from its own beginning, so what a
+        // page has kept may be older than this one can tell.
+        generation += 1
         opened = (now, file)
         // The library may have let go of a file and taken it up again.
         if known?.path != now || known?.file != file { known = (now, file, UUID().uuidString) }

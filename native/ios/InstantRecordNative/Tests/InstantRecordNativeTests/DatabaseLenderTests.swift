@@ -66,6 +66,20 @@ final class DatabaseLenderTests: XCTestCase {
     private func opened() -> String { fields(wait { lender.open($0) })["database"] as? String ?? "" }
     private func lease(_ id: String) -> String { fields(wait { lender.lease(id, $0) })["token"] as? String ?? "" }
 
+    func testTheSameFileTakenUpAgainIsAnotherVersion() {
+        let id = opened()
+        func version() -> String {
+            let said = fields(wait { lender.lease(id, $0) })
+            XCTAssertEqual(200, wait { lender.ask(said["token"] as? String ?? "", .end, $0) }.status)
+            return said["version"] as? String ?? ""
+        }
+        let first = version()
+        XCTAssertEqual(first, version())
+        thread.run { self.lender.letGo() }
+        XCTAssertNotEqual(first, version(), "a page may not keep what it read before")
+        XCTAssertEqual(id, opened())
+    }
+
     func testWhatIsCommittedIsThereAndTheLeaseIsOver() {
         var wrote = 0
         lender.wrote = { _ in wrote += 1 }

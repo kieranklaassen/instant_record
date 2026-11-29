@@ -143,7 +143,7 @@ extension Releases {
     // Said before the release is left, so that it is known also to an app that
     // was put away in between.
     // The library sends what one that shared its database wrote.
-    private func drain(_ number: Int) {
+    func drain(_ number: Int) {
         guard !sharers().contains(number) else { return }
         try? Data(String(number).utf8).write(to: folder.appending(path: "draining"), options: .atomic)
     }
@@ -226,9 +226,16 @@ extension HybridSite {
         await send(releases, mount: mount, prepare: prepare, within: seconds)
         guard let left, local.release?.list.number == left.list.number else { return }
         let now = await releases.current()
-        opening = now == nil ? nil : releases
-        turn(to: now, before: left.folder)
-        if now == nil { await local.learn() }
+        opening = nil
+        // One that shared the phone's database goes on with it, or not at all.
+        var shown = now, shares = false
+        if let next = now, await releases.sharers().contains(next.list.number) {
+            shares = await app?.shares(next.list) == true
+            if !shares { shown = nil }
+        }
+        turn(to: shown, before: left.folder, shares: shares)
+        if shown != nil { opening = releases }
+        if shown == nil { await local.learn() }
         // A page of the one left could no longer speak to the server.
         tellRoutes(reloading: true)
     }

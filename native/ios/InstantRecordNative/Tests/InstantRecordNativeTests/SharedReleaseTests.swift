@@ -224,12 +224,12 @@ final class SharedReleaseTests: XCTestCase {
         app.replace(with: Route("todo", ["who": "noor"]))
         app.settle()
         try await wait("the other account") {
-            let storage = try await js("return window.__spinel?.storage", in: tab) as? String
-            let shown = try await text(tab)
-            return storage == "shared" && !shown.contains("from-the-library")
+            // At one moment: the page is loaded anew in between.
+            try await js("return window.__spinel?.storage === 'shared' && document.forms.length > 0 && !document.body.innerText.includes('from-the-library')", in: tab) as? Bool == true
         }
         XCTAssertEqual(site.local?.shares, true)
-        _ = try? await tab.web.callAsyncJavaScript(submit, arguments: ["title": "noors-own"], contentWorld: .page)
+        let submitted = try await tab.web.callAsyncJavaScript(submit, arguments: ["title": "noors-own"], contentWorld: .page) as? Bool
+        XCTAssertEqual(submitted, true)
         try await wait("noor's row") { await library("GET", "/todo").contains("noors-own") }
         let noors = await check(file("noor"))
         if noors != unread { holds(noors.hasPrefix("ok\n1|1\n")) }

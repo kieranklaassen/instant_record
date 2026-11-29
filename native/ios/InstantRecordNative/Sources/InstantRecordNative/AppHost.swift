@@ -277,6 +277,9 @@ public final class AppHost: ObservableObject {
         }
     }
 
+    /// The database of the account on show, as the main thread knows it.
+    var shownDatabase: String { store(root).database }
+
     /// Whether a release may use this app's database: its schema, and the way
     /// records are kept in it, are the library's own.
     func shares(_ list: Releases.List) async -> Bool {
@@ -293,7 +296,13 @@ public final class AppHost: ObservableObject {
     /// A copy of the database lent to a release that is tried, and what to
     /// call when it has been.
     func trial() async -> (lender: DatabaseLender, done: () -> Void)? {
-        let folder = FileManager.default.temporaryDirectory.appending(path: "instant-record-trial-\(UUID().uuidString)")
+        // Of an app that was ended while it tried one.
+        let temporary = FileManager.default.temporaryDirectory
+        for old in (try? FileManager.default.contentsOfDirectory(at: temporary, includingPropertiesForKeys: [.creationDateKey])) ?? [] where old.lastPathComponent.hasPrefix("instant-record-trial-") {
+            let made = (try? old.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
+            if made < Date(timeIntervalSinceNow: -3600) { try? FileManager.default.removeItem(at: old) }
+        }
+        let folder = temporary.appending(path: "instant-record-trial-\(UUID().uuidString)")
         let copy = folder.appending(path: "trial.sqlite3").path
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard await lender.copy(to: copy) else {
@@ -327,10 +336,13 @@ public final class AppHost: ObservableObject {
     }
 
     /// One request through the app's own router, controllers and views.
-    func page(_ request: String) async -> HTTPText.Reply? {
+    /// `database` is the one the page that asks was drawn from, when that is
+    /// known: another account's is not written to.
+    func page(_ request: String, of database: String? = nil) async -> HTTPText.Reply? {
         let reading = request.hasPrefix("GET ") || request.hasPrefix("HEAD ")
         let text: String? = await withCheckedContinuation { done in
             thread.run {
+                if let database, let open = self.open, open.database != database { return done.resume(returning: nil) }
                 let text = self.engine.call("request", request)
                 if text == nil { self.report() } else if !reading { self.draw() }
                 #if DEBUG
@@ -530,9 +542,12 @@ public final class AppHost: ObservableObject {
     }
 
     /// The same from a page's form. Answers what was wrong, or nil.
-    func take(_ form: WriteForm) async -> String? {
+    func take(_ form: WriteForm, of database: String? = nil) async -> String? {
         let problem: String? = await withCheckedContinuation { done in
-            thread.run { done.resume(returning: self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides)) }
+            thread.run {
+                if let database, let open = self.open, open.database != database { return done.resume(returning: "Another account was opened.") }
+                done.resume(returning: self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides))
+            }
         }
         if form.action.sends { await MainActor.run { schedule.request() } }
         return problem
@@ -569,7 +584,8 @@ public final class AppHost: ObservableObject {
     private var pagesUnsettled: [String: Int] = [:]
 
     private func followWrites() {
-        guard !pagesUnsettled.isEmpty else { return }
+        // What a release's pages show of writes is not known here.
+        guard !pagesUnsettled.isEmpty || lender.database != nil else { return }
         pagesUnsettled = pagesUnsettled.compactMapValues { $0 > 1 ? $0 - 1 : nil }
         DispatchQueue.main.async { self.changed?() }
     }

@@ -61,7 +61,7 @@ public final class HybridSite {
         app.shared = { [weak self] writer in self?.tabs.forEach { if $0.tab?.web !== writer { $0.tab?.recordsChanged() } } }
     }
 
-    private weak var app: AppHost?
+    private(set) weak var app: AppHost?
     private var taking = false
     var opening: Releases?
     var heeding = false
@@ -146,13 +146,15 @@ public final class HybridSite {
                 return await ReleaseTrial(release: own, server: server, mount: mount, prepare: prepare, data: data).drained(path: path)
             }
             guard await drained() else { return .failure(Releases.Trouble.untried) }
+            // Written down first: the app may be put away before all is sent.
+            if let own { await releases.drain(own.list.number) }
             try await releases.use(release.list.number, shares: shares)
             turn(to: release, before: await releases.previous(), shares: shares)
             if own != nil {
                 // Its pages would go on writing where nobody looks any more,
                 // and what one wrote until now is sent.
                 tabs.forEach { $0.tab?.databaseReplaced() }
-                _ = await drained()
+                if await drained() { await releases.drained() }
             }
             opening = releases
             return .success(release.list.number)

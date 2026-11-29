@@ -82,7 +82,7 @@ final class ReleaseTrial {
     private static let probe = """
     const app = window.__spinel
     // The copy it was lent was not to be had just then.
-    if (String(app?.lastFault?.exit ?? "").startsWith("database:")) return ""
+    if (app?.databaseLost) return ""
     if (app?.lastFault) return "broken"
     if (!app?.role || !app.marks?.firstResponse || !document.body?.children.length) return ""
     if ((app.marks.firstStatus ?? 200) !== 200) return "broken"
