@@ -78,20 +78,14 @@ module InstantRecord
         private_root
         return path if present?
 
-        File.open(File.join(@root, ".#{File.basename(path)}.lock"), "a") do |lock|
-          lock.flock(File::LOCK_EX)
-          install unless present?
-        end
+        locked { install unless present? }
         path
       end
 
       # The same, unpacked again from its source whatever is there.
       def replace!
         private_root
-        File.open(File.join(@root, ".#{File.basename(path)}.lock"), "a") do |lock|
-          lock.flock(File::LOCK_EX)
-          install
-        end
+        locked { install }
         path
       end
 
@@ -99,6 +93,13 @@ module InstantRecord
 
       def marker
         File.join(path, ".instant-record-archive")
+      end
+
+      def locked
+        File.open(File.join(@root, ".#{File.basename(path)}.lock"), "a") do |lock|
+          lock.flock(File::LOCK_EX)
+          yield
+        end
       end
 
       # What is run from here must be what was verified when it was unpacked.

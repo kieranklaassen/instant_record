@@ -243,7 +243,7 @@ module InstantRecord
           check_exec("spin", optional_path("SPINEL_HOME", "bin/spin"), "SPINEL_HOME/bin/spin"),
           check_exec("roundhouse", optional_path("ROUNDHOUSE_BIN"), "ROUNDHOUSE_BIN"),
           check_file("sqlite3.c", optional_path("SQLITE_SRC", "sqlite3.c"), "SQLITE_SRC/sqlite3.c"),
-          check_writable_dir("CACHE", self["CACHE"])
+          check_writable_dir("CACHE", optional_path("CACHE"))
         ]
       end
 
@@ -321,14 +321,13 @@ module InstantRecord
       end
 
       def check_writable_dir(name, dir)
-        if dir && !dir.empty?
+        if dir
           ancestor = nearest_existing_ancestor(dir)
           if File.directory?(ancestor) && File.writable?(ancestor)
             return Check.new(name: name, status: :ok, detail: dir)
           end
         end
-        detail = (dir && !dir.empty?) ? dir : name
-        Check.new(name: name, status: :missing, detail: "not writable: #{detail}")
+        Check.new(name: name, status: :missing, detail: "not writable: #{dir || name}")
       end
 
       def nearest_existing_ancestor(path)
