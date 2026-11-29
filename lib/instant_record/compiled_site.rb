@@ -25,26 +25,23 @@ module InstantRecord
     SLASH_RUN = %r{/+}
     PARAM_TOKEN = /:[a-zA-Z_]\w*/
     Q_ZERO = /\Aq=0(?:\.0*)?\z/
+    # Rack::Files looks these up as they are written: nothing to unescape or clean.
     SIMPLE_PATH = %r{\A(?:/[^/.%\\\0][^/%\\\0]*)+\z}
     ASCII_DIGITS = /\A[0-9]+\z/
-    ENCODING_LIST = ENCODINGS.to_a.each(&:freeze).freeze
-    ACCEPT_PATTERNS = ENCODINGS.each_key.each_with_object({}) do |encoding, map|
-      escaped = Regexp.escape(encoding)
-      map[encoding] = /(?:\A|,)[ \t\r\n\f\v\0]*+#{escaped}[ \t\r\n\f\v\0]*+(?:;[ \t\r\n\f\v\0]*+(?!q=0(?:\.0*)?[ \t\r\n\f\v\0]*+(?:;|,|\z))[^;,]*+)*(?:,|\z)/i
+    # What browsers send. ACCEPT_PATTERNS takes the same headers and every other form.
+    PLAIN_ACCEPT_PATTERNS = ENCODINGS.to_h { |encoding, _extension| [encoding, /(?:\A|, ?)#{Regexp.escape(encoding)}(?:,|\z)/] }.freeze
+    ACCEPT_PATTERNS = ENCODINGS.to_h do |encoding, _extension|
+      [encoding, /(?:\A|,)[ \t\r\n\f\v\0]*+#{Regexp.escape(encoding)}[ \t\r\n\f\v\0]*+(?:;[ \t\r\n\f\v\0]*+(?!q=0(?:\.0*)?[ \t\r\n\f\v\0]*+(?:;|,|\z))[^;,]*+)*(?:,|\z)/i]
     end.freeze
-    VARY_ACCEPT_ENCODING = "accept-encoding"
     CACHE_IMMUTABLE = "public, max-age=31536000, immutable"
     CACHE_NO_CACHE = "no-cache"
-    INDEX_PATH_INFO = "/index.html"
-    INDEX_EXT = ".html"
-    MIME_BINARY = "application/octet-stream"
-    MIME_TEXT = "text/plain"
-    ManifestCache = Data.define(:dev, :ino, :size, :mtime, :ctime, :routes, :static, :by_segment, :fallback, :non_ascii_encoding)
+    INDEX_PATH = "/index.html"
+    ManifestCache = Data.define(:stat, :routes, :index)
+    RouteIndex = Data.define(:static, :by_segment, :fallback, :non_ascii_encoding)
 
-    private_constant :SETTLE_SECONDS, :WASM_ASSET, :SLASH_RUN, :PARAM_TOKEN, :Q_ZERO,
-      :SIMPLE_PATH, :ASCII_DIGITS, :ENCODING_LIST, :ACCEPT_PATTERNS, :VARY_ACCEPT_ENCODING,
-      :CACHE_IMMUTABLE, :CACHE_NO_CACHE, :INDEX_PATH_INFO, :INDEX_EXT, :MIME_BINARY,
-      :MIME_TEXT, :ManifestCache
+    private_constant :SETTLE_SECONDS, :WASM_ASSET, :SLASH_RUN, :PARAM_TOKEN, :Q_ZERO, :SIMPLE_PATH,
+      :ASCII_DIGITS, :PLAIN_ACCEPT_PATTERNS, :ACCEPT_PATTERNS, :CACHE_IMMUTABLE, :CACHE_NO_CACHE, :INDEX_PATH,
+      :ManifestCache, :RouteIndex
 
     def initialize(app, host:, root:, sync_path:)
       @app = app
@@ -59,8 +56,7 @@ module InstantRecord
       @sync_prefix = "#{sync_path}/".freeze
       @service_worker_path = File.join(root, "service-worker.js").freeze
       @manifest = File.join(root, "instant_record.manifest.json").freeze
-      @index_disk_path = "#{@files_root}#{INDEX_PATH_INFO}".freeze
-      @index_compressed_paths = ENCODING_LIST.map { |encoding, ext| [encoding, "#{@index_disk_path}#{ext}".freeze].freeze }.freeze
+      @index_disk_path = "#{@files_root}#{INDEX_PATH}".freeze
       # Written in one step and outside the instance, which may be frozen.
       @kept = [nil]
       @httpdate = [nil]
@@ -71,139 +67,103 @@ module InstantRecord
       return @app.call(env) unless method == "GET" || method == "HEAD"
       return @app.call(env) unless host_matches?(env)
 
-      raw_path = env["PATH_INFO"]
-      path = raw_path.instance_of?(String) ? raw_path : raw_path.to_s
+      path = env["PATH_INFO"].to_s
       return @app.call(env) if path == "/up" || path == @sync_path || path.start_with?(@sync_prefix)
 
-      serve_as_is =
-        path.start_with?("/assets/", "/harness/") ||
-        WASM_ASSET.match?(path) ||
-        path == "/instant-record-release.json" ||
-        path == "/instant_record.manifest.json" ||
-        (path == "/service-worker.js" && File.file?(@service_worker_path))
-
-      unless serve_as_is
-        accept = env["HTTP_ACCEPT"]
-        return @app.call(env) unless accept && (accept.instance_of?(String) ? accept : accept.to_s).include?("text/html") && local_island_path?(path)
-      end
-
-      if serve_as_is
-        immutable = FINGERPRINTED.match?(path)
-        cache_control = immutable ? CACHE_IMMUTABLE : CACHE_NO_CACHE
-        if env["HTTP_RANGE"].nil? && path.valid_encoding? && SIMPLE_PATH.match?(path)
-          response = serve_simple_path(env, path, method, cache_control)
-          return response if response
-        end
-
-        status, headers, body = precompressed(env) || @files.call(env)
-        if status == 404 && immutable
-          Dir.glob(File.join(@releases, "[a-f0-9]" * 64)).each do |release|
-            next unless File.file?(File.join(release, path.delete_prefix("/")))
-            body.close if body.respond_to?(:close)
-            status, headers, body = Rack::Files.new(release).call(env)
-            break
-          end
-        end
-        headers["vary"] = VARY_ACCEPT_ENCODING
-        headers["cache-control"] = immutable && (status == 200 || status == 206 || status == 304) ? CACHE_IMMUTABLE : CACHE_NO_CACHE
-        [status, headers, body]
+      if published_file?(path)
+        serve_asset(env, path)
+      elsif env["HTTP_ACCEPT"].to_s.include?("text/html") && local_island_path?(path)
+        serve_index(env)
       else
-        if env["HTTP_RANGE"].nil?
-          response = serve_index(env, method, CACHE_NO_CACHE)
-          return response if response
-        end
-
-        status, headers, body = @files.call(env.merge("PATH_INFO" => INDEX_PATH_INFO))
-        headers["vary"] = VARY_ACCEPT_ENCODING
-        headers["cache-control"] = CACHE_NO_CACHE
-        [status, headers, body]
+        @app.call(env)
       end
     end
 
     private
 
+    def published_file?(path)
+      path.start_with?("/assets/", "/harness/") ||
+        WASM_ASSET.match?(path) ||
+        path == "/instant-record-release.json" ||
+        path == "/instant_record.manifest.json" ||
+        (path == "/service-worker.js" && File.file?(@service_worker_path))
+    end
+
+    # Rack::Request#host == @host, without its cost for the usual headers.
     def host_matches?(env)
       if @host_exact_authority && env["HTTP_FORWARDED"].nil? && env["HTTP_X_FORWARDED_HOST"].nil?
         http_host = env["HTTP_HOST"]
-        if http_host.instance_of?(String)
-          return true if http_host == @host
-          return port_suffix_only?(http_host) if http_host.start_with?(@host_colon)
-          return false
-        elsif http_host.nil?
-          server_name = env["SERVER_NAME"]
-          if server_name.instance_of?(String)
-            port = env["SERVER_PORT"]
-            if server_name == @host
-              return true if port.nil?
-              return ASCII_DIGITS.match?(port) if port.instance_of?(String)
-            elsif port.nil?
-              return port_suffix_only?(server_name) if server_name.start_with?(@host_colon)
-              return false
-            else
-              return false
-            end
-          end
+        return authority_matches?(http_host) if http_host.instance_of?(String)
+
+        server_name = env["SERVER_NAME"]
+        if http_host.nil? && server_name.instance_of?(String)
+          port = env["SERVER_PORT"]
+          return authority_matches?(server_name) if port.nil?
+          return false unless server_name == @host
+          return ASCII_DIGITS.match?(port) if port.instance_of?(String)
         end
       end
 
       Rack::Request.new(env).host == @host
     end
 
-    def port_suffix_only?(http_host)
-      i = @host_colon.bytesize
-      len = http_host.bytesize
-      return false if i >= len
+    def authority_matches?(authority)
+      return true if authority == @host
 
-      while i < len
-        byte = http_host.getbyte(i)
-        return false if byte < 48 || byte > 57
-        i += 1
-      end
-      true
+      # As bytes, so a port that is not valid text is no match rather than an error.
+      authority.start_with?(@host_colon) && ASCII_DIGITS.match?(authority.byteslice(@host_colon.bytesize..).b)
     end
 
+    def serve_index(env)
+      response = serve_file(env, @index_disk_path, ".html", CACHE_NO_CACHE)
+      return response if response
+
+      status, headers, body = @files.call(env.merge("PATH_INFO" => INDEX_PATH))
+      headers["vary"] = "accept-encoding"
+      headers["cache-control"] = CACHE_NO_CACHE
+      [status, headers, body]
+    end
+
+    def serve_asset(env, path)
+      immutable = FINGERPRINTED.match?(path)
+      if path.valid_encoding? && SIMPLE_PATH.match?(path)
+        response = serve_file(env, "#{@files_root}#{path}", File.extname(path), immutable ? CACHE_IMMUTABLE : CACHE_NO_CACHE)
+        return response if response
+      end
+
+      status, headers, body = precompressed(env) || @files.call(env)
+      if status == 404 && immutable
+        Dir.glob(File.join(@releases, "[a-f0-9]" * 64)).each do |release|
+          next unless File.file?(File.join(release, path.delete_prefix("/")))
+          body.close if body.respond_to?(:close)
+          status, headers, body = Rack::Files.new(release).call(env)
+          break
+        end
+      end
+      headers["vary"] = "accept-encoding"
+      headers["cache-control"] = immutable && (status == 200 || status == 206 || status == 304) ? CACHE_IMMUTABLE : CACHE_NO_CACHE
+      [status, headers, body]
+    end
+
+    # What Rack::Files answers for a file it can serve, in fewer steps. Nil leaves it to Rack::Files.
     # The build writes .br and .gz copies next to what compresses (WasmBuild#precompress).
     # A build without them, or a ranged request, is served as it is.
-    def serve_index(env, method, cache_control)
-      accept_encoding = env["HTTP_ACCEPT_ENCODING"]
-      if accept_encoding
-        @index_compressed_paths.each do |encoding, candidate|
+    def serve_file(env, disk_path, extension, cache_control)
+      return unless env["HTTP_RANGE"].nil?
+
+      if (accept_encoding = env["HTTP_ACCEPT_ENCODING"])
+        ENCODINGS.each do |encoding, suffix|
           next unless accepts?(accept_encoding, encoding)
-          if (stat = stat_readable_file(candidate, probe: false))
-            mime_type = Rack::Mime::MIME_TYPES[INDEX_EXT] || Rack::Mime.mime_type(INDEX_EXT, MIME_BINARY)
-            return build_file_response(candidate, stat, env, method, mime_type, encoding, cache_control)
+
+          candidate = "#{disk_path}#{suffix}"
+          if (stat = stat_readable_file(candidate))
+            return file_response(env, candidate, stat, mime_type(extension, "application/octet-stream"), encoding, cache_control)
           end
         end
       end
 
-      if (stat = stat_readable_file(@index_disk_path, probe: false))
-        mime_type = Rack::Mime::MIME_TYPES[INDEX_EXT] || Rack::Mime.mime_type(INDEX_EXT, MIME_TEXT)
-        return build_file_response(@index_disk_path, stat, env, method, mime_type, nil, cache_control)
-      end
-
-      nil
-    end
-
-    def serve_simple_path(env, path, method, cache_control)
-      disk_path = "#{@files_root}#{path}"
-      accept_encoding = env["HTTP_ACCEPT_ENCODING"]
-      if accept_encoding
-        ENCODING_LIST.each do |encoding, extension|
-          next unless accepts?(accept_encoding, encoding)
-          candidate = "#{disk_path}#{extension}"
-          if (stat = stat_readable_file(candidate, probe: true))
-            mime_type = mime_type_for_path(path, MIME_BINARY)
-            return build_file_response(candidate, stat, env, method, mime_type, encoding, cache_control)
-          end
-        end
-      end
-
-      if (stat = stat_readable_file(disk_path, probe: false))
-        mime_type = mime_type_for_path(path, MIME_TEXT)
-        return build_file_response(disk_path, stat, env, method, mime_type, nil, cache_control)
-      end
-
-      nil
+      stat = stat_readable_file(disk_path)
+      file_response(env, disk_path, stat, mime_type(extension, "text/plain"), nil, cache_control) if stat
     end
 
     def precompressed(env)
@@ -213,7 +173,7 @@ module InstantRecord
       accept_encoding = env["HTTP_ACCEPT_ENCODING"]
       return unless accept_encoding
 
-      ENCODING_LIST.each do |encoding, extension|
+      ENCODINGS.each do |encoding, extension|
         next unless accepts?(accept_encoding, encoding)
 
         status, headers, body = @files.call(env.merge("PATH_INFO" => "#{path}#{extension}"))
@@ -221,68 +181,46 @@ module InstantRecord
           body.close if body.respond_to?(:close)
           next
         end
-        headers["content-type"] = Rack::Mime.mime_type(File.extname(path), MIME_BINARY) if status == 200
+        headers["content-type"] = Rack::Mime.mime_type(File.extname(path), "application/octet-stream") if status == 200
         headers["content-encoding"] = encoding if status == 200
         return [status, headers, body]
       end
       nil
     end
 
-    def stat_readable_file(disk_path, probe:)
-      return nil if probe && !File.file?(disk_path)
+    def stat_readable_file(disk_path)
+      # First, because it does not raise for the copies a build leaves out.
+      return unless File.readable?(disk_path)
+
       stat = File.stat(disk_path)
-      stat if stat.file? && File.readable?(disk_path)
+      stat if stat.file?
     rescue SystemCallError
       nil
     end
 
-    def mime_type_for_path(path, fallback)
-      ext =
-        if path.end_with?(".js") && path.bytesize > 4 && path.getbyte(-4) != 47
-          ".js"
-        elsif path.end_with?(".css") && path.bytesize > 5 && path.getbyte(-5) != 47
-          ".css"
-        elsif path.end_with?(".wasm") && path.bytesize > 6 && path.getbyte(-6) != 47
-          ".wasm"
-        elsif path.end_with?(".json") && path.bytesize > 6 && path.getbyte(-6) != 47
-          ".json"
-        elsif path.end_with?(".html") && path.bytesize > 6 && path.getbyte(-6) != 47
-          ".html"
-        else
-          File.extname(path)
-        end
-      Rack::Mime::MIME_TYPES[ext] || Rack::Mime.mime_type(ext, fallback)
+    def mime_type(extension, fallback)
+      Rack::Mime::MIME_TYPES[extension] || Rack::Mime.mime_type(extension, fallback)
     end
 
-    def build_file_response(disk_path, stat, env, method, mime_type, content_encoding, cache_control)
+    def file_response(env, disk_path, stat, mime_type, encoding, cache_control)
       last_modified = httpdate_for(stat.mtime)
       if env["HTTP_IF_MODIFIED_SINCE"] == last_modified
-        return [304, { "vary" => VARY_ACCEPT_ENCODING, "cache-control" => cache_control }, []]
+        return [304, { "vary" => "accept-encoding", "cache-control" => cache_control }, []]
       end
 
       size = stat.size
       size = File.read(disk_path).bytesize if size == 0
-      headers =
-        if content_encoding
-          {
-            "last-modified" => last_modified,
-            "content-type" => mime_type,
-            "content-length" => size.to_s,
-            "content-encoding" => content_encoding,
-            "vary" => VARY_ACCEPT_ENCODING,
-            "cache-control" => cache_control
-          }
-        else
-          {
-            "last-modified" => last_modified,
-            "content-type" => mime_type,
-            "content-length" => size.to_s,
-            "vary" => VARY_ACCEPT_ENCODING,
-            "cache-control" => cache_control
-          }
-        end
-      body = method == "HEAD" ? [] : Rack::Files::Iterator.new(disk_path, [0..size - 1], mime_type: mime_type, size: size)
-      [200, headers, body]
+      headers = {
+        "last-modified" => last_modified,
+        "content-type" => mime_type,
+        "content-length" => size.to_s,
+        "content-encoding" => encoding,
+        "vary" => "accept-encoding",
+        "cache-control" => cache_control
+      }
+      headers.delete("content-encoding") unless encoding
+      head = env["REQUEST_METHOD"] == "HEAD"
+      [200, headers, head ? [] : Rack::Files::Iterator.new(disk_path, [0..size - 1], mime_type: mime_type, size: size)]
     end
 
     def httpdate_for(mtime)
@@ -296,22 +234,11 @@ module InstantRecord
     end
 
     def accepts?(header, encoding)
-      return false if header.nil?
-
-      str = header.instance_of?(String) ? header : header.to_s
+      str = header.to_s
       return false if str.empty?
 
-      if str.valid_encoding? && (pattern = ACCEPT_PATTERNS[encoding])
-        if (idx = str.byteindex(encoding))
-          left_ok = idx == 0 ||
-            str.getbyte(idx - 1) == 44 ||
-            (str.getbyte(idx - 1) == 32 && idx >= 2 && str.getbyte(idx - 2) == 44)
-          if left_ok
-            end_idx = idx + encoding.bytesize
-            return true if end_idx == str.bytesize || str.getbyte(end_idx) == 44
-          end
-        end
-        return pattern.match?(str)
+      if str.valid_encoding?
+        return PLAIN_ACCEPT_PATTERNS[encoding].match?(str) || ACCEPT_PATTERNS[encoding].match?(str)
       end
 
       str.downcase.split(",").any? do |item|
@@ -325,67 +252,46 @@ module InstantRecord
       return true unless stat.file?
 
       cached = @kept[0]
-      if cached && same_manifest?(cached, stat)
-        return true if cached.routes.empty?
-
-        normalized = normalize_request_path(path)
-        if cached.static && fast_route_encoding_safe?(cached, normalized)
-          return match_indexed_routes?(cached, normalized)
-        end
-        return match_routes_sequentially?(cached.routes, normalized)
-      end
-
-      routes = read_local_routes
+      cached = nil unless cached && same_manifest?(cached.stat, stat)
+      routes = cached ? cached.routes : read_local_routes
       return true if routes.empty?
 
       normalized = normalize_request_path(path)
-      match_routes_sequentially?(routes, normalized)
+      index = cached&.index
+      return match_indexed_routes?(index, normalized) if index && index_encoding_safe?(index, normalized)
+
+      routes.any? { |route| (route.is_a?(Regexp) ? route : route_pattern_to_regex(route)).match?(normalized) }
     rescue JSON::ParserError, SystemCallError
       true
     end
 
     def normalize_request_path(path)
-      normalized = path.instance_of?(String) ? path : path.to_s
-      if !normalized.valid_encoding? || normalized.include?("//")
-        normalized = normalized.gsub(SLASH_RUN, "/")
-      end
-      normalized = normalized.delete_suffix("/") if normalized.length > 1 && normalized.end_with?("/")
-      normalized
+      path = path.gsub(SLASH_RUN, "/") if !path.valid_encoding? || path.include?("//")
+      path.length > 1 ? path.delete_suffix("/") : path
     end
 
-    def same_manifest?(cached, stat)
-      cached.ino == stat.ino &&
-        cached.size == stat.size &&
-        cached.dev == stat.dev &&
-        cached.mtime == stat.mtime &&
-        cached.ctime == stat.ctime
+    def same_manifest?(kept, stat)
+      kept.ino == stat.ino &&
+        kept.size == stat.size &&
+        kept.dev == stat.dev &&
+        (kept <=> stat) == 0 && # modification time, to the nanosecond
+        kept.ctime == stat.ctime
     end
 
-    def fast_route_encoding_safe?(cached, normalized)
+    def index_encoding_safe?(index, normalized)
       return false unless normalized.encoding.ascii_compatible?
-      non_ascii = cached.non_ascii_encoding
-      return true if non_ascii.nil?
-      normalized.encoding == non_ascii || normalized.ascii_only?
+
+      index.non_ascii_encoding.nil? || normalized.encoding == index.non_ascii_encoding || normalized.ascii_only?
     end
 
-    def match_indexed_routes?(cached, normalized)
-      return true if cached.static.key?(normalized)
+    def match_indexed_routes?(index, normalized)
+      return true if index.static.key?(normalized)
 
-      by_segment = cached.by_segment
-      if by_segment && normalized.bytesize > 1 && normalized.getbyte(0) == 47
-        slash = normalized.byteindex("/", 1)
-        segment = slash ? normalized.byteslice(1, slash - 1) : normalized.byteslice(1, normalized.bytesize - 1)
-        if (regex = by_segment[segment]) && regex.match?(normalized)
-          return true
-        end
+      if normalized.start_with?("/")
+        slash = normalized.byteindex("/", 1) || normalized.bytesize
+        return true if index.by_segment[normalized.byteslice(1, slash - 1)]&.match?(normalized)
       end
-
-      fallback = cached.fallback
-      fallback ? fallback.match?(normalized) : false
-    end
-
-    def match_routes_sequentially?(routes, normalized)
-      routes.any? { |route| (route.is_a?(Regexp) ? route : route_pattern_to_regex(route)).match?(normalized) }
+      index.fallback.match?(normalized)
     end
 
     # Empty when the manifest leaves every path to the browser.
@@ -395,67 +301,38 @@ module InstantRecord
         read_at = now
         stat = file.stat
         raw_routes = parse_routes(file.read)
-        mtime = stat.mtime
-        ctime = stat.ctime
-        latest = mtime > ctime ? mtime : ctime
-        if latest < read_at - SETTLE_SECONDS
-          routes = raw_routes.map { |pattern| kept_pattern(pattern) }.freeze
-          @kept[0] = build_manifest_cache(stat, mtime, ctime, raw_routes, routes)
-          return routes
-        end
-        raw_routes
+        return raw_routes unless [stat.mtime, stat.ctime].max < read_at - SETTLE_SECONDS
+
+        routes = raw_routes.map { |pattern| kept_pattern(pattern) }.freeze
+        @kept[0] = ManifestCache.new(stat, routes, build_route_index(raw_routes, routes))
+        routes
       end
     end
 
-    def build_manifest_cache(stat, mtime, ctime, raw_routes, routes)
-      all_regex = routes.all? { |r| r.is_a?(Regexp) }
-      unless all_regex
-        return ManifestCache.new(stat.dev, stat.ino, stat.size, mtime, ctime, routes, nil, nil, nil, nil)
-      end
+    # Nil when only matching the routes one by one gives the same answers.
+    def build_route_index(raw_routes, routes)
+      return unless routes.all?(Regexp)
+
+      encodings = routes.select(&:fixed_encoding?).map(&:encoding).uniq
+      return if encodings.length > 1
 
       static = {}
       by_segment = {}
       fallback = []
-      non_ascii_encoding = nil
-      mixed_encodings = false
-
-      raw_routes.each_with_index do |pattern, idx|
-        regex = routes[idx]
-        if regex.fixed_encoding?
-          if non_ascii_encoding.nil?
-            non_ascii_encoding = regex.encoding
-          elsif non_ascii_encoding != regex.encoding
-            mixed_encodings = true
-          end
-        end
-
+      raw_routes.zip(routes) do |pattern, regex|
         norm = normalize_route_pattern(pattern)
-        if norm == "/"
-          static["/"] = true
-          next
-        end
-
         segments = norm.delete_prefix("/").split("/")
         if segments.none? { |segment| dynamic_segment?(segment) }
           static[norm] = true
+        elsif dynamic_segment?(segments[0])
+          fallback << regex
         else
-          first = segments[0]
-          if dynamic_segment?(first)
-            fallback << regex
-          else
-            (by_segment[first] ||= []) << regex
-          end
+          (by_segment[segments[0]] ||= []) << regex
         end
       end
 
-      if mixed_encodings
-        return ManifestCache.new(stat.dev, stat.ino, stat.size, mtime, ctime, routes, nil, nil, nil, nil)
-      end
-
-      by_segment = by_segment.empty? ? nil : by_segment.transform_values { |list| list.length == 1 ? list[0] : Regexp.union(list) }.freeze
-      compiled_fallback = fallback.empty? ? nil : (fallback.length == 1 ? fallback[0] : Regexp.union(fallback))
-
-      ManifestCache.new(stat.dev, stat.ino, stat.size, mtime, ctime, routes, static.freeze, by_segment, compiled_fallback, non_ascii_encoding)
+      by_segment.transform_values! { |list| Regexp.union(list) }
+      RouteIndex.new(static.freeze, by_segment.freeze, Regexp.union(fallback), encodings.first)
     end
 
     def dynamic_segment?(segment)

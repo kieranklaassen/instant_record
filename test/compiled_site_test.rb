@@ -421,8 +421,12 @@ class CompiledSiteTest < Minitest::Test
     assert_equal [200, "", "br", "9"], [status, content, headers["content-encoding"], headers["content-length"]]
 
     # Path traversal stays confined to root
-    status, _headers, _content = call.call("/assets/../../etc/passwd", "HTTP_ACCEPT_ENCODING" => "br")
-    assert_equal 404, status
+    File.write(File.join(@dir, "secret"), "outside")
+    ["/assets/../../secret", "/assets/%2e%2e/%2e%2e/secret", "/assets/../../etc/passwd"].each do |path|
+      status, _headers, content = call.call(path, "HTTP_ACCEPT_ENCODING" => "br")
+      assert_equal 404, status, path
+      refute_includes content, "outside"
+    end
 
     # 0-byte asset serves 200 with content-length 0
     File.write(File.join(dir, "assets", "empty.js"), "")
@@ -492,6 +496,8 @@ class CompiledSiteTest < Minitest::Test
       ["browser.test", { "HTTP_HOST" => "browser.test:8080" }],
       ["browser.test", { "HTTP_HOST" => "browser.test:" }],
       ["browser.test", { "HTTP_HOST" => "browser.test:abc" }],
+      ["browser.test", { "HTTP_HOST" => "browser.test:80\n" }],
+      ["browser.test", { "HTTP_HOST" => "browser.test:8080.evil" }],
       ["browser.test", { "HTTP_HOST" => "other.test" }],
       ["browser.test", { "HTTP_HOST" => "" }],
       ["browser.test", { "SERVER_NAME" => "browser.test", "SERVER_PORT" => "443" }],
@@ -520,6 +526,71 @@ class CompiledSiteTest < Minitest::Test
     ensure
       Rack::Request.forwarded_priority = previous_priority
     end
+  end
+
+  def test_a_port_that_is_not_text_never_matches
+    serve(island("/"))
+    answer = lambda do |overrides|
+      env = { "REQUEST_METHOD" => "GET", "PATH_INFO" => "/", "HTTP_ACCEPT" => "text/html" }.merge(overrides)
+      _status, _headers, body = site.call(env)
+      text = +""
+      body.each { |part| text << part }
+      body.close if body.respond_to?(:close)
+      text
+    end
+    assert_equal "Rails", answer.call("HTTP_HOST" => "browser.test:80\xFF")
+    assert_equal "Rails", answer.call("HTTP_HOST" => "browser.test:80\xFF".b)
+    assert_equal "Rails", answer.call("SERVER_NAME" => "browser.test:\xFF")
+    assert_raises(ArgumentError) { answer.call("SERVER_NAME" => "browser.test", "SERVER_PORT" => "80\xFF") }
+  end
+
+  def test_paths_and_ranges_left_to_rack_files
+    dir = release("left", island("/items"))
+    FileUtils.mkdir_p(File.join(dir, "assets"))
+    FileUtils.mkdir_p(File.join(dir, "harness"))
+    File.write(File.join(dir, "index.html.br"), "br-index")
+    File.write(File.join(dir, "assets", "two words.js"), "raw")
+    File.write(File.join(dir, "assets", "two words.js.br"), "br-copy")
+    File.write(File.join(dir, "harness", "main-abcdefgh.js"), "harness")
+    point_at(dir)
+    answer = lambda do |path, headers = {}|
+      env = Rack::MockRequest.env_for("https://browser.test/", headers)
+      env["PATH_INFO"] = path
+      status, resp_headers, body = site.call(env)
+      text = +""
+      body.each { |part| text << part }
+      body.close if body.respond_to?(:close)
+      [status, text, resp_headers["content-type"], resp_headers["content-encoding"], resp_headers["vary"], resp_headers["cache-control"]]
+    end
+
+    assert_equal [200, "br-copy", "text/javascript", "br", "accept-encoding", "no-cache"],
+      answer.call("/assets/two%20words.js", "HTTP_ACCEPT_ENCODING" => "br")
+    assert_equal [200, "raw", "text/javascript", nil, "accept-encoding", "no-cache"], answer.call("/assets/two%20words.js")
+    range = { "HTTP_RANGE" => "bytes=0-1", "HTTP_ACCEPT_ENCODING" => "br", "HTTP_ACCEPT" => "text/html" }
+    assert_equal [206, "lo", "text/html", nil, "accept-encoding", "no-cache"], answer.call("/items", range)
+    assert_equal [206, "ra", "text/javascript", nil, "accept-encoding", "no-cache"], answer.call("/assets/two%20words.js", range)
+    assert_equal [206, "ha", "text/javascript", nil, "accept-encoding", "public, max-age=31536000, immutable"],
+      answer.call("/harness/main-abcdefgh.js", range)
+    assert_equal [404, "no-cache"], answer.call("/app-deadbeef.wasm").values_at(0, 5)
+  end
+
+  def test_health_and_sync_paths_reach_rails
+    serve('{"mode":"full"}')
+    { "/up" => "Rails", "/instant_record" => "Rails", "/instant_record/changes" => "Rails",
+      "/upper" => "local", "/instant_records" => "local" }.each { |path, body| assert_equal body, get(path), path }
+  end
+
+  def test_headers_keep_their_order
+    dir = release("order", island("/items"))
+    FileUtils.mkdir_p(File.join(dir, "assets"))
+    File.write(File.join(dir, "index.html.br"), "br-index")
+    File.write(File.join(dir, "assets", "app.js"), "app")
+    point_at(dir)
+    get_headers = ->(path, extra) { site.call(Rack::MockRequest.env_for("https://browser.test#{path}", extra))[1].keys }
+    assert_equal %w[last-modified content-type content-length content-encoding vary cache-control],
+      get_headers.call("/items", "HTTP_ACCEPT" => "text/html", "HTTP_ACCEPT_ENCODING" => "br")
+    assert_equal %w[last-modified content-type content-length vary cache-control],
+      get_headers.call("/assets/app.js", "HTTP_ACCEPT_ENCODING" => "br")
   end
 
   def test_indexed_routes_match_sequential_routes_for_many_patterns
