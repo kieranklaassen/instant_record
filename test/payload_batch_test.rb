@@ -615,6 +615,128 @@ class PayloadBatchTest < Minitest::Test
     assert_equal rel.to_a.to_h { |c| [c.id, c.hlc] }, InstantRecord::PayloadBatch.change_stamps(rel)
   end
 
+  # SQLite keeps what it was given in a column of any type, so a row can hold
+  # what its column's type does not.
+  def test_values_unlike_their_columns_type_are_the_single_payloads
+    seed(@open, 1)
+    odd = [
+      "'2026-02-29 00:00:00.000000'", "'2024-02-29 12:00:00.000001'", "'2026-04-31 01:00:00.000000'", "'2026-01-02 24:00:00.000000'",
+      "'2026-01-02 03:04:05'", "'2026-01-02T03:04:05.123456Z'", "'2026-01-02 03:04:05.123456' || char(10)", "'garbage'", "''", "12"
+    ]
+    odd.each_with_index do |stored, i|
+      ActiveRecord::Base.connection.execute(
+        "INSERT INTO items (id, title, state, server_version, sync_state, created_at, updated_at) " \
+        "VALUES ('z-#{i}', x'6162', 1.5, '#{i.odd? ? i : "odd"}', 'synced', #{stored}, #{stored})"
+      )
+    end
+    assert_exact_payload_parity(@open.order(:id))
+    retyped = syncable_model do
+      attribute :server_version, :string
+      attribute :title, :integer
+      attribute :created_at, :string
+    end
+    assert_exact_payload_parity(retyped.order(:id))
+    refute InstantRecord.record_payloads(@open.order(:id)).any? { |payload| payload[:attributes].key?("sync_state") }
+  end
+
+  # Nothing sent is a string the query cache will hand out again.
+  def test_changing_a_payload_leaves_the_query_cache_as_it_was
+    seed(@open, 3)
+
+    ActiveRecord::Base.cache do
+      before = InstantRecord.record_payloads(@open.order(:id)).to_json
+      InstantRecord.record_payloads(@open.order(:id)).each do |payload|
+        payload[:attributes].each_value { |value| value << "changed" if value.is_a?(String) && !value.frozen? }
+      end
+
+      assert_equal before, InstantRecord.record_payloads(@open.order(:id)).to_json
+    end
+  end
+
+  # A driver may hand out strings that can be changed, which the cache keeps.
+  def test_a_cached_string_that_can_be_changed_is_copied
+    rows = Array.new(2) { |i| [+"open-#{i}", +"title", 1] }
+    result = ActiveRecord::Result.new(%w[id title server_version], rows)
+
+    ActiveRecord::Base.cache do
+      payload = InstantRecord::PayloadBatch.direct_payloads(@open.all, result).last
+
+      assert_equal({ "id" => "open-1", "title" => "title", "server_version" => 1 }, payload[:attributes])
+      refute_same rows[1][1], payload[:attributes]["title"]
+      assert_same payload[:id], payload[:attributes]["id"]
+    end
+    assert_same rows[1][1], InstantRecord::PayloadBatch.direct_payloads(@open.all, result).last[:attributes]["title"]
+  end
+
+  def test_a_type_that_answers_for_no_value_is_asked
+    seed(@open, 3)
+    @open.update_all(owner: nil)
+    type = Class.new(ActiveModel::Type::String) { def deserialize(value) = value || "nobody" }
+    owned = syncable_model { attribute :owner, type.new }
+
+    assert_exact_payload_parity(owned.order(:id))
+    assert_equal ["nobody"], InstantRecord.record_payloads(owned.order(:id)).map { |payload| payload[:attributes]["owner"] }.uniq
+  end
+
+  def test_a_selection_without_a_version_raises_what_its_row_does
+    seed(@open, 2)
+    rows = @open.select(:id, :title).order(:id)
+    error = assert_raises(ActiveModel::MissingAttributeError) { InstantRecord.record_payloads(rows) }
+    assert_equal assert_raises(ActiveModel::MissingAttributeError) { rows.first[:server_version] }.message, error.message
+  end
+
+  # Values hold times as Ruby objects when asked plainly, and as the wire's
+  # strings when asked for that. A reader can be asked for both.
+  def test_a_row_reader_gives_attributes_and_wire_attributes
+    seed(@open, 3)
+    plain = @open.order(:id).to_a
+    overriding = syncable_model("Overriding") { def attributes = super.merge("extra" => Time.utc(2026)) }.order(:id).to_a
+
+    [%i[attributes wire_attributes], %i[wire_attributes attributes]].each do |order|
+      reader = InstantRecord::PayloadBatch::RowReader.new
+      order.each do |asked|
+        (plain + overriding).each do |row|
+          expected = asked == :attributes ? row.attributes : InstantRecord::PayloadBatch.wire_hash(row.attributes)
+          assert_equal expected.to_a, reader.public_send(asked, row).to_a
+        end
+      end
+    end
+  end
+
+  def test_the_statements_that_read_clocks
+    select = %(SELECT "key", "value" FROM "instant_record_sync_metadata" WHERE "key")
+    batch = InstantRecord::PayloadBatch
+
+    assert_equal ["#{select} = 'a'"], sql { batch.stamps(%w[a a]) }
+    assert_equal ["#{select} IN ('a','b')"], sql { batch.stamps(%w[a b a]) }
+    assert_equal ["#{select} = 'hlc_chg:7'"], sql { batch.change_stamps_for_ids([7, 7]) }
+    assert_equal ["#{select} IN ('hlc_chg:7','hlc_chg:8')"], sql { batch.change_stamps_for_ids([7, 8, 7]) }
+    assert_equal ["#{select} IN ('hlc_chg:-7','hlc_chg:8')"], sql { batch.change_stamps_for_ids([-7, 8]) }
+    assert_empty sql { batch.change_stamps_for_ids([]) }
+    assert_empty sql { batch.stamps([]) }
+
+    # A key that cannot be written into the statement is bound.
+    ["it's", "back\\slash", "nul\0"].each do |key|
+      refute(sql { batch.stamps([key, "a"]) }.any? { |statement| statement.include?(key) })
+    end
+    InstantRecord::SyncMetadata.set("it's", "quoted")
+    InstantRecord::SyncMetadata.set("a", "plain")
+    assert_equal({ "it's" => "quoted", "a" => "plain" }, batch.stamps(["it's", "a"]))
+  end
+
+  def test_clocks_of_changes_are_read_past_the_query_cache
+    key = "#{HLC::CHANGE_PREFIX}1"
+    InstantRecord::SyncMetadata.set(key, "old")
+
+    ActiveRecord::Base.cache do
+      assert_equal({ 1 => "old" }, InstantRecord::PayloadBatch.change_stamps_for_ids([1]))
+      ActiveRecord::Base.connection.raw_connection
+        .execute("UPDATE instant_record_sync_metadata SET value = 'new' WHERE key = '#{key}'")
+
+      assert_equal({ 1 => "new" }, InstantRecord::PayloadBatch.change_stamps_for_ids([1]))
+    end
+  end
+
   private
 
   def assert_exact_payload_parity(records, label = nil)
