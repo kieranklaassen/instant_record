@@ -1,4 +1,3 @@
-import Feedback
 import InstantRecordNative
 import SwiftUI
 
@@ -13,7 +12,6 @@ import SwiftUI
 ///   -dev NO                         in a debug build, do not use bin/rails instant_record:dev
 ///   -follow NO                      do not follow the server's events while in front
 ///   -reset YES                      start from an empty local database
-///   -relay http://localhost:8787    where the feedback form sends its notes
 ///
 /// The server, member, inbox and token it was launched with are kept, and
 /// used the next time it is opened with none given, as it is from the home
@@ -26,7 +24,6 @@ struct InboxApp: App {
         var views = Screens()
         views.register(ConversationViewProps.self) { props, actions in ConversationView(props: props, actions: actions) }
         views.register(InboxSummaryProps.self) { props, _ in InboxSummary(props: props) }
-        views.register("FeedbackForm") { props, _ in FeedbackScreen(props: props) }
 
         let defaults = UserDefaults.standard
         // A launch argument is read like a setting but is gone at the next
@@ -35,11 +32,6 @@ struct InboxApp: App {
         for name in ["server", "member", "inbox", "token"] {
             if let value = given[name] as? String { defaults.set(value, forKey: name) }
         }
-        // The form is the Feedback library's (EveryInc/swift-libraries). Its
-        // relay files a note only for the products it lists, and this one is
-        // not listed yet, so Send is answered with the relay's refusal.
-        Feedback.setUp(product: "instant-record-inbox",
-                       relay: URL(string: defaults.string(forKey: "relay") ?? "https://feedback-relay.jolly-math-3be9.workers.dev")!)
         let server = defaults.string(forKey: "server") ?? "http://localhost:3000"
         let first = Route("mailbox", ["member": defaults.string(forKey: "member") ?? "maya", "inbox": defaults.string(forKey: "inbox") ?? "support"])
         // Every request says who is asking, when the app was given a token.
@@ -73,19 +65,5 @@ struct InboxApp: App {
 
     var body: some Scene {
         WindowGroup { AppView(host: host, waiting: "Getting your mail", theme: .cora) }
-    }
-}
-
-/// The Feedback library's form for the screen `feedback`, which the mailbox
-/// brings up as a sheet. The form has its own bar, with Cancel and Send, and
-/// closes the sheet itself. Who is writing, and from which inbox, go with
-/// the note and are shown under it like the rest. The face is the app's.
-/// What the form draws inside is the library's own.
-private struct FeedbackScreen: View {
-    let props: Props
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        FeedbackForm(details: ["From": props["from"], "Inbox": props["inbox"]]).fontDesign(theme.ui)
     }
 }

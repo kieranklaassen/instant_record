@@ -351,11 +351,22 @@ class NativeInboxTest < ActionDispatch::IntegrationTest
     assert_equal [@older.id], MailEntry.open_messages.where(mailbox_id: "support").pluck(:id)
   end
 
-  test "the feedback screen hands the app's own form who is writing" do
-    form = @phone.render("feedback", SUPPORT).dig("children", 0, "children", 0)
+  test "a feedback note written with no network shows at once, waits, and reaches the server" do
+    @phone.sync
+    @phone.online = false
+    words = "More \"room\", please ☕"
 
-    assert_equal ["swift", "FeedbackForm"], form.values_at("kind", "text")
-    assert_equal [%w[from maya], %w[inbox support]], form["children"].map { |prop| [prop.dig("props", "name"), prop["text"]] }
+    @phone.tap("feedback", SUPPORT, "send", {}, { "note" => words })
+    @phone.tap("feedback", SUPPORT, "send", {}, { "note" => " \n " })
+
+    assert_includes JSON.generate(@phone.render("feedback", SUPPORT)), JSON.generate(words)
+    assert_equal 1, @phone.pending
+    assert_empty MailEntry.where(author: "maya", subject: "Feedback")
+
+    @phone.online = true
+    @phone.sync
+    assert_equal 0, @phone.pending
+    assert_equal [words], MailEntry.where(author: "maya", subject: "Feedback", mailbox_id: "support").pluck(:body)
   end
 
   test "a file that will not open leaves the app in the one it had" do

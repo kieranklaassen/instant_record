@@ -24,8 +24,8 @@ xcodebuild -project native/ios/Shop/Shop.xcodeproj -scheme Shop -destination 'pl
 The generator writes a thin app in `native/ios/Shop`: the first screen's
 name, the server's address, and the Xcode project. The project file is
 generated from the Swift files in the folder. After adding one, run the
-generator again with `--force`. `XcodeProject.new(packages: { "Feedback" =>
-"../../feedback" })` links another Swift package by its path from the app's
+generator again with `--force`. `XcodeProject.new(packages: { "Maps" =>
+"../../maps" })` links another Swift package by its path from the app's
 folder.
 
 ## The Inbox demo
@@ -175,39 +175,15 @@ reads as empty, false, zero or nil. `actions.perform` can carry arguments:
 Used inside a list, `swift` puts one hand-written view among stock ones, as a
 partial would. A name nobody registered shows a warning in its place.
 
-### A view from a library: the feedback form
+### A sheet: the feedback form
 
-The Inbox's View menu ends with "Send feedback". The screen behind it is
-four lines of Ruby (`demo/app/screens/feedback_screen.rb`) that name a Swift
-view, `FeedbackForm`, and hand it the member and the inbox. The view is not
-this repo's: it is the form of the `Feedback` package in
-[EveryInc/swift-libraries](https://github.com/EveryInc/swift-libraries), which
-files a note as a GitHub issue through a relay.
-
-- **The package is taken by path** from a checkout beside this repo:
-  `../swift-libraries` next to `instant_record`. `project.rb` names it
-  (`packages: { "Feedback" => "../../../../swift-libraries/feedback" }`), so
-  the project holds no path of anyone's machine. Without that checkout the
-  Inbox does not build: `git clone https://github.com/EveryInc/swift-libraries`
-  beside this repo first.
-- **`InboxApp.swift`** calls `Feedback.setUp(product: "instant-record-inbox",
-  relay:)` once and registers the form as `FeedbackForm`. The member and
-  inbox are listed under the note as "From" and "Inbox" with the rest of
-  what is sent.
-- **It comes up as a sheet.** The menu item says `sheet: "feedback"`, and
-  the renderer presents that screen over the mailbox, the way the library
-  means its form to be used. The form has its own bar, with Cancel and Send,
-  and closes the sheet itself.
-- **Nothing is filed yet.** The relay files only for the products in its own
-  list, and `instant-record-inbox` is not in it. Send is answered with "This
-  form is not set up to send feedback yet.", shown in red under the form, and
-  the note stays where it was. Adding the product is a line in the relay's
-  `PRODUCTS` and a deploy, which is the relay owner's to do. With no
-  connection the form says "That couldn’t be sent. Check your connection and
-  try again."
-- `-relay http://localhost:8787` sends to another relay: `node relay/demo.js`
-  in the library's `feedback` folder runs one on this Mac that sends nothing
-  anywhere.
+The Inbox's View menu ends with "Send feedback". The item says
+`sheet: "feedback"`, and the renderer brings that screen up over the mailbox.
+`demo/app/screens/feedback_screen.rb` draws it from stock elements: who is
+writing, the member's latest notes with how each write stands, and a field
+with Send pinned under them. A note is mail from the member to the inbox, so it
+is kept on the phone with no network and goes out with the next sync. Pull the
+sheet down to put it away.
 
 ## What the renderer draws
 
@@ -250,10 +226,7 @@ message's subject and body. Sizes are system text styles, so Dynamic Type
 works as before, and a test holds every text and ground pair to AA contrast
 in both appearances.
 
-A sheet takes the theme too: its paper, its tint and its faces. The
-feedback form is drawn by its library, so the theme reaches the sheet
-around it (the paper, the blue of Cancel and Send, the face), not the
-form's own fields.
+A sheet takes the theme too: its paper, its tint and its faces.
 
 ## Sync, and what the app tells you
 
