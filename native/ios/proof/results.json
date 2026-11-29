@@ -58,28 +58,31 @@
     "scenario": "compiled",
     "check": "testAFormsWriteIsKeptThroughAKill",
     "device": "iPhone",
-    "os": "iOS 27.2 (24B8117)",
+    "os": null,
     "date": "2026-11-29",
-    "commit": "0c9c140",
-    "state": "pass"
+    "commit": "3f6cc0f",
+    "state": "not_run",
+    "note": "the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds"
   },
   {
     "scenario": "compiled",
     "check": "testALinkLeadsToAnotherPageDrawnHere",
     "device": "iPhone",
-    "os": "iOS 27.2 (24B8117)",
+    "os": null,
     "date": "2026-11-29",
-    "commit": "0c9c140",
-    "state": "pass"
+    "commit": "3f6cc0f",
+    "state": "not_run",
+    "note": "the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds"
   },
   {
     "scenario": "compiled",
     "check": "testAPageIsDrawnWithNoServerAndItsStylesAndScriptsAreThere",
     "device": "iPhone",
-    "os": "iOS 27.2 (24B8117)",
+    "os": null,
     "date": "2026-11-29",
-    "commit": "0c9c140",
-    "state": "pass"
+    "commit": "3f6cc0f",
+    "state": "not_run",
+    "note": "the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds"
   },
   {
     "scenario": "gallery",
@@ -412,27 +415,30 @@
     "scenario": "synced",
     "check": "testARubyScreenSeesWhatAPageWrote",
     "device": "iPhone",
-    "os": "iOS 27.2 (24B8117)",
+    "os": null,
     "date": "2026-11-29",
-    "commit": "0c9c140",
-    "state": "pass"
+    "commit": "3f6cc0f",
+    "state": "not_run",
+    "note": "the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds"
   },
   {
     "scenario": "synced",
     "check": "testAWriteMadeOfflineReachesTheServerWhenItReturns",
     "device": "iPhone",
-    "os": "iOS 27.2 (24B8117)",
+    "os": null,
     "date": "2026-11-29",
-    "commit": "0c9c140",
-    "state": "pass"
+    "commit": "3f6cc0f",
+    "state": "not_run",
+    "note": "the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds"
   },
   {
     "scenario": "widgets",
     "check": "testASnapshotForEachSizeIsOnDiskAndFollowsTheData",
     "device": "iPhone",
-    "os": "iOS 27.2 (24B8117)",
+    "os": null,
     "date": "2026-11-29",
-    "commit": "0c9c140",
-    "state": "pass"
+    "commit": "3f6cc0f",
+    "state": "not_run",
+    "note": "the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds"
   }
 ]

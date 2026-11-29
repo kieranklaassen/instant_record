@@ -2,9 +2,9 @@
 
 Written by `bundle exec rake native:prove` from `native/ios/proof/results.json`. Do not edit it. Each line is the last run of one check, and a check that has not run says so. [How to run them](../../native/ios/proof/README.md).
 
-46 passed, 2 failed, 0 did not run. A commit with a `+` had changes that were not committed.
+40 passed, 2 failed, 6 did not run. A commit with a `+` had changes that were not committed.
 
-The checks are of 2 commits: a25d457, 0c9c140. What came after a line's commit was not seen by it.
+The checks are of 3 commits: a25d457, 3f6cc0f, 0c9c140. What came after a line's commit was not seen by it.
 
 Nothing here ran on a real iPhone unless a line names one. A check that passed was seen in that place, on that commit, and no more than that.
 
@@ -66,9 +66,9 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| A page is drawn with no server and its styles and scripts are there | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| A forms write is kept through a kill | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| A link leads to another page drawn here | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
+| A page is drawn with no server and its styles and scripts are there | iPhone |  | 2026-11-29 | 3f6cc0f | not run: the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds |
+| A forms write is kept through a kill | iPhone |  | 2026-11-29 | 3f6cc0f | not run: the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds |
+| A link leads to another page drawn here | iPhone |  | 2026-11-29 | 3f6cc0f | not run: the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds |
 
 ## A compiled app with a server
 
@@ -76,8 +76,8 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| A write made offline reaches the server when it returns | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
-| A Ruby screen sees what a page wrote | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
+| A write made offline reaches the server when it returns | iPhone |  | 2026-11-29 | 3f6cc0f | not run: the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds |
+| A Ruby screen sees what a page wrote | iPhone |  | 2026-11-29 | 3f6cc0f | not run: the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds |
 
 ## Widgets on disk
 
@@ -85,7 +85,7 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| A snapshot for each size is on disk and follows the data | iPhone | iOS 27.2 (24B8117) | 2026-11-29 | 0c9c140 | pass |
+| A snapshot for each size is on disk and follows the data | iPhone |  | 2026-11-29 | 3f6cc0f | not run: the simulator did not start: xcrun simctl bootstatus took longer than 600 seconds |
 
 ## Changing account
 
