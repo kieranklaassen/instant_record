@@ -114,6 +114,19 @@ class TestingCanonicalTest < Minitest::Test
     end
   end
 
+  def test_canonical_timestamp_completes_every_spelling_and_returns_utf8_for_other_encodings
+    assert_equal "2026-11-21T22:04:08.123456Z",
+      InstantRecord::Testing.canonical_timestamp("2026-11-21T22:04:08.123456")
+
+    ["2026-11-21T22:04:08.123456Z", "2026-11-21 22:04:08.123456", "2026-11-21 22:04:08.1", "2026-11-21 22:04:08"].each do |sample|
+      [Encoding::BINARY, Encoding::ISO_8859_1].each do |encoding|
+        got = InstantRecord::Testing.canonical_timestamp(sample.dup.force_encoding(encoding))
+        assert_equal reference_canonical_timestamp(sample), got
+        assert_equal Encoding::UTF_8, got.encoding, "encoding of #{sample.inspect} given as #{encoding}"
+      end
+    end
+  end
+
   def test_canonical_timestamp_handles_non_utc_offsets_and_rollovers
     samples = [
       "2026-11-21T22:04:08.123456+05:30",
@@ -263,6 +276,21 @@ class TestingCanonicalTest < Minitest::Test
     )
     assert_equal [{ "id" => "1", "sync_state" => "pending", "title" => "A" }], keep_all
     assert_equal %w[id sync_state title], keep_all[0].keys
+  end
+
+  def test_canonical_rows_keeps_columns_the_first_row_lacks
+    first = { "id" => "1", "sync_state" => "synced" }
+
+    assert_equal [{ "id" => "1" }, { "id" => "2", "title" => "B" }],
+      InstantRecord::Testing.canonical_rows([first, { "id" => "2", "title" => "B" }])
+    assert_equal [{ "id" => "1" }, { "id" => "2", "title" => "B" }],
+      InstantRecord::Testing.canonical_rows([first, { "id" => "2", "title" => "B", "sync_state" => "synced" }])
+  end
+
+  def test_canonical_rows_leaves_rows_with_equal_ids_in_their_order
+    rows = Array.new(50) { |i| { "id" => "same", "n" => i } }
+
+    assert_equal rows, InstantRecord::Testing.canonical_rows(rows)
   end
 
   def test_canonical_json_sorts_nested_structures_deterministically
