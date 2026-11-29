@@ -188,8 +188,14 @@ module InstantRecord
       return found unless InstantRecord.browser?
 
       now = Time.now.utc
-      mutators = mutator_mutations
-      elsewhere = failed_notices(record_type) + mutator_notices
+      acting = {}
+      mutator_mutations.each do |mutation|
+        touched_ids(mutation.touched_records, record_type).each { |id| (acting[id] ||= []) << mutation }
+      end
+      elsewhere = {}
+      (failed_notices(record_type) + mutator_notices).each do |notice|
+        concerned_ids(notice, record_type).each { |id| (elsewhere[id] ||= []) << notice }
+      end
       found.keys.each_slice(BATCH) do |slice|
         queued = {}
         OutboxMutation.where(record_type: record_type, record_id: slice).ordered.each do |mutation|
@@ -202,8 +208,8 @@ module InstantRecord
         marks = {}
         SyncMetadata.where(key: slice.map { |id| settled_key(record_type, id) }).each { |entry| marks[entry.key] = entry.value }
         slice.each do |id|
-          waiting = (queued[id] || []) + mutators.select { |mutation| touches?(mutation.touched_records, record_type, id) }
-          returned = (back[id] || []) + elsewhere.select { |notice| concerns?(notice, record_type, id) }
+          waiting = (queued[id] || []) + (acting[id] || [])
+          returned = (back[id] || []) + (elsewhere[id] || [])
           found[id].read(oldest_first(waiting), oldest_written_first(returned), marks[settled_key(record_type, id)], now)
         end
       end
@@ -326,15 +332,26 @@ module InstantRecord
       time ? time.utc.iso8601(TIME_PRECISION) : nil
     end
 
-    def self.touches?(entries, record_type, record_id)
-      entries.any? { |entry| entry["type"].to_s == record_type && entry["id"].to_s == record_id }
+    # The ids of one model's records in what an action touched, each once.
+    def self.touched_ids(entries, record_type)
+      ids = []
+      entries.each { |entry| ids << entry["id"].to_s if entry["type"].to_s == record_type }
+      ids.uniq
     end
 
     # An action that came back names no record of its own: what it touched does.
-    def self.concerns?(notice, record_type, record_id)
-      return notice.record_type == record_type && notice.record_id.to_s == record_id unless notice.operation == "mutator"
+    def self.concerned_ids(notice, record_type)
+      ids = []
+      if notice.operation == "mutator"
+        ids = touched_ids(Array(SyncNotice.normalize_hash(notice.attempted_changes)["touched"]), record_type)
+      elsif notice.record_type == record_type
+        ids << notice.record_id.to_s
+      end
+      ids
+    end
 
-      touches?(Array(SyncNotice.normalize_hash(notice.attempted_changes)["touched"]), record_type, record_id)
+    def self.concerns?(notice, record_type, record_id)
+      concerned_ids(notice, record_type).include?(record_id)
     end
 
     def self.oldest_first(rows)
