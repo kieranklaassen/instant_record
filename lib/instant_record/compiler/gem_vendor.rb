@@ -40,6 +40,18 @@ module InstantRecord
         lib/instant_record/native/widget_kit.rb
       ].freeze
 
+      CHANGE_MODEL = "app/models/instant_record/change.rb".freeze
+      OPTIONAL_HELPERS = %w[
+        app/helpers/instant_record/sync_notices_helper.rb
+        app/helpers/instant_record/native_helper.rb
+      ].freeze
+      OPTIONAL_VIEWS = %w[
+        app/views/instant_record/sync_notices/_notices.html.erb
+        app/views/instant_record/write_statuses/_write_status.html.erb
+      ].freeze
+      LOWERED_DIRS = %w[app/models/ app/controllers/ app/helpers/ app/screens/ lib/instant_record/].freeze
+      private_constant :CHANGE_MODEL, :OPTIONAL_HELPERS, :OPTIONAL_VIEWS, :LOWERED_DIRS
+
       COPY_DIRS = COPY.map { |rel| File.dirname(rel) }.uniq.freeze
 
       SQLITE_DATABASE_YML = <<~YAML
@@ -58,13 +70,11 @@ module InstantRecord
 
       def self.excluded_dirs_by_prefix(prefixes = StaticLinter::NON_COMPILED_PREFIXES)
         prefixes.each_with_object({}) do |prefix, map|
-          trimmed = prefix.sub(%r{\A/+}, "").sub(%r{/+\z}, "")
+          trimmed = prefix.gsub(%r{\A/+|/+\z}, "")
           next if trimmed.empty?
 
-          slash = trimmed.byterindex("/")
-          parent = slash ? trimmed.byteslice(0, slash + 1).freeze : "".freeze
-          child = slash ? trimmed.byteslice(slash + 1, trimmed.bytesize - slash - 1).freeze : trimmed.freeze
-          (map[parent] ||= {})[child] = true
+          parent, slash, child = trimmed.rpartition("/")
+          (map[parent + slash] ||= {})[child] = true
         end.transform_values(&:freeze).freeze
       end
       private_class_method :excluded_dirs_by_prefix
@@ -101,46 +111,38 @@ module InstantRecord
 
       def standard_base_adapter?
         @adapter.is_a?(HostAdapters::Base) &&
-          @adapter.method(:install).owner == HostAdapters::Base &&
-          @adapter.method(:adapt_compiled_mutate_signatures).owner == HostAdapters::Base &&
-          @adapter.method(:adapt_sync_actions).owner == HostAdapters::Base
+          %i[install adapt_compiled_mutate_signatures adapt_sync_actions].all? do |name|
+            @adapter.method(name).owner == HostAdapters::Base
+          end
       rescue NameError
         false
       end
 
+      # Loads, adapts and unnests the gem's Ruby in memory, so each file is read
+      # from `@gem`, inspected by StaticLinter, lowered and written to `@app` once.
       def run_standard_pipeline
-        prepare_staged_directories
+        prepare_staged_lib
+        prepare_staged_concerns
         write_sqlite_database_yml
 
-        # Load, adapt, and unnest gem Ruby files in memory once so each file is
-        # read from `@gem`, inspected by StaticLinter, lowered, and written to
-        # `@app` exactly once without intermediate disk round-trips.
         gem_sources = load_adapted_gem_sources
-        install_signatures_and_non_ruby_gem_files
+        install_signatures
+        OPTIONAL_VIEWS.each { |rel| copy_optional_gem_file(rel) }
 
-        demo_ruby = nil
-        skip_app_views = false
-        view_rb_files = nil
-        if @demo
-          demo_ruby, view_rb_files = HostAdapters::Demo.apply_staged(app_dir: @app, defer_ruby_writes: true)
-          skip_app_views = !view_rb_files.nil?
-        end
+        demo_ruby, view_ruby = HostAdapters::Demo.apply_staged(app_dir: @app, defer_ruby_writes: true) if @demo
+        demo_ruby ||= {}
 
-        overridden = demo_ruby && !demo_ruby.empty? ? gem_sources.merge(demo_ruby) : gem_sources
-        app_sources = scan_app_ruby_sources(skip_ir_lib: true, skip_app_views: skip_app_views, overridden: overridden)
-        if view_rb_files && !view_rb_files.empty?
-          view_rb_files.each { |rel, bytes| app_sources[rel] = bytes unless overridden.key?(rel) }
-        end
-        if demo_ruby && !demo_ruby.empty?
-          demo_ruby.each { |rel, src| app_sources[rel] = src }
-        end
+        # The demo's own walk of app/views has already read its Ruby.
+        skip = view_ruby ? { **gem_sources, "app/views" => true } : gem_sources
+        app_sources = scan_app_ruby_sources(skip).merge(view_ruby || {}, demo_ruby)
 
-        collect_server_only_constants_in_memory(gem_sources, app_sources)
+        collect_server_only_constants({ **gem_sources, **app_sources })
 
         lower_and_write_gem_sources(gem_sources)
         lower_and_write_app_sources(app_sources, dirty_rels: demo_ruby)
       end
 
+      # For an adapter with an `install` of its own, which edits files on disk.
       def run_custom_adapter_pipeline
         copy_gem_files
         @adapter.install(gem_src: @gem, app_dir: @app)
@@ -148,234 +150,150 @@ module InstantRecord
         write_sqlite_database_yml
         HostAdapters::Demo.apply(app_dir: @app) if @demo
 
-        all_sources = scan_app_ruby_sources(skip_ir_lib: false, skip_app_views: false, overridden: nil)
-        collect_server_only_constants_in_memory(nil, all_sources)
-        lower_and_write_app_sources(all_sources, include_ir_lib: true)
+        sources = scan_app_ruby_sources
+        collect_server_only_constants(sources)
+        lower_and_write_app_sources(sources)
       end
 
       def ensure_dir(path)
-        return if File.directory?(path)
-
-        parent = File.dirname(path)
-        ensure_dir(parent) if parent != path
-        Dir.mkdir(path)
-      rescue Errno::EEXIST
-        raise unless File.directory?(path)
+        FileUtils.mkdir_p(path) unless File.directory?(path)
       end
 
-      def prepare_staged_directories
-        ir_lib = "#{@app}/lib/instant_record"
-        FileUtils.rm_rf(ir_lib) if File.exist?(ir_lib) || File.symlink?(ir_lib)
+      def read_gem_file(rel) = File.binread("#{@gem}/#{rel}")
 
-        ir_concerns = "#{@app}/app/models/concerns/instant_record"
-        FileUtils.rm_rf(ir_concerns) if File.exist?(ir_concerns) || File.symlink?(ir_concerns)
+      def read_gem_ruby(rel) = read_gem_file(rel).force_encoding(Encoding::UTF_8)
 
-        COPY_DIRS.each { |dir| ensure_dir("#{@app}/#{dir}") }
+      # Writes into a directory that already stands.
+      def write_app_file(rel, bytes) = File.binwrite("#{@app}/#{rel}", bytes)
+
+      def prepare_staged_lib
+        FileUtils.rm_rf("#{@app}/lib/instant_record")
+        [*COPY_DIRS, File.dirname(CHANGE_MODEL)].each { |dir| ensure_dir("#{@app}/#{dir}") }
+      end
+
+      def prepare_staged_concerns
         ensure_dir("#{@app}/app/models/concerns")
-        ensure_dir("#{@app}/app/models/instant_record")
-        ensure_dir("#{@app}/config")
+        FileUtils.rm_rf("#{@app}/app/models/concerns/instant_record")
       end
 
       def load_adapted_gem_sources
-        sources = {}
-
-        COPY.each do |rel|
-          src_path = "#{@gem}/#{rel}"
+        sources = COPY.to_h do |rel|
           case rel
           when "lib/instant_record/host.rb"
-            File.stat(src_path)
-            sources[rel] = @adapter.host_source
+            File.stat("#{@gem}/#{rel}")
+            [rel, @adapter.host_source]
           when "lib/instant_record/runtime_scoped.rb"
-            File.stat(src_path)
-            sources[rel] = HostAdapters::RUNTIME_SCOPED_SEAM
+            File.stat("#{@gem}/#{rel}")
+            [rel, HostAdapters::RUNTIME_SCOPED_SEAM]
           when "lib/instant_record/syncable.rb"
-            raw = File.binread(src_path).force_encoding(Encoding::UTF_8)
-            sources["app/models/concerns/syncable.rb"] = AstLowerer.unnest_syncable(raw)
+            ["app/models/concerns/syncable.rb", AstLowerer.unnest_syncable(read_gem_ruby(rel))]
           when "lib/instant_record.rb"
-            raw = File.binread(src_path).force_encoding(Encoding::UTF_8)
-            sources[rel] = @adapter.adapt_compiled_mutate_source(raw)
+            [rel, @adapter.adapt_compiled_mutate_source(read_gem_ruby(rel))]
           when "lib/instant_record/sync_actions.rb"
-            raw = File.binread(src_path).force_encoding(Encoding::UTF_8)
-            sources[rel] = @adapter.adapt_sync_actions_source(raw, rel: rel)
+            [rel, @adapter.adapt_sync_actions_source(read_gem_ruby(rel), rel: rel)]
           else
-            sources[rel] = File.binread(src_path)
+            [rel, read_gem_file(rel)]
           end
         end
 
         sources["lib/instant_record/native.rb"] = HostAdapters::NATIVE_SEAM
-        sources["app/models/instant_record/change.rb"] =
-          File.binread("#{@gem}/app/models/instant_record/change.rb")
+        sources[CHANGE_MODEL] = read_gem_file(CHANGE_MODEL)
+        OPTIONAL_HELPERS.each do |rel|
+          next unless File.file?("#{@gem}/#{rel}")
 
-        %w[sync_notices_helper native_helper].each do |helper|
-          helper_rel = "app/helpers/instant_record/#{helper}.rb"
-          helper_src = "#{@gem}/#{helper_rel}"
-          next unless File.file?(helper_src)
-
-          ensure_dir("#{@app}/app/helpers/instant_record")
-          sources[helper_rel] = File.binread(helper_src)
+          ensure_dir("#{@app}/#{File.dirname(rel)}")
+          sources[rel] = read_gem_file(rel)
         end
-
         sources
       end
 
-      def install_signatures_and_non_ruby_gem_files
-        sig_dir = "#{@app}/sig/instant_record"
-        ensure_dir(sig_dir)
+      def install_signatures
+        ensure_dir("#{@app}/sig/instant_record")
         @adapter.signatures.each do |rbs|
-          File.binwrite(
-            "#{sig_dir}/#{rbs}",
-            File.binread("#{@gem}/sig/instant_record/#{rbs}")
-          )
+          rel = "sig/instant_record/#{rbs}"
+          write_app_file(rel, read_gem_file(rel))
         end
-
-        copy_optional_gem_file("app/views/instant_record/sync_notices/_notices.html.erb")
-        copy_optional_gem_file("app/views/instant_record/write_statuses/_write_status.html.erb")
       end
 
       def copy_gem_files
-        ir_lib = "#{@app}/lib/instant_record"
-        FileUtils.rm_rf(ir_lib) if File.exist?(ir_lib) || File.symlink?(ir_lib)
-
-        COPY_DIRS.each { |dir| ensure_dir("#{@app}/#{dir}") }
-        ensure_dir("#{@app}/app/models/instant_record")
-
-        COPY.each do |rel|
-          File.binwrite("#{@app}/#{rel}", File.binread("#{@gem}/#{rel}"))
-        end
-        File.binwrite(
-          "#{@app}/app/models/instant_record/change.rb",
-          File.binread("#{@gem}/app/models/instant_record/change.rb")
-        )
-        copy_optional_gem_file("app/helpers/instant_record/sync_notices_helper.rb")
-        copy_optional_gem_file("app/helpers/instant_record/native_helper.rb")
-        copy_optional_gem_file("app/views/instant_record/sync_notices/_notices.html.erb")
-        copy_optional_gem_file("app/views/instant_record/write_statuses/_write_status.html.erb")
+        prepare_staged_lib
+        [*COPY, CHANGE_MODEL].each { |rel| write_app_file(rel, read_gem_file(rel)) }
+        [*OPTIONAL_HELPERS, *OPTIONAL_VIEWS].each { |rel| copy_optional_gem_file(rel) }
       end
 
       def copy_optional_gem_file(rel)
-        source = "#{@gem}/#{rel}"
-        return unless File.file?(source)
+        return unless File.file?("#{@gem}/#{rel}")
 
-        target = "#{@app}/#{rel}"
-        ensure_dir(File.dirname(target))
-        File.binwrite(target, File.binread(source))
+        ensure_dir("#{@app}/#{File.dirname(rel)}")
+        write_app_file(rel, read_gem_file(rel))
       end
 
       def unnest_syncable_concern
         path = "#{@app}/lib/instant_record/syncable.rb"
         unnested = AstLowerer.unnest_syncable(File.read(path, encoding: Encoding::UTF_8))
 
-        concerns_dir = "#{@app}/app/models/concerns"
-        ensure_dir(concerns_dir)
-        ir_concerns = "#{concerns_dir}/instant_record"
-        FileUtils.rm_rf(ir_concerns) if File.exist?(ir_concerns) || File.symlink?(ir_concerns)
-        File.binwrite("#{concerns_dir}/syncable.rb", unnested)
+        prepare_staged_concerns
+        write_app_file("app/models/concerns/syncable.rb", unnested)
         File.delete(path)
       end
 
       def write_sqlite_database_yml
-        config_dir = "#{@app}/config"
-        ensure_dir(config_dir)
-        File.binwrite("#{config_dir}/database.yml", SQLITE_DATABASE_YML)
+        ensure_dir("#{@app}/config")
+        write_app_file("config/database.yml", SQLITE_DATABASE_YML)
       end
 
-      def scan_app_ruby_sources(skip_ir_lib:, skip_app_views:, overridden:)
+      # The app's Ruby files by relative path, without the files and directories
+      # that are keys of `skip`.
+      def scan_app_ruby_sources(skip = {})
         sources = {}
-        return sources unless File.directory?(@app)
-
-        walk_staged_ruby(
-          @app, "",
-          skip_ir_lib: skip_ir_lib,
-          skip_app_views: skip_app_views,
-          overridden: overridden,
-          out: sources
-        )
+        walk_staged_ruby(@app, "", skip, sources) if File.directory?(@app)
         sources
       end
 
-      def walk_staged_ruby(dir, prefix, skip_ir_lib:, skip_app_views:, overridden:, out:)
+      def walk_staged_ruby(dir, prefix, skip, sources)
         excluded_dirs = EXCLUDED_DIRS_BY_PREFIX[prefix]
-        skip_ir_here = skip_ir_lib && prefix == "lib/"
-        skip_views_here = skip_app_views && prefix == "app/"
 
         Dir.each_child(dir) do |entry|
-          next if entry.start_with?(".")
-          next if excluded_dirs && excluded_dirs[entry]
-          next if skip_ir_here && entry == "instant_record"
-          next if skip_views_here && entry == "views"
+          next if entry.start_with?(".") || excluded_dirs&.key?(entry)
+
+          rel = "#{prefix}#{entry}"
+          next if skip.key?(rel)
 
           full = "#{dir}/#{entry}"
-          st = File.lstat(full)
-          if st.directory?
-            walk_staged_ruby(
-              full, "#{prefix}#{entry}/",
-              skip_ir_lib: skip_ir_lib,
-              skip_app_views: skip_app_views,
-              overridden: overridden,
-              out: out
-            )
-          elsif entry.end_with?(".rb") && (st.file? || (st.symlink? && File.file?(full)))
-            rel = prefix.empty? ? entry : "#{prefix}#{entry}"
-            next if overridden && overridden.key?(rel)
-
-            out[rel] = File.binread(full)
+          if entry.end_with?(".rb") && File.file?(full)
+            sources[rel] = File.binread(full)
+          elsif File.lstat(full).directory?
+            walk_staged_ruby(full, "#{rel}/", skip, sources)
           end
         end
       end
 
-      def collect_server_only_constants_in_memory(gem_sources, app_sources)
-        combined = []
-        gem_sources&.each { |rel, src| combined << [rel, src] }
-        app_sources.each { |rel, src| combined << [rel, src] }
-        combined.sort_by!(&:first)
-        @server_only_constants = StaticLinter.collect_server_only_constants_from_sources(combined)
+      def collect_server_only_constants(sources)
+        @server_only_constants = StaticLinter.collect_server_only_constants_from_sources(sources.sort_by(&:first))
       end
 
       def lower_and_write_gem_sources(gem_sources)
         gem_sources.each do |rel, raw|
-          output =
-            if rel == "lib/instant_record.rb"
-              raw
-            else
-              AstLowerer.lower(
-                normalize_source_encoding(raw),
-                runtime: :client,
-                rewrite_syncable_include: rel.start_with?("app/models/")
-              )
-            end
-          File.binwrite("#{@app}/#{rel}", output)
+          output = rel == "lib/instant_record.rb" ? raw : lower_source(rel, normalize_source_encoding(raw))
+          write_app_file(rel, output)
         end
       end
 
-      def lower_and_write_app_sources(app_sources, include_ir_lib: false, dirty_rels: nil)
-        app_sources.each do |rel, raw_bytes|
-          rewrite_syncable =
-            if rel.start_with?("app/models/")
-              true
-            elsif rel.start_with?("app/controllers/", "app/helpers/", "app/screens/") ||
-                  (include_ir_lib && rel.start_with?("lib/instant_record/"))
-              false
-            else
-              if dirty_rels && dirty_rels.key?(rel)
-                target = "#{@app}/#{rel}"
-                ensure_dir(File.dirname(target))
-                File.binwrite(target, raw_bytes)
-              end
-              next
-            end
+      def lower_and_write_app_sources(app_sources, dirty_rels: {})
+        app_sources.each do |rel, raw|
+          lowered = rel.start_with?(*LOWERED_DIRS)
+          dirty = dirty_rels.key?(rel)
+          next unless lowered || dirty
 
-          source = normalize_source_encoding(raw_bytes)
-          output = AstLowerer.lower(
-            source,
-            runtime: :client,
-            rewrite_syncable_include: rewrite_syncable
-          )
-          output = strip_native_contracts(output) if rel.start_with?("app/screens/")
-
-          if (dirty_rels && dirty_rels.key?(rel)) || (!output.equal?(source) && output != source)
-            File.binwrite("#{@app}/#{rel}", output)
-          end
+          source = normalize_source_encoding(raw)
+          output = lowered ? lower_source(rel, source) : source
+          write_app_file(rel, output) if dirty || output != source
         end
+      end
+
+      def lower_source(rel, source)
+        output = AstLowerer.lower(source, runtime: :client, rewrite_syncable_include: rel.start_with?("app/models/"))
+        rel.start_with?("app/screens/") ? strip_native_contracts(output) : output
       end
 
       def normalize_source_encoding(raw)

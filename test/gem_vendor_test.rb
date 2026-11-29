@@ -590,4 +590,133 @@ class GemVendorTest < ActiveSupport::TestCase
       assert_equal "NEW = 2\n", File.read(config_path)
     end
   end
+
+  test "demo vendoring scans the Ruby under app/views and leaves it as staged" do
+    Dir.mktmpdir do |dir|
+      view = "module CardView\n  server_only do\n    VIEW_SECRET = 1\n  end\nend\n"
+      [false, true].each do |demo|
+        app = File.join(dir, demo.to_s)
+        stage(app, "app/views/cards/card_view.rb", view)
+        stage(app, "app/views/cards/index.html.erb", "cards\n")
+
+        gv = GemVendor.new(gem_src: GEM_ROOT, app_dir: app, demo: demo)
+        gv.run
+
+        assert_equal({ "CardView::VIEW_SECRET" => "app/views/cards/card_view.rb:3" }, gv.server_only_constants)
+        assert_equal view, File.read(File.join(app, "app/views/cards/card_view.rb"))
+      end
+    end
+  end
+
+  test "the gem's files replace the app's own copies and stale ones are not scanned" do
+    Dir.mktmpdir do |dir|
+      fresh = File.join(dir, "fresh")
+      app = File.join(dir, "app")
+      %w[lib/instant_record.rb app/models/concerns/syncable.rb app/models/instant_record/change.rb
+         app/helpers/instant_record/native_helper.rb lib/instant_record/hlc.rb].each do |rel|
+        stage(app, rel, "class Stale\n  server_only do\n    STALE_SECRET = 1\n  end\nend\n")
+      end
+
+      GemVendor.vendor(gem_src: GEM_ROOT, app_dir: fresh)
+      gv = GemVendor.new(gem_src: GEM_ROOT, app_dir: app)
+      2.times do
+        gv.run
+        assert_equal({}, gv.server_only_constants)
+        assert_equal tree(fresh), tree(app)
+      end
+    end
+  end
+
+  test "the standard and the disk pipeline vendor the same gem, with and without its optional files" do
+    disk_adapter = Class.new do
+      include HostAdapters::Base
+
+      def host_source = HostAdapters::Wasm.host_source
+
+      def install(gem_src:, app_dir:) = super
+    end.new
+
+    Dir.mktmpdir do |dir|
+      gem_copy = copy_gem(dir)
+
+      vendored = [GEM_ROOT, gem_copy].map.with_index do |gem_src, i|
+        standard = File.join(dir, "standard#{i}")
+        disk = File.join(dir, "disk#{i}")
+        GemVendor.vendor(gem_src: gem_src, app_dir: standard)
+        GemVendor.vendor(gem_src: gem_src, app_dir: disk, adapter: disk_adapter)
+        files = tree(standard)
+        assert_equal files, tree(disk)
+        refute File.exist?(File.join(standard, "app/helpers/instant_record")) if i == 1
+        files
+      end
+
+      assert_equal %w[
+        app/helpers/instant_record/native_helper.rb
+        app/helpers/instant_record/sync_notices_helper.rb
+        app/views/instant_record/sync_notices/_notices.html.erb
+        app/views/instant_record/write_statuses/_write_status.html.erb
+      ], vendored[0].keys - vendored[1].keys
+    end
+  end
+
+  test "the gem's own server_only constants are collected and its entry file is not lowered" do
+    Dir.mktmpdir do |dir|
+      gem_copy = copy_gem(dir)
+      File.write(File.join(gem_copy, "lib/instant_record/hlc.rb"), "class Hlc\n  server_only do\n    GEM_SECRET = 1\n  end\nend\n")
+      File.write(File.join(gem_copy, "lib/instant_record.rb"), "module InstantRecord\n  client_only do\n    ENTRY = 1\n  end\nend\n")
+
+      app = File.join(dir, "app")
+      gv = GemVendor.new(gem_src: gem_copy, app_dir: app)
+      gv.run
+
+      assert_equal({ "Hlc::GEM_SECRET" => "lib/instant_record/hlc.rb:3" }, gv.server_only_constants)
+      refute_includes File.read(File.join(app, "lib/instant_record/hlc.rb")), "GEM_SECRET"
+      assert_equal File.read(File.join(gem_copy, "lib/instant_record.rb")), File.read(File.join(app, "lib/instant_record.rb"))
+    end
+  end
+
+  test "names the gem file that is missing and the file standing where a directory must" do
+    Dir.mktmpdir do |dir|
+      gem_copy = copy_gem(dir)
+
+      tree(gem_copy).each_key do |rel|
+        path = File.join(gem_copy, rel)
+        File.rename(path, "#{path}.away")
+        error = assert_raises(Errno::ENOENT) { GemVendor.vendor(gem_src: gem_copy, app_dir: File.join(dir, "app")) }
+        assert_includes error.message, path
+        File.rename("#{path}.away", path)
+      end
+
+      %w[config app/models].each do |rel|
+        app = File.join(dir, rel.tr("/", "_"))
+        stage(app, rel, "a file")
+        error = assert_raises(Errno::EEXIST) { GemVendor.vendor(gem_src: gem_copy, app_dir: app) }
+        assert_includes error.message, File.join(app, rel)
+      end
+    end
+  end
+
+  private
+
+  def stage(root, rel, bytes)
+    path = File.join(root, rel)
+    FileUtils.mkdir_p(File.dirname(path))
+    File.binwrite(path, bytes)
+  end
+
+  # The gem's required files alone.
+  def copy_gem(dir)
+    root = File.join(dir, "gem")
+    [*GemVendor::COPY, "app/models/instant_record/change.rb", "sig/instant_record/native.rbs", "sig/instant_record/inertia.rbs"].each do |rel|
+      stage(root, rel, File.binread(File.join(GEM_ROOT, rel)))
+    end
+    root
+  end
+
+  def tree(root)
+    Dir.glob("**/*", base: root).sort.filter_map do |rel|
+      path = File.join(root, rel)
+      [rel, File.binread(path)] if File.file?(path)
+    end.to_h
+  end
 end
