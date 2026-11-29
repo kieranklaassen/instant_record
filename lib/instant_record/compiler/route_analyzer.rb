@@ -201,8 +201,8 @@ module InstantRecord
         when :scope then walk_scope(node)
         when :resources then walk_resources(node, singular: false)
         when :resource then walk_resources(node, singular: true)
-        when :member then walk_resource_scope(node, :member)
-        when :collection then walk_resource_scope(node, :collection)
+        when :member then walk_resource_scope(node, @resource_member_prefix)
+        when :collection then walk_resource_scope(node, @resource_collection_prefix)
         when :constraints, :defaults then walk_block(node)
         when :root then record_root(node)
         when :get then record_http_verb(node, "GET")
@@ -257,14 +257,18 @@ module InstantRecord
       end
 
       def walk_draw(node)
+        with_drawn_file(node) { |statements, _source| walk_statements(statements) }
+      end
+
+      def with_drawn_file(node)
         name = first_name(node)
         return unless name
 
         sub_path = resolve_draw_path!(name)
-        stmts, = drawn_file(sub_path)
+        statements, source = drawn_file(sub_path)
         @active_draws[sub_path] = true
         begin
-          walk_statements(stmts)
+          yield statements, source
         ensure
           @active_draws.delete(sub_path)
         end
@@ -313,22 +317,33 @@ module InstantRecord
       end
 
       def walk_scoped_block(node, opts, path:, mod:)
+        base_path = current_path_prefix
+        module_prefix = join_module(@module_prefix, mod)
+        opt_ctrl = opts[:controller]
+        path_prefix = join_path(base_path, path)
+        controller = opt_ctrl ? qualify_controller(opt_ctrl.to_s, module_prefix) : @controller
+        walk_block_within(node, path_prefix, module_prefix, controller)
+      end
+
+      def walk_resource_scope(node, prefix)
+        return unless literal_block?(node)
+
+        walk_block_within(node, prefix || current_path_prefix, @module_prefix, @resource_controller || @controller)
+      end
+
+      def walk_block_within(node, path_prefix, module_prefix, controller, nested_base = nil, nested_name = nil, nested_param = nil)
         prev_path = @path_prefix
         prev_nested_base = @nested_base
         prev_nested_name = @nested_name
         prev_nested_param = @nested_param
         prev_mod = @module_prefix
         prev_ctrl = @controller
-
-        base_path = current_path_prefix
-        module_prefix = join_module(prev_mod, mod)
-        opt_ctrl = opts[:controller]
-        @path_prefix = join_path(base_path, path)
-        @nested_base = nil
-        @nested_name = nil
-        @nested_param = nil
+        @path_prefix = path_prefix
+        @nested_base = nested_base
+        @nested_name = nested_name
+        @nested_param = nested_param
         @module_prefix = module_prefix
-        @controller = opt_ctrl ? qualify_controller(opt_ctrl.to_s, module_prefix) : prev_ctrl
+        @controller = controller
         begin
           walk_statements(statements_of(node.block.body))
         ensure
@@ -337,31 +352,6 @@ module InstantRecord
           @nested_name = prev_nested_name
           @nested_param = prev_nested_param
           @module_prefix = prev_mod
-          @controller = prev_ctrl
-        end
-      end
-
-      def walk_resource_scope(node, on)
-        return unless literal_block?(node)
-
-        prefix = on == :member ? @resource_member_prefix : @resource_collection_prefix
-        prev_path = @path_prefix
-        prev_nested_base = @nested_base
-        prev_nested_name = @nested_name
-        prev_nested_param = @nested_param
-        prev_ctrl = @controller
-        @path_prefix = prefix || current_path_prefix
-        @nested_base = nil
-        @nested_name = nil
-        @nested_param = nil
-        @controller = @resource_controller || prev_ctrl
-        begin
-          walk_statements(statements_of(node.block.body))
-        ensure
-          @path_prefix = prev_path
-          @nested_base = prev_nested_base
-          @nested_name = prev_nested_name
-          @nested_param = prev_nested_param
           @controller = prev_ctrl
         end
       end
@@ -427,42 +417,20 @@ module InstantRecord
 
         return unless has_block
 
-        prev_path = @path_prefix
-        prev_nested_base = @nested_base
-        prev_nested_name = @nested_name
-        prev_nested_param = @nested_param
-        prev_mod = @module_prefix
-        prev_ctrl = @controller
         prev_member = @resource_member_prefix
         prev_collection = @resource_collection_prefix
         prev_res_ctrl = @resource_controller
-
-        if singular
-          @path_prefix = base
-          @nested_base = nil
-          @nested_name = nil
-          @nested_param = nil
-        else
-          # Defer singularize(name) until a nested statement actually reads current_path_prefix.
-          @path_prefix = nil
-          @nested_base = base
-          @nested_name = name
-          @nested_param = param
-        end
-        @module_prefix = module_prefix
-        @controller = controller
         @resource_member_prefix = member
         @resource_collection_prefix = base
         @resource_controller = controller
         begin
-          walk_statements(statements_of(node.block.body))
+          if singular
+            walk_block_within(node, base, module_prefix, controller)
+          else
+            # Defer singularize(name) until a nested statement actually reads current_path_prefix.
+            walk_block_within(node, nil, module_prefix, controller, base, name, param)
+          end
         ensure
-          @path_prefix = prev_path
-          @nested_base = prev_nested_base
-          @nested_name = prev_nested_name
-          @nested_param = prev_nested_param
-          @module_prefix = prev_mod
-          @controller = prev_ctrl
           @resource_member_prefix = prev_member
           @resource_collection_prefix = prev_collection
           @resource_controller = prev_res_ctrl
@@ -678,23 +646,11 @@ module InstantRecord
 
           emit_statements(statements_of(node.block.body), source, true, out, depth)
         when :draw
-          name = first_name(node)
-          return unless name
-
-          sub_path = resolve_draw_path!(name)
-          stmts, sub_source = drawn_file(sub_path)
-          @active_draws[sub_path] = true
-          begin
-            emit_statements(stmts, sub_source, local, out, depth)
-          ensure
-            @active_draws.delete(sub_path)
+          with_drawn_file(node) do |statements, drawn_source|
+            emit_statements(statements, drawn_source, local, out, depth)
           end
         when :namespace, :scope, :resources, :resource, :member, :collection, :constraints, :defaults
-          if literal_block?(node)
-            emit_container(node, source, local, out, depth)
-          else
-            emit_call(node, source, local, out, depth)
-          end
+          emit_container(node, source, local, out, depth)
         when :root, :get, :post, :put, :patch, :delete, :match
           emit_call(node, source, local, out, depth)
         end
@@ -707,30 +663,19 @@ module InstantRecord
       end
 
       def emit_container(node, source, local, out, depth)
-        body = node.block.body
-        if local
-          unless subtree_has_special_calls?(body, source)
-            emit_reindented_loc(node.location, source, out, depth)
-            return
-          end
+        unless literal_block?(node) && subtree_has_special_calls?(node.block.body, source)
+          return emit_call(node, source, local, out, depth)
+        end
 
-          indent = indent_for(depth)
-          out << indent << container_header(node, source) << "\n"
-          emit_statements(statements_of(body), source, true, out, depth + 1)
-          out << indent << node.block.closing_loc.slice << "\n"
+        start = out.bytesize
+        indent = indent_for(depth)
+        out << indent << container_header(node, source) << "\n"
+        header_end = out.bytesize
+        emit_statements(statements_of(node.block.body), source, local, out, depth + 1)
+        if !local && out.bytesize == header_end
+          out.bytesplice(start, header_end - start, "")
         else
-          return unless subtree_has_special_calls?(body, source)
-
-          saved_len = out.length
-          indent = indent_for(depth)
-          out << indent << container_header(node, source) << "\n"
-          after_header_bytes = out.bytesize
-          emit_statements(statements_of(body), source, false, out, depth + 1)
-          if out.bytesize == after_header_bytes
-            out.slice!(saved_len, out.length - saved_len)
-          else
-            out << indent << node.block.closing_loc.slice << "\n"
-          end
+          out << indent << node.block.closing_loc.slice << "\n"
         end
       end
 
@@ -770,24 +715,12 @@ module InstantRecord
       end
 
       def ast_has_special_calls?(node, source)
-        if node.is_a?(Prism::StatementsNode)
-          node.body.each do |child|
-            return true if subtree_has_special_calls?(child, source)
-          end
-          return false
-        end
-
         if node.is_a?(Prism::CallNode) && node.receiver.nil?
           name = node.name
           return true if name == :local_first || name == :draw
         end
 
-        node.child_nodes.each do |child|
-          next unless child
-
-          return true if subtree_has_special_calls?(child, source)
-        end
-        false
+        node.child_nodes.any? { |child| subtree_has_special_calls?(child, source) }
       end
 
       def container_header(node, source)
@@ -1039,9 +972,7 @@ module InstantRecord
           next unless elem.is_a?(Prism::AssocNode)
 
           key_node = elem.key
-          if key_node.is_a?(Prism::SymbolNode)
-            (opts ||= {})[key_node.unescaped.to_sym] = literal_value(elem.value)
-          elsif key_node.is_a?(Prism::StringNode)
+          if key_node.is_a?(Prism::SymbolNode) || key_node.is_a?(Prism::StringNode)
             (opts ||= {})[key_node.unescaped.to_sym] = literal_value(elem.value)
           end
         end

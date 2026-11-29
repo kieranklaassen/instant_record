@@ -122,6 +122,33 @@ class RouteAnalyzerTest < ActiveSupport::TestCase
     ROUTES
   end
 
+  test "a singular resource's block has no parameter, and what follows a block is outside it" do
+    assert_local_routes <<~RUBY, <<~ROUTES
+      namespace :admin do
+        resources :posts, only: [] do
+          member { get :shown }
+          resource :cover, only: [:show], module: "media" do
+            get :preview
+            get :info, on: :member
+          end
+          scope("inner", module: "deep", controller: "other") { get :plain }
+          get :after
+        end
+        get "last", to: "pages#last"
+      end
+      get "outside", to: "pages#outside"
+    RUBY
+      GET /admin/posts/:id/shown admin/posts#shown
+      GET /admin/posts/:post_id/cover admin/media/covers#show
+      GET /admin/posts/:post_id/cover/preview admin/media/covers#preview
+      GET /admin/posts/:post_id/cover/info admin/media/covers#info
+      GET /admin/posts/:post_id/inner/plain admin/deep/other#plain
+      GET /admin/posts/:post_id/after admin/posts#after
+      GET /admin/last admin/pages#last
+      GET /outside pages#outside
+    ROUTES
+  end
+
   test "member, collection and on: outside a resource keep the surrounding path and controller" do
     assert_local_routes <<~RUBY, <<~ROUTES
       scope "area", controller: "areas" do
@@ -370,6 +397,24 @@ class RouteAnalyzerTest < ActiveSupport::TestCase
           }
         }
         resources(:empty) { }
+      end
+    RUBY
+  end
+
+  test "a container emptied by another island is dropped outside local_first and kept inside it" do
+    result = analyze_draw(<<~RUBY, island: :one)
+      local_first(:one) { get "größe", to: "pages#size" }
+      scope("größe") { namespace(:outer) { local_first(:two) { get "t", to: "pages#t" } } }
+      local_first(:one) do
+        scope("kept") { local_first(:two) { get "u", to: "pages#u" } }
+      end
+    RUBY
+
+    assert_equal <<~RUBY, result.local_routes_source
+      Rails.application.routes.draw do
+        get "größe", to: "pages#size"
+        scope("kept") {
+        }
       end
     RUBY
   end
