@@ -31,6 +31,7 @@ module InstantRecord
       def json: () -> String
       def write: (String out) -> String
       def self.quote: (String value) -> String
+      def self.escape: (String char) -> String
     end
 
     class Screen
