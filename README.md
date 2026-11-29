@@ -314,6 +314,48 @@ Behind the scenes:
 - **Other clients** — every accepted change streams to all connected clients over SSE, and their pages re-render from local data. Concurrent edits are merged column by column ([below](#how-conflicts-resolve)).
 - **Rejections** — if the server refuses a write (failed validation, server-only rule), the client rolls the local record back to server state and stops retrying. The attempt is kept as a sync notice (`InstantRecord.sync_notices`), and so is an edit that lost every column it changed. An edit that lost only some of them leaves no notice.
 
+#### How a write stands
+
+`record.write_status` says where the record's last local write is, in the browser, in the native library and in a CRuby client:
+
+```ruby
+status = note.write_status
+status.state      # "held", "waiting", "settled", "returned" or "none"
+status.at; status.reason; status.wrote; status.actions
+
+status.amend!("title" => "A shorter title")   # change it, and send it again
+status.retry!                                 # send a returned write again
+status.let_go!                                # undo a held write, put a returned one away
+
+InstantRecord.write_statuses(notes)[note.id]  # a list: the queries do not grow with the rows
+InstantRecord.write_status("Note", id)        # a refused create, whose record is gone
+```
+
+`settled` means the server accepted the write. It does not mean that another client has seen it. A `returned` write was refused, overwritten by a newer change, or set aside after the server kept failing on it; it is kept across restarts until someone amends it, sends it again or lets it go. On the server every record says `none`.
+
+Each surface has a ready-made part:
+
+```erb
+<%= instant_record_write_status(statuses[note.id], amend: ["title"]) %>
+```
+
+```jsx
+const writes = useWriteStatuses("Note", notes.map((note) => note.id))
+<WriteStatus status={writes.of(note.id)} writes={writes} amend={["title"]} />
+```
+
+```ruby
+write_standing note.write_status.facts, amend: "title"   # a Ruby screen
+```
+
+A model hears of a write that came back, on the client only:
+
+```ruby
+on_returned_write { |status| Draft.keep(status.wrote) }
+```
+
+The details are in [docs/ios/write-status.md](docs/ios/write-status.md).
+
 ### 6. Window large tables
 
 Tables with unbounded history (chat messages, events, logs) don't have to sync whole. Declare a **sync window** and only the newest rows reach clients:
@@ -453,7 +495,7 @@ import { instantRecord } from "instant_record"
 createInertiaApp({ ...instantRecord(), resolve, setup })
 ```
 
-In the compiled runtime, Inertia visits execute against the local SQLite database and reload only the props whose synced models changed. The package also exports `LiveList`, `useLiveWindow`, `useLiveParam`, `useLiveSearch`, `useHistory`, `useStableRows`, `useKeyboardNavigation`, `useShortcuts`, `useSelection`, `useUndoable`, and `write`.
+In the compiled runtime, Inertia visits execute against the local SQLite database and reload only the props whose synced models changed. The package also exports `LiveList`, `useLiveWindow`, `useLiveParam`, `useLiveSearch`, `useHistory`, `useStableRows`, `useKeyboardNavigation`, `useShortcuts`, `useSelection`, `useUndoable`, `useWriteStatus`, `useWriteStatuses`, `WriteStatus`, and `write`.
 
 #### What a page read
 

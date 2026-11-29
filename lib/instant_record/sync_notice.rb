@@ -98,7 +98,9 @@ module InstantRecord
 
     # Re-apply the quarantined local write so Syncable enqueues a fresh outbox
     # mutation with a new timestamp and mutation_id, then mark this notice done.
-    def retry!(overrides = {})
+    # An action sent again as it was may keep its `mutation_id`, so that a server
+    # that took it after all does not take it twice.
+    def retry!(overrides = {}, mutation_id = nil)
       model = synced_model!
       record = nil
 
@@ -126,6 +128,10 @@ module InstantRecord
         when "destroy"
           record = model.find_by(id: record_id)
           record.destroy! if record
+        when "mutator"
+          attempted = self.class.normalize_hash(attempted_changes)
+          args = self.class.normalize_hash(attempted["args"]).merge(self.class.normalize_hash(overrides))
+          InstantRecord.mutate(attempted["mutator"].to_s, args, mutation_id: mutation_id)
         else
           raise ArgumentError, "Unknown operation: #{operation}"
         end

@@ -1,0 +1,57 @@
+<div class="ir-write-status ir-write-status--<%= write_status.standing.state %>"
+     data-write-state="<%= write_status.standing.state %>"
+     data-write-type="<%= write_status.standing.record_type %>"
+     data-write-id="<%= write_status.standing.record_id %>"
+     data-write-at="<%= write_status.since %>"
+     data-write-release-at="<%= write_status.until_release %>"
+     aria-live="polite"
+     <%= "hidden" unless write_status.shown? %>>
+  <% if write_status.shown? %>
+    <span class="ir-write-status__label"><%= write_status.standing.label %></span>
+    <% if write_status.standing.returned? %>
+      <p class="ir-write-status__reason"><%= write_status.standing.reason %></p>
+      <dl class="ir-write-status__wrote">
+        <% write_status.standing.wrote.each do |name, value| %>
+          <div><dt><%= name %></dt><dd><%= value.to_s %></dd></div>
+        <% end %>
+      </dl>
+    <% elsif write_status.standing.returned > 0 %>
+      <p class="ir-write-status__earlier">An earlier change was not accepted.</p>
+    <% end %>
+    <div class="ir-write-status__actions">
+      <% if write_status.amendable.any? %>
+        <details class="ir-write-status__amend">
+          <summary>Amend</summary>
+          <%= form_with url: "#{write_status.base_path}/amend", method: :post, data: { write_action: "amend" } do %>
+            <input type="hidden" name="record_type" value="<%= write_status.standing.record_type %>">
+            <input type="hidden" name="record_id" value="<%= write_status.standing.record_id %>">
+            <input type="hidden" name="mutation_id" value="<%= write_status.standing.mutation_id %>">
+            <input type="hidden" name="return_to" value="<%= write_status.return_to %>">
+            <% write_status.amendable.each do |name| %>
+              <label><%= name %> <textarea name="overrides[<%= name %>]" rows="2"><%= write_status.standing.wrote[name].to_s %></textarea></label>
+            <% end %>
+            <button type="submit">Send</button>
+          <% end %>
+        </details>
+      <% end %>
+      <% if write_status.standing.actions.include?("retry") %>
+        <%= form_with url: "#{write_status.base_path}/retry", method: :post, data: { write_action: "retry" } do %>
+          <input type="hidden" name="record_type" value="<%= write_status.standing.record_type %>">
+          <input type="hidden" name="record_id" value="<%= write_status.standing.record_id %>">
+          <input type="hidden" name="mutation_id" value="<%= write_status.standing.mutation_id %>">
+          <input type="hidden" name="return_to" value="<%= write_status.return_to %>">
+          <button type="submit">Retry</button>
+        <% end %>
+      <% end %>
+      <% if write_status.standing.actions.include?("let_go") %>
+        <%= form_with url: "#{write_status.base_path}/let_go", method: :post, data: { write_action: "let_go" } do %>
+          <input type="hidden" name="record_type" value="<%= write_status.standing.record_type %>">
+          <input type="hidden" name="record_id" value="<%= write_status.standing.record_id %>">
+          <input type="hidden" name="mutation_id" value="<%= write_status.standing.mutation_id %>">
+          <input type="hidden" name="return_to" value="<%= write_status.return_to %>">
+          <button type="submit"><%= write_status.standing.held? ? "Undo" : "Let go" %></button>
+        <% end %>
+      <% end %>
+    </div>
+  <% end %>
+</div>

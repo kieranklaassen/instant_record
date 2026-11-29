@@ -34,10 +34,21 @@ module InstantRecord
       resolve_action("dismiss")
     end
 
+    # A record's own write (InstantRecord::WriteStatus): amend, retry or let go.
+    def write
+      answer do
+        WriteStatus.answer("action" => params[:write].to_s, "type" => params[:record_type].to_s, "id" => params[:record_id].to_s, "mutation_id" => params[:mutation_id].to_s, "overrides" => override_params)
+      end
+    end
+
     private
 
     def resolve_action(action)
-      result = SyncNotice.resolve(params[:id], action: action, overrides: override_params)
+      answer { SyncNotice.resolve(params[:id], action: action, overrides: override_params) }
+    end
+
+    def answer
+      result = yield
       respond_to do |format|
         format.json { render json: result }
         format.html { redirect_to safe_return_to, status: :see_other }
@@ -68,7 +79,8 @@ module InstantRecord
 
     def safe_return_to
       target = params[:return_to].to_s
-      return target if target.start_with?("/") && !target.start_with?("//")
+      # A browser reads a backslash as a slash.
+      return target if target.start_with?("/") && !target.start_with?("//") && !target.include?("\\")
 
       "/"
     end

@@ -320,6 +320,12 @@ function createTestEnvironment({ opfsUnavailable = false, seedIdbBytes = null, s
       }
       return { applied: applied.length, cursor, bootstrapped: true, notified: applied.length > 0, changes: applied.length > 0 ? applied : null };
     }
+    notices(request) {
+      (this.state.asked ||= []).push(request);
+      if (request.action === "write_retry") this._persist({ ...this.state, retried: request.id });
+      if (request.overrides?.title === "") return { ok: false, error: "Title <b> can't be blank", notified: false, changes: null };
+      return { ok: true, statuses: [], notices: [], notified: request.action !== "write_statuses", changes: null, asked: this.state.asked };
+    }
     history(_key, response = "") {
       if (!response) return { ok: false, applied: 0, has_more: true };
       const page = JSON.parse(response);
@@ -680,4 +686,32 @@ test("reactor leader holds one visibility-aware SSE stream, broadcasts to follow
     tab1.runtime.shutdown();
     tab2.runtime.shutdown();
   }
+});
+
+test("how writes stand is read without a save, and an action or a form saves and tells the tabs", async () => {
+  const env = createTestEnvironment();
+  const tab = env.spawnWorker();
+  await tab.rpc("boot", { module: {}, path: "/todo", scope: "s1" });
+  const flushes = env.opfsStats.flushes;
+
+  const read = await tab.rpc("notices", { action: "write_statuses", type: "Note", ids: ["n1"] });
+  assert.deepEqual(read.asked.at(-1), { action: "write_statuses", type: "Note", ids: ["n1"] });
+  assert.equal(env.opfsStats.flushes, flushes, "a read persists nothing");
+  assert.ok(!tab.messages.some(m => m.type === "records_changed"));
+
+  await tab.rpc("notices", { action: "write_retry", type: "Note", id: "n1" });
+  assert.ok(env.opfsStats.flushes > flushes);
+  assert.ok(tab.messages.some(m => m.type === "records_changed"));
+
+  const form = fields => ({ method: "POST", path: "/instant_record/sync_notices/writes/amend", body: new URLSearchParams(fields).toString(), contentType: "application/x-www-form-urlencoded" });
+  const fields = { record_type: "Note", record_id: "n 1", mutation_id: "m1", return_to: "/notes" };
+  const sent = await tab.rpc("request", form({ ...fields, "overrides[title]": "tea & milk" }));
+  assert.equal(sent.status, 303);
+  assert.deepEqual(sent.headers, [["Location", "/notes"]]);
+  assert.deepEqual(sent.noticeResult.asked.at(-1), { action: "write_amend", type: "Note", id: "n 1", mutation_id: "m1", overrides: { title: "tea & milk" } });
+
+  const refused = await tab.rpc("request", form({ ...fields, "overrides[title]": "" }));
+  assert.equal(refused.status, 422);
+  assert.ok(refused.body.includes("Title &#60;b&#62; can"));
+  tab.runtime.shutdown();
 });

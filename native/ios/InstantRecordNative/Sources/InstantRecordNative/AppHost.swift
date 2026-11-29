@@ -276,6 +276,10 @@ public final class AppHost: ObservableObject {
                     DispatchQueue.main.async { self.pageTrouble = trouble }
                 }
                 #endif
+                if reading, let text {
+                    let page = String(request.prefix { !$0.isNewline })
+                    if WriteForm.shown(in: text) { self.pagesUnsettled[page] = 5 } else { self.pagesUnsettled[page] = nil }
+                }
                 done.resume(returning: text)
             }
         }
@@ -448,6 +452,62 @@ public final class AppHost: ObservableObject {
     /// Dismiss a quarantined sync notice without deleting its audit row.
     public func dismissNotice(_ id: String) {
         resolveNotice("dismiss", id: id, overrides: [:])
+    }
+
+    /// Amend a record's own last write, send it again or let it go
+    /// (InstantRecord::WriteStatus).
+    /// `done` is told on the main thread what was wrong, or nil.
+    public func changeWrite(_ action: WriteAction, type: String, id: String, mutation: String = "", overrides: [String: String] = [:], done: ((String?) -> Void)? = nil) {
+        thread.run {
+            let problem = self.change(action, type: type, id: id, mutation: mutation, overrides: overrides)
+            if let done { DispatchQueue.main.async { done(problem) } }
+        }
+        if action.sends { schedule.request() }
+    }
+
+    /// The same from a page's form. Answers what was wrong, or nil.
+    func take(_ form: WriteForm) async -> String? {
+        let problem: String? = await withCheckedContinuation { done in
+            thread.run { done.resume(returning: self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides)) }
+        }
+        if form.action.sends { await MainActor.run { schedule.request() } }
+        return problem
+    }
+
+    // On the engine's thread.
+    @discardableResult
+    private func change(_ action: WriteAction, type: String, id: String, mutation: String, overrides: [String: String]) -> String? {
+        let payload: [String: Any] = ["action": "write_" + action.rawValue, "type": type, "id": id, "mutation_id": mutation, "overrides": overrides]
+        let input = (try? JSONSerialization.data(withJSONObject: payload)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        guard let raw = engine.call("notices", input) else {
+            report()
+            return engine.error()
+        }
+        let response = try? JSONDecoder().decode(SyncNoticesResponse.self, from: Data(raw.utf8))
+        let problem = response?.ok == false ? response?.error ?? "The write could not be changed." : nil
+        DispatchQueue.main.async {
+            if let list = response?.notices { self.notices = list }
+            if let problem {
+                self.status.error = problem
+                self.undrawn = false
+            }
+        }
+        draw()
+        return problem
+    }
+
+    // The pages the library drew that show a write the server has yet to
+    // answer. Screens are drawn after every pass, and a page when records
+    // changed, which an accepted write does not. One stays here until it has
+    // been drawn without, or was left: a page that is being filled in is not
+    // drawn again at once, and one that is not in five passes is gone. The
+    // engine's thread's.
+    private var pagesUnsettled: [String: Int] = [:]
+
+    private func followWrites() {
+        guard !pagesUnsettled.isEmpty else { return }
+        pagesUnsettled = pagesUnsettled.compactMapValues { $0 > 1 ? $0 - 1 : nil }
+        DispatchQueue.main.async { self.changed?() }
     }
 
     // Follow the server's events while in front, from the database now open.
@@ -666,7 +726,7 @@ public final class AppHost: ObservableObject {
                 if synced == nil { outcome.error = self.engine.error() }
                 let signal = NoticeSignal.parse(self.engine.notice())
                 if !signal.syncNotices.isEmpty { self.mergeNotices(signal.syncNotices) }
-                if signal.recordsChanged { self.draw() }
+                if signal.recordsChanged { self.draw() } else if !push.isEmpty { self.followWrites() }
                 let state = self.position()
                 outcome.pending = Int(state["pending"] ?? "") ?? 0
                 outcome.nextRelease = Self.releaseDelay(from: state)
@@ -810,6 +870,7 @@ public final class AppHost: ObservableObject {
         let first = engine.syncs && syncsWithServer && pos["bootstrap"] == "needed"
         loadNoticesIfNeeded(from: pos)
         if another {
+            pagesUnsettled = [:]
             // What another account's widgets showed goes at once.
             widgetsDue = false
             widgets?.forget()

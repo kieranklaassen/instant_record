@@ -125,4 +125,36 @@ class SyncNoticesControllerTest < Minitest::Test
     assert_equal 303, reply.status
     assert_equal "http://example.org/", reply.headers["location"]
   end
+
+  def write_form(action, fields, accept: "application/json")
+    ask(:write, "POST", path: "/instant_record/sync_notices/writes/#{action}", path_params: { write: "write_#{action}" },
+      body: URI.encode_www_form(fields), content_type: "application/x-www-form-urlencoded", accept: accept)
+  end
+
+  def test_a_record_s_write_is_amended_and_let_go_from_a_form
+    in_browser do
+      note = @model.create!(title: "Refused")
+      InstantRecord::Client.apply_results([{ "mutation_id" => InstantRecord::OutboxMutation.sole.id, "status" => "rejected", "reason" => "No" }])
+      fields = { record_type: "Note", record_id: note.id, return_to: "//elsewhere.test" }
+
+      reply = write_form("amend", fields.merge("overrides[title]" => "Allowed"), accept: "text/html")
+      assert_equal 303, reply.status
+      refute_includes reply.headers["location"], "elsewhere"
+      assert_equal "Allowed", @model.find(note.id).title
+
+      refused = write_form("let_go", fields)
+      assert_equal 422, refused.status
+      assert_includes refused.json["error"], "waiting cannot be let go"
+    end
+  end
+
+  def test_the_server_has_no_write_of_its_own_to_change
+    note = on_server { @model.create!(title: "Served") }
+    InstantRecord::SyncNotice.record!(kind: "rejected", record_type: "Note", record_id: note.id, operation: "update", reason: "", attempted_changes: { "title" => "Taken" })
+    %w[amend retry let_go].each do |action|
+      reply = write_form(action, { record_type: "Note", record_id: note.id, "overrides[title]" => "Taken" })
+      assert_equal 422, reply.status
+    end
+    assert_equal "Served", note.reload.title
+  end
 end

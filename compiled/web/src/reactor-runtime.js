@@ -17,6 +17,7 @@ import { createStreamLeader } from "./stream-leader.js";
 import { parseRules, resolveSyncContext } from "./sync-context.js";
 import { runDrain } from "./sync-drain.js";
 import { nextSyncAction } from "./sync-schedule.js";
+import { failurePage, isWriteAction, isWriteRead, localPath, writeRoute } from "./write-states.js";
 
 const QUIET_MS = 30;
 const DRAIN_RETRY_BASE_MS = 500;
@@ -257,12 +258,20 @@ export function createWorkerRuntime({
     if (action === "list") {
       return withDb("readonly", () => host.notices({ action: "list" }));
     }
+    // How writes stand is read for every page that shows it, and writes nothing.
+    const reading = isWriteRead(action);
+    if (branches.isActive() && (reading || isWriteAction(action))) {
+      const answered = branches.host().notices(payload);
+      if (!reading && answered.ok) emitBranchState(branches.inspect());
+      return answered;
+    }
+    if (reading) return withDb("readonly", () => host.notices(payload));
     const result = await withDb("readwrite", save => {
       const resolved = host.notices(payload);
       if (resolved.ok) {
         localRevision++;
         save();
-        if (action === "retry" || action === "fork") {
+        if (action === "retry" || action === "fork" || isWriteAction(action)) {
           drainRetry.delayMs = DRAIN_RETRY_BASE_MS;
           kickSync();
         }
@@ -287,6 +296,8 @@ export function createWorkerRuntime({
     if (pathname === base && verb === "GET") return { action: "list", json: url.pathname.endsWith(".json") };
     if (!pathname.startsWith(base + "/")) return null;
     const parts = pathname.slice(base.length + 1).split("/");
+    const write = writeRoute(parts, verb);
+    if (write) return { action: write, json: url.pathname.endsWith(".json") };
     const id = decodeURIComponent(parts[0] || "");
     if (!id) return null;
     if (parts.length === 1 && verb === "DELETE") return { action: "dismiss", id, json: url.pathname.endsWith(".json") };
@@ -301,9 +312,9 @@ export function createWorkerRuntime({
     if (contentType && contentType.includes("application/json")) {
       try {
         const parsed = JSON.parse(text || "{}");
-        return { overrides: parsed.overrides || {}, returnTo: parsed.return_to || "" };
+        return { overrides: parsed.overrides || {}, returnTo: parsed.return_to || "", type: parsed.record_type || "", record: parsed.record_id || "", mutation: parsed.mutation_id || "" };
       } catch {
-        return { overrides: {}, returnTo: "" };
+        return { overrides: {}, returnTo: "", type: "", record: "", mutation: "" };
       }
     }
     const params = new URLSearchParams(text);
@@ -312,18 +323,24 @@ export function createWorkerRuntime({
       const match = /^overrides\[(.+)\]$/.exec(key);
       if (match) overrides[match[1]] = value;
     }
-    return { overrides, returnTo: params.get("return_to") || "" };
+    return { overrides, returnTo: params.get("return_to") || "", type: params.get("record_type") || "", record: params.get("record_id") || "", mutation: params.get("mutation_id") || "" };
   }
 
   function handleSyncNoticeHttp(route, body, contentType, targetHost = host) {
-    const { overrides, returnTo } = parseNoticeForm(body, contentType);
-    const result = targetHost.notices(route.action === "list" ? { action: "list" } : { action: route.action, id: route.id, overrides });
+    const { overrides, returnTo, type, record, mutation } = parseNoticeForm(body, contentType);
+    const result = targetHost.notices(
+      route.action === "list" ? { action: "list" }
+        : isWriteAction(route.action) ? { action: route.action, type, id: record, mutation_id: mutation, overrides }
+          : { action: route.action, id: route.id, overrides },
+    );
     const status = result.ok ? (route.json || route.action === "list" ? 200 : 303) : 422;
     const headers = [];
     let responseBody = "";
     if (status === 303) {
-      const target = returnTo && returnTo.startsWith("/") && !returnTo.startsWith("//") ? returnTo : "/";
-      headers.push(["Location", target]);
+      headers.push(["Location", localPath(returnTo)]);
+    } else if (!result.ok && !route.json && isWriteAction(route.action)) {
+      headers.push(["Content-Type", "text/html; charset=utf-8"]);
+      responseBody = failurePage(result.error, returnTo);
     } else {
       headers.push(["Content-Type", "application/json; charset=utf-8"]);
       responseBody = JSON.stringify(result);
@@ -1662,7 +1679,7 @@ export function createWorkerRuntime({
       if (type === "sync") return postMessage({ id, result: await coordinator.call("sync", null, { idempotent: true }) });
       if (type === "notices") {
         const action = payload?.action || "list";
-        return postMessage({ id, result: await coordinator.call("notices", payload || { action: "list" }, { idempotent: action === "list" }) });
+        return postMessage({ id, result: await coordinator.call("notices", payload || { action: "list" }, { idempotent: action === "list" || isWriteRead(action) }) });
       }
       if (type === "wipe") return postMessage({ id, result: await coordinator.call("wipe", null, { idempotent: true }) });
       if (type === "branch.create") return postMessage({ id, result: await coordinator.call("branch.create", payload, { idempotent: false }) });

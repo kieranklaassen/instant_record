@@ -145,7 +145,8 @@ module InstantRecord
             0
           end
 
-          # List or resolve quarantined sync notices ("list", "retry", "fork", "dismiss").
+          # List or resolve quarantined sync notices ("list", "retry", "fork", "dismiss"),
+          # and read or settle how a record's writes stand ("write_...", see WriteStatus.answer).
           def self.notices
             InstantRecord::Client.clear_events
             raw = <<read:in>>.to_s.strip
@@ -155,6 +156,13 @@ module InstantRecord
             result =
               if action == "list"
                 { "ok" => true, "notices" => InstantRecord::SyncNotice.active.recent.map { |n| n.as_notice } }
+              elsif action.start_with?("write_")
+                answered = InstantRecord::WriteStatus.answer(input)
+                unless action == "write_statuses"
+                  InstantRecord::Client.unlisted_changes
+                  InstantRecord::Client.notify_changed
+                end
+                answered
               else
                 resolved = InstantRecord::SyncNotice.resolve(input["id"], action: action, overrides: input["overrides"])
                 if action == "retry" || action == "fork"

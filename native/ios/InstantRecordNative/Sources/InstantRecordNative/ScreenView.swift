@@ -294,6 +294,7 @@ struct NodeView: View {
         case "more": more
         case "swift": swift
         case "web": web
+        case "write": WriteStanding(node: node, host: host)
         case let kind where MoreElementView.kinds.contains(kind): MoreElementView(node: node, route: route, host: host)
         case let kind where ElementView.kinds.contains(kind): ElementView(node: node, route: route, host: host)
         case let kind where LocalElementView.kinds.contains(kind): LocalElementView(node: node, route: route, host: host)

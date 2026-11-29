@@ -183,7 +183,18 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         var method = HTTPText.method(request.httpMethod ?? "GET", type: request.value(forHTTPHeaderField: "Content-Type") ?? "", text: text)
         var (body, at) = (sent, url)
         let drawn = release == nil ? has(url, method: method) : LocalRoute.all(await app?.routes() ?? "").contains { $0.matches(method, url.path) }
-        guard drawn else {
+        // How a write stands is changed by a form of the gem's, and not by a
+        // route of the app's. Then back to the page it stood on.
+        if !drawn, method == "POST", let app, let form = WriteForm(path: url.path, mount: mount, body: text) {
+            if let problem = await app.take(form) {
+                if turbo { return Answer(url: url, status: 422, headers: ["Content-Type": "text/vnd.turbo-stream.html; charset=utf-8"], body: Data(form.failureStream(problem).utf8)) }
+                return Answer(url: url, status: 422, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(form.failure(problem).utf8))
+            }
+            let back = URL(string: form.returnTo, relativeTo: Self.root)?.absoluteURL ?? Self.root
+            guard has(back) else { return away(to: Self.remote(back, server: server), at: url) }
+            if turbo { return away(to: back, at: url) }
+            (method, body, at) = ("GET", Data(), back)
+        } else if !drawn {
             return get ? away(to: Self.remote(url, server: server), at: url) : plain(url, 404, "This app draws no such page.")
         }
         // A redirect is followed here: a web view follows none of a scheme's.

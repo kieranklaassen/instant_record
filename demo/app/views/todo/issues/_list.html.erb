@@ -22,6 +22,10 @@
       <% if issue.sync_state == "pending" %>
         <span class="badge badge-pending">Waiting to sync</span>
       <% end %>
+      <% standing = @write_statuses[issue.id.to_s] %>
+      <% if standing && (standing.returned? || standing.held?) %>
+        <%= instant_record_write_status(standing, amend: ["title"], return_to: "/todo") %>
+      <% end %>
       <%= button_to "×", issue_href, method: :delete, aria: { label: "Delete issue" }, form: { data: { turbo: false, action: "submit->issues#submit" } } %>
     </li>
   <% end %>
