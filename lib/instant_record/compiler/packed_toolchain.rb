@@ -44,18 +44,25 @@ module InstantRecord
         def find(lock: self.lock, platform: self.platform)
           archive = archive(lock: lock, platform: platform) or return
 
-          open(archive.path, lock: lock, platform: platform) if archive.present?
+          open(archive.ensure!, lock: lock, platform: platform) if archive.present?
         end
 
         # The same, fetched when it is not there yet. file: a copy of the archive.
         def fetch(lock: self.lock, platform: self.platform, file: nil)
           archive = archive(lock: lock, platform: platform, file: file)
-          raise Toolchain::Missing, "No tools are packed for #{platform}. #{own_tools}" unless archive
-          unless lock["published"] || file || archive.present? || !ENV[PinnedArchive::MIRROR].to_s.empty?
-            raise Toolchain::Missing, "The toolchain is not published yet. Give a copy of it: #{Toolchain.setup_command} FILE=#{archive_name(lock.fetch('version'), platform)}. #{own_tools}"
-          end
+          reason = archive && file || archive&.present? ? nil : unavailable(lock: lock, platform: platform)
+          raise Toolchain::Missing, reason if reason || archive.nil?
 
-          open(archive.ensure!, lock: lock, platform: platform)
+          open(file ? archive.replace! : archive.ensure!, lock: lock, platform: platform)
+        end
+
+        # Why a compile could not fetch it, or nil.
+        def unavailable(lock: self.lock, platform: self.platform)
+          pinned = lock.dig("platforms", platform)
+          return "No tools are packed for #{platform}. #{own_tools}" unless pinned
+          return if pinned["published"] || !ENV[PinnedArchive::MIRROR].to_s.empty?
+
+          "The toolchain is not published yet. Give a copy of it: #{Toolchain.setup_command} FILE=#{archive_name(lock.fetch('version'), platform)}. #{own_tools}"
         end
 
         def open(dir, lock: self.lock, platform: self.platform)

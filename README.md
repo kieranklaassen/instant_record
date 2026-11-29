@@ -56,7 +56,7 @@ gem "instant_record"
 
 To see it run before you build anything, `ARCHIVE=instant_record-try.tar.gz bin/rails instant_record:try` opens a prebuilt demo, offline. The archive is not published yet: [make or name one](compiled/README.md#try-a-demo-first).
 
-The first compile fetches its compilers, pinned by digest, into a cache all your apps use; production fetches nothing. They are not published yet, so for now give `bin/rails instant_record:setup` a copy with `FILE=`, or use [tools you built](compiled/README.md#install-the-toolchain).
+The first compile fetches its compilers, pinned by digest, into a cache all your apps use; a server that compiles nothing fetches nothing. They are not published yet, so for now give `bin/rails instant_record:setup` a copy with `FILE=`, or use [tools you built](compiled/README.md#install-the-toolchain).
 
 ### 2. Make a model syncable
 

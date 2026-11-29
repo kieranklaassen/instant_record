@@ -9,7 +9,7 @@ to the Rails sync endpoint. This backend uses an experimental compiler toolchain
 
 ## Install the toolchain
 
-Use Ruby 3.3+, Node and npm, and a C toolchain (Xcode's on a Mac). The compilers come with no gem and no step of their own: **the first compile fetches them**, 50 MB for your platform, into `~/.cache/instant_record` (or `$XDG_CACHE_HOME/instant_record`), where every app of yours uses them. A server that compiles nothing fetches nothing.
+Use Ruby 3.3+, Node and npm, and a C toolchain (Xcode's on a Mac). The compilers come with no gem and no step of their own: **the first compile fetches them**, 50 MB for your platform, into `~/.cache/instant_record` (or `$XDG_CACHE_HOME/instant_record`), where every app of yours uses them. A server that compiles nothing fetches nothing. A build in `assets:precompile` (`config.instant_record.build_on_precompile`) compiles, so an image that does needs the archives: run `setup` in a layer of its own, or keep the folder.
 
 They are **not published yet**. Until they are, give a copy of the archive once, or use [your own tools](#your-own-tools):
 
@@ -51,7 +51,7 @@ bundle exec rake toolchain:pack FROM=path/to/toolchain.env   # pkg/toolchain/*.t
 bundle exec rake toolchain:pin                               # writes its digests to toolchain_lock.json
 ```
 
-The same tools give the same bytes. Paths of the machine that built them are overwritten, and the build fails if one is left. A new set of tools needs a new version (`ToolchainPackage::VERSION`). For another platform run both there. To publish, put the archives in a GitHub release named `toolchain-<version>` and set `published` to true in the lock. `ruby toolchain/crate_licenses.rb` writes the licences of Roundhouse's crates again.
+The same tools give the same bytes. Paths of the machine that built them are overwritten, and the build fails if one is left. A new set of tools needs a new version (`ToolchainPackage::VERSION`). For another platform run both there. To publish, put the archives in a GitHub release named `toolchain-<version>` and set `published` to true for each platform that is there in the lock. `ruby toolchain/crate_licenses.rb` writes the licences of Roundhouse's crates again.
 
 ## Try a demo first
 

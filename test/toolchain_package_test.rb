@@ -44,7 +44,12 @@ class ToolchainPackageTest < ActiveSupport::TestCase
   end
 
   test "the same tools at another path under a home of the same length give the same digest" do
-    one, two = [build(tools("home/someone/tools")), build(tools("home/anybody/tools"), home: "home/anybody")]
+    before = ENV["SOURCE_DATE_EPOCH"]
+    one, two = [["1000000000", "someone"], ["1500000000", "anybody"]].map do |epoch, who|
+      ENV["SOURCE_DATE_EPOCH"] = epoch
+      build(tools("home/#{who}/tools"), home: "home/#{who}").tap { assert_equal epoch, ENV["SOURCE_DATE_EPOCH"] }
+    end
+    ENV["SOURCE_DATE_EPOCH"] = before
     assert_equal one.last, two.last
     assert_equal(*[one, two].map { |path, _| Digest::SHA256.file(path).hexdigest })
   end
@@ -94,7 +99,7 @@ class ToolchainPackageTest < ActiveSupport::TestCase
   end
 
   test "setup with nothing says what to give it, and takes a toolchain.env as it is" do
-    unpublished = PackedToolchain.lock.merge("published" => false)
+    unpublished = { "version" => "0.1.0", "platforms" => {} }
     stub_singleton(PackedToolchain, :lock, -> { unpublished }) do
       assert_match(/toolchain.env/, assert_raises(InstantRecord::Compiler::Toolchain::Missing) { Setup.new(out: StringIO.new).run }.message)
       out = StringIO.new
@@ -130,7 +135,7 @@ class ToolchainPackageTest < ActiveSupport::TestCase
   def setup_with(path) = Setup.new(archive: path, out: StringIO.new).run
 
   def lock(path, digest)
-    { "version" => "0.1.0", "published" => false, "platforms" => { PackedToolchain.platform => { "archive" => Digest::SHA256.file(path).hexdigest, "digest" => digest } } }
+    { "version" => "0.1.0", "platforms" => { PackedToolchain.platform => { "archive" => Digest::SHA256.file(path).hexdigest, "digest" => digest } } }
   end
 
   # strip and codesign need real programs, and these are text.

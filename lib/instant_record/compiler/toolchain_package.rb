@@ -84,18 +84,16 @@ module InstantRecord
 
       # The same files give the same bytes.
       def pack
-        # The time the tar writer gives each file, which is now otherwise.
-        ENV["SOURCE_DATE_EPOCH"] ||= "315619200"
         path = File.join(@out_dir, PackedToolchain.archive_name(VERSION, @platform))
         File.open(path, "wb") do |file|
           gzip = Zlib::GzipWriter.new(file, Zlib::BEST_COMPRESSION)
           gzip.mtime = 1
-          Gem::Package::TarWriter.new(gzip) do |tar|
+          PinnedArchive.dated { Gem::Package::TarWriter.new(gzip) do |tar|
             each_file(@stage) do |rel, from|
               body = File.binread(from)
               tar.add_file_simple("toolchain/#{rel}", File.executable?(from) ? 0o755 : 0o644, body.bytesize) { |entry| entry.write(body) }
             end
-          end
+          end }
           gzip.finish
         end
         path

@@ -41,7 +41,7 @@ namespace :toolchain do
     require_relative "lib/instant_record/compiler"
     require_relative "lib/instant_record/compiler/toolchain_package"
     from = ENV["FROM"].to_s
-    toolchain = from.empty? ? InstantRecord::Compiler.demo_toolchain : InstantRecord::Compiler::Toolchain.load(File.directory?(from) ? File.join(from, "toolchain.env") : from)
+    toolchain = from.empty? ? InstantRecord::Compiler.demo_toolchain(fetch: false) : InstantRecord::Compiler::Toolchain.load(File.directory?(from) ? File.join(from, "toolchain.env") : from)
     abort "Name your own tools: FROM=path/to/toolchain.env" if toolchain.is_a?(InstantRecord::Compiler::PackedToolchain)
     InstantRecord::Compiler::ToolchainPackage.new(toolchain: toolchain, out_dir: "pkg/toolchain").build
   rescue InstantRecord::Compiler::BuildError, ArgumentError => e
@@ -56,8 +56,8 @@ namespace :toolchain do
     built = JSON.parse(File.read(Dir["pkg/toolchain/*-#{packed.platform}.tar.gz.json"].max_by { |path| File.mtime(path) } || abort("Run toolchain:pack first.")))
     lock = packed.lock
     # The other platforms' digests are of another version.
-    lock = { "version" => built["version"], "published" => false, "platforms" => {} } unless lock["version"] == built["version"]
-    lock["platforms"][built["platform"]] = built.slice("archive", "digest")
+    lock = { "version" => built["version"], "platforms" => {} } unless lock["version"] == built["version"]
+    lock["platforms"][built["platform"]] = { **built.slice("archive", "digest"), "published" => false }
     File.write(packed::LOCK, "#{JSON.pretty_generate(lock)}\n")
     puts "Pinned #{built['platform']} to #{built['archive']}"
   end

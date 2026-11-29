@@ -55,22 +55,20 @@ module InstantRecord
 
     # The same site gives the same bytes.
     def pack(site:, out:)
-      # The time the tar writer gives each file, which is now otherwise.
-      ENV["SOURCE_DATE_EPOCH"] ||= "315619200"
       site = site_folder(File.expand_path(site))
       FileUtils.mkdir_p(File.dirname(out))
       names = Dir.glob("**/*", base: site).select { |name| File.file?(File.join(site, name)) }.sort
       File.open(out, "wb") do |file|
         gzip = Zlib::GzipWriter.new(file, Zlib::BEST_COMPRESSION)
         gzip.mtime = 1
-        Gem::Package::TarWriter.new(gzip) do |tar|
+        Compiler::PinnedArchive.dated { Gem::Package::TarWriter.new(gzip) do |tar|
           names.each do |name|
             next if COPIES.include?(File.extname(name))
 
             body = File.binread(File.join(site, name))
             tar.add_file_simple(name, 0o644, body.bytesize) { |entry| entry.write(body) }
           end
-        end
+        end }
         gzip.finish
       end
       out

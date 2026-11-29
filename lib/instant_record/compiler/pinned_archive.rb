@@ -51,6 +51,16 @@ module InstantRecord
         @unpack = unpack || method(:untar)
       end
 
+      # The time a tar writer gives each file, whatever the clock or the
+      # environment says.
+      def self.dated
+        before = ENV["SOURCE_DATE_EPOCH"]
+        ENV["SOURCE_DATE_EPOCH"] = "315619200"
+        yield
+      ensure
+        ENV["SOURCE_DATE_EPOCH"] = before
+      end
+
       def path
         File.join(@root, "#{@name}-#{@sha256[0, 16]}")
       end
@@ -71,6 +81,16 @@ module InstantRecord
         File.open(File.join(@root, ".#{File.basename(path)}.lock"), "a") do |lock|
           lock.flock(File::LOCK_EX)
           install unless present?
+        end
+        path
+      end
+
+      # The same, unpacked again from its source whatever is there.
+      def replace!
+        private_root
+        File.open(File.join(@root, ".#{File.basename(path)}.lock"), "a") do |lock|
+          lock.flock(File::LOCK_EX)
+          install
         end
         path
       end

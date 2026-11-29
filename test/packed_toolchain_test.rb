@@ -16,7 +16,7 @@ class PackedToolchainTest < ActiveSupport::TestCase
     @gem, @digest = write_gem
     @archive = File.join(@dir, "instant_record-toolchain-0.1.0-arm64-darwin.tar.gz")
     assert system("tar", "-czf", @archive, "-C", File.dirname(@gem), "toolchain")
-    @lock = { "version" => "0.1.0", "published" => true, "platforms" => { "arm64-darwin" => { "archive" => Digest::SHA256.file(@archive).hexdigest, "digest" => @digest } } }
+    @lock = { "version" => "0.1.0", "platforms" => { "arm64-darwin" => { "archive" => Digest::SHA256.file(@archive).hexdigest, "digest" => @digest, "published" => true } } }
   end
 
   teardown do
@@ -57,7 +57,7 @@ class PackedToolchainTest < ActiveSupport::TestCase
   end
 
   test "one that is not published is taken from a file or a mirror, and the network is not asked" do
-    lock = @lock.merge("published" => false)
+    lock = @lock.merge("platforms" => { "arm64-darwin" => @lock["platforms"]["arm64-darwin"].merge("published" => false) })
     message = assert_raises(Toolchain::Missing) { PackedToolchain.fetch(lock: lock, platform: "arm64-darwin") }.message
     assert_match(/not published yet.*FILE=instant_record-toolchain-0.1.0-arm64-darwin.tar.gz.*toolchain.env/, message)
     assert_equal @digest, PackedToolchain.fetch(lock: lock, platform: "arm64-darwin", file: @archive).identity["digest"]
@@ -72,6 +72,19 @@ class PackedToolchainTest < ActiveSupport::TestCase
     again.check!
     File.delete(File.join(toolchain.dir, "bin/roundhouse"))
     assert_match(/bin\/roundhouse is missing.*Remove .* and run/, assert_raises(PackedToolchain::Refused) { again.check! }.message)
+  end
+
+  test "a cache that others can write is refused also when the tools are there" do
+    toolchain = PackedToolchain.fetch(lock: @lock, platform: "arm64-darwin", file: @archive)
+    File.chmod(0o777, File.dirname(toolchain.dir))
+    assert_match(/can be written by others/, assert_raises(BuildError) { PackedToolchain.find(lock: @lock, platform: "arm64-darwin") }.message)
+  end
+
+  test "a file that is given is the one that is used, and puts a damaged one right" do
+    toolchain = PackedToolchain.fetch(lock: @lock, platform: "arm64-darwin", file: @archive)
+    File.delete(File.join(toolchain.dir, "bin/roundhouse"))
+    assert_raises(BuildError) { PackedToolchain.fetch(lock: @lock, platform: "arm64-darwin", file: "/nope.tar.gz") }
+    PackedToolchain.fetch(lock: @lock, platform: "arm64-darwin", file: @archive).check!
   end
 
   test "an archive with other bytes is not unpacked" do
@@ -177,7 +190,7 @@ class PackedToolchainTest < ActiveSupport::TestCase
     end
     stub_singleton(PackedToolchain, :find, -> {}) do
       assert_nil Toolchain.find
-      error = assert_raises(Toolchain::Missing) { Toolchain.resolve(fetch: false) }
+      error = assert_raises(Toolchain::Missing) { stub_singleton(PackedToolchain, :unavailable, -> {}) { Toolchain.resolve(fetch: false) } }
       assert_match(/\ANo compiler toolchain yet\. The first compile fetches it, as does .*setup\.\z/, error.message)
       stub_singleton(PackedToolchain, :fetch, -> { :fetched }) { assert_equal :fetched, Toolchain.resolve }
     end

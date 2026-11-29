@@ -85,7 +85,7 @@ module InstantRecord
         found = find(given: given, files: files)
         return found if found
 
-        raise Missing, "No compiler toolchain yet. The first compile fetches it, as does #{setup_command}." unless fetch
+        raise Missing, PackedToolchain.unavailable || "No compiler toolchain yet. The first compile fetches it, as does #{setup_command}." unless fetch
 
         PackedToolchain.fetch
       end

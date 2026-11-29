@@ -6,9 +6,9 @@ class ToolchainTasksTest < ActiveSupport::TestCase
   ROOT = File.expand_path("..", __dir__)
 
   test "instant_record:setup with nothing aborts with what to give it" do
-    out, status = task("instant_record:setup")
+    out, status = task("instant_record:setup", { "INSTANT_RECORD_TOOLCHAIN_OFFLINE" => "1" })
     refute status.success?
-    assert_includes out, "toolchain.env"
+    assert_match(/toolchain.env|could not be fetched/, out)
     refute_includes out, ".rake:"
   end
 
