@@ -94,6 +94,14 @@ class PinnedArchiveTest < ActiveSupport::TestCase
     assert_empty Dir.children(@root).reject { |name| name.end_with?(".lock") }
   end
 
+  test "an answer with a wrong length says what to do and leaves nothing" do
+    serve { "HTTP/1.1 200 OK\r\nContent-Length: abc\r\nConnection: close\r\n\r\nhello" }
+    error = assert_raises(PinnedArchive::Error) { pinned("#{@url}/tools-1.0.tar.gz").ensure! }
+    assert_includes error.message, "wrong Content-Length format"
+    assert_includes error.message, "setup-command"
+    assert_empty Dir.children(@root).reject { |name| name.end_with?(".lock") }
+  end
+
   test "offline names the reason, the mirror and the command" do
     refused = TCPServer.new("127.0.0.1", 0).then { |server| server.addr[1].tap { server.close } }
     error = assert_raises(PinnedArchive::Error) { pinned("http://127.0.0.1:#{refused}/tools-1.0.tar.gz").ensure! }

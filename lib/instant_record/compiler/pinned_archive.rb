@@ -28,7 +28,7 @@ module InstantRecord
       OFFLINE = "INSTANT_RECORD_TOOLCHAIN_OFFLINE".freeze
       REDIRECTS = 5
       LOOPBACK = %w[127.0.0.1 localhost ::1 [::1]].freeze
-      NETWORK_ERRORS = [URI::InvalidURIError, SocketError, SystemCallError, IOError, Timeout::Error, OpenSSL::SSL::SSLError, Net::ProtocolError, Net::HTTPBadResponse].freeze
+      NETWORK_ERRORS = [URI::InvalidURIError, SocketError, SystemCallError, IOError, Timeout::Error, OpenSSL::SSL::SSLError, Net::ProtocolError, Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError].freeze
       private_constant :LOOPBACK, :NETWORK_ERRORS, :REDIRECTS
 
       # file: a local path to read in place of the URL.
