@@ -46,7 +46,7 @@ module InstantRecord
     def serialize_rows(model, identity, partition)
       visible = SyncScope.visible(model, identity, partition: partition)
       if (shape = model.instant_record_sync_shape)
-        InstantRecord.record_payloads(shape.bootstrap_records(visible))
+        InstantRecord.record_payloads(shape.bootstrap_records(visible, asker: SyncScope::Asker.new(identity, partition: partition, request: request)))
       elsif (window = model.instant_record_sync_window)
         InstantRecord.record_payloads(window.in_window(visible))
       else

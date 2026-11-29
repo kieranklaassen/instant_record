@@ -40,6 +40,27 @@ class RecordsControllerTest < Minitest::Test
     assert_equal false, page.fetch("has_more")
   end
 
+  def test_what_an_include_brings_is_held_to_its_own_rules
+    note = syncable_model("Note") { sync_scope :owner }
+    root = syncable_model("Root") do
+      sync_shape limit: 5, roots: -> { where(state: "root") }, include: ->(_roots) { note.where(state: "note").order(:id) }, search: ->(_words) { all }
+    end
+    InstantRecord.sync(root, note)
+    InstantRecord.config.scope_from = ->(request) { request.params["scope"] }
+    on_server do
+      create_row(root, "r", owner: nil, at: 1.minute.ago, state: "root")
+      create_row(root, "n-ada", owner: "ada", at: 1.minute.ago, state: "note")
+      create_row(root, "n-bob", owner: "bob", at: 1.minute.ago, state: "note")
+    end
+    [{ search: "x" }, { id: "r" }, { before_id: "zzz", before_created_at: Time.now.utc.iso8601(6) }].each do |params|
+      env = Rack::MockRequest.env_for("/instant_record/records?#{Rack::Utils.build_query({ type: "Root", scope: "ada" }.merge(params))}")
+      status, _headers, body = InstantRecord::RecordsController.action(:index).call(env)
+      json = +""
+      body.each { |part| json << part }
+      assert_equal [200, %w[r n-ada]], [status, JSON.parse(json)["records"].map { |row| row["id"] }], params.inspect
+    end
+  end
+
   def test_history_page_preserves_both_partition_and_visibility_on_same_column
     model = syncable_model("ScopedState") do
       sync_window limit: 2, partition_by: :state

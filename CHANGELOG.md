@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Security: an action may do only what its sender may.** `sync_operations` and `writable_by(only:)` held for a client's creates, updates and destroys, and not inside a `sync_action`. **Changed:** an action that updates or destroys rows of a model limited to `:create` is now refused. Finishing a record it made, what callbacks and dependents do, and the server's own calls are not. A nested action with a `mutation_id` no longer runs without its sender's rules, and a subclass has the rules of the class above it, in actions and in the change stream.
+- **Security: rows a `sync_shape include:` brings are held to their own model's rules.** They were sent whatever `sync_scope`, `syncable_to` or `sync_partition` their model declares. **Changed:** those the asker may not see, and rows of models that do not sync, are left out of `/bootstrap` and `/records`. `SyncShape#bootstrap_records`, `page` and `lookup` take `asker:`.
+
 - **Guides for the whole library** in `docs/`, with an index (`docs/README.md`) and a short README. Actions, undo and staging branches, partitions, shapes, configuration and testing are documented for the first time, and a test holds the links, options and tasks they name.
 - **A release that draws nothing is left after three launches.** A page whose WebAssembly never started counted as opened, so a release that broke after its trial stayed until a newer one or a recall. It counts once it has drawn a page, from the next launch on (`docs/ios/updates.md`).
 - **A server that is away no longer costs a write.** After three answers of 5xx a queued write was set aside and rolled back, which a deploy or an outage behind a proxy could do to offline writes within seconds. 502, 503, 504 and 520 to 530 do not count any more: the write stays queued and is tried again. A 500 still counts.

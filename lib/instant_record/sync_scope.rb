@@ -52,12 +52,40 @@ module InstantRecord
         @instant_record_partition_authorizer = block
       end
 
-      def instant_record_visibility = @instant_record_visibility
-      def instant_record_writability = @instant_record_writability || @instant_record_visibility
-      def instant_record_writable_operations = @instant_record_writable_operations
+      def instant_record_visibility = instant_record_rule(:@instant_record_visibility)
+      def instant_record_writability = instant_record_rule(:@instant_record_writability) || instant_record_visibility
+      def instant_record_writable_operations = instant_record_rule(:@instant_record_writable_operations)
       def instant_record_sync_shape = @instant_record_sync_shape
-      def instant_record_partition_authorizer = @instant_record_partition_authorizer
+      def instant_record_partition_authorizer = instant_record_rule(:@instant_record_partition_authorizer)
+
+      # A class's own, or that of the nearest class above it: a subclass keeps
+      # its rows in the same table.
+      def instant_record_rule(name)
+        own = instance_variable_get(name)
+        return own unless own.nil?
+
+        superclass.instant_record_rule(name) if superclass.respond_to?(:instant_record_rule)
+      end
     end
+
+    # Those two are declared where the browser's compiler reads them, and are
+    # inherited here alone.
+    module InheritedRules
+      def instant_record_sync_scope = instant_record_rule(:@instant_record_sync_scope)
+      def instant_record_sync_partition = instant_record_rule(:@instant_record_sync_partition)
+    end
+    ClassMethods.prepend(InheritedRules)
+
+    # Around all of a record's callbacks, so that what they write is told from
+    # what the action itself does.
+    module ServerWrites
+      def destroy(...) = InstantRecord::SyncActions.writing(self) { super }
+
+      private
+
+      def create_or_update(...) = InstantRecord::SyncActions.writing(self) { super }
+    end
+    prepend ServerWrites
   end
 
   # Who may be sent what, and who may write what, on the four sync endpoints.
@@ -67,6 +95,63 @@ module InstantRecord
   # to send.
   module SyncScope
     RESET = "reset".freeze
+
+    # Who asks, for rows that a shape's `include` brings of any model.
+    class Asker
+      # Ids in one query: SQLite takes a bounded number.
+      BATCH = 500
+
+      def initialize(identity, partition: nil, request: nil)
+        @identity = identity
+        @partition = partition
+        @request = request
+        @allowed = {}
+      end
+
+      # Those of them that may be sent, in their order: rows of synced models,
+      # each by its own model's rules. They are what the block answered, and are
+      # not read again.
+      def permitted(rows)
+        rows = Array(rows.respond_to?(:to_a) ? rows.to_a : rows)
+        kept = rows.group_by(&:class).to_h { |model, some| [model, kept(model, some.map(&:id))] }
+        rows.select { |row| kept[row.class].include?(row.id) }
+      end
+
+      private
+
+      def kept(model, ids)
+        return {} unless model.respond_to?(:instant_record_syncable?) && synced?(model)
+        return ids.index_with(true) unless SyncScope.scoped?(model)
+
+        rows = allowed(model)
+        # A rule with a limit is not narrowed, which would be another limit.
+        if rows.limit_value || rows.offset_value
+          return rows.to_a.map(&:id).index_with(true).slice(*ids)
+        end
+
+        key = model.arel_table[model.primary_key]
+        ids.each_slice(BATCH).flat_map { |slice| rows.reorder(nil).where(model.primary_key => slice).pluck(key) }.index_with(true)
+      end
+
+      # Itself, or the class whose table it has.
+      def synced?(model)
+        InstantRecord.synced_models.empty? || !InstantRecord.synced_model(model.name).nil? || !InstantRecord.synced_model(model.base_class.name).nil?
+      end
+
+      def allowed(model)
+        @allowed[model] ||= begin
+          value = SyncScope.partition_value(model, @partition)
+          if SyncScope.partitioned?(model)
+            raise InstantRecord::Forbidden if value.nil?
+
+            SyncScope.authorize_partition!(model, value, @identity, @request)
+          end
+          SyncScope.visible(model, @identity, partition: @partition)
+        rescue InstantRecord::Forbidden, InstantRecord::Unauthorized
+          model.none
+        end
+      end
+    end
 
     class << self
       # Run the host app's optional request authenticator (may raise

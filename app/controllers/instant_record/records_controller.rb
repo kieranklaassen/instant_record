@@ -29,7 +29,7 @@ module InstantRecord
 
       base = SyncScope.visible(model, identity, partition: partition)
       if (shape = model.instant_record_sync_shape)
-        return render_shape(shape, base)
+        return render_shape(shape, base, SyncScope::Asker.new(identity, partition: partition, request: request))
       end
 
       window = model.instant_record_sync_window
@@ -70,10 +70,10 @@ module InstantRecord
       models.one? ? models.first : nil
     end
 
-    def render_shape(shape, base)
+    def render_shape(shape, base, asker)
       lookup_id = params[:id].presence || params[:lookup].presence || params[:thread].presence
       if lookup_id
-        rows = shape.lookup(base, lookup_id)
+        rows = shape.lookup(base, lookup_id, asker: asker)
         return render json: {
           records: InstantRecord.record_payloads(rows),
           has_more: false,
@@ -96,7 +96,8 @@ module InstantRecord
         before_at: before_at,
         before_id: params[:before_id].presence,
         limit: params[:limit].presence,
-        search: params[:search].presence
+        search: params[:search].presence,
+        asker: asker
       )
       payload = {
         records: InstantRecord.record_payloads(result[:records]),

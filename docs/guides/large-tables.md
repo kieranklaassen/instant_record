@@ -84,7 +84,7 @@ end
 |---|---|
 | `limit`, `min_limit`, `max_limit` | rows on a page: usual, fewest and most a client may ask |
 | `roots` | which rows are pages' roots |
-| `include` | rows that travel with a page of roots. **They are sent as they are**: `sync_scope` and `syncable_to` of their model are not asked, so the block must leave out what the asker may not see |
+| `include` | rows that travel with a page of roots, of any synced model. Each is sent only if its own model's rules let the asker have it. `roots`, `search` and `lookup` run on what the asker may see, so begin from `where` and not from the class or `unscoped` |
 | `search` | how the server widens a search beyond what the client has |
 | `lookup` | how one row outside the pages is found, for a link to it |
 | `background_fill`, `fill_page_size`, `fill_budget_bytes` | fetch older pages in the background, up to a size (24 MB in the browser when left alone) |
