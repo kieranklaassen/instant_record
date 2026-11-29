@@ -713,6 +713,22 @@ class WriteStatusTest < Minitest::Test
     end
   end
 
+  def test_an_acknowledgement_takes_the_retry_count_of_an_action_along
+    model = @model
+    @model.define_singleton_method(:rename_note) { |args| model.find(args["id"]).update!(title: args["title"]) }
+    @model.sync_action :rename_note
+    in_browser do
+      note = settled_note
+      InstantRecord.mutate("Note.rename_note", { "id" => note.id, "title" => "Renamed" })
+      mutation = InstantRecord::OutboxMutation.sole
+      assert mutation.mutator?
+      key = "outbox_5xx:#{mutation.id}"
+      InstantRecord::SyncMetadata.set(key, 2)
+      apply(nil, "status" => "applied", "records" => [])
+      assert_nil InstantRecord::SyncMetadata.get(key)
+    end
+  end
+
   def test_the_mark_moves_when_a_settled_record_is_written_again
     in_browser do
       note = settled_note
