@@ -864,7 +864,7 @@ module InstantRecord
           log: "vite.log"
         )
 
-        write_release_artifacts(dist: dist, manifest: emitted[:manifest], final_wasm: final_wasm, wasm_digest: digest, wanted: wanted)
+        write_release_artifacts(dist: dist, manifest: emitted[:manifest], final_wasm: final_wasm, wasm_digest: digest, wanted: wanted, schema: emitted[:shell_fingerprint])
         stage_site_assets(dist, emitted[:app], emitted[:emit])
         copy_site_extras(dist, emitted[:app], wanted)
         inject_preloads(dist, emitted[:app])
@@ -896,8 +896,10 @@ module InstantRecord
         }
       end
 
-      def write_release_artifacts(dist:, manifest:, final_wasm:, wasm_digest:, wanted:)
-        File.write(File.join(dist, "instant-record-release.json"), JSON.generate("version" => wanted))
+      # `schema` is what a native library of the same app says of itself too, so
+      # that a phone knows whether a release may use its database.
+      def write_release_artifacts(dist:, manifest:, final_wasm:, wasm_digest:, wanted:, schema: nil)
+        File.write(File.join(dist, "instant-record-release.json"), JSON.generate({ "version" => wanted, "schema" => schema }.compact))
         File.write(File.join(dist, Manifest::FILENAME), manifest.to_json) if manifest
         FileUtils.cp(final_wasm, File.join(dist, "app-#{wasm_digest}.wasm"))
       end

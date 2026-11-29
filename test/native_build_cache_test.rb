@@ -16,6 +16,7 @@ class NativeBuildCacheTest < ActiveSupport::TestCase
       assert_includes first_compiles, "app.c"
       assert_includes first_compiles, "native_shim.c"
       assert_includes first_compiles, "rh_shim.c"
+      assert_includes first_compiles, "native_pages.c"
       assert_includes first_compiles, "sqlite3.c"
 
       cache_files = cached_entries(env[:cache_dir])
@@ -102,7 +103,7 @@ class NativeBuildCacheTest < ActiveSupport::TestCase
       reset_log(env[:call_log])
       File.write(File.join(env[:sqlite_dir], "sqlite3.h"), "/* sqlite header v2 */\n")
       run_native_build(env, target: "iphonesimulator")
-      assert_equal %w[app.c rh_shim.c sqlite3.c], compiled_sources(env[:call_log]).sort
+      assert_equal %w[app.c native_pages.c rh_shim.c sqlite3.c], compiled_sources(env[:call_log]).sort
       assert_empty archive_calls_for(env[:call_log], "libspinel_rt")
 
       # 3. Changing generated app.h invalidates only native_shim.o.
@@ -159,7 +160,7 @@ class NativeBuildCacheTest < ActiveSupport::TestCase
       reset_log(env[:call_log])
       File.write(env[:cc_version_file], "clang 18.0.0")
       run_native_build(env)
-      assert_equal %w[app.c native_shim.c rh_shim.c sqlite3.c], compiled_sources(env[:call_log]).sort
+      assert_equal %w[app.c native_pages.c native_shim.c rh_shim.c sqlite3.c], compiled_sources(env[:call_log]).sort
 
       # iOS build: changing SDK version invalidates all iOS cached objects and libspinel_rt.a.
       run_native_build(env, target: "iphonesimulator")
@@ -167,7 +168,7 @@ class NativeBuildCacheTest < ActiveSupport::TestCase
       File.write(env[:sdk_version_file], "26.3")
       run_native_build(env, target: "iphonesimulator")
       compiles = compiled_sources(env[:call_log]).sort
-      assert_equal %w[app.c native_shim.c re.c rh_shim.c rt_core.c sp_json.c sp_stringio.c sp_zlib.c sqlite3.c], compiles
+      assert_equal %w[app.c native_pages.c native_shim.c re.c rh_shim.c rt_core.c sp_json.c sp_stringio.c sp_zlib.c sqlite3.c], compiles
       assert_equal 1, archive_calls_for(env[:call_log], "libspinel_rt").size
 
       # iOS build: changing clang --version also invalidates all iOS cached objects and libspinel_rt.a.
@@ -175,7 +176,7 @@ class NativeBuildCacheTest < ActiveSupport::TestCase
       File.write(env[:cc_version_file], "clang 19.0.0")
       run_native_build(env, target: "iphonesimulator")
       compiles = compiled_sources(env[:call_log]).sort
-      assert_equal %w[app.c native_shim.c re.c rh_shim.c rt_core.c sp_json.c sp_stringio.c sp_zlib.c sqlite3.c], compiles
+      assert_equal %w[app.c native_pages.c native_shim.c re.c rh_shim.c rt_core.c sp_json.c sp_stringio.c sp_zlib.c sqlite3.c], compiles
       assert_equal 1, archive_calls_for(env[:call_log], "libspinel_rt").size
     end
   end
@@ -200,7 +201,7 @@ class NativeBuildCacheTest < ActiveSupport::TestCase
         const_set(:CFLAGS, (InstantRecord::Compiler::NativeBuild::CFLAGS + %w[-DEXTRA_SHIM=1]).freeze)
       end
       run_native_build(env, target: "iphonesimulator", builder_class: cflags_subclass)
-      assert_equal %w[app.c native_shim.c rh_shim.c], compiled_sources(env[:call_log]).sort
+      assert_equal %w[app.c native_pages.c native_shim.c rh_shim.c], compiled_sources(env[:call_log]).sort
       assert_empty archive_calls_for(env[:call_log], "libspinel_rt")
 
       # Changing RUNTIME_CFLAGS invalidates runtime objects, libspinel_rt.a, and packages (not sqlite3.o or shims).

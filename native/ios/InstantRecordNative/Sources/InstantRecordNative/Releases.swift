@@ -20,12 +20,18 @@ public actor Releases {
         public let files: [String: String]
         /// By a file's digest, what makes it from a file of the release before.
         public var patches: [String: Patch]? = nil
+        /// How the release keeps records, and its schema. One that says what
+        /// the app's library also says uses the phone's database, and any
+        /// other keeps one of its own.
+        public var database: String?
     }
 
     public enum Trouble: Error, Equatable { case signature, list, file(String), old, needsNewerApp, refused, unreachable, tooLarge, untried, stale, notYet }
 
     /// What releases may ask of this package.
     public static let version = 2
+    /// How records are kept in a database that a release shares.
+    static let database = 1
     static let most = 200_000_000
 
     let source: URL
@@ -98,6 +104,12 @@ public actor Releases {
         return current()
     }
 
+    /// The release was not opened with after all, which was not one of its tries.
+    func left() {
+        guard let tries = number("opening"), tries > 0 else { return }
+        try? Data(String(tries - 1).utf8).write(to: folder.appending(path: "opening"), options: .atomic)
+    }
+
     /// A page of the release in use was seen to open.
     public func opened() { try? FileManager.default.removeItem(at: folder.appending(path: "opening")) }
 
@@ -146,11 +158,15 @@ public actor Releases {
     }
 
     /// Use one that was tried and opened.
-    public func use(_ number: Int) throws {
+    public func use(_ number: Int, shares: Bool = false) throws {
         _ = try kept(number)
         // A list read meanwhile may have recalled it.
         guard !refused().contains(number) else { throw Trouble.refused }
         reached(number)
+        if shares {
+            let all = sharers().union([number]).sorted().map(String.init).joined(separator: "\n")
+            try Data(all.utf8).write(to: folder.appending(path: "shares"), options: .atomic)
+        }
         let before = self.number("current")
         if let before, before != number { try Data(String(before).utf8).write(to: folder.appending(path: "previous"), options: .atomic) }
         try Data("0".utf8).write(to: folder.appending(path: "opening"), options: .atomic)
@@ -168,8 +184,13 @@ public actor Releases {
         if self.number("draining") != number { try? FileManager.default.removeItem(at: place(number)) }
     }
 
-    func refused() -> Set<Int> {
-        Set(((try? String(contentsOf: refusals, encoding: .utf8)) ?? "").split(separator: "\n").compactMap { Int($0) })
+    func refused() -> Set<Int> { numbers(refusals) }
+
+    /// Those that used the phone's database, and have none of their own.
+    func sharers() -> Set<Int> { numbers(folder.appending(path: "shares")) }
+
+    private func numbers(_ file: URL) -> Set<Int> {
+        Set(((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n").compactMap { Int($0) })
     }
 
     // The signature is checked each time: the files lie where a backup or a

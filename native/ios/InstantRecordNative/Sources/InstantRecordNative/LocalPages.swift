@@ -22,15 +22,22 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     /// A release taken over the air, whose pages are drawn in the library's place.
     private(set) var release: (folder: URL, list: Releases.List)?
     private var before: URL?
+    /// Whether the release uses the phone's database, and not one of its own.
+    private(set) var shares = false
+    /// Lends that database to the release's pages, and to those of one before.
+    var lender: DatabaseLender?
     private var proxies: [ObjectIdentifier: ServerStream] = [:]
     private let server: URL
     private let bundled: URL?
     private let copies: URL
     private var cookies: [String: String] = [:]
     private var running: Set<ObjectIdentifier> = []
+    private var borrowing: [ObjectIdentifier: Borrower] = [:]
     private(set) var routes: [LocalRoute] = []
     /// Where a page is sent that this app does not draw.
     nonisolated static let elsewhere = "X-Instant-Record-Location"
+    /// Which database a page that shares one asks for.
+    nonisolated static let database = "X-Instant-Record-Database"
 
     init(app: AppHost?, server: URL, mount: String = "/instant_record", prepare: @escaping (inout URLRequest) -> Void = { _ in }, bundled: URL? = Bundle.main.url(forResource: "Pages", withExtension: nil),
          copies: URL = URL.cachesDirectory.appending(path: "instant-record-pages")) {
@@ -40,6 +47,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         self.server = server
         self.bundled = bundled
         self.copies = copies
+        lender = app?.lender
     }
 
     /// The same address on the device, for one of the server's.
@@ -66,6 +74,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         let id = ObjectIdentifier(task)
         running.insert(id)
+        if let url = task.request.url, url.host == "app", url.path.hasPrefix(DatabaseLender.bridge) { return lend(task, id, to: webView) }
         // A release's own sync speaks to the server, through here, so that it
         // is one origin with its pages and carries the app's token.
         if release != nil, let url = task.request.url, url.host == "app", url.path == mount || url.path.hasPrefix(mount + "/") { return proxy(task, id) }
@@ -81,7 +90,39 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     }
 
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { running.remove(ObjectIdentifier(task))
+        borrowing.removeValue(forKey: ObjectIdentifier(task))?.leave()
         proxies.removeValue(forKey: ObjectIdentifier(task))?.cancel()
+    }
+
+    // Pages of the database, for a worker of this app's own pages alone.
+    private func lend(_ task: WKURLSchemeTask, _ id: ObjectIdentifier, to webView: WKWebView) {
+        let borrower = Borrower()
+        borrowing[id] = borrower
+        let lender = lender
+        let reply: @Sendable (DatabaseLender.Answer) -> Void = { answer in
+            DispatchQueue.main.async {
+                // A page that left as it was given the database does not keep it.
+                if !borrower.there { lender?.revoke(answer.token) }
+                if self.borrowing[id] === borrower { self.borrowing[id] = nil }
+                guard borrower.there, self.running.remove(id) != nil, let url = task.request.url,
+                      let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/octet-stream", "Content-Length": String(answer.body.count), "Cache-Control": "no-store"]) else { return }
+                task.didReceive(response)
+                task.didReceive(answer.body)
+                task.didFinish()
+            }
+        }
+        guard task.request.httpMethod == "POST", Self.own(task.request), let url = task.request.url else { return reply(.init(status: 403)) }
+        let name = String(url.path.dropFirst(DatabaseLender.bridge.count))
+        guard let lender, shares || name != "open" else { return reply(name == "open" ? .json(["shared": false]) : .init(status: 404)) }
+        if name == "sync" {
+            Task {
+                // A release on trial has nobody to send to.
+                let said = await self.app?.passed() ?? ["pending": 0, "offline": true, "failed": false]
+                reply(.json(said))
+            }
+            return
+        }
+        if !lender.answer(url, body: task.request.body, from: webView, wanted: { borrower.there }, reply) { reply(.init(status: 404)) }
     }
 
     private func proxy(_ task: WKURLSchemeTask, _ id: ObjectIdentifier) {
@@ -89,9 +130,14 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
             running.remove(id)
             return task.didFailWithError(URLError(.noPermissionsToReadFile))
         }
+        // A page of a database that has since been left may not speak for the one now open.
+        if let database = task.request.value(forHTTPHeaderField: Self.database), database != lender?.database {
+            running.remove(id)
+            return task.didFailWithError(URLError(.userAuthenticationRequired))
+        }
         var request = URLRequest(url: Self.remote(url, server: server))
         request.httpMethod = task.request.httpMethod
-        for (name, value) in task.request.allHTTPHeaderFields ?? [:] where !["origin", "referer", "host", "cookie"].contains(name.lowercased()) { request.setValue(value, forHTTPHeaderField: name) }
+        for (name, value) in task.request.allHTTPHeaderFields ?? [:] where !["origin", "referer", "host", "cookie", Self.database.lowercased()].contains(name.lowercased()) { request.setValue(value, forHTTPHeaderField: name) }
         let body = task.request.body
         if !body.isEmpty { request.httpBody = body }
         request.timeoutInterval = 60
@@ -113,8 +159,9 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     }
 
     /// Draw pages with a release from the next one on.
-    func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil) {
+    func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil, shares: Bool = false) {
         self.release = release
+        self.shares = release != nil && shares
         self.before = before
         if release == nil { routes = [] }
         if let release { routes = LocalRoute.all(release.list.routes.joined(separator: "\n")) }
@@ -302,6 +349,14 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
             }
         }
     }
+}
+
+/// Whether a page that asked for the database is still there.
+private final class Borrower: @unchecked Sendable {
+    private let lock = NSLock()
+    private var left = false
+    var there: Bool { lock.withLock { !left } }
+    func leave() { lock.withLock { left = true } }
 }
 
 /// One of the library's routes.
