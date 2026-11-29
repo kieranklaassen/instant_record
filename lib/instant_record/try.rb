@@ -55,6 +55,8 @@ module InstantRecord
 
     # The same site gives the same bytes.
     def pack(site:, out:)
+      # The time the tar writer gives each file, which is now otherwise.
+      ENV["SOURCE_DATE_EPOCH"] ||= "315619200"
       site = site_folder(File.expand_path(site))
       FileUtils.mkdir_p(File.dirname(out))
       names = Dir.glob("**/*", base: site).select { |name| File.file?(File.join(site, name)) }.sort

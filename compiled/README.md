@@ -9,33 +9,32 @@ to the Rails sync endpoint. This backend uses an experimental compiler toolchain
 
 ## Install the toolchain
 
-Use Ruby 3.3+, Node and npm, and a C toolchain (Xcode's on a Mac). The compilers are a gem, `instant_record-toolchain`. **It is not on rubygems.org yet**: do not install that name from there. Give `setup` a gem file, or tools you built, which it packs into one:
+Use Ruby 3.3+, Node and npm, and a C toolchain (Xcode's on a Mac). The compilers come with no gem and no step of their own: **the first compile fetches them**, 50 MB for your platform, into `~/.cache/instant_record` (or `$XDG_CACHE_HOME/instant_record`), where every app of yours uses them. A server that compiles nothing fetches nothing.
+
+They are **not published yet**. Until they are, give a copy of the archive once, or use [your own tools](#your-own-tools):
 
 ```sh
-bin/rails instant_record:setup GEM=instant_record-toolchain-0.1.0-arm64-darwin.gem
-bin/rails instant_record:setup FROM=path/to/toolchain.env
-bin/rails instant_record:doctor   # version, source and digest, and every file of the gem
+bin/rails instant_record:setup FILE=instant_record-toolchain-0.1.0-arm64-darwin.tar.gz
+bin/rails instant_record:doctor   # version, source and digest, and every file
 ```
 
-Once it is published, a line in the Gemfile and `bundle install` take the place of the first two:
+`instant_record:setup` fetches ahead of the first compile what that would: for CI, an image, or before a journey. `instant_record:doctor` fetches nothing.
 
-```ruby
-gem "instant_record-toolchain", "0.1.0", require: false, group: :development
-```
+The archive holds Spinel, Roundhouse, SQLite's amalgamation and the packages of the web build. `instant_record` is pinned to its version, its SHA-256 and the digest of the files in it (`lib/instant_record/compiler/toolchain_lock.json`), and refuses another before it is unpacked. arm64 macOS is the one platform packed so far; on another, use your own tools.
 
-`setup` refuses a gem that is not the pinned one, byte for byte, before RubyGems installs it. Run with neither it checks what is there and fetches the WASI SDK. A gem installed so is found without a line in the Gemfile.
+The WASI SDK is its project's own release archive, 180 MB, held to its SHA-256 and unpacked in part beside them. A browser build fetches it when it is not there; a native build never does.
 
-The gem (50 MB for arm64 macOS, the one platform built so far) holds Spinel, Roundhouse, SQLite's amalgamation and the packages of the web build. `instant_record` is pinned to its version and digest (`lib/instant_record/compiler/toolchain_lock.json`) and refuses another. The digest of a gem you packed from your own tools is not the pinned one: `INSTANT_RECORD_TOOLCHAIN_DIGEST=<digest>` accepts exactly that one.
-
-The WASI SDK is its project's own release archive, 180 MB, held to its SHA-256 and unpacked in part into `~/.cache/instant_record` (or `$XDG_CACHE_HOME/instant_record`). A browser build fetches it when it is not there; a native build never does. `INSTANT_RECORD_TOOLCHAIN_MIRROR` names a folder or https URL that holds the archive by its file name, and `INSTANT_RECORD_TOOLCHAIN_OFFLINE=1` forbids the network.
+| For | Set |
+|---|---|
+| Archives from a folder or an https URL of yours, by their file names | `INSTANT_RECORD_TOOLCHAIN_MIRROR` |
+| No network | `INSTANT_RECORD_TOOLCHAIN_OFFLINE=1` |
+| CI | keep `~/.cache/instant_record` from one run to the next |
 
 The compiled site's `instant_record.manifest.json` says what built it, under `toolchain`: source, version and digest. A site built by another toolchain is out of date and is built again. [toolchain/LICENSES.md](../toolchain/LICENSES.md) has the licences.
 
-A Gemfile line for a platform with no toolchain gem still has to resolve when a lockfile lists that platform, for example a Linux server. A gem of no platform, `rake toolchain:empty_gem`, is published beside the others for that. It holds no tools and is refused when asked for them.
-
 ### Your own tools
 
-A `toolchain.env` replaces the gem. The one that counts is, in order: the file `INSTANT_RECORD_TOOLCHAIN` names, `config/instant_record_toolchain.env` (in this repository `compiled/toolchain.env`) with a tool filled in, then the gem. Copy `compiled/toolchain.env.example` and fill in absolute paths to:
+A `toolchain.env` replaces the packed tools. The one that counts is, in order: the file `INSTANT_RECORD_TOOLCHAIN` names, `config/instant_record_toolchain.env` (in this repository `compiled/toolchain.env`) with a tool filled in, then the packed tools. Copy `compiled/toolchain.env.example` and fill in absolute paths to:
 
 - [Spinel](https://github.com/matz/spinel) at `7c56323d2`, including its WASI runtime and bundled packages. Build it with `make` and `make wasm-rt`.
 - [Roundhouse](https://github.com/rubys/roundhouse) at `b937108ce`. Build the release binary with `cargo build --release`.
@@ -45,14 +44,14 @@ A `toolchain.env` replaces the gem. The one that counts is, in order: the file `
 
 `RAILS_GEMS` is optional in consumer apps using Bundler: `turbo-rails` and `stimulus-rails` assets are resolved from `Gem.loaded_specs`. `PLAYWRIGHT_NODE_MODULES` is only needed for this repository's benchmarks.
 
-### Make the gem
+### Pack the archive
 
 ```sh
-bundle exec rake toolchain:gem FROM=path/to/toolchain.env   # pkg/toolchain/*.gem, for this machine's platform
-bundle exec rake toolchain:pin                              # writes its digest to toolchain_lock.json
+bundle exec rake toolchain:pack FROM=path/to/toolchain.env   # pkg/toolchain/*.tar.gz, for this machine's platform
+bundle exec rake toolchain:pin                               # writes its digests to toolchain_lock.json
 ```
 
-The same tools give the same digest. Paths of the machine that built them are overwritten, and the build fails if one is left. A new set of tools needs a new version (`ToolchainPackage::VERSION` and `toolchain/gemspec.txt`). For another platform run both there. `ruby toolchain/crate_licenses.rb` writes the licences of Roundhouse's crates again.
+The same tools give the same bytes. Paths of the machine that built them are overwritten, and the build fails if one is left. A new set of tools needs a new version (`ToolchainPackage::VERSION`). For another platform run both there. To publish, put the archives in a GitHub release named `toolchain-<version>` and set `published` to true in the lock. `ruby toolchain/crate_licenses.rb` writes the licences of Roundhouse's crates again.
 
 ## Try a demo first
 
@@ -158,7 +157,7 @@ schemas require an app-specific migration strategy. A fresh app needs no baselin
 
 ## Demo and compatibility
 
-From this repository, with the toolchain gem or a `compiled/toolchain.env`, run:
+From this repository, with the packed tools or a `compiled/toolchain.env`, run:
 
 ```sh
 bundle exec rake compile   # or: ruby compiled/pipeline/build.rb

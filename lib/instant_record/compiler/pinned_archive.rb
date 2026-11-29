@@ -32,9 +32,11 @@ module InstantRecord
       private_constant :LOOPBACK, :NETWORK_ERRORS, :REDIRECTS
 
       # file: a local path to read in place of the URL.
+      # grows: what is unpacked writes beside itself, and whoever uses it looks
+      # at its files: only that it was unpacked whole is asked here.
       # unpack: given the archive and an empty folder. By default tar, which
       # drops the archive's own top folder and takes only members, if any.
-      def initialize(name:, sha256:, root:, url: nil, file: nil, members: nil, command: "bin/rails instant_record:setup", out: $stderr, &unpack)
+      def initialize(name:, sha256:, root:, url: nil, file: nil, members: nil, grows: false, command: "bin/rails instant_record:setup", out: $stderr, &unpack)
         raise ArgumentError, "#{name} has no valid SHA-256" unless sha256.to_s.match?(/\A[0-9a-f]{64}\z/)
 
         @name = name
@@ -43,6 +45,7 @@ module InstantRecord
         @sha256 = sha256
         @root = root
         @members = members
+        @grows = grows
         @command = command
         @out = out
         @unpack = unpack || method(:untar)
@@ -53,7 +56,10 @@ module InstantRecord
       end
 
       def present?
-        File.file?(marker) && File.read(marker) == marked(path)
+        return false unless File.file?(marker)
+
+        said = File.read(marker)
+        @grows ? said.start_with?("#{@sha256} ") : said == marked(path)
       end
 
       # The unpacked folder.

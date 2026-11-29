@@ -3,18 +3,20 @@ require "instant_record/compiler"
 require "stringio"
 require "tmpdir"
 
-class ToolchainGemTest < ActiveSupport::TestCase
+class PackedToolchainTest < ActiveSupport::TestCase
   Toolchain = InstantRecord::Compiler::Toolchain
-  ToolchainGem = InstantRecord::Compiler::ToolchainGem
+  PackedToolchain = InstantRecord::Compiler::PackedToolchain
   BuildError = InstantRecord::Compiler::BuildError
-  NAMES = %w[INSTANT_RECORD_TOOLCHAIN INSTANT_RECORD_TOOLCHAIN_DIGEST INSTANT_RECORD_TOOLCHAIN_MIRROR INSTANT_RECORD_TOOLCHAIN_OFFLINE XDG_CACHE_HOME].freeze
+  NAMES = %w[INSTANT_RECORD_TOOLCHAIN INSTANT_RECORD_TOOLCHAIN_MIRROR INSTANT_RECORD_TOOLCHAIN_OFFLINE XDG_CACHE_HOME].freeze
 
   setup do
-    @dir = File.realpath(Dir.mktmpdir("toolchain-gem"))
+    @dir = File.realpath(Dir.mktmpdir("packed-toolchain"))
     @saved = NAMES.to_h { |name| [name, ENV.delete(name)] }
     ENV["XDG_CACHE_HOME"] = File.join(@dir, "cache")
     @gem, @digest = write_gem
-    @lock = { "version" => "0.1.0", "platforms" => { "arm64-darwin" => @digest } }
+    @archive = File.join(@dir, "instant_record-toolchain-0.1.0-arm64-darwin.tar.gz")
+    assert system("tar", "-czf", @archive, "-C", File.dirname(@gem), "toolchain")
+    @lock = { "version" => "0.1.0", "published" => true, "platforms" => { "arm64-darwin" => { "archive" => Digest::SHA256.file(@archive).hexdigest, "digest" => @digest } } }
   end
 
   teardown do
@@ -24,57 +26,77 @@ class ToolchainGemTest < ActiveSupport::TestCase
 
   test "the checked-in lock and package have one version, and pins are digests" do
     require "instant_record/compiler/toolchain_package"
-    lock = ToolchainGem.lock
+    lock = PackedToolchain.lock
     assert_equal InstantRecord::Compiler::ToolchainPackage::VERSION, lock["version"]
     assert_operator lock["platforms"].size, :>, 0
-    lock["platforms"].each_value { |digest| assert_match(/\A[0-9a-f]{64}\z/, digest) }
+    lock["platforms"].each_value { |pin| %w[archive digest].each { |name| assert_match(/\A[0-9a-f]{64}\z/, pin.fetch(name)) } }
   end
 
-  test "a pinned gem names every tool, and a cache of its own" do
+  test "a pinned toolchain names every tool, and a cache of its own" do
     toolchain = find
     assert_equal File.join(@gem, "spinel"), toolchain["SPINEL_HOME"]
     assert_includes toolchain["CACHE"], @digest[0, 16]
-    assert_equal({ "source" => "gem", "version" => "0.1.0", "digest" => @digest }, toolchain.identity)
-    assert_nil ToolchainGem.find(dirs: [])
+    assert_equal({ "source" => "fetched", "version" => "0.1.0", "digest" => @digest }, toolchain.identity)
   end
 
-  test "a missing platform, another platform, another version and another digest are refused, and say why" do
-    assert_refused(/No digest of .* is pinned for arm64-darwin/, lock: @lock.merge("platforms" => {}))
+  test "nothing is fetched by looking, and the first that asks fetches once, for all apps" do
+    assert_nil PackedToolchain.find(lock: @lock, platform: "arm64-darwin")
+    ENV["INSTANT_RECORD_TOOLCHAIN_OFFLINE"] = "1"
+    message = assert_raises(BuildError) { PackedToolchain.fetch(lock: @lock, platform: "arm64-darwin") }.message
+    assert_match(%r{could not be fetched from https://github.com/.*/toolchain-0.1.0/instant_record-toolchain-0.1.0-arm64-darwin.tar.gz}, message)
+
+    ENV["INSTANT_RECORD_TOOLCHAIN_MIRROR"] = @dir
+    fetched = PackedToolchain.fetch(lock: @lock, platform: "arm64-darwin")
+    assert_empty fetched.altered
+    fetched.check!
+    assert fetched.dir.start_with?(File.join(@dir, "cache"))
+    File.delete(@archive)
+    ENV.delete("INSTANT_RECORD_TOOLCHAIN_MIRROR")
+    assert_equal fetched.dir, PackedToolchain.find(lock: @lock, platform: "arm64-darwin").dir
+    assert_equal fetched.dir, PackedToolchain.fetch(lock: @lock, platform: "arm64-darwin").dir
+  end
+
+  test "one that is not published is taken from a file or a mirror, and the network is not asked" do
+    lock = @lock.merge("published" => false)
+    message = assert_raises(Toolchain::Missing) { PackedToolchain.fetch(lock: lock, platform: "arm64-darwin") }.message
+    assert_match(/not published yet.*FILE=instant_record-toolchain-0.1.0-arm64-darwin.tar.gz.*toolchain.env/, message)
+    assert_equal @digest, PackedToolchain.fetch(lock: lock, platform: "arm64-darwin", file: @archive).identity["digest"]
+    assert PackedToolchain.fetch(lock: lock, platform: "arm64-darwin")
+  end
+
+  test "what a compile writes beside the tools does not have them fetched again, and a tool that is gone is named" do
+    toolchain = PackedToolchain.fetch(lock: @lock, platform: "arm64-darwin", file: @archive)
+    FileUtils.mkdir_p(File.join(toolchain.dir, "spinel/packages/json/build"))
+    File.write(File.join(toolchain.dir, "spinel/packages/json/build/a.o"), "o")
+    again = PackedToolchain.find(lock: @lock, platform: "arm64-darwin")
+    again.check!
+    File.delete(File.join(toolchain.dir, "bin/roundhouse"))
+    assert_match(/bin\/roundhouse is missing.*Remove .* and run/, assert_raises(PackedToolchain::Refused) { again.check! }.message)
+  end
+
+  test "an archive with other bytes is not unpacked" do
+    File.write(@archive, "x", mode: "a")
+    message = assert_raises(BuildError) { PackedToolchain.fetch(lock: @lock, platform: "arm64-darwin", file: @archive) }.message
+    assert_match(/is not the pinned toolchain/, message)
+    assert_nil PackedToolchain.find(lock: @lock, platform: "arm64-darwin")
+  end
+
+  test "a platform with no tools, another platform, another version and another digest are refused, and say why" do
+    assert_match(/No tools are packed for x86_64-linux.*toolchain.env/, assert_raises(Toolchain::Missing) { PackedToolchain.fetch(lock: @lock, platform: "x86_64-linux") }.message)
+    assert_nil PackedToolchain.find(lock: @lock, platform: "x86_64-linux")
     assert_refused(/is for arm64-darwin, and this machine is x86_64-linux/, platform: "x86_64-linux")
-    assert_refused(/is pinned to instant_record-toolchain 0.2.0, and 0.1.0 is installed/, lock: @lock.merge("version" => "0.2.0"))
-    assert_refused(/has the digest #{@digest}, and instant_record is pinned to #{"a" * 64}/, lock: @lock.merge("platforms" => { "arm64-darwin" => "a" * 64 }))
-
-    empty = File.join(@dir, "gems/instant_record-toolchain-0.1.0")
-    FileUtils.mkdir_p(empty)
-    assert_refused(/holds no tools for arm64-darwin/, dirs: [empty])
-  end
-
-  test "the gem of this platform is used where the one of no platform is in the bundle" do
-    empty = File.join(@dir, "gems/instant_record-toolchain-0.1.0")
-    FileUtils.mkdir_p(empty)
-    assert_equal @gem, find(dirs: [empty, @gem]).dir
-  end
-
-  test "a digest named by hand is accepted, and no other" do
-    other = @lock.merge("platforms" => { "arm64-darwin" => "a" * 64 })
-    ENV["INSTANT_RECORD_TOOLCHAIN_DIGEST"] = @digest
-    assert_equal @digest, find(lock: other).identity["digest"]
-    ENV["INSTANT_RECORD_TOOLCHAIN_DIGEST"] = "b" * 64
-    assert_refused(/has the digest/, lock: other)
-  end
-
-  test "a digest named by hand excludes the pinned one" do
-    ENV["INSTANT_RECORD_TOOLCHAIN_DIGEST"] = "0" * 64
-    assert_refused(/accepts only 0{64}/)
+    assert_refused(/is pinned to 0.2.0/, lock: @lock.merge("version" => "0.2.0"))
+    other = { "arm64-darwin" => @lock["platforms"]["arm64-darwin"].merge("digest" => "a" * 64) }
+    assert_refused(/has the digest #{@digest}, and instant_record .* is pinned to 0.1.0, #{"a" * 64}/, lock: @lock.merge("platforms" => other))
   end
 
   test "a machine's platform leaves out the version of its system and keeps musl" do
     { "arm64-darwin-27" => "arm64-darwin", "x86_64-linux" => "x86_64-linux", "x86_64-linux-gnu" => "x86_64-linux", "x86_64-linux-musl" => "x86_64-linux-musl" }.each do |name, expected|
-      assert_equal expected, ToolchainGem.platform(Gem::Platform.new(name)), name
+      assert_equal expected, PackedToolchain.platform(Gem::Platform.new(name)), name
     end
   end
 
-  test "a browser build with a gem and no SDK stops offline before it compiles anything" do
+  test "a browser build with the packed tools and no SDK stops offline before it compiles anything" do
     ENV["INSTANT_RECORD_TOOLCHAIN_OFFLINE"] = "1"
     build = InstantRecord::Compiler::WasmBuild.new(workspace: File.join(@dir, "work"), gem_root: InstantRecord::Compiler.gem_root, toolchain: find, out: StringIO.new)
     build.define_singleton_method(:emit_tree) { |**| flunk "compiled" }
@@ -82,14 +104,14 @@ class ToolchainGemTest < ActiveSupport::TestCase
     assert_match(/could not be fetched.*setup/m, error.message)
   end
 
-  test "parity tests pass over the example and take the gem" do
+  test "parity tests pass over the example and take the packed tools" do
     require "instant_record/testing"
     root = Pathname(File.join(@dir, "app"))
     FileUtils.mkdir_p(root.join("config"))
     File.write(root.join("config/instant_record_toolchain.env"), "TOOLS=/path/to/a/working/folder\nSPINEL_HOME=$TOOLS/spinel\n")
     home, ENV["HOME"] = ENV["HOME"], @dir
     toolchain = find
-    stub_singleton(ToolchainGem, :find, -> { toolchain }) do
+    stub_singleton(PackedToolchain, :find, -> { toolchain }) do
       assert_same toolchain, InstantRecord::Testing.send(:find_toolchain, nil, [root])
     end
   ensure
@@ -119,7 +141,7 @@ class ToolchainGemTest < ActiveSupport::TestCase
     assert_includes report.to_s, "sqlite/sqlite3.c has other bytes"
 
     File.write(File.join(@gem, "spinel/bin/spinel"), "x" * File.size(File.join(@gem, "spinel/bin/spinel")))
-    error = assert_raises(ToolchainGem::Refused) { toolchain.check! }
+    error = assert_raises(PackedToolchain::Refused) { toolchain.check! }
     assert_includes error.message, "spinel/bin/spinel has other bytes"
   end
 
@@ -139,10 +161,10 @@ class ToolchainGemTest < ActiveSupport::TestCase
     assert File.executable?(toolchain.join("WASI_SDK", "bin/clang"))
   end
 
-  test "the order: the one given, the environment, a filled file, the gem, a message" do
+  test "the order: the one given, the environment, a filled file, the packed tools, a message" do
     env = write_env("mine.env", "SPINEL_HOME=/opt/spinel\n")
     other = write_env("other.env", "SPINEL_HOME=/opt/other\n")
-    stub_singleton(ToolchainGem, :find, -> { :gem }) do
+    stub_singleton(PackedToolchain, :find, -> { :packed }) do
       assert_equal env, Toolchain.resolve(given: env, files: [other]).path
       ENV["INSTANT_RECORD_TOOLCHAIN"] = env
       assert_equal env, Toolchain.resolve(files: [other]).path
@@ -151,21 +173,22 @@ class ToolchainGemTest < ActiveSupport::TestCase
       assert_includes error.message, "/no/such.env"
       ENV.delete("INSTANT_RECORD_TOOLCHAIN")
       assert_equal other, Toolchain.resolve(files: ["/no/such.env", other]).path
-      assert_equal :gem, Toolchain.resolve(files: ["/no/such.env"])
+      assert_equal :packed, Toolchain.resolve(files: ["/no/such.env"])
     end
-    stub_singleton(ToolchainGem, :find, -> {}) do
+    stub_singleton(PackedToolchain, :find, -> {}) do
       assert_nil Toolchain.find
-      error = assert_raises(Toolchain::Missing) { Toolchain.resolve }
-      assert_match(/\ANo compiler toolchain\. Run .*setup\.\z/, error.message)
+      error = assert_raises(Toolchain::Missing) { Toolchain.resolve(fetch: false) }
+      assert_match(/\ANo compiler toolchain yet\. The first compile fetches it, as does .*setup\.\z/, error.message)
+      stub_singleton(PackedToolchain, :fetch, -> { :fetched }) { assert_equal :fetched, Toolchain.resolve }
     end
   end
 
-  test "the example as copied does not hide the gem, and one with a real tool does" do
+  test "the example as copied does not hide the packed tools, and one with a real tool does" do
     example = write_env("example.env", File.read(InstantRecord::Compiler.gem_root.join("compiled/toolchain.env.example")))
     old = write_env("old.env", "TOOLS=/path/to/a/working/folder\nSPINEL_HOME=$TOOLS/spinel\nCACHE=$TOOLS/cache\n")
     kept = write_env("kept.env", "TOOLS=/path/to/a/working/folder\nSPINEL_HOME=/opt/spinel\nCACHE=$TOOLS/cache\n")
-    stub_singleton(ToolchainGem, :find, -> { :gem }) do
-      assert_equal :gem, Toolchain.resolve(files: [example, old])
+    stub_singleton(PackedToolchain, :find, -> { :packed }) do
+      assert_equal :packed, Toolchain.resolve(files: [example, old])
       assert_equal kept, Toolchain.resolve(files: [kept]).path
     end
   end
@@ -205,12 +228,12 @@ class ToolchainGemTest < ActiveSupport::TestCase
     end
   end
 
-  def find(dirs: [@gem], lock: @lock, platform: "arm64-darwin")
-    ToolchainGem.find(dirs: dirs, lock: lock, platform: platform)
+  def find(lock: @lock, platform: "arm64-darwin")
+    PackedToolchain.open(@gem, lock: lock, platform: platform)
   end
 
   def assert_refused(pattern, **options)
-    error = assert_raises(ToolchainGem::Refused) { find(**options) }
+    error = assert_raises(PackedToolchain::Refused) { find(**options) }
     assert_match pattern, error.message
   end
 
@@ -225,7 +248,7 @@ class ToolchainGemTest < ActiveSupport::TestCase
     archive = File.join(@dir, "sdk-1.tar.gz")
     assert system("tar", "-czf", archive, "-C", @dir, "sdk-1")
 
-    gem = File.join(@dir, "gems/instant_record-toolchain-0.1.0-arm64-darwin")
+    gem = File.join(@dir, "packed/toolchain")
     files = { "spinel/bin/spinel" => true, "spinel/bin/spin" => true, "bin/roundhouse" => true, "sqlite/sqlite3.c" => false, "spinel/lib/libspinel_rt.a" => false }
     listed = files.map do |rel, executable|
       path = File.join(gem, rel)
@@ -239,7 +262,7 @@ class ToolchainGemTest < ActiveSupport::TestCase
       "downloads" => [{ "key" => "WASI_SDK", "name" => "wasi-sdk", "url" => "https://example.invalid/sdk-1.tar.gz", "sha256" => Digest::SHA256.file(archive).hexdigest }],
       "files" => listed
     }
-    digest = ToolchainGem.digest_of(data)
+    digest = PackedToolchain.digest_of(data)
     File.write(File.join(gem, "toolchain.json"), JSON.generate({ "digest" => digest, **data }))
     [gem, digest]
   end

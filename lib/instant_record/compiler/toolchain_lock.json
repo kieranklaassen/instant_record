@@ -1,6 +1,10 @@
 {
   "version": "0.1.0",
+  "published": false,
   "platforms": {
-    "arm64-darwin": "048fd265da421a94014b6c3febfffe64f44c806cc7fcfa02ab5923af2e947620"
+    "arm64-darwin": {
+      "archive": "387ccba50754f81094b88eb7d17e11e855d72c5a2e0b617ef55b6cbe4db0915d",
+      "digest": "2c9e67af9b2922e52612151033a778ac19a91cde64e9080afd6c5c3389872f22"
+    }
   }
 }
