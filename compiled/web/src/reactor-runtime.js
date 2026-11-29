@@ -861,7 +861,39 @@ export function createWorkerRuntime({
     return result;
   }
 
-  async function runRequest(method, render, { tabId = null } = {}) {
+  // The phone's database was busy or taken back, as when the app was put away
+  // or another account is opened. What only reads is asked again, so that no
+  // page stays on an error that has passed.
+  function databaseFault(result) {
+    const fault = result?.fault ?? result?.result?.fault ?? null;
+    return !!fault && isDatabaseExit(fault.exit) && storage?.mode === "shared" && !storage.handle?.gone;
+  }
+
+  async function runRequest(method, render, options = {}) {
+    if (method !== "GET" && method !== "HEAD") {
+      const result = await runOnce(method, render, options);
+      // It was written, and the page it led to could not be read.
+      if (!result?.redirected || !databaseFault(result)) return result;
+      const page = await runRequest("GET", target => navigate({ method: "GET", path: result.finalPath, headers: result.followHeaders }, target), options);
+      return { ...page, redirected: true, notified: result.notified, changes: result.changes };
+    }
+    for (let attempt = 1; ; attempt++) {
+      let result, failure;
+      try {
+        result = await runOnce(method, render, options);
+      } catch (error) {
+        failure = error;
+      }
+      const again = failure ? databaseFault({ fault: failure.fault }) : databaseFault(result);
+      if (!again || attempt === 5) {
+        if (failure) throw failure;
+        return result;
+      }
+      await new Promise(done => setTimeout(done, 200 * attempt));
+    }
+  }
+
+  async function runOnce(method, render, { tabId = null } = {}) {
     const writing = method !== "GET" && method !== "HEAD";
     if (branches.isActive()) {
       const result = render(branches.host());
@@ -927,7 +959,7 @@ export function createWorkerRuntime({
       redirected = true;
       result = localRequest("GET", finalPath, { headers: followHeaders }, targetHost);
     }
-    return { result: { ...result, ms: now() - started }, redirected, finalPath, notified, changes: writeChanges };
+    return { result: { ...result, ms: now() - started }, redirected, finalPath, followHeaders, notified, changes: writeChanges };
   }
 
   async function fetchShell(context, path, hasExistingDb) {

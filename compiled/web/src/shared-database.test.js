@@ -172,8 +172,8 @@ test("only a page of the device's own asks, and a host that fails is not taken f
 });
 
 // A runtime whose module is a stand-in: what it was asked, and what it holds.
-function worker({ held = 0, pending = null, identities = ["me", "me"], own = null, importFails = false, createCoordinator, gone = false } = {}) {
-  const log = [];
+function worker({ held = 0, pending = null, identities = ["me", "me"], own = null, importFails = false, createCoordinator, gone = false, loses = 0 } = {}) {
+  const log = [], asked = [];
   const files = new Map(own ? [["storage_backend", "opfs"], ["snapshot_revision", 4]] : []);
   let hosts = 0;
   const made = [];
@@ -191,7 +191,18 @@ function worker({ held = 0, pending = null, identities = ["me", "me"], own = nul
       log.push(["import", rows.map(row => row.id)]);
       if (importFails) this.poisoned = true;
     }
-    request(method, path) { return { status: 200, headers: [], body: path, host: this.id }; }
+    request(method, path) {
+      asked.push(`${method} ${path}`);
+      if (method === "POST") return { status: 302, headers: [["Location", "/after"]], body: "", notified: true, changes: ["x"] };
+      if (loses > 0) {
+        loses--;
+        this.poisoned = true;
+        const fault = { exportName: "wasm_request", exit: "database: busy", message: "busy" };
+        this.options.onFault(fault);
+        return { status: 500, headers: [], body: "", fault };
+      }
+      return { status: 200, headers: [], body: path, host: this.id };
+    }
     syncPlan() { assert.fail("the library syncs"); }
   }
   const fetches = [];
@@ -215,7 +226,7 @@ function worker({ held = 0, pending = null, identities = ["me", "me"], own = nul
     storageApi: undefined,
     createChannel: () => null,
   });
-  return { runtime, log, files, made, fetches, posted };
+  return { runtime, log, asked, files, made, fetches, posted, lose: count => { loses = count; } };
 }
 
 test("a worker that shares the phone's database boots on it, syncs nothing itself and opens no stream", async () => {
@@ -228,6 +239,26 @@ test("a worker that shares the phone's database boots on it, syncs nothing itsel
   await new Promise(done => setTimeout(done, 60));
   assert.deepEqual(fetches, []);
   runtime.shutdown();
+});
+
+test("a page whose database was busy for a moment is drawn all the same, and what is written is written once", async () => {
+  const { runtime, asked, posted, lose } = worker({ loses: 2 });
+  const boot = await runtime.boot({ path: "/todo" });
+  assert.equal(boot.first.result.status, 200);
+  assert.deepEqual(asked, ["GET /todo", "GET /todo", "GET /todo"]);
+
+  asked.length = 0;
+  lose(1);
+  await runtime.handleMessage({ data: { id: 7, type: "navigate", payload: { method: "POST", path: "/todo", body: "x=1" } } });
+  const said = posted.find(message => message.id === 7).result;
+  assert.deepEqual([said.result.status, said.redirected, said.finalPath], [200, true, "/after"]);
+  assert.deepEqual(asked, ["POST /todo", "GET /after", "GET /after"]);
+  runtime.shutdown();
+
+  const gone = worker({ loses: 9, gone: true });
+  await gone.runtime.boot({ path: "/todo" });
+  assert.deepEqual(gone.asked, ["GET /todo"], "one that is gone is not waited for");
+  gone.runtime.shutdown();
 });
 
 test("no page waits for another's worker", async () => {
