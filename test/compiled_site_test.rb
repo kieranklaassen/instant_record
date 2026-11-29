@@ -593,6 +593,45 @@ class CompiledSiteTest < Minitest::Test
       get_headers.call("/assets/app.js", "HTTP_ACCEPT_ENCODING" => "br")
   end
 
+  def test_each_asset_has_its_own_last_modified
+    dir = release("dates", island("/items"))
+    FileUtils.mkdir_p(File.join(dir, "assets"))
+    one, two = %w[one two].each_with_index.map do |name, index|
+      file = File.join(dir, "assets", "#{name}.js")
+      File.write(file, name)
+      time = Time.at(1_700_000_000 + index * 60)
+      File.utime(time, time, file)
+      file
+    end
+    point_at(dir)
+    answer = lambda do |file, headers = {}|
+      site.call(Rack::MockRequest.env_for("https://browser.test/assets/#{File.basename(file)}", headers))
+    end
+    [one, two, one].each do |file|
+      assert_equal File.mtime(file).httpdate, answer.call(file)[1]["last-modified"], file
+    end
+    assert_equal 200, answer.call(two, "HTTP_IF_MODIFIED_SINCE" => File.mtime(one).httpdate)[0]
+  end
+
+  def test_a_path_with_a_nul_is_a_bad_request
+    serve(island("/items"))
+    ["/assets/a\0.js", "/assets/\0a.js"].each do |path|
+      env = Rack::MockRequest.env_for("https://browser.test/")
+      env["PATH_INFO"] = path
+      assert_equal 400, site.call(env)[0], path.inspect
+    end
+  end
+
+  def test_the_release_file_is_served_with_no_cache
+    dir = release("release", island("/items"))
+    File.write(File.join(dir, "instant-record-release.json"), '{"release":"one"}')
+    point_at(dir)
+    status, headers, body = site.call(Rack::MockRequest.env_for("https://browser.test/instant-record-release.json"))
+    text = +""
+    body.each { |part| text << part }
+    assert_equal [200, '{"release":"one"}', "no-cache"], [status, text, headers["cache-control"]]
+  end
+
   def test_indexed_routes_match_sequential_routes_for_many_patterns
     routes = [
       "/", "/dashboard", "/items", "/items/:id", "/items/:id/edit",
