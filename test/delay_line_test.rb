@@ -359,6 +359,15 @@ class DelayLineTest < Minitest::Test
     assert_equal 0, InstantRecord::OutboxMutation.count
   end
 
+  def test_cancel_pending_takes_the_clock_of_the_write_along
+    note = in_browser { @model.create!(title: "undo me", hold_for: 5) }
+    assert InstantRecord::HLC.valid?(InstantRecord::OutboxMutation.sole.hlc)
+
+    assert in_browser { InstantRecord.cancel_pending(note.last_outbox_mutation_id) }
+
+    assert_empty InstantRecord::SyncMetadata.where("key LIKE ?", "hlc_mut:%").pluck(:key)
+  end
+
   def test_cancel_pending_reconciles_sync_state_when_earlier_mutation_acked_during_hold
     note = in_browser { @model.create!(title: "v1") }
     create_id = note.last_outbox_mutation_id

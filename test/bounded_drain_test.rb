@@ -160,6 +160,18 @@ class BoundedDrainTest < Minitest::Test
     end
   end
 
+  def test_a_write_set_aside_takes_its_clock_along
+    InstantRecord.config.max_server_error_retries = 1
+    in_browser do
+      @model.create!(title: "Poison")
+      mutation = InstantRecord::OutboxMutation.sole
+      assert InstantRecord::HLC.valid?(mutation.hlc)
+      InstantRecord::Client.apply_prepared_sync(push: { status: 500, body: "", mutation_ids: [mutation.id] })
+      assert_equal [mutation.id], InstantRecord::Client.quarantined_mutations.map { |entry| entry["mutation_id"] }
+      assert_empty InstantRecord::SyncMetadata.where("key LIKE ?", "hlc_mut:%").pluck(:key)
+    end
+  end
+
   def test_transient_5xx_below_threshold_recovers_without_quarantine
     InstantRecord.config.max_server_error_retries = 3
     in_browser { @model.create!(id: "flaky-1", title: "recovers") }
