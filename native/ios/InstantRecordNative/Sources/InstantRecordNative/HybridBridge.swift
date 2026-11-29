@@ -50,7 +50,10 @@ enum HybridBridge {
       const gather = () => {
         mark()
         const { tabs, form, navbar, fab, badges, toast } = said()
-        const signals = { url: location.href, tabs: !!tabs, form: !!form, navbar: navbar || null, fab: fab || null, badges, toast: toast || null }
+        // A release has drawn its page: its WebAssembly ran, and answered.
+        const app = window.__spinel
+        const drawn = !!app?.marks?.firstResponse && (app.marks.firstStatus ?? 200) < 500 && !app.lastFault
+        const signals = { url: location.href, drawn, tabs: !!tabs, form: !!form, navbar: navbar || null, fab: fab || null, badges, toast: toast || null }
         const text = JSON.stringify(signals)
         if (text === last) return
         last = signals.toast ? "" : text

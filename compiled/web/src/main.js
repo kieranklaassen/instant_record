@@ -596,6 +596,8 @@ async function openApp() {
   });
 
   marks.rendered = performance.now();
+  // The app around this page, if there is one, hears that it was drawn.
+  window.instantRecordHybrid?.gather();
   if (changedEarly) setTimeout(() => window.__spinel.changed(), 0);
   if (window.__spinel.lastFault) {
     renderFaultBanner({ fault: window.__spinel.lastFault, circuit: window.__spinel.circuit, traceAvailable: traceOptIn() });

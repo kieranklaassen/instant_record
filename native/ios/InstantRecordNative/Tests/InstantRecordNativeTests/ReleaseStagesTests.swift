@@ -514,6 +514,34 @@ final class ReleaseStagesTests: XCTestCase {
         XCTAssertEqual(kept, 2, "it is for an app that can")
     }
 
+    @MainActor func testAReleaseCountsAsOpenedOnlyOnceItHasDrawnAPage() async throws {
+        try publish(2)
+        let releases = try releases()
+        try list(1, [(2, 100)])
+        _ = try await takeAndUse(releases)
+        // That helper says it opened. Here it has yet to.
+        try await releases.use(2)
+        let index = folder.appending(path: "2/index.html")
+        // Its WebAssembly did not start: the page is there, and empty.
+        try Data("<title>x</title><body>Loading<script>window.__spinel = { marks: {} }</script></body>".utf8).write(to: index)
+        let site = HybridSite(server: URL(string: "http://localhost:1")!, data: .nonPersistent(), outside: { _ in })
+        site.draw(with: nil, pages: LocalPages(app: nil, server: site.server, bundled: nil))
+        await site.start(with: releases)
+        let tab = HybridTab(site: site, path: "/todo")
+        tab.load()
+        func wait(_ until: () -> Bool) async throws {
+            for _ in 0..<200 where !until() { try await Task.sleep(nanoseconds: 50_000_000) }
+            XCTAssertTrue(until())
+        }
+        try await wait { tab.signals != nil && !tab.web.isLoading }
+        XCTAssertNotNil(site.opening)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appending(path: "opening").path))
+        try Data(page.utf8).write(to: index)
+        tab.reload()
+        try await wait { site.opening == nil }
+        try await wait { !FileManager.default.fileExists(atPath: self.folder.appending(path: "opening").path) }
+    }
+
     @MainActor func testARecalledReleaseIsLeftByTheSiteAndPagesAreTheOnesBefore() async throws {
         try publish(2, 3)
         let releases = try releases()

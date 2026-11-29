@@ -156,7 +156,8 @@ public final class HybridSite {
                 tabs.forEach { $0.tab?.databaseReplaced() }
                 if await drained() { await releases.drained() }
             }
-            opening = releases
+            // Seen at the next launch: a page on show now is of what was before.
+            opening = nil
             return .success(release.list.number)
         } catch { return .failure(error) }
     }
