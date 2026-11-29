@@ -97,6 +97,22 @@ module InstantRecord
       INTERNAL_TABLE_SET.key?(name) || name.start_with?("sqlite_")
     end
 
+    # The original leaves a column's list unique and sorted after every query, so
+    # a page that reads one table row by row sorts a growing list each time. Here
+    # values are appended, and finalize, which sorts anyway, makes them unique.
+    def merge_table_read(frame, table, new_partitions)
+      existing = frame[table]
+      return super if existing.nil? || existing.empty? || new_partitions.empty?
+
+      frame[table] = existing.select { |col, vals| (more = new_partitions[col]) && vals.concat(more) }
+    end
+
+    def finalize(frame)
+      # Copies: another thread may add to the frame meanwhile.
+      frame.values.each { |columns| columns.values.each(&:uniq!) }
+      super
+    end
+
     def record_sql_uncached(str, binds)
       b0 = str.getbyte(0)
       return unless b0

@@ -100,6 +100,23 @@ class ReadTrackerScanTest < Minitest::Test
     assert_operator narrowed, :>, 20, "too few generated lists narrow"
   end
 
+  # One capture merges the reads of a table: row by row, by list, by hand, with
+  # other columns, and not at all.
+  def test_merged_reads_are_the_same
+    @random = Random.new(20_261_129)
+    narrowed = 0
+    200.times do
+      reads = Array.new(2 + @random.rand(30)) { merged_read }
+      expected, actual = [REFERENCE, SCAN].map do |tracker|
+        snapshot = tracker.track { reads.each { |name, *arguments| tracker.public_send(name, *arguments) } }
+        [snapshot, details(snapshot["partitions"])]
+      end
+      assert_equal expected, actual, reads.inspect
+      narrowed += 1 if expected.first["partitions"].any?
+    end
+    assert_operator narrowed, :>, 20, "too few generated captures narrow"
+  end
+
   def test_only_a_column_that_is_not_an_id_asks_the_models
     asked = { "id = 'x'" => 0, "id IN ('x', 'y')" => 0, "list_id = 'x'" => 0, "title LIKE 'x'" => 0, "owner = 'x'" => 1,
       "title = 'x' AND owner = 'y'" => 1 }
@@ -311,6 +328,17 @@ class ReadTrackerScanTest < Minitest::Test
       format(pick(LISTS), items.join(pick([", ", ","])))
     end
     ["SELECT * FROM items WHERE #{predicates.join(" AND ")}", binds]
+  end
+
+  def merged_read
+    value = -> { pick(LIST_BINDS + (1..40).to_a) }
+    case @random.rand(60)
+    when 0 then [:record_sql, "SELECT * FROM items", nil]
+    when 1 then [:record_sql, *list_query]
+    when 2..9 then [:record, pick(%w[items labels]), { "owner" => [value.call, value.call, nil], "id" => value.call }]
+    when 10..19 then [:record_sql, "SELECT * FROM labels WHERE id = ?", [value.call]]
+    else [:record_sql, "SELECT * FROM items WHERE owner = ? AND id IN (?, ?)", [value.call, value.call, value.call]]
+    end
   end
 
   def track(tracker, queries)
