@@ -149,7 +149,8 @@ module Proof
 
     # A folder of the app's, on this Mac. `what` is "data", or an App Group.
     def folder(bundle, what = "data")
-      found = Sh.say("xcrun", "simctl", "get_app_container", @udid, bundle, what).lines.last.to_s.strip
+      said = Sh.say("xcrun", "simctl", "get_app_container", @udid, bundle, what == "data" ? "data" : "groups").lines.map(&:strip)
+      found = what == "data" ? said.last.to_s : said.filter_map { |line| line.split("\t", 2)[1] if line.start_with?("#{what}\t") }.first.to_s
       raise Trouble, "The app has no #{what} folder: #{found}" unless File.directory?(found)
 
       found

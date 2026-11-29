@@ -1,5 +1,92 @@
 [
   {
+    "scenario": "accounts",
+    "check": "testAPageIsTheOtherAccountsAfterASwitch",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Did not see: Only for Anna"
+  },
+  {
+    "scenario": "accounts",
+    "check": "testAnAccountIsThereOfflineAndItsWriteStaysItsOwn",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Did not see: Only for Anna"
+  },
+  {
+    "scenario": "accounts",
+    "check": "testEachAccountHasItsOwnRecords",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Did not see: Only for Anna"
+  },
+  {
+    "scenario": "broken_release",
+    "check": "testABrokenReleaseIsRefusedAndTheOneBeforeStays",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Did not see: Green tea"
+  },
+  {
+    "scenario": "broken_release",
+    "check": "testAReleaseInUseThatNeverOpensIsRolledBack",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Did not see: Green tea"
+  },
+  {
+    "scenario": "broken_release",
+    "check": "testAReleaseSignedWithAnotherKeyIsNotTaken",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Did not see: Green tea"
+  },
+  {
+    "scenario": "compiled",
+    "check": "testAFormsWriteIsKeptThroughAKill",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "pass"
+  },
+  {
+    "scenario": "compiled",
+    "check": "testALinkLeadsToAnotherPageDrawnHere",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "pass"
+  },
+  {
+    "scenario": "compiled",
+    "check": "testAPageIsDrawnWithNoServerAndItsStylesAndScriptsAreThere",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "pass"
+  },
+  {
     "scenario": "gallery",
     "check": "testAConfirmationIsAskedAndHeard",
     "device": "iPad",
@@ -280,6 +367,16 @@
     "note": "its first page was asked for; nothing was tapped"
   },
   {
+    "scenario": "release",
+    "check": "testASignedReleaseIsTakenAndUsedOffline",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Did not see: Green tea"
+  },
+  {
     "scenario": "standalone",
     "check": "testAFormsWordsAreKept",
     "device": "iPhone",
@@ -315,5 +412,35 @@
     "date": "2026-11-28",
     "commit": "2ba7655+",
     "state": "pass"
+  },
+  {
+    "scenario": "synced",
+    "check": "testARubyScreenSeesWhatAPageWrote",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Did not see: Seen 6304"
+  },
+  {
+    "scenario": "synced",
+    "check": "testAWriteMadeOfflineReachesTheServerWhenItReturns",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "fail",
+    "note": "failed - The runner could not do holds Offline 1374: the server never held Offline 1374"
+  },
+  {
+    "scenario": "widgets",
+    "check": "testASnapshotForEachSizeIsOnDiskAndFollowsTheData",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-28",
+    "commit": "b67e5b7",
+    "state": "fail",
+    "note": "failed - The runner could not do widgets: The app has no group.com.example.proof.Store folder: <group identifier> A specific App Group container"
   }
 ]

@@ -53,7 +53,8 @@ module Proof
     # The database as it begins.
     def seed
       FileUtils.rm_f(Dir[File.join(@path, "storage/proof.sqlite3*")])
-      FileUtils.rm_rf(File.join(@path, "public/native_release"))
+      # A shell is built from a database, and is wrong for the next.
+      FileUtils.rm_rf([File.join(@path, "storage/instant_record"), File.join(@path, "public/native_release")])
       rails("db:migrate")
       rails("db:seed") if File.file?(File.join(@path, "db/seeds.rb"))
     end
