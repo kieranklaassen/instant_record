@@ -234,7 +234,6 @@ extension HybridSite {
             if !shares { shown = nil }
         }
         turn(to: shown, before: left.folder, shares: shares)
-        if shown != nil { opening = releases }
         if shown == nil { await local.learn() }
         // A page of the one left could no longer speak to the server.
         tellRoutes(reloading: true)

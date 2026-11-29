@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A release that draws nothing is left after three launches.** A page whose WebAssembly never started counted as opened, so a release that broke after its trial stayed until a newer one or a recall. It counts once it has drawn a page, from the next launch on (`docs/ios/updates.md`).
 - **A server that is away no longer costs a write.** After three answers of 5xx a queued write was set aside and rolled back, which a deploy or an outage behind a proxy could do to offline writes within seconds. 502, 503, 504 and 520 to 530 do not count any more: the write stays queued and is tried again. A 500 still counts.
 - **One command ships it, to some phones first.** `instant_record:ship` says how what changed reaches a phone (a deploy, a signed release or an App Store build) and, with `ACT=1`, takes the local steps. Releases have channels, a percentage each phone decides, recall and patches, as static files, and an app may be told how each went (`docs/ios/updates.md`).
 - **Motion, gestures and local state in Ruby screens** (`docs/ios/motion.md`). Transitions, springs, staggers, matched and zoom transitions, scroll effects, key frames, symbol effects and haptics as styles; `on_drag`, `on_swipe_away`, `on_hold`, `on_pinch`, `on_turn`, `on_taps`, `on_pull` and `drag_order`; and values the view keeps (`local_value`, `carousel`, `styled("shown")`). Styles are one checked table, `InstantRecord::Native::Vocabulary`, and in development a wrong name or value is told of in the log.

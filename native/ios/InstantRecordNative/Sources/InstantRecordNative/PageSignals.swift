@@ -55,6 +55,8 @@ public struct PageSignals: Decodable, Equatable {
 
     /// The page's address when this was gathered.
     public let url: String
+    /// A release's WebAssembly has drawn the page.
+    public let drawn: Bool?
     /// The page carries `native_tabs`.
     public let tabs: Bool
     /// The page is a form, which Back passes over.

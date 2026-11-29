@@ -282,7 +282,7 @@ public final class HybridTab: NSObject, ObservableObject {
         guard let said = try? JSONDecoder().decode(PageSignals.self, from: Data(json.utf8)) else { return }
         // A snapshot that arrives late is another page's.
         guard said.url == web.url?.absoluteString else { return }
-        if web.url?.scheme == LocalPages.scheme { site.saw() }
+        if said.drawn == true, web.url?.scheme == LocalPages.scheme { site.saw() }
         if said != signals { signals = said }
         if let new = said.toast { toast = new }
         if let current = web.backForwardList.currentItem {
