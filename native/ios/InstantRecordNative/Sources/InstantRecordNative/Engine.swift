@@ -18,10 +18,14 @@ public protocol Engine: AnyObject {
     /// False for an engine that keeps nothing on the phone: there is then
     /// nothing to sync and no stream to follow.
     var syncs: Bool { get }
+    /// The pages of the database at a path, which it has open, for a release
+    /// to read and write (DatabaseLender). Nil when it cannot.
+    func pages(of database: String) -> EnginePages?
 }
 
 public extension Engine {
     var syncs: Bool { true }
+    func pages(of database: String) -> EnginePages? { nil }
 }
 
 /// One thread that runs every call into the engine, in order. A thread and

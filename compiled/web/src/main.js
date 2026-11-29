@@ -9,6 +9,9 @@ import { OPEN_FORM, OPEN_FORM_HOLDER, showFailure, watchWriteStates } from "./wr
 import workerUrl from "./worker.js?worker&url";
 const manifest = parseManifest(import.meta.env.VITE_MANIFEST);
 let releaseRequired;
+// The database this page shared is not the one open now (shared-database.js).
+let databaseGone = false;
+let changedEarly = false;
 // A built shell has already started the worker from its first inline script (WasmBuild#inject_preloads).
 const worker = window.__worker || new Worker(workerUrl, { type: "module" });
 // A worker that cannot load answers nothing, so the boot would wait forever behind "Loading…".
@@ -100,6 +103,18 @@ function renderFaultBanner(detail) {
 worker.onmessage = (event) => {
   const { id, result, error, type } = event.data;
   if (type === "release_required") return releaseRequired?.();
+  if (type === "instant_record.database_lost") {
+    window.__spinel.databaseLost = true;
+    return;
+  }
+  if (type === "instant_record.database_gone") {
+    if (databaseGone) return;
+    databaseGone = true;
+    window.location.reload();
+    // Whatever is drawn meanwhile may have stopped that load.
+    setInterval(() => window.location.reload(), 2000);
+    return;
+  }
   if (type === "storage_upgrade_blocked") {
     document.body.textContent = "Close or reload other tabs running the previous version of this app. Your saved changes will be kept.";
     return;
@@ -247,6 +262,19 @@ window.__spinel = {
   lastFault: null,
   circuit: circuitState,
   notifications,
+  // The app around this page changed the records it shares with it.
+  changed: () => {
+    // What the page has read by now may be older than the change.
+    if (!marks.rendered) {
+      changedEarly = true;
+      return;
+    }
+    recordsChanged(null);
+    // Nor do a page's own scripts listen from the moment it is drawn.
+    if (performance.now() - marks.rendered < 2000) setTimeout(() => recordsChanged(null), 2000);
+    // A visit under way may have read what it draws before the change.
+    if (window.Turbo?.session?.navigator?.currentVisit) setTimeout(() => recordsChanged(null), 500);
+  },
   resetCircuit: () => call("instant_record.reset_circuit"),
   trace: traceApi,
 };
@@ -413,7 +441,7 @@ function recordsChanged(changes, reads) {
 function redraw() {
   const turbo = window.Turbo?.session;
   if (!turbo?.refresh) return window.location.reload();
-  if (turbo.navigator.currentVisit) return document.addEventListener("turbo:load", redraw, { once: true });
+  if (turbo.navigator.currentVisit) return document.addEventListener("turbo:load", () => setTimeout(redraw, 0), { once: true });
   // Morphed, so the scroll stays where it is, and the field being typed in is left out of the
   // morph: the page as the app draws it has that field empty, and the letters are the person's.
   redrawing = true;
@@ -568,6 +596,9 @@ async function openApp() {
   });
 
   marks.rendered = performance.now();
+  // The app around this page, if there is one, hears that it was drawn.
+  window.instantRecordHybrid?.gather();
+  if (changedEarly) setTimeout(() => window.__spinel.changed(), 0);
   if (window.__spinel.lastFault) {
     renderFaultBanner({ fault: window.__spinel.lastFault, circuit: window.__spinel.circuit, traceAvailable: traceOptIn() });
   }
@@ -600,6 +631,7 @@ async function openApp() {
       location.assign(response.finalPath);
       return;
     }
+    if (databaseGone) return window.location.reload();
     const html = response.result.status >= 400 ? (response.result.body || "<p>Request failed</p>") : response.result.body;
     if (response.result.reads) window.__spinel.reads = response.result.reads;
     document.open();

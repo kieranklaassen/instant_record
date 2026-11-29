@@ -528,8 +528,11 @@ module InstantRecord
         fill(BRIDGE, { "bridge" => name, "entries" => entries, "shell_fingerprint" => shell_fingerprint.to_s }, read: read, write: write)
       end
 
-      def database(pragmas:, steps:, models:, recovery: "false")
-        lines = pragmas.map { |pragma| %(SqliteAdapter.execute_ddl("PRAGMA #{pragma}")\n) }.join
+      def database(pragmas:, steps:, models:, recovery: "false", shared: nil)
+        statements = pragmas.map { |pragma| %(SqliteAdapter.execute_ddl("PRAGMA #{pragma}")\n) }
+        # A file another writes too: each transaction looks whether it changed.
+        statements.insert(1, %(SqliteAdapter.execute_ddl("PRAGMA locking_mode = NORMAL") if #{shared}\n)) if shared
+        lines = statements.join
         indented_steps = steps.empty? ? "" : indent(steps, "  ")
         fill(DATABASE, { "pragmas" => lines, "migrations" => indented_steps, "model_set" => models.sort.join(","), "recovery" => recovery })
       end
@@ -570,7 +573,8 @@ module InstantRecord
             pragmas: ["locking_mode = EXCLUSIVE", "journal_mode = MEMORY", "cache_size = -4000"],
             steps: migrations(demo: demo, plan: migration_plan, previous: 'File.read("/host/schema_version")'),
             models: resolved_models,
-            recovery: 'File.exist?("/host/recovery") && File.read("/host/recovery") == "extract_outbox"'
+            recovery: 'File.exist?("/host/recovery") && File.read("/host/recovery") == "extract_outbox"',
+            shared: 'File.exist?("/host/shared")'
           ) +
           start(
             streaming: true,

@@ -18,6 +18,11 @@ export function isTrapExit(exit) {
   return typeof exit === "string" && exit.startsWith("trap:");
 }
 
+// The phone's database was lost or refused a call (shared-database.js).
+export function isDatabaseExit(exit) {
+  return typeof exit === "string" && exit.startsWith("database:");
+}
+
 export function buildFault({
   exportName,
   exit,

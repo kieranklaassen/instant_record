@@ -24,7 +24,7 @@ module InstantRecord
       TARGETS = %w[iphonesimulator iphoneos].freeze
       ENTRIES = (WasmBuild::REACTOR_EXPORTS.split(",").map { |name| name.split(".")[1] } + %w[render action open routes]).freeze
       CFLAGS = %w[-O2 -Wno-all -ffp-contract=off -DSP_INT_OVERFLOW_MODE_RAISE].freeze
-      SQLITE_CFLAGS = %w[-O2 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5].freeze
+      SQLITE_CFLAGS = %w[-O2 -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_DBPAGE_VTAB].freeze
       RUNTIME_CFLAGS = %w[-O2 -Wno-all -ffunction-sections -fdata-sections -ffp-contract=off].freeze
       PACKAGES = WasmBuild::SPINEL_PACKAGES
       IOS_MINIMUM = "17.0"
@@ -314,6 +314,15 @@ module InstantRecord
             cc: cc,
             toolchain_identity: toolchain_identity,
             extra_inputs: native_shim_headers
+          ),
+          cached_object(
+            name: "native_pages",
+            source: File.join(@pipeline_dir, "native_pages.c"),
+            cflags: self.class::CFLAGS + pic,
+            includes: ["-I#{File.join(@pipeline_dir, 'native')}", "-I#{sqlite_src}"],
+            cc: cc,
+            toolchain_identity: toolchain_identity,
+            extra_inputs: sqlite_headers + header_entries([File.join(@pipeline_dir, "native/instant_record_native.h")])
           ),
           cached_object(
             name: "rh_shim",

@@ -57,4 +57,23 @@ const char *ir_reads(void);
 
 const char *ir_error(void);
 
+/* The pages of an open database, for another SQLite to read and write: a
+   release taken over the air, whose SQLite runs in a web view. A lease is one
+   write transaction on a connection of its own, and the app's own thread is
+   kept for it, so begin, read and commit or rollback with no ir_call between.
+   Functions that return int return 0 when they did what they say. */
+typedef struct ir_pages ir_pages;
+ir_pages *ir_pages_open(const char *database_path);
+/* `version` changes when another connection wrote. */
+int ir_pages_begin(ir_pages *pages, unsigned *page_size, unsigned *page_count, unsigned *version);
+/* Pages are numbered from 1. */
+int ir_pages_read(ir_pages *pages, unsigned first, unsigned count, void *into);
+/* Write whole pages and end the lease: all of them, or none. The numbers
+   rise, page 1 is the first, and no page past the old end is left out. */
+int ir_pages_commit(ir_pages *pages, unsigned count, const unsigned *numbers, const void *data, unsigned page_count);
+void ir_pages_rollback(ir_pages *pages);
+/* A copy of the database at `path`, outside a lease. */
+int ir_pages_copy(ir_pages *pages, const char *path);
+void ir_pages_close(ir_pages *pages);
+
 #endif

@@ -103,11 +103,28 @@ An outcome is `install`, the random id, `channel`, `number`, `outcome` (`opened`
 - A page on show keeps what it has. A page of a release that nobody is typing in may load itself again when a newer one is in use.
 - `requires` in a release keeps it from an app too old to run it.
 
-## Two databases
+## One database
 
-A release keeps its records in the web view's storage, and the compiled library in the phone's SQLite. Both sync with your server, so each sees the other's changes when there is a network. Without one, a Ruby screen does not see what a release's page wrote, and the other way round. The first release waits until the library's writes have been sent, and has fetched its records before it is used. In an app that mixes Ruby screens and device pages over the same records, weigh that before turning releases on. An app with no server cannot use them, and one that changes account draws with its library until it is opened again, so leave releases out of an app with several accounts.
+A release reads and writes the phone's own SQLite file, the one your Ruby screens and the library's pages use. They see the same rows at once, with no network. The library alone syncs that file: a release asks it to, and a queued write keeps its id whichever wrote it. An app with several accounts shows a release's pages of the account that is open, and an app with no server may take releases from wherever they are served.
 
-When an App Store build catches up with a release, the release stays in use until what it has waiting is sent, and the library draws from the launch after.
+This is for a release of the same schema as the app's library. The signed list says which schema it has, and the app's library says its own.
+
+How the file is kept whole:
+
+- The library's own SQLite writes it. A release's SQLite, in the web view, only says what its pages hold, for one call into the app at a time.
+- For that call it has the file to itself, in a write transaction. The library waits. A page that stops using what it was lent is taken to be gone after 3 seconds, and what it had not handed over is not kept.
+- What a call wrote arrives whole or not at all, also when the app is killed.
+- A release is tried on a copy.
+
+## A database of its own
+
+A release keeps its records in the web view's storage, and syncs them itself, when it cannot use the phone's: its schema is another, or it or the app was built by a version of this gem that could not. Then each of the two sees the other's changes when there is a network, and not without one. The first such release waits until the library's writes have been sent, and has fetched its records before it is used. An app with no server cannot use one, and an app that changes account draws with its library until it is opened again.
+
+So a release that changes the schema brings back two databases until the next App Store build. In an app that mixes Ruby screens and device pages over the same records, that has several accounts or that has no server, ship a schema change as a build.
+
+When a release goes from a database of its own to the phone's, what waits in it is sent first. A write still queued is carried over with its id, when it is the same person's. When an App Store build makes the schema another than that of a release which used the phone's database, the library draws in its place.
+
+When an App Store build catches up with a release, the library draws from the next launch. One with a database of its own stays in use until what it has waiting is sent.
 
 ## Apple's rules
 

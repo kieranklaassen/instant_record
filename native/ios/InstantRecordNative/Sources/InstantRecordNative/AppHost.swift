@@ -120,6 +120,8 @@ public final class AppHost: ObservableObject {
     private let syncsWithServer: Bool
     private let leaveWithin: TimeInterval
     private let thread = EngineThread()
+    /// Lends the database to a release's pages.
+    private(set) var lender: DatabaseLender!
     private let network = DispatchQueue(label: "instant-record-network", attributes: .concurrent)
     private let lock = NSLock()
     private var visible: [Route]
@@ -159,6 +161,8 @@ public final class AppHost: ObservableObject {
         self.download = download ?? transport.download
         self.shellFingerprint = shellFingerprint
         visible = [root]
+        lender = DatabaseLender(run: thread.run, path: { [weak self] in self?.open?.database }, open: engine.pages)
+        lender.wrote = { [weak self] client in self?.lent(to: client) }
         schedule = SyncSchedule(pace: pace, clock: clock) { [weak self] in self?.pass() }
         stream = StreamClient(transport: transport, address: { [weak self] in await self?.streamAddress() }, feed: { [weak self] in await self?.feed($0, from: $1) })
         reachability.watch { [weak self] in self?.schedule.reachable() }
@@ -257,6 +261,74 @@ public final class AppHost: ObservableObject {
     /// Told when another database has been opened in this one's place.
     var switched: (() -> Void)?
 
+    /// Told on the main thread when another file was put in the database's place.
+    var replaced: (() -> Void)?
+    /// Told on the main thread when a release's page wrote to the database,
+    /// with the web view it is in.
+    var shared: ((AnyObject?) -> Void)?
+
+    // On the engine's thread.
+    private func lent(to client: AnyObject?) {
+        draw()
+        widgetsChanged()
+        DispatchQueue.main.async {
+            self.shared?(client)
+            self.schedule.request()
+        }
+    }
+
+    /// The database of the account on show, as the main thread knows it.
+    var shownDatabase: String { store(root).database }
+
+    /// Whether a release may use this app's database: its schema, and the way
+    /// records are kept in it, are the library's own.
+    func shares(_ list: Releases.List) async -> Bool {
+        guard let wanted = list.database, engine.syncs else { return false }
+        return await withCheckedContinuation { done in
+            thread.run {
+                guard self.lender.able(), let plan = self.engine.call("sync_plan", "").flatMap(Self.object),
+                      let schema = plan["fingerprint"] as? String, !schema.isEmpty else { return done.resume(returning: false) }
+                done.resume(returning: wanted == "\(Releases.database)-\(schema)")
+            }
+        }
+    }
+
+    /// A copy of the database lent to a release that is tried, and what to
+    /// call when it has been.
+    func trial() async -> (lender: DatabaseLender, done: () -> Void)? {
+        // Of an app that was ended while it tried one.
+        let temporary = FileManager.default.temporaryDirectory
+        for old in (try? FileManager.default.contentsOfDirectory(at: temporary, includingPropertiesForKeys: [.creationDateKey])) ?? [] where old.lastPathComponent.hasPrefix("instant-record-trial-") {
+            let made = (try? old.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
+            if made < Date(timeIntervalSinceNow: -3600) { try? FileManager.default.removeItem(at: old) }
+        }
+        let folder = temporary.appending(path: "instant-record-trial-\(UUID().uuidString)")
+        let copy = folder.appending(path: "trial.sqlite3").path
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard await lender.copy(to: copy) else {
+            try? FileManager.default.removeItem(at: folder)
+            return nil
+        }
+        var over = false
+        let trial = DatabaseLender(run: thread.run, path: { over ? nil : copy }, open: engine.pages)
+        return (trial, { [thread] in
+            thread.run {
+                over = true
+                trial.letGo()
+                try? FileManager.default.removeItem(at: folder)
+            }
+        })
+    }
+
+    /// One pass for a release's page, and how it went. The library syncs the
+    /// database they share, and the page does not.
+    @MainActor
+    func passed() async -> [String: Any] {
+        guard syncsWithServer else { return ["pending": 0, "offline": false, "failed": false] }
+        await refresh()
+        return ["pending": status.pending, "offline": status.offline, "failed": !status.syncError.isEmpty]
+    }
+
     /// The pages the library draws, "VERB /path/:param" a line.
     /// Nil when the app could not say.
     func routes() async -> String? {
@@ -264,10 +336,13 @@ public final class AppHost: ObservableObject {
     }
 
     /// One request through the app's own router, controllers and views.
-    func page(_ request: String) async -> HTTPText.Reply? {
+    /// `database` is the one the page that asks was drawn from, when that is
+    /// known: another account's is not written to.
+    func page(_ request: String, of database: String? = nil) async -> HTTPText.Reply? {
         let reading = request.hasPrefix("GET ") || request.hasPrefix("HEAD ")
         let text: String? = await withCheckedContinuation { done in
             thread.run {
+                if let database, let open = self.open, open.database != database { return done.resume(returning: nil) }
                 let text = self.engine.call("request", request)
                 if text == nil { self.report() } else if !reading { self.draw() }
                 #if DEBUG
@@ -396,6 +471,7 @@ public final class AppHost: ObservableObject {
             let change = {
                 guard !changed else { return }
                 changed = true
+                self.lender.letGo()
                 if self.engine.open(database: next.database) {
                     self.open = next
                     self.arrive(at: route, another: true)
@@ -466,9 +542,12 @@ public final class AppHost: ObservableObject {
     }
 
     /// The same from a page's form. Answers what was wrong, or nil.
-    func take(_ form: WriteForm) async -> String? {
+    func take(_ form: WriteForm, of database: String? = nil) async -> String? {
         let problem: String? = await withCheckedContinuation { done in
-            thread.run { done.resume(returning: self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides)) }
+            thread.run {
+                if let database, let open = self.open, open.database != database { return done.resume(returning: "Another account was opened.") }
+                done.resume(returning: self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides))
+            }
         }
         if form.action.sends { await MainActor.run { schedule.request() } }
         return problem
@@ -505,7 +584,8 @@ public final class AppHost: ObservableObject {
     private var pagesUnsettled: [String: Int] = [:]
 
     private func followWrites() {
-        guard !pagesUnsettled.isEmpty else { return }
+        // What a release's pages show of writes is not known here.
+        guard !pagesUnsettled.isEmpty || lender.database != nil else { return }
         pagesUnsettled = pagesUnsettled.compactMapValues { $0 > 1 ? $0 - 1 : nil }
         DispatchQueue.main.async { self.changed?() }
     }
@@ -784,6 +864,8 @@ public final class AppHost: ObservableObject {
                     Self.removeSQLiteFiles(atPath: staged)
                     return self.run(store, allowShell: false, then: then)
                 }
+                // The file is about to be another.
+                self.lender.letGo()
                 guard self.engine.open(database: staged) else {
                     Self.removeSQLiteFiles(atPath: staged)
                     return self.run(store, allowShell: false, then: then)
@@ -803,6 +885,7 @@ public final class AppHost: ObservableObject {
                 }
                 self.draw()
                 self.widgetsChanged()
+                DispatchQueue.main.async { self.replaced?() }
                 // Hydrated and drawn; schedule an immediate catch-up pass from the shell's cursor.
                 then(Outcome(ok: true, pending: self.pending(), offline: false, outdated: true, error: nil, nextRelease: self.nextRelease()))
             }

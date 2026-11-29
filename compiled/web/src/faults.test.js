@@ -232,3 +232,13 @@ test("reactor-runtime surfaces WASM faults, bridges Ruby notifications, recovers
 
   runtime.shutdown();
 });
+
+test("a module lost with its database says so, and not that it trapped", () => {
+  const host = new AppHost({}, {});
+  host.poisoned = true;
+  host.lastFault = { exit: "database: gone", errors: [] };
+  const said = host.perform("wasm_state", new Uint8Array());
+  assert.deepEqual([said.exit, said.trapped, said.fault.fatal], ["database: gone", false, false]);
+  host.lastFault = { exit: "trap: unreachable", errors: [] };
+  assert.deepEqual([host.perform("wasm_state").trapped, host.lastFault.fatal], [true, true]);
+});

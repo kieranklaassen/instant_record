@@ -142,7 +142,11 @@ extension Releases {
 
     // Said before the release is left, so that it is known also to an app that
     // was put away in between.
-    private func drain(_ number: Int) { try? Data(String(number).utf8).write(to: folder.appending(path: "draining"), options: .atomic) }
+    // The library sends what one that shared its database wrote.
+    func drain(_ number: Int) {
+        guard !sharers().contains(number) else { return }
+        try? Data(String(number).utf8).write(to: folder.appending(path: "draining"), options: .atomic)
+    }
 
     /// The highest that was ever in use here.
     func reached(_ number: Int) {
@@ -174,8 +178,12 @@ extension Releases {
         guard let now = number("current"), refused().contains(now) else { return }
         reached(now)
         // Nor one the app's own library is newer than.
-        let before = number("previous").flatMap { $0 != now && $0 > built && !refused().contains($0) && (try? kept($0)) != nil ? $0 : nil }
+        // One with records of its own would open on old ones after one that
+        // shared the phone's: the library has those.
+        let sharing = sharers()
+        let before = number("previous").flatMap { $0 != now && $0 > built && !refused().contains($0) && (sharing.contains($0) || !sharing.contains(now)) && (try? kept($0)) != nil ? $0 : nil }
         if let before {
+            if sharing.contains(before) { drain(now) }
             try? Data("0".utf8).write(to: folder.appending(path: "opening"), options: .atomic)
             try? Data(String(before).utf8).write(to: pointer, options: .atomic)
             // Last: an app put away before this has one to go back to.
@@ -218,18 +226,24 @@ extension HybridSite {
         await send(releases, mount: mount, prepare: prepare, within: seconds)
         guard let left, local.release?.list.number == left.list.number else { return }
         let now = await releases.current()
-        opening = now == nil ? nil : releases
-        turn(to: now, before: left.folder)
-        if now == nil { await local.learn() }
+        opening = nil
+        // One that shared the phone's database goes on with it, or not at all.
+        var shown = now, shares = false
+        if let next = now, await releases.sharers().contains(next.list.number) {
+            shares = await app?.shares(next.list) == true
+            if !shares { shown = nil }
+        }
+        turn(to: shown, before: left.folder, shares: shares)
+        if shown == nil { await local.learn() }
         // A page of the one left could no longer speak to the server.
         tellRoutes(reloading: true)
     }
 
-    // What waits in a release that was left. One in use opens the same records
-    // and sends them itself.
+    // What waits in a release that was left. One in use that keeps records of
+    // its own opens the same ones and sends them itself.
     private func send(_ releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void, within seconds: TimeInterval) async {
         guard let left = await releases.draining() else { return }
-        if await releases.current() != nil { return await releases.drained() }
+        if let now = await releases.current()?.list.number, await !releases.sharers().contains(now) { return await releases.drained() }
         // After a change of account what waits is another's, and is not sent as this one's.
         guard !switched else { return }
         let path = left.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
