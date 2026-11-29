@@ -249,10 +249,6 @@ private struct HybridPage: View {
         }
         ToolbarItemGroup(placement: .primaryAction) {
             buttons(navbar.buttons.filter { !$0.leading && !$0.inTitle })
-        }
-        // Not in the group: as it goes with a form, a tap on what comes in its
-        // place must not be a tap on it.
-        ToolbarItem(placement: .primaryAction) {
             if let submit = navbar.submit {
                 Button(submit.title.isEmpty ? "Save" : submit.title) { page.tap(submit) }.fontWeight(.semibold)
             }
@@ -264,8 +260,7 @@ private struct HybridPage: View {
     }
 
     private func buttons(_ items: [PageSignals.Item]) -> some View {
-        // By what it does: another page's button in its place is another button.
-        ForEach(Array(items.enumerated()), id: \.element.identity) { _, item in
+        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
             if item.share {
                 ShareLink(item: page.shared(item)) { ItemLabel(item: item) }
             } else if item.items.isEmpty {

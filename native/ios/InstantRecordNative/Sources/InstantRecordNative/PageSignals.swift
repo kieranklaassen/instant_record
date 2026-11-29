@@ -19,7 +19,6 @@ public struct PageSignals: Decodable, Equatable {
         public var share = false
         public var shareURL: String?
         public var items: [Item] = []
-        var identity: String { [title, icon, href ?? "", click ?? ""].joined(separator: "\n") }
 
         enum CodingKeys: CodingKey { case title, icon, href, click, leading, inTitle, color, selected, destructive, replace, share, shareURL, items }
 
