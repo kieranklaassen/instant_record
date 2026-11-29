@@ -1,4 +1,7 @@
 require "test_helper"
+# All of Rails's own module, not the part of it Action View loads: the helper
+# asks `Rails.application` wherever Rails is.
+require "rails"
 require "action_view"
 require File.expand_path("../app/helpers/instant_record/sync_notices_helper", __dir__)
 
