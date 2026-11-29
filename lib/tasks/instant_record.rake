@@ -45,6 +45,9 @@ namespace :instant_record do
     }
   end
 
+  native_options = -> { compiler_options.call.except(:shell_snapshot) }
+  arguments_after_dashes = -> { ARGV.drop_while { |arg| arg != "--" }.drop(1) }
+
   desc "Print the canonical instant_record.manifest.json for this app's local-first island"
   task :manifest, [:island] => :environment do |_task, args|
     require "instant_record/compiler"
@@ -112,9 +115,9 @@ namespace :instant_record do
 
   desc "Build this Rails app, with its app/screens, as libraries a native app links: instant_record:native[iphonesimulator] or [iphoneos]"
   task :native, [:target] => :environment do |_task, args|
-    options = compiler_options.call
+    options = native_options.call
     output = InstantRecord::Compiler.build_native(
-      **options.except(:shell_snapshot),
+      **options,
       target: args[:target],
       swift_out: ENV["SWIFT_OUT"],
       kotlin: ENV["KOTLIN"] == "1" || ENV["KOTLIN_OUT"].present?,
@@ -161,20 +164,10 @@ namespace :instant_record do
 
     screens = InstantRecord::Compiler::EntryBuilder.discover_screens(Rails.root.to_s).map(&:first)
     models = InstantRecord.syncable_models.map(&:name)
-    builder = lambda do
-      options = compiler_options.call
-      InstantRecord::Compiler.build_native(**options.except(:shell_snapshot), out: $stderr)
-    end
-
-    cli_args =
-      if (sep = ARGV.index("--"))
-        ARGV[(sep + 1)..]
-      else
-        []
-      end
+    builder = -> { InstantRecord::Compiler.build_native(**native_options.call, out: $stderr) }
 
     status = InstantRecord::Mcp::Cli.run(
-      cli_args,
+      arguments_after_dashes.call,
       defaults: {
         root: Rails.root.to_s,
         endpoint: default_endpoint,
@@ -257,7 +250,7 @@ namespace :instant_record do
     replay = ->(arg) { arg.start_with?("instant_record:replay") }
     if ARGV.none?(&replay) && Rake.application.top_level_tasks.any?(&replay)
       # bin/rails took the task's name out of ARGV, and takes words for tasks: only flags without a value arrive.
-      extra = ARGV.drop_while { |arg| arg != "--" }.drop(1).grep(/\A-/) - value_flags
+      extra = arguments_after_dashes.call.grep(/\A-/) - value_flags
     else
       extra = ARGV.drop_while { |arg| !replay.call(arg) }.drop(1)
     end
