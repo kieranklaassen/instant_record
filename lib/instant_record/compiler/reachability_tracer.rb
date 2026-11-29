@@ -1315,10 +1315,11 @@ module InstantRecord
 
       def const_from_rel(rel, prefix)
         stem = rel.delete_prefix(prefix).delete_suffix(".rb")
-        parts = stem.split("/")
         if @acronyms_empty && LOWERCASE_REL_RE.match?(stem)
+          parts = stem.split("/", -1)
           parts.map! { |part| part.split("_").each(&:capitalize!).join }
         else
+          parts = stem.split("/")
           parts.map! { |part| ActiveSupport::Inflector.camelize(part) }
         end
         parts.join("::")
