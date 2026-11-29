@@ -69,8 +69,10 @@ module InstantRecord
     # lets 5xx poison-pill isolation narrow down a single failing mutation.
     attr_accessor :drain_batch_size
 
-    # Number of consecutive 5xx responses on an isolated single mutation before
-    # quarantining it as a poison pill so subsequent writes can keep draining.
+    # How often the server may fail on an isolated single mutation before it is
+    # set aside as a poison pill, so that the writes behind it can go on. What
+    # says that the server is away (502, 503, 504 and 520 to 530) does not
+    # count: the write waits until there is a server.
     attr_accessor :max_server_error_retries
 
     # Maximum forward clock drift (in seconds) tolerated from a client before
