@@ -2,7 +2,7 @@
 
 Written by `bundle exec rake native:prove` from `native/ios/proof/results.json`. Do not edit it. Each line is the last run of one check, and a check that has not run says so. [How to run them](../../native/ios/proof/README.md).
 
-35 passed, 0 failed, 13 did not run. A commit with a `+` had changes that were not committed.
+35 passed, 10 failed, 3 did not run. A commit with a `+` had changes that were not committed.
 
 Nothing here ran on a real iPhone unless a line names one. A check that passed was seen in that place, on that commit, and no more than that.
 
@@ -33,17 +33,17 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| Controls are drawn and can be reached | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| Controls in order can be scrolled to | iPhone |  |  |  | not run: never run |
 | A toggle and a stepper reach Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
 | A picker reaches Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
 | Typed words reach Ruby | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
 | A confirmation is asked and heard | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
-| Controls are drawn and can be reached | iPad | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
+| Controls in order can be scrolled to | iPad |  |  |  | not run: never run |
 | A toggle and a stepper reach Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
 | A picker reaches Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
 | Typed words reach Ruby | iPad | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
 | A confirmation is asked and heard | iPad | iOS 27.2 (24B8117) | 2026-11-28 | dfa5d2d+ | pass |
-| Controls are drawn and can be reached | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | dfa5d2d+ | pass |
+| Controls in order can be scrolled to | iPhone Duo |  |  |  | not run: never run |
 | A toggle and a stepper reach Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | dfa5d2d+ | pass |
 | A picker reaches Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | dfa5d2d+ | pass |
 | Typed words reach Ruby | iPhone Duo | iOS 27.2 (24B91016s) | 2026-11-28 | dfa5d2d+ | pass |
@@ -64,9 +64,9 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| A page is drawn with no server and its styles and scripts are there | iPhone |  |  |  | not run: never run |
-| A forms write is kept through a kill | iPhone |  |  |  | not run: never run |
-| A link leads to another page drawn here | iPhone |  |  |  | not run: never run |
+| A page is drawn with no server and its styles and scripts are there | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | pass |
+| A forms write is kept through a kill | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | pass |
+| A link leads to another page drawn here | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | pass |
 
 ## A compiled app with a server
 
@@ -74,8 +74,8 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| A write made offline reaches the server when it returns | iPhone |  |  |  | not run: never run |
-| A Ruby screen sees what a page wrote | iPhone |  |  |  | not run: never run |
+| A write made offline reaches the server when it returns | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | **fail**: failed - The runner could not do holds Offline 1374: the server never held Offline 1374 |
+| A Ruby screen sees what a page wrote | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | **fail**: XCTAssertTrue failed - Did not see: Seen 6304 |
 
 ## Widgets on disk
 
@@ -83,7 +83,7 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| A snapshot for each size is on disk and follows the data | iPhone |  |  |  | not run: never run |
+| A snapshot for each size is on disk and follows the data | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | **fail**: failed - The runner could not do widgets: The app has no group.com.example.proof.Store folder: &lt;group identifier> A specific App Group container |
 
 ## Changing account
 
@@ -91,9 +91,9 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| Each account has its own records | iPhone |  |  |  | not run: never run |
-| An account is there offline and its write stays its own | iPhone |  |  |  | not run: never run |
-| A page is the other accounts after a switch | iPhone |  |  |  | not run: never run |
+| Each account has its own records | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | **fail**: XCTAssertTrue failed - Did not see: Only for Anna |
+| An account is there offline and its write stays its own | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | **fail**: XCTAssertTrue failed - Did not see: Only for Anna |
+| A page is the other accounts after a switch | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | **fail**: XCTAssertTrue failed - Did not see: Only for Anna |
 
 ## A release over the air
 
@@ -101,7 +101,7 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| A signed release is taken and used offline | iPhone |  |  |  | not run: never run |
+| A signed release is taken and used offline | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | **fail**: XCTAssertTrue failed - Did not see: Green tea |
 
 ## A release that must not be used
 
@@ -109,9 +109,9 @@ Nothing here ran on a real iPhone unless a line names one. A check that passed w
 
 | Check | Device | OS | Date | Commit | Result |
 |---|---|---|---|---|---|
-| A broken release is refused and the one before stays | iPhone |  |  |  | not run: never run |
-| A release signed with another key is not taken | iPhone |  |  |  | not run: never run |
-| A release in use that never opens is rolled back | iPhone |  |  |  | not run: never run |
+| A broken release is refused and the one before stays | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | **fail**: XCTAssertTrue failed - Did not see: Green tea |
+| A release signed with another key is not taken | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | **fail**: XCTAssertTrue failed - Did not see: Green tea |
+| A release in use that never opens is rolled back | iPhone | iOS 27.2 (24B8117) | 2026-11-28 | b67e5b7 | **fail**: XCTAssertTrue failed - Did not see: Green tea |
 
 ## An app with no server, from the generator
 
