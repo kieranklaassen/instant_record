@@ -713,11 +713,11 @@ module InstantRecord
         end
         home = ENV["HOME"]
         candidates << File.join(home, ".cache/instant-record-tools/toolchain.env") if home && !home.empty?
-        candidates.find { |path| File.file?(path) && (path == explicit || Compiler::Toolchain.load(path).filled_in?) } || toolchain_gem
+        candidates.find { |path| File.file?(path) && (path == explicit || Compiler::Toolchain.load(path).filled_in?) } || packed_toolchain
       end
 
-      def toolchain_gem
-        Compiler::ToolchainGem.find
+      def packed_toolchain
+        Compiler::PackedToolchain.find
       rescue Compiler::BuildError
         nil
       end

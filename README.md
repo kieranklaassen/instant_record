@@ -56,7 +56,7 @@ gem "instant_record"
 
 To see it run before you build anything, `ARCHIVE=instant_record-try.tar.gz bin/rails instant_record:try` opens a prebuilt demo, offline. The archive is not published yet: [make or name one](compiled/README.md#try-a-demo-first).
 
-The browser build's compilers are one more gem, pinned by digest. `bin/rails instant_record:setup` makes them ready and says what is missing. The gem is not on rubygems.org yet, so for now `setup` takes a gem file or [tools you built](compiled/README.md#install-the-toolchain).
+The first compile fetches its compilers, pinned by digest, into a cache all your apps use; a server that compiles nothing fetches nothing. They are not published yet, so for now give `bin/rails instant_record:setup` a copy with `FILE=`, or use [tools you built](compiled/README.md#install-the-toolchain).
 
 ### 2. Make a model syncable
 
@@ -331,7 +331,7 @@ InstantRecord.write_statuses(notes)[note.id]  # a list: the queries do not grow 
 InstantRecord.write_status("Note", id)        # a refused create, whose record is gone
 ```
 
-`settled` means the server accepted the write. It does not mean that another client has seen it. A `returned` write was refused, overwritten by a newer change, or set aside after the server kept failing on it; it is kept across restarts until someone amends it, sends it again or lets it go. On the server every record says `none`.
+`settled` means the server accepted the write. It does not mean that another client has seen it. A `returned` write was refused, overwritten by a newer change, or set aside after the server itself kept failing on it (a 500, and not a 502, 503 or 504 of a proxy's, during which it waits); it is kept across restarts until someone amends it, sends it again or lets it go. On the server every record says `none`.
 
 Each surface has a ready-made part:
 

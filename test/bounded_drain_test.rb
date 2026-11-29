@@ -135,6 +135,31 @@ class BoundedDrainTest < Minitest::Test
     assert_empty InstantRecord::Client.quarantined_mutations
   end
 
+  def test_a_server_that_is_away_never_costs_a_write
+    in_browser do
+      notes = Array.new(4) { |n| @model.create!(title: "Offline #{n}") }
+      [502, 503, 504, 520, 524, 530].each do |status|
+        12.times do
+          ids = InstantRecord::OutboxMutation.ordered.map(&:id).first(1)
+          InstantRecord::Client.apply_prepared_sync(push: { status: status, body: "", mutation_ids: ids })
+        end
+      end
+      assert_equal 4, InstantRecord::OutboxMutation.count
+      assert_empty InstantRecord::Client.quarantined_mutations
+      assert_equal notes.map(&:title).sort, @model.pluck(:title).sort
+    end
+  end
+
+  def test_a_server_that_fails_on_a_write_between_still_sets_it_aside
+    in_browser do
+      note = @model.create!(title: "Poison")
+      id = InstantRecord::OutboxMutation.sole.id
+      [500, 503, 500, 502, 500].each { |status| InstantRecord::Client.apply_prepared_sync(push: { status: status, body: "", mutation_ids: [id] }) }
+      assert_equal [id], InstantRecord::Client.quarantined_mutations.map { |entry| entry["mutation_id"] }
+      assert_equal "returned", InstantRecord.write_status(note.class.name, note.id).state
+    end
+  end
+
   def test_transient_5xx_below_threshold_recovers_without_quarantine
     InstantRecord.config.max_server_error_retries = 3
     in_browser { @model.create!(id: "flaky-1", title: "recovers") }

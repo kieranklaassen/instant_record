@@ -10,7 +10,7 @@ class InstallGeneratorTest < Rails::Generators::TestCase
   setup { self.destination_root = Dir.mktmpdir("install-generator") }
   teardown { FileUtils.remove_entry(destination_root) }
 
-  test "writes a starter initializer, no toolchain config that would hide the toolchain gem, and clear next steps" do
+  test "writes a starter initializer, no toolchain config that would hide the packed tools, and clear next steps" do
     output = run_generator
 
     assert_no_file "config/instant_record_toolchain.env"

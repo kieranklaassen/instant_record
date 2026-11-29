@@ -35,7 +35,6 @@ Gem::Specification.new do |spec|
     "compiled/web/{index.html,vite.config.js,package.json,package-lock.json}",
     "compiled/README.md",
     "compiled/toolchain.env.example",
-    "toolchain/**/*",
     "docs/ios/*.md",
     "native/ios/README.md",
     "native/ios/InstantRecordNative/Package.swift",

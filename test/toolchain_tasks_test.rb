@@ -6,9 +6,9 @@ class ToolchainTasksTest < ActiveSupport::TestCase
   ROOT = File.expand_path("..", __dir__)
 
   test "instant_record:setup with nothing aborts with what to give it" do
-    out, status = task("instant_record:setup")
+    out, status = task("instant_record:setup", { "INSTANT_RECORD_TOOLCHAIN_OFFLINE" => "1" })
     refute status.success?
-    assert_includes out, "GEM="
+    assert_match(/toolchain.env|could not be fetched/, out)
     refute_includes out, ".rake:"
   end
 
@@ -39,7 +39,7 @@ class ToolchainTasksTest < ActiveSupport::TestCase
 
   # Of this process: no Bundler, and no gem that may be installed here.
   def clean
-    %w[INSTANT_RECORD_TOOLCHAIN INSTANT_RECORD_TOOLCHAIN_DIGEST SITE ARCHIVE GEM FROM RUBYOPT RAKEOPT].to_h { |name| [name, nil] }
+    %w[INSTANT_RECORD_TOOLCHAIN INSTANT_RECORD_TOOLCHAIN_MIRROR SITE ARCHIVE FILE RUBYOPT RAKEOPT].to_h { |name| [name, nil] }
   end
 
   def task(name, env = {}, file: "instant_record_toolchain.rake")
@@ -53,7 +53,7 @@ class ToolchainTasksTest < ActiveSupport::TestCase
         require "active_support/ordered_options"
         require "instant_record"
         require "instant_record/compiler"
-        InstantRecord::Compiler::ToolchainGem.define_singleton_method(:installed_dirs) { [] }
+        ENV["XDG_CACHE_HOME"] = "#{dir}/cache"
         InstantRecord.define_singleton_method(:syncable_models) { [] }
         module Rails
           def self.root = Pathname(#{dir.inspect})

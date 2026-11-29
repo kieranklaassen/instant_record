@@ -3,18 +3,17 @@ require "fileutils"
 require "find"
 require "json"
 require "open3"
-require "rubygems"
+require "rubygems/package"
+require "zlib"
 require_relative "path_scrubber"
 require_relative "runner"
 require_relative "toolchain"
-require_relative "toolchain_gem"
+require_relative "packed_toolchain"
 
 module InstantRecord
   class Compiler
-    # Makes the instant_record-toolchain gem from a toolchain.env: the tools it
-    # names are copied, freed of the build machine's paths and listed by digest.
-    # With no toolchain it makes the gem of no platform, which holds no tools:
-    # a lockfile that lists another platform needs one to resolve.
+    # Makes the toolchain's archive from a toolchain.env: the tools it names are
+    # copied, freed of the build machine's paths and listed by digest.
     class ToolchainPackage
       VERSION = "0.1.0".freeze
       SOURCE = File.expand_path("../../../toolchain", __dir__)
@@ -41,7 +40,7 @@ module InstantRecord
         "x86_64-linux" => ["x86_64-linux", "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4"]
       }.freeze
 
-      # vite is started by npx, which looks for it here. The gem has no links.
+      # vite is started by npx, which looks for it here. The archive has no links.
       VITE_BIN = %(#!/usr/bin/env node\nimport("../vite/bin/vite.js");\n).freeze
 
       def self.wasi_download(platform)
@@ -57,9 +56,9 @@ module InstantRecord
 
       attr_reader :digest
 
-      def initialize(toolchain:, out_dir:, platform: ToolchainGem.platform, home: Dir.home, out: $stdout)
+      def initialize(toolchain:, out_dir:, platform: PackedToolchain.platform, home: Dir.home, out: $stdout)
         @toolchain = toolchain
-        @platform = toolchain ? platform : "ruby"
+        @platform = platform
         @out_dir = File.expand_path(out_dir)
         @stage = File.join(@out_dir, "stage-#{@platform}")
         @home = home
@@ -67,34 +66,42 @@ module InstantRecord
         @runner = Runner.new(build_dir: @out_dir)
       end
 
-      # The gem's path.
+      # The archive's path.
       def build
         FileUtils.rm_rf(@stage)
         FileUtils.mkdir_p(@stage)
-        # Not named .gemspec in the repository: Bundler would offer it, empty, to
-        # whoever names this checkout by path or git.
-        copy(File.join(SOURCE, "gemspec.txt"), "instant_record-toolchain.gemspec")
         %w[README.md LICENSES.md].each { |name| copy(File.join(SOURCE, name), name) }
         FileUtils.cp_r(File.join(SOURCE, "licenses"), @stage)
-        pack_tools if @toolchain
+        pack_tools
 
-        build_gem.tap { |path| @out.puts "#{path} (#{File.size(path)} bytes)#{", digest #{@digest}" if @digest}" }
+        pack.tap do |path|
+          File.write("#{path}.json", JSON.pretty_generate(platform: @platform, version: VERSION, archive: Digest::SHA256.file(path).hexdigest, digest: @digest))
+          @out.puts "#{path} (#{File.size(path)} bytes, SHA-256 #{Digest::SHA256.file(path).hexdigest}), digest #{@digest}"
+        end
       end
 
       private
 
-      # In a process of its own: Bundler and RubyGems' packager do not share one well.
-      def build_gem
-        suffix = @platform == "ruby" ? "" : "-#{@platform}"
-        path = File.join(@out_dir, "#{ToolchainGem::NAME}-#{VERSION}#{suffix}.gem")
-        @runner.run([Gem.ruby, "-S", "gem", "build", "instant_record-toolchain.gemspec", "--output", path],
-          cwd: @stage, env: { "RUBYOPT" => nil, "INSTANT_RECORD_TOOLCHAIN_PLATFORM" => @platform })
+      # The same files give the same bytes.
+      def pack
+        path = File.join(@out_dir, PackedToolchain.archive_name(VERSION, @platform))
+        File.open(path, "wb") do |file|
+          gzip = Zlib::GzipWriter.new(file, Zlib::BEST_COMPRESSION)
+          gzip.mtime = 1
+          PinnedArchive.dated { Gem::Package::TarWriter.new(gzip) do |tar|
+            each_file(@stage) do |rel, from|
+              body = File.binread(from)
+              tar.add_file_simple("toolchain/#{rel}", File.executable?(from) ? 0o755 : 0o644, body.bytesize) { |entry| entry.write(body) }
+            end
+          end }
+          gzip.finish
+        end
         path
       end
 
       def pack_tools
-        unless @platform == ToolchainGem.platform
-          raise BuildError, "The tools named in #{@toolchain.path} are this machine's (#{ToolchainGem.platform}), not #{@platform}'s."
+        unless @platform == PackedToolchain.platform
+          raise BuildError, "The tools named in #{@toolchain.path} are this machine's (#{PackedToolchain.platform}), not #{@platform}'s."
         end
 
         pack_spinel
@@ -205,20 +212,18 @@ module InstantRecord
       def write_list
         files = []
         each_file(@stage) do |rel, path|
-          next if rel == "instant_record-toolchain.gemspec"
-
           files << [rel, Digest::SHA256.file(path).hexdigest, File.size(path), File.executable?(path)]
         end
         data = {
-          "format" => ToolchainGem::FORMAT,
+          "format" => PackedToolchain::FORMAT,
           "version" => VERSION,
           "platform" => @platform,
           "parts" => parts,
           "downloads" => [self.class.wasi_download(@platform)],
           "files" => files
         }
-        @digest = ToolchainGem.digest_of(data)
-        write(ToolchainGem::FILE, JSON.generate({ "digest" => @digest, **data }))
+        @digest = PackedToolchain.digest_of(data)
+        write(PackedToolchain::FILE, JSON.generate({ "digest" => @digest, **data }))
       end
 
       def parts

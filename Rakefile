@@ -24,7 +24,7 @@ namespace :compile do
   task :doctor, [:target] do |_task, args|
     require_relative "lib/instant_record/compiler"
     report = InstantRecord::Compiler.doctor(
-      toolchain: InstantRecord::Compiler.demo_toolchain,
+      toolchain: InstantRecord::Compiler.demo_toolchain(fetch: false),
       target: args[:target] || :wasm,
       web_dir: File.expand_path("compiled/web", __dir__)
     )
@@ -36,46 +36,37 @@ namespace :compile do
 end
 
 namespace :toolchain do
-  tools = lambda do
+  desc "Pack the tools of a toolchain.env (FROM=, or the one this repository builds with) as this platform's archive in pkg/. Pin it with toolchain:pin"
+  task :pack do
     require_relative "lib/instant_record/compiler"
-    require_relative "lib/instant_record/compiler/toolchain_setup"
+    require_relative "lib/instant_record/compiler/toolchain_package"
     from = ENV["FROM"].to_s
-    from.empty? ? InstantRecord::Compiler.demo_toolchain : InstantRecord::Compiler::ToolchainSetup.tools(from)
-  end
-
-  desc "Build the instant_record-toolchain gem in pkg/ from a toolchain.env (FROM=, or the one this repository builds with). Pin it with toolchain:pin"
-  task :gem do
-    toolchain = tools.call
+    toolchain = from.empty? ? InstantRecord::Compiler.demo_toolchain(fetch: false) : InstantRecord::Compiler::Toolchain.load(File.directory?(from) ? File.join(from, "toolchain.env") : from)
+    abort "Name your own tools: FROM=path/to/toolchain.env" if toolchain.is_a?(InstantRecord::Compiler::PackedToolchain)
     InstantRecord::Compiler::ToolchainPackage.new(toolchain: toolchain, out_dir: "pkg/toolchain").build
   rescue InstantRecord::Compiler::BuildError, ArgumentError => e
     abort e.message
   end
 
-  desc "Build the gem of no platform, which holds no tools and lets a lockfile with other platforms resolve"
-  task :empty_gem do
-    require_relative "lib/instant_record/compiler"
-    require_relative "lib/instant_record/compiler/toolchain_package"
-    InstantRecord::Compiler::ToolchainPackage.new(toolchain: nil, out_dir: "pkg/toolchain").build
-  end
-
-  desc "Pin instant_record to the gem toolchain:gem built last"
+  desc "Pin instant_record to the archive toolchain:pack made last"
   task :pin do
+    require "json"
     require_relative "lib/instant_record/compiler"
-    require_relative "lib/instant_record/compiler/toolchain_package"
-    built = JSON.parse(File.read("pkg/toolchain/stage-#{InstantRecord::Compiler::ToolchainGem.platform}/toolchain.json"))
-    lock = InstantRecord::Compiler::ToolchainGem.lock
+    packed = InstantRecord::Compiler::PackedToolchain
+    built = JSON.parse(File.read(Dir["pkg/toolchain/*-#{packed.platform}.tar.gz.json"].max_by { |path| File.mtime(path) } || abort("Run toolchain:pack first.")))
+    lock = packed.lock
     # The other platforms' digests are of another version.
     lock = { "version" => built["version"], "platforms" => {} } unless lock["version"] == built["version"]
-    lock["platforms"][built["platform"]] = built["digest"]
-    File.write(InstantRecord::Compiler::ToolchainGem::LOCK, "#{JSON.pretty_generate(lock)}\n")
-    puts "Pinned #{built['platform']} to #{built['digest']}"
+    lock["platforms"][built["platform"]] = { **built.slice("archive", "digest"), "published" => false }
+    File.write(packed::LOCK, "#{JSON.pretty_generate(lock)}\n")
+    puts "Pinned #{built['platform']} to #{built['archive']}"
   end
 
-  desc "Make the toolchain ready: install GEM=file.gem, or build it FROM=toolchain.env, and fetch what is fetched once"
+  desc "Fetch the toolchain now, which the first compile does otherwise (FILE=a copy of its archive)"
   task :setup do
     require_relative "lib/instant_record/compiler"
     require_relative "lib/instant_record/compiler/toolchain_setup"
-    InstantRecord::Compiler::ToolchainSetup.new(files: [File.expand_path("compiled/toolchain.env", __dir__)], gem_file: ENV["GEM"], from: ENV["FROM"]).run
+    InstantRecord::Compiler::ToolchainSetup.new(files: [File.expand_path("compiled/toolchain.env", __dir__)], archive: ENV["FILE"]).run
   rescue InstantRecord::Compiler::BuildError, ArgumentError => e
     abort e.message
   end
