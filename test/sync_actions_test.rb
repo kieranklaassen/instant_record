@@ -887,6 +887,53 @@ class SyncActionsTest < Minitest::Test
       "restored snapshot must keep its pre-mutation updated_at so newer remote changes still win LWW"
   end
 
+  # The streamed destroy comes before the results of two edits and the action.
+  def test_acks_of_edits_before_an_action_that_removed_the_row_leave_it_gone
+    ActiveRecord::Migration.suppress_messages do
+      ActiveRecord::Schema.define do
+        create_table :strict_items, id: :string, force: true do |t|
+          t.string :title, null: false
+          t.string :state
+          t.integer :server_version, null: false, default: 0
+          t.string :sync_state, null: false, default: "synced"
+          t.timestamps
+        end
+      end
+    end
+    strict = syncable_model("StrictItem") { self.table_name = "strict_items" }
+    [@item, strict].each do |model|
+      model.sync_action(:remove)
+      model.define_singleton_method(:remove) { |args| find(args["id"]).destroy! }
+    end
+    InstantRecord.sync(@item, strict)
+
+    [@item, strict].each do |model|
+      on_server { InstantRecord.applying_client_mutation { model.create!(id: "gone", title: "first", state: "open", server_version: 1) } }
+      in_browser do
+        model.find("gone").update!(state: "one")
+        model.find("gone").update!(state: "two")
+        model.perform_sync_action(:remove, "id" => "gone")
+        edits = InstantRecord::OutboxMutation.where(operation: "update").ordered.to_a
+        action = InstantRecord::OutboxMutation.where(operation: "mutator").sole
+        InstantRecord::Client.apply_change("type" => model.name, "id" => "gone", "operation" => "destroy", "version" => 0)
+
+        edits.each_with_index do |edit, index|
+          InstantRecord::Client.apply_results([
+            { "mutation_id" => edit.id, "status" => "applied", "version" => index + 2, "hlc" => edit.hlc }
+          ])
+          refute model.exists?("gone"), "#{model.name} after ack #{index + 1}"
+        end
+        InstantRecord::Client.apply_results([
+          { "mutation_id" => action.id, "status" => "applied",
+            "records" => [{ "type" => model.name, "id" => "gone", "operation" => "destroy", "version" => 0, "attributes" => {} }] }
+        ])
+        refute model.exists?("gone"), model.name
+        assert_equal 0, InstantRecord::OutboxMutation.count
+        assert_equal 0, InstantRecord::Client::Rebaser.confirmed_snapshot_count
+      end
+    end
+  end
+
   private
 
   def ensure_mutator_tables!

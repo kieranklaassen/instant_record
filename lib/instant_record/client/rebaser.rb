@@ -168,7 +168,7 @@ module InstantRecord
                   confirmed_hlc = updated_snapshot["hlc"]
                   server_hlc = confirmed_hlc if HLC.valid?(confirmed_hlc) && HLC.node(confirmed_hlc) != HLC.node(mutation_hlc)
                 end
-                HLC.set_row_hlc(record_type, record_id, server_hlc, force: own_stamp) if HLC.valid?(result["hlc"])
+                HLC.set_row_hlc(record_type, record_id, server_hlc, force: own_stamp) if record && HLC.valid?(result["hlc"])
               end
               false
             else
@@ -259,6 +259,7 @@ module InstantRecord
             "initial_attributes" => snapshot["initial_attributes"],
             "delivered" => true
           }
+          updated_snapshot = with_missed_edits(updated_snapshot, snapshot["missed"]) if snapshot["missed"]
           write_confirmed_snapshot(record_type, record_id, updated_snapshot)
 
           rebased = replay_onto_confirmed(model, record_id, updated_snapshot, remaining)
@@ -341,10 +342,12 @@ module InstantRecord
                 snapshot["attributes"].deep_stringify_keys
               elsif model && (existing = model.find_by(id: mutation.record_id))
                 InstantRecord.wire_attributes(existing.attributes)
-              else
-                { "id" => mutation.record_id }
               end
             changes = (mutation.changes_payload || {}).deep_stringify_keys.except("id", "server_version", "sync_state")
+            # The row was removed before this acknowledgement came. The edit's own
+            # columns make no row.
+            return acknowledge_missing_row(snapshot, changes, hlc, model) if base.nil?
+
             base_at = parse_timestamp(base["updated_at"])
             mut_at = parse_timestamp(changes["updated_at"])
             merged = base.merge(changes)
@@ -370,6 +373,39 @@ module InstantRecord
           else
             snapshot
           end
+        end
+
+        # The edit's columns count as known from here on, so the edits still queued on
+        # them replay when the server shows the row again. The edit itself is kept: the
+        # server may have made the row again before it took it.
+        def acknowledge_missing_row(snapshot, changes, hlc, model)
+          return unless snapshot
+
+          changes = changes.slice(*model.column_names) if model
+          missed = (snapshot["missed"] || []) + [{ "hlc" => hlc, "changes" => changes }]
+          initial = snapshot["initial_attributes"]
+          initial = initial.deep_stringify_keys.merge(changes) if initial
+          snapshot.merge("initial_attributes" => initial, "missed" => missed)
+        end
+
+        # The snapshot a server event made, with the acknowledged edits whose clock is
+        # later. A row the server itself makes again gets a clock past every edit it took
+        # of the row before.
+        def with_missed_edits(shown, missed)
+          shown_at = parse_timestamp(shown["attributes"]["updated_at"])
+          shown_hlc = shown["hlc"] || HLC.from_time(shown_at)
+          attributes = shown["attributes"]
+          latest = shown["hlc"]
+          missed.each do |edit|
+            changes = edit["changes"]
+            edited_at = parse_timestamp(changes["updated_at"])
+            next unless strictly_newer?(edit["hlc"], shown_hlc, edited_at, shown_at)
+
+            changes = changes.except("updated_at") if shown_at && edited_at && edited_at < shown_at
+            attributes = attributes.merge(changes)
+            latest = max_valid_hlc(latest, edit["hlc"])
+          end
+          shown.merge("attributes" => attributes, "hlc" => latest)
         end
 
         def authoritative_snapshot(snapshot, result, fallback_missing: false)

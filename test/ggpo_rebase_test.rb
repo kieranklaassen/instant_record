@@ -70,6 +70,153 @@ class GgpoRebaseTest < Minitest::Test
     assert_equal "closed", note.state
   end
 
+  def test_acks_of_queued_edits_do_not_bring_back_a_row_the_server_removed
+    note = seed_synced_row(id: "removed-1")
+    in_browser do
+      note.update!(title: "edit 1")
+      note.update!(title: "edit 2")
+      note.update!(title: "edit 3")
+    end
+    mutations = InstantRecord::OutboxMutation.ordered.to_a
+    in_browser { InstantRecord::Client.apply_change("type" => "Note", "id" => note.id, "operation" => "destroy", "version" => 0) }
+
+    mutations.each_with_index do |mutation, index|
+      ack(mutation, version: index + 2)
+      refute @model.exists?(note.id), "row with only the edit's columns after ack #{index + 1}"
+    end
+    assert_equal 0, InstantRecord::OutboxMutation.count
+    assert_equal 0, InstantRecord::Client::Rebaser.confirmed_snapshot_count
+  end
+
+  def test_ack_of_an_edit_on_a_removed_row_shows_the_row_once_the_server_makes_it_again
+    note = seed_synced_row(id: "removed-2")
+    in_browser do
+      note.update!(title: "edit 1")
+      note.update!(title: "edit 2")
+    end
+    mutations = InstantRecord::OutboxMutation.ordered.to_a
+    in_browser { InstantRecord::Client.apply_change("type" => "Note", "id" => note.id, "operation" => "destroy", "version" => 0) }
+    ack(mutations.first)
+    newer_server_change(note, { "title" => "again", "state" => "new", "owner" => "bob" }, hlc: nil)
+    ack(mutations.last, version: 4)
+
+    row = @model.find(note.id)
+    assert_equal ["edit 2", "new", "bob", "synced"], [row.title, row.state, row.owner, row.sync_state]
+    assert_equal 0, InstantRecord::Client::Rebaser.confirmed_snapshot_count
+  end
+
+  def test_a_row_shown_again_after_an_edit_is_acknowledged_keeps_the_next_queued_edit
+    note = seed_synced_row(id: "removed-3")
+    in_browser do
+      InstantRecord::HLC.with_clock(-> { ACK_TIME }) do
+        note.update!(title: "edit 1")
+        note.update!(title: "edit 2")
+      end
+    end
+    mutations = InstantRecord::OutboxMutation.ordered.to_a
+    in_browser { InstantRecord::Client.apply_change("type" => "Note", "id" => note.id, "operation" => "destroy", "version" => 0) }
+    ack(mutations.first)
+    refute @model.exists?(note.id)
+    newer_server_change(note, { "title" => "edit 1", "state" => "new" })
+
+    row = @model.find(note.id)
+    assert_equal ["edit 2", "new", "pending"], [row.title, row.state, row.sync_state]
+    ack(mutations.last, version: 4)
+    assert_equal ["edit 2", "new", "synced"], [row.reload.title, row.state, row.sync_state]
+    assert_equal 0, InstantRecord::Client::Rebaser.confirmed_snapshot_count
+  end
+
+  # The server made the row again before it took the edits, so its events are the new
+  # row and then the edits, under their own clocks.
+  def test_a_row_made_again_shows_the_edits_acknowledged_while_it_was_missing
+    note = seed_synced_row(id: "removed-4")
+    in_browser do
+      InstantRecord::HLC.with_clock(-> { ACK_TIME + 1 }) do
+        note.update!(title: "edit 1")
+        note.update!(state: "edit 2")
+      end
+    end
+    mutations = InstantRecord::OutboxMutation.ordered.to_a
+    clocks = mutations.map(&:hlc)
+    in_browser { InstantRecord::Client.apply_change("type" => "Note", "id" => note.id, "operation" => "destroy", "version" => 0) }
+    mutations.each_with_index do |mutation, index|
+      ack(mutation, { "hlc" => clocks[index] }, version: index + 2)
+      refute @model.exists?(note.id)
+    end
+
+    newer_server_change(note, { "title" => "again", "state" => "new" }, hlc: server_hlc(0))
+    newer_server_change(note, { "title" => "edit 1", "state" => "new" }, hlc: clocks.first)
+    newer_server_change(note, { "title" => "edit 1", "state" => "edit 2" }, hlc: clocks.last)
+    row = @model.find(note.id)
+    assert_equal ["edit 1", "edit 2", "synced"], [row.title, row.state, row.sync_state]
+
+    newer_server_change(note, { "title" => "again", "state" => "new" }, hlc: server_hlc(0))
+    assert_equal ["edit 1", "edit 2"], [row.reload.title, row.state], "an older event of the row sent twice"
+  end
+
+  # The new row comes after one acknowledgement and before the other, so it is shown
+  # with the queued edit only.
+  def test_a_row_made_again_under_a_queued_edit_shows_the_edit_acknowledged_before_it
+    note = seed_synced_row(id: "removed-5")
+    in_browser do
+      InstantRecord::HLC.with_clock(-> { ACK_TIME + 1 }) do
+        note.update!(title: "edit 1")
+        note.update!(state: "edit 2")
+      end
+    end
+    first, last = InstantRecord::OutboxMutation.ordered.to_a
+    clocks = [first.hlc, last.hlc]
+    in_browser { InstantRecord::Client.apply_change("type" => "Note", "id" => note.id, "operation" => "destroy", "version" => 0) }
+    ack(first, { "hlc" => clocks.first })
+    newer_server_change(note, { "title" => "again", "state" => "new" }, hlc: server_hlc(0))
+    ack(last, { "hlc" => clocks.last }, version: 3)
+
+    newer_server_change(note, { "title" => "edit 1", "state" => "new" }, hlc: clocks.first)
+    newer_server_change(note, { "title" => "edit 1", "state" => "edit 2" }, hlc: clocks.last)
+    row = @model.find(note.id)
+    assert_equal ["edit 1", "edit 2", "synced"], [row.title, row.state, row.sync_state]
+    assert_equal 0, InstantRecord::Client::Rebaser.confirmed_snapshot_count
+  end
+
+  def test_a_cancelled_last_edit_does_not_hide_what_an_edit_wrote_while_the_row_was_missing
+    note = seed_synced_row(id: "removed-6")
+    in_browser do
+      InstantRecord::HLC.with_clock(-> { ACK_TIME + 1 }) do
+        note.update!(title: "edit 1")
+        note.update!(state: "edit 2")
+        note.update!(title: "edit 3")
+      end
+    end
+    first, second, last = InstantRecord::OutboxMutation.ordered.to_a
+    clocks = [first.hlc, second.hlc]
+    in_browser { InstantRecord::Client.apply_change("type" => "Note", "id" => note.id, "operation" => "destroy", "version" => 0) }
+    ack(first, { "hlc" => clocks.first })
+    newer_server_change(note, { "title" => "again", "state" => "new" }, hlc: server_hlc(0))
+    ack(second, { "hlc" => clocks.last }, version: 3)
+    in_browser { InstantRecord::Client.applying_remote { InstantRecord::Client::Rebaser.reconcile_quarantined_mutation(last) } }
+
+    newer_server_change(note, { "title" => "edit 1", "state" => "new" }, hlc: clocks.first)
+    newer_server_change(note, { "title" => "edit 1", "state" => "edit 2" }, hlc: clocks.last)
+    row = @model.find(note.id)
+    assert_equal ["edit 1", "edit 2", "synced"], [row.title, row.state, row.sync_state]
+  end
+
+  def test_a_row_made_again_shows_an_edit_acknowledged_without_a_clock
+    note = seed_synced_row(id: "removed-7")
+    in_browser do
+      note.update!(title: "edit 1", updated_at: ACK_TIME + 5)
+      note.update!(state: "edit 2", updated_at: ACK_TIME + 6)
+    end
+    mutations = InstantRecord::OutboxMutation.ordered.to_a
+    in_browser { InstantRecord::Client.apply_change("type" => "Note", "id" => note.id, "operation" => "destroy", "version" => 0) }
+    ack(mutations.first, { "hlc" => nil })
+    newer_server_change(note, { "title" => "again", "state" => "new" }, hlc: nil)
+    ack(mutations.last, { "hlc" => nil }, version: 4)
+
+    row = @model.find(note.id)
+    assert_equal ["edit 1", "edit 2", "synced"], [row.title, row.state, row.sync_state]
+  end
+
   def test_rolled_back_local_transaction_rolls_back_confirmed_snapshot
     seed_synced_row(id: "tx-1")
     assert_equal 0, InstantRecord::Client::Rebaser.confirmed_snapshot_count
