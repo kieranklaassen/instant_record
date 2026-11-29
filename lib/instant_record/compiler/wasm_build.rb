@@ -118,13 +118,9 @@ module InstantRecord
       DIGEST_READ_MODE = "rb".freeze
       PYC_SUFFIX = ".pyc".freeze
       ROOT_SLASH = "/".freeze
-      DOT_REL = ".".freeze
-      PARENT_DIR = "..".freeze
-      PARENT_PREFIX = "../".freeze
       NULL_BYTE = "\0".freeze
       private_constant :HOTWIRE_GEMS, :CONTROLLER_CONFIG_FILES, :DIGEST_READ_CHUNK,
-                       :DIGEST_READ_MODE, :PYC_SUFFIX, :ROOT_SLASH, :DOT_REL,
-                       :PARENT_DIR, :PARENT_PREFIX, :NULL_BYTE
+                       :DIGEST_READ_MODE, :PYC_SUFFIX, :ROOT_SLASH, :NULL_BYTE
 
       attr_reader :workspace, :gem_root, :pipeline_dir, :build_dir, :toolchain, :runner
 
@@ -502,55 +498,15 @@ module InstantRecord
         dirs
       end
 
+      # Directories are walked as they are named, and only the kept paths are expanded:
+      # a ".." after a symlink is not where it looks to be.
       def collect_directory_input_files(paths)
         visited_dirs = {}
-        stack = []
-        input_directories.each do |dir|
-          raw = dir.to_s
-          next unless File.directory?(raw)
-
-          if raw.include?(PARENT_DIR) || raw.start_with?("~")
-            walk_directory_expanding(raw, paths)
-            next
-          end
-
-          root = File.expand_path(raw)
-          next if visited_dirs[root]
-
-          visited_dirs[root] = true
-          stack << root
-          while (cur = stack.pop)
-            prefix = cur == ROOT_SLASH ? ROOT_SLASH : "#{cur}/"
-            begin
-              Dir.each_child(cur) do |name|
-                path = "#{prefix}#{name}"
-                begin
-                  stat = File.lstat(path)
-                rescue SystemCallError
-                  next
-                end
-
-                if stat.file?
-                  paths << path unless name.end_with?(PYC_SUFFIX)
-                elsif stat.directory?
-                  unless visited_dirs[path]
-                    visited_dirs[path] = true
-                    stack << path
-                  end
-                elsif stat.symlink?
-                  paths << path if !name.end_with?(PYC_SUFFIX) && File.file?(path)
-                end
-              end
-            rescue SystemCallError
-              next
-            end
-          end
-        end
-      end
-
-      def walk_directory_expanding(root, paths)
-        stack = [root]
+        stack = input_directories.map(&:to_s).select { |dir| File.directory?(dir) }
         while (cur = stack.pop)
+          next if visited_dirs[cur]
+
+          visited_dirs[cur] = true
           prefix = cur.end_with?(ROOT_SLASH) ? cur : "#{cur}/"
           begin
             Dir.each_child(cur) do |name|
@@ -561,12 +517,10 @@ module InstantRecord
                 next
               end
 
-              if stat.file?
-                paths << File.expand_path(path) unless name.end_with?(PYC_SUFFIX)
-              elsif stat.directory?
+              if stat.directory?
                 stack << path
-              elsif stat.symlink?
-                paths << File.expand_path(path) if !name.end_with?(PYC_SUFFIX) && File.file?(path)
+              elsif stat.file? || (stat.symlink? && File.file?(path))
+                paths << File.expand_path(path) unless name.end_with?(PYC_SUFFIX)
               end
             end
           rescue SystemCallError
@@ -575,75 +529,25 @@ module InstantRecord
         end
       end
 
-      def gem_root_ancestors
-        @gem_root_ancestors ||= begin
-          ancestors = []
-          cur = @gem_root
-          depth = 0
-          until cur == ROOT_SLASH
-            parent = File.dirname(cur)
-            break if parent == cur
-
-            depth += 1
-            prefix = parent == ROOT_SLASH ? ROOT_SLASH : "#{parent}/"
-            ups = PARENT_PREFIX * depth
-            ups_exact = depth == 1 ? PARENT_DIR : "#{PARENT_PREFIX * (depth - 1)}#{PARENT_DIR}"
-            ancestors << [prefix, prefix.bytesize, ups, parent, ups_exact, "#{cur}/", cur]
-            cur = parent
-          end
-          ancestors
+      def update_files_digest(digest, paths)
+        buf = String.new(capacity: DIGEST_READ_CHUNK, encoding: Encoding::BINARY)
+        paths.each do |path|
+          digest.update(path_from_gem_root(path))
+          update_file_content_digest(digest, path, buf)
         end
       end
 
-      def update_files_digest(digest, paths)
-        buf = String.new(capacity: DIGEST_READ_CHUNK, encoding: Encoding::BINARY)
-
-        if @gem_root == ROOT_SLASH
-          paths.each do |path|
-            if path == ROOT_SLASH
-              digest.update(DOT_REL)
-            else
-              digest.update(path.byteslice(1, path.bytesize - 1))
-            end
-            update_file_content_digest(digest, path, buf)
-          end
-          return
+      # A file's Pathname#relative_path_from(@gem_root), without its allocations.
+      def path_from_gem_root(path)
+        base = @gem_root
+        ups = 0
+        until path == base || path.start_with?(prefix = base == ROOT_SLASH ? base : "#{base}/")
+          base = File.dirname(base)
+          ups += 1
         end
+        return "../" * ups + path.byteslice(prefix.bytesize..) unless path == base
 
-        gem_prefix = "#{@gem_root}/"
-        gem_prefix_len = gem_prefix.bytesize
-        ancestors = nil
-        cached_anc = nil
-
-        paths.each do |path|
-          if path.start_with?(gem_prefix)
-            digest.update(path.byteslice(gem_prefix_len, path.bytesize - gem_prefix_len))
-          elsif path == @gem_root
-            digest.update(DOT_REL)
-          elsif cached_anc && path.start_with?(cached_anc[0]) && !path.start_with?(cached_anc[5]) && path != cached_anc[6] && path != cached_anc[3]
-            digest.update(cached_anc[2])
-            digest.update(path.byteslice(cached_anc[1], path.bytesize - cached_anc[1]))
-          else
-            ancestors ||= gem_root_ancestors
-            matched = false
-            ancestors.each do |anc|
-              if path == anc[3]
-                digest.update(anc[4])
-                matched = true
-                break
-              elsif path.start_with?(anc[0])
-                cached_anc = anc
-                digest.update(anc[2])
-                digest.update(path.byteslice(anc[1], path.bytesize - anc[1]))
-                matched = true
-                break
-              end
-            end
-            digest.update(Pathname(path).relative_path_from(Pathname(@gem_root)).to_s) unless matched
-          end
-
-          update_file_content_digest(digest, path, buf)
-        end
+        ups.zero? ? "." : ("../" * ups).chomp("/")
       end
 
       def update_file_content_digest(digest, path, buf)
