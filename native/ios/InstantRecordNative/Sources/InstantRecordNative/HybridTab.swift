@@ -132,7 +132,10 @@ public final class HybridTab: NSObject, ObservableObject {
     /// The app's data changed: a page drawn from it is drawn again in place.
     func recordsChanged() {
         // A release redraws its own pages, from its own database.
-        guard web.url?.scheme == LocalPages.scheme, site.local?.release == nil else { return }
+        guard web.url?.scheme == LocalPages.scheme, site.local?.release == nil else {
+            if site.local?.shares == true, web.url?.scheme == LocalPages.scheme { run("window.__spinel?.changed?.()") }
+            return
+        }
         // Not under a form that is being filled in or sent: it would be lost.
         run("""
         const event = new CustomEvent("instant-record:records-changed", { cancelable: true })
@@ -184,6 +187,11 @@ public final class HybridTab: NSObject, ObservableObject {
         }
     }
     #endif
+
+    /// The database under a page that shares it is another file.
+    func databaseReplaced() {
+        if site.local?.shares == true, web.url?.scheme == LocalPages.scheme { web.reload() }
+    }
 
     /// What is on show is another account's.
     func accountChanged() {
@@ -343,7 +351,10 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
     }
 
     // Before the page's images have come: it is already there to be tapped.
-    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { moved() }
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        site.local?.committed(webView)
+        moved()
+    }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         failure = nil
@@ -353,7 +364,11 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
 
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
-    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { reload() }
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        // It may have had the database on loan.
+        site.local?.lender?.revoke(from: webView)
+        reload()
+    }
 
     private func failed(_ error: Error) {
         ended()

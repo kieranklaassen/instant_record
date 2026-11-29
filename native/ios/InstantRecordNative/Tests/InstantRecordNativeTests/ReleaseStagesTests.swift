@@ -462,6 +462,58 @@ final class ReleaseStagesTests: XCTestCase {
         } catch { XCTAssertTrue(error is URLError, "\(error)") }
     }
 
+    private func takeAndUse(_ releases: Releases, shares: Bool) async throws {
+        let taken = try await releases.take()
+        try await releases.use(taken.list.number, shares: shares)
+    }
+
+    func testOneThatSharedIsNotFollowedByOneWithOldRecordsAndOneThatDidNotIsDrained() async throws {
+        for (first, second, left, drains) in [(false, true, nil, nil), (true, false, 2, 3), (true, true, 2, nil), (false, false, 2, nil)] as [(Bool, Bool, Int?, Int?)] {
+            folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+            try publish(2, 3)
+            let releases = try releases()
+            try list(1, [(2, 100)])
+            try await takeAndUse(releases, shares: first)
+            try list(2, [(3, 100)])
+            try await takeAndUse(releases, shares: second)
+            try list(3, [], recalled: [3])
+            await releases.leave(await releases.check())
+            let used = await now(releases)
+            XCTAssertEqual(used, left, "\(first) \(second)")
+            let waiting = await releases.draining()
+            XCTAssertEqual(waiting?.list.number, drains, "\(first) \(second)")
+        }
+    }
+
+    func testOneTakenAgainWithRecordsOfItsOwnIsNoSharer() async throws {
+        try publish(2)
+        let releases = try releases()
+        try list(1, [(2, 100)])
+        try await takeAndUse(releases, shares: true)
+        try await releases.use(2, shares: false)
+        let all = await releases.sharers()
+        XCTAssertEqual(all, [])
+    }
+
+    @MainActor func testOneThatSharedIsNotOpenedOnADatabaseOfItsOwn() async throws {
+        try publish(2, 3)
+        let releases = try releases()
+        let site = HybridSite(server: URL(string: "http://localhost:1")!, data: .nonPersistent(), outside: { _ in })
+        site.draw(with: nil, pages: LocalPages(app: nil, server: site.server, bundled: nil))
+        try list(1, [(2, 100)])
+        try await takeAndUse(releases, shares: true)
+        try list(2, [(3, 100)])
+        try await takeAndUse(releases, shares: true)
+        let three = await releases.current()
+        site.turn(to: three, shares: true)
+        try list(3, [], recalled: [3])
+        // No app here can lend a database.
+        await site.heed(releases, mount: "/instant_record", prepare: { _ in }, within: 1)
+        XCTAssertNil(site.local?.release)
+        let kept = await now(releases)
+        XCTAssertEqual(kept, 2, "it is for an app that can")
+    }
+
     @MainActor func testARecalledReleaseIsLeftByTheSiteAndPagesAreTheOnesBefore() async throws {
         try publish(2, 3)
         let releases = try releases()

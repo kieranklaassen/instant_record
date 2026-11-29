@@ -91,6 +91,21 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertEqual(404, unknown.status)
     }
 
+    func testAFormOfAnotherAccountsPageIsWrittenToNeither() async {
+        var request = URLRequest(url: URL(string: "instant-record://app/orders")!)
+        request.httpMethod = "POST"
+        request.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("_method=patch&title=mayas".utf8)
+        let before = engine.asked.count
+        let other = await pages.answer(request, of: "/another/account.sqlite3")
+        XCTAssertEqual(500, other.status)
+        XCTAssertFalse(engine.asked.dropFirst(before).contains { $0.contains("mayas") })
+        let own = await pages.answer(request, of: app.shownDatabase)
+        XCTAssertTrue(own.status < 500)
+        XCTAssertTrue(engine.asked.dropFirst(before).contains { $0.contains("mayas") })
+    }
+
     private func wait(_ what: String, _ until: () async throws -> Bool) async throws {
         for _ in 0..<200 {
             if try await until() { return }

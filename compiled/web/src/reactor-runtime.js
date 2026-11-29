@@ -3,13 +3,14 @@
 // leader-elected visibility-aware SSE change stream, server-directed background history fill,
 // and multi-tab RPC routing.
 import { BranchManager } from "./branch-manager.js";
-import { CircuitBreaker, WasmFaultError } from "./faults.js";
+import { CircuitBreaker, WasmFaultError, isDatabaseExit } from "./faults.js";
 import { FlightRecorder } from "./flight-recorder.js";
 import { advance, fresh, held, query } from "./history-fill.js";
 import { redirectHeaders } from "./http-headers.js";
 import { createLeaderCoordinator } from "./leader-election.js";
 import { isServerAllowed, parseManifest } from "./manifest.js";
 import { detectSchemaDrift, openOrRehydrate, rehydrateFromBytes, reloadOrRehydrateSnapshot } from "./schema-recovery.js";
+import { sharedBackend, sharedDatabase } from "./shared-database.js";
 import { resolveServerRequest, serverRoot } from "./server-request.js";
 import { isValidSqliteBytes, parseShellGrant, shouldFetchShell, validateShellState } from "./shell.js";
 import { openDatabaseStorage } from "./storage-backend.js";
@@ -25,6 +26,7 @@ const DRAIN_RETRY_CAP_MS = 10000;
 
 const DATABASE = "development.sqlite3";
 const FILL = "history_fill";
+const CARRIED = "carried_over";
 const FILL_PAUSE_MS = 300;
 const FILL_RETRY_CAP_MS = 60000;
 const REVISION = "snapshot_revision";
@@ -52,6 +54,8 @@ export function createWorkerRuntime({
   openSnapshot,
   withFiles,
   openStorage = openDatabaseStorage,
+  findShared = () => sharedDatabase({ fetchImpl }),
+  shareStorage = database => sharedBackend(database, { createFile: handle => new PagedSyncOPFSFile(handle), fetchImpl }),
   createCoordinator = createLeaderCoordinator,
   fetchImpl = (...args) => globalThis.fetch(...args),
   postMessage = msg => globalThis.postMessage(msg),
@@ -112,6 +116,8 @@ export function createWorkerRuntime({
   let savedModule = null;
   let dbQueue = Promise.resolve();
   let snapshotOpened = false;
+  // The phone's own database, when this page shares it: its id.
+  let sharedId = null;
 
   function isLeaderOrStandalone() {
     return coordinator && (coordinator.role === "leader" || coordinator.role === "standalone");
@@ -199,6 +205,15 @@ export function createWorkerRuntime({
   }
 
   function handleHostFault(fault) {
+    // The phone's database was not to be had for this call. Nothing is wrong
+    // with the module, so the next call asks again.
+    if (isDatabaseExit(fault.exit)) {
+      console.warn(`[instant_record] ${fault.exportName}: ${fault.message}`);
+      report({ kind: "fault", path: `${fault.exportName}: ${fault.message}`, status: "failed", exit: fault.exit });
+      postMessage({ type: "instant_record.database_lost" });
+      if (storage?.handle?.gone) postMessage({ type: "instant_record.database_gone" });
+      return;
+    }
     const { trippedNow, snapshot } = breaker.recordFault(fault);
     console.error(
       `[instant_record] WASM fault in ${fault.exportName} (exit=${fault.exit}, circuit=${snapshot.state}): ${fault.message}`,
@@ -243,8 +258,25 @@ export function createWorkerRuntime({
     }
   }
 
-  function makeHost(mod, hostEnv = {}) {
+  // A module whose memory no longer says what the phone's database holds is
+  // left for a fresh one. A trap is the circuit breaker's to judge first.
+  function reviveShared() {
+    if (!host?.poisoned) return;
+    const previous = host;
+    host = makeSharedHost(previous.module, previous.env);
+    host.cookies = previous.cookies;
+    host.ensureBooted();
+  }
+
+  function makeSharedHost(mod, hostEnv) {
+    const made = makeHost(mod, hostEnv, storage);
+    made.mountDatabase(storage.file, targetSchema);
+    return made;
+  }
+
+  function makeHost(mod, hostEnv = {}, shared = null) {
     return new AppHost(mod, {
+      ...(shared ? { shared } : {}),
       env: hostEnv,
       onFault: handleHostFault,
       onEvents: handleHostEvents,
@@ -379,6 +411,12 @@ export function createWorkerRuntime({
       breaker.assertClosed("withDb");
       if (!host) throw new Error("AppHost is not booted");
 
+      if (storage?.mode === "shared") {
+        // Each call into the module is its own transaction over there (AppHost#call).
+        reviveShared();
+        return operation(() => {}, () => {});
+      }
+
       if (storage?.mode === "opfs") {
         let dirty = false;
         const metaUpdates = [];
@@ -487,6 +525,8 @@ export function createWorkerRuntime({
 
   function buildHeaders(method, extra = {}, contentType = undefined) {
     const headers = { ...syncHeaders, ...extra };
+    // Another account may have been opened since, whose answers are not this page's.
+    if (sharedId) headers["X-Instant-Record-Database"] = sharedId;
     if (syncScope && !headers["X-Instant-Record-Scope"]) {
       headers["X-Instant-Record-Scope"] = syncScope;
     }
@@ -537,7 +577,7 @@ export function createWorkerRuntime({
   }
 
   function kickSync(delay = QUIET_MS, { held = false } = {}) {
-    if (!isLeaderOrStandalone() || breaker.isOpen() || branches.isActive()) return;
+    if (sharedId || !isLeaderOrStandalone() || breaker.isOpen() || branches.isActive()) return;
     clearTimeout(kickTimer);
     kickHeld = held;
     kickTimer = setTimeout(syncPass, delay);
@@ -578,6 +618,7 @@ export function createWorkerRuntime({
       return Promise.resolve({ changed: false, fault: breaker.lastFault, circuit: breaker.snapshot() });
     }
     if (branches.isActive()) return Promise.resolve({ skipped: true, reason: "branched" });
+    if (sharedId) return storage ? storage.sync() : Promise.resolve({ changed: false });
     if (!draining) {
       const revision = localRevision;
       let drainOutcome = null;
@@ -688,7 +729,7 @@ export function createWorkerRuntime({
   }
 
   function ensureStreamLeader() {
-    if (!streamEnabled || streamLeader) return;
+    if (sharedId || !streamEnabled || streamLeader) return;
     streamLeader = createStreamLeader({
       ...streamOptions,
       getEndpoint: () => syncEndpoint,
@@ -820,7 +861,39 @@ export function createWorkerRuntime({
     return result;
   }
 
-  async function runRequest(method, render, { tabId = null } = {}) {
+  // The phone's database was busy or taken back, as when the app was put away
+  // or another account is opened. What only reads is asked again, so that no
+  // page stays on an error that has passed.
+  function databaseFault(result) {
+    const fault = result?.fault ?? result?.result?.fault ?? null;
+    return !!fault && isDatabaseExit(fault.exit) && storage?.mode === "shared" && !storage.handle?.gone;
+  }
+
+  async function runRequest(method, render, options = {}) {
+    if (method !== "GET" && method !== "HEAD") {
+      const result = await runOnce(method, render, options);
+      // It was written, and the page it led to could not be read.
+      if (!result?.redirected || !databaseFault(result)) return result;
+      const page = await runRequest("GET", target => navigate({ method: "GET", path: result.finalPath, headers: result.followHeaders }, target), options);
+      return { ...page, redirected: true, notified: result.notified, changes: result.changes };
+    }
+    for (let attempt = 1; ; attempt++) {
+      let result, failure;
+      try {
+        result = await runOnce(method, render, options);
+      } catch (error) {
+        failure = error;
+      }
+      const again = failure ? databaseFault({ fault: failure.fault }) : databaseFault(result);
+      if (!again || attempt === 5) {
+        if (failure) throw failure;
+        return result;
+      }
+      await new Promise(done => setTimeout(done, 200 * attempt));
+    }
+  }
+
+  async function runOnce(method, render, { tabId = null } = {}) {
     const writing = method !== "GET" && method !== "HEAD";
     if (branches.isActive()) {
       const result = render(branches.host());
@@ -886,7 +959,7 @@ export function createWorkerRuntime({
       redirected = true;
       result = localRequest("GET", finalPath, { headers: followHeaders }, targetHost);
     }
-    return { result: { ...result, ms: now() - started }, redirected, finalPath, notified, changes: writeChanges };
+    return { result: { ...result, ms: now() - started }, redirected, finalPath, followHeaders, notified, changes: writeChanges };
   }
 
   async function fetchShell(context, path, hasExistingDb) {
@@ -938,7 +1011,74 @@ export function createWorkerRuntime({
     }
   }
 
+  // The library has opened the file, made its tables and syncs it.
+  async function openSharedDatabase(module, scope) {
+    ensureSnapshotOpen(scope);
+    const storageStart = now();
+    storage = shareStorage(sharedId);
+    const saved = await withFiles("readonly", get => get("secret_key_base"));
+    const secret = saved || randomHex(64);
+    if (!saved) await withFiles("readwrite", async (_get, put) => { put("secret_key_base", secret); });
+    const storageMs = now() - storageStart;
+    const bootStart = now();
+    try {
+      const candidate = makeSharedHost(module, { SECRET_KEY_BASE: secret });
+      candidate.ensureBooted();
+      host = candidate;
+      await carryOver(module, scope);
+    } catch (error) {
+      storage?.close();
+      storage = null;
+      host = null;
+      throw error;
+    }
+    return { restored: true, rehydrated: null, storageMs, runtimeMs: now() - bootStart, bootstrapMs: 0, storageMode: "shared", shell: null };
+  }
+
+  // Writes still queued in the database a release before this one kept for
+  // itself go to the phone's, with the ids they have: the server takes none
+  // twice. That database is left where it is, and is looked at again once a
+  // release has used it again. What cannot be told for sure is for another time.
+  async function carryOver(module, scope) {
+    let old = null;
+    try {
+      const kept = await withFiles("readonly", async get => {
+        const [bytes, backend, revision, carried] = await Promise.all([get(DATABASE), get(STORAGE_BACKEND), get(REVISION), get(CARRIED)]);
+        return { bytes, backend, revision: revision ?? 0, carried };
+      });
+      if ((!kept.backend && !kept.bytes) || kept.carried === kept.revision) return;
+      old = await openStorage(scope, { storage: storageApi, createFile: handle => new PagedSyncOPFSFile(handle), maxAttempts: 1 });
+      // A page of that release may still have it open, and syncs it.
+      if (kept.backend === "opfs" && old.mode !== "opfs") return;
+      const bytes = old.mode === "opfs" && old.hasDatabase() ? old.readAllBytes() : kept.bytes;
+      if (bytes) {
+        const theirs = makeHost(module);
+        theirs.restoreDatabase(bytes, targetSchema);
+        const [before, now] = [theirs.syncState(), host.syncState()];
+        if (before.exit !== 0 || now.exit !== 0) return;
+        // Not another account's, and the server names whose they are. A write
+        // held back to be undone is not carried: it would go out at once.
+        if (before.pending > 0 && (!before.identity || before.identity !== now.identity)) return;
+        if (before.held > 0) return;
+        const rows = before.pending > 0 ? makeHost(module).extractOutbox(bytes) : [];
+        if (rows.length !== before.pending) return;
+        if (rows.length) {
+          host.importOutbox(rows);
+          if (host.poisoned) return;
+          report({ kind: "schema", method: "CARRY", path: "release database", status: `${rows.length} outbox preserved` });
+        }
+      }
+      await withFiles("readwrite", async (_get, put) => { put(CARRIED, kept.revision); });
+      await storage.sync();
+    } catch (error) {
+      console.warn("[instant_record] The release's own database could not be carried over", error);
+    } finally {
+      old?.close();
+    }
+  }
+
   async function openLeaderDatabase(module, { context, scope, path, promoted }) {
+    if (sharedId) return openSharedDatabase(module, scope);
     ensureSnapshotOpen(scope);
     const storageStart = now();
     storage = await openStorage(scope, {
@@ -947,12 +1087,14 @@ export function createWorkerRuntime({
     });
 
     const meta = await withFiles("readonly", async get => {
-      const [legacyBytes, version, revision, savedSecret, savedHistory, previousDigest, savedBackend, savedFill] = await Promise.all([
+      const [legacyBytes, version, revision, savedSecret, savedHistory, previousDigest, savedBackend, savedFill, carried] = await Promise.all([
         get(DATABASE), get(SCHEMA), get(REVISION), get("secret_key_base"),
-        get("migration_history"), get("schema_digest"), get(STORAGE_BACKEND), get(FILL),
+        get("migration_history"), get("schema_digest"), get(STORAGE_BACKEND), get(FILL), get(CARRIED),
       ]);
-      return { legacyBytes, version, revision, savedSecret, savedHistory, previousDigest, savedBackend, savedFill };
+      return { legacyBytes, version, revision, savedSecret, savedHistory, previousDigest, savedBackend, savedFill, carried };
     });
+    // Written to again, so there may be something to carry again.
+    if (meta.carried != null) await withFiles("readwrite", async (_get, _put, del) => { del(CARRIED); });
     const storageMs = now() - storageStart;
 
     const orphanOpfs = storage.mode === "opfs" && storage.hasDatabase() &&
@@ -1288,7 +1430,9 @@ export function createWorkerRuntime({
       return { ...result, ms: now() - started };
     }
     if (method === "branch.create") {
-      const state = await withDb("readonly", () => branches.fork({
+      // Its bytes and its outbox are of one moment, also where the library may write between.
+      const still = work => (storage?.mode === "shared" ? host.leased(work) : work());
+      const state = await withDb("readonly", () => still(() => branches.fork({
         name: payload?.name,
         mainHost: host,
         schemaVersion: targetSchema,
@@ -1298,7 +1442,7 @@ export function createWorkerRuntime({
           staged.restoreDatabase(bytes, version);
           return staged;
         },
-      }));
+      })));
       report({ kind: "branch", method: "FORK", path: state.name, status: "staged" });
       emitBranchState(state);
       return state;
@@ -1364,7 +1508,9 @@ export function createWorkerRuntime({
       drainRetry.delayMs = DRAIN_RETRY_BASE_MS;
       if (host?.poisoned) {
         const previous = host;
-        if (storage?.mode === "opfs" && storage.file) {
+        if (storage?.mode === "shared") {
+          reviveShared();
+        } else if (storage?.mode === "opfs" && storage.file) {
           const fresh = makeHost(previous.module, previous.env);
           fresh.cookies = previous.cookies;
           fresh.mountDatabase(storage.file, targetSchema);
@@ -1439,11 +1585,15 @@ export function createWorkerRuntime({
     const started = now();
     savedModule = payload.module || await compileWasm(wasmUrl);
     const compiled = now();
+    sharedId = await findShared();
 
     ensureStreamLeader();
 
     coordinator = createCoordinator({
-      scope: currentScope,
+      // Each page that shares the phone's database has a worker of its own:
+      // one led from a web view that is not on show would stop with it, since
+      // that view's process is put to sleep. Leases keep them apart.
+      scope: sharedId ? `phone/${sharedId}/${randomHex(8)}` : currentScope,
       sourceVersion,
       targetSchema,
       locks,

@@ -18,6 +18,10 @@ module InstantRecord
     # ReleaseStages offers one to some phones first.
     class Release
       LIST = "release.json"
+      # How a release keeps records in the phone's database (Releases.database
+      # in the Swift package). One more for a change an app's library would
+      # not understand.
+      DATABASE = 1
       # Not the device's: a site's copies for browsers, and its tools.
       LEFT_OUT = %w[.br .gz .map].freeze
 
@@ -88,6 +92,7 @@ module InstantRecord
         list = { "number" => @number, "requires" => @requires, "routes" => routes, "files" => files }
         # An app that does not know of patches fetches whole files.
         list["patches"] = patches if patches.any?
+        list["database"] = database if database
         # The lists go last, when every file they name is there.
         signed = self.class.sign(JSON.generate(list), @key)
         replace("lists/#{@number}.json", signed)
@@ -108,6 +113,13 @@ module InstantRecord
         return [] unless File.file?(manifest)
 
         (JSON.parse(File.read(manifest))["local_routes"] || []).map { |route| "#{(route["method"] || "GET").upcase} #{route["path"].to_s.sub(/\(.*\)\z/, "")}" }.uniq
+      end
+
+      # None for a site built before it could use the phone's database.
+      def database
+        built = File.join(@site, "instant-record-release.json")
+        schema = File.file?(built) ? JSON.parse(File.read(built))["schema"].to_s : ""
+        schema.empty? ? nil : "#{DATABASE}-#{schema}"
       end
 
       # By digest, so that a file two releases share is fetched once, and one
