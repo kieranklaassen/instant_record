@@ -130,7 +130,7 @@ module InstantRecord
         generate_contracts
 
         spinel_home
-        cc, toolchain_identity = resolve_compiler
+        @cc, @toolchain_identity = resolve_compiler
 
         tree = emit_native_tree
         out_dir = File.join(tree, "build")
@@ -139,11 +139,11 @@ module InstantRecord
         check_generated_c!(app_c)
 
         includes = compiler_includes(out_dir)
-        objects = compile_objects(cc, toolchain_identity, includes, app_c, out_dir)
+        objects = compile_objects(includes, app_c, out_dir)
 
         if @target
           runtime = File.join(@build_dir, "libspinel_rt.a")
-          objects.concat(cross_runtime(cc, runtime, toolchain_identity))
+          objects.concat(cross_runtime(runtime))
         else
           objects.concat(host_package_objects)
         end
@@ -155,8 +155,8 @@ module InstantRecord
           return Pathname(@build_dir)
         end
 
-        host = link_host_binary(cc, includes, library)
-        shared = link_shared_library(cc, library)
+        host = link_host_binary(includes, library)
+        shared = link_shared_library(library)
 
         @out.puts "built #{library}, #{shared} and #{host} (#{File.size(host)} bytes)"
         Pathname(@build_dir)
@@ -293,10 +293,10 @@ module InstantRecord
         ]
       end
 
-      def compile_objects(cc, toolchain_identity, includes, app_c, out_dir)
+      def compile_objects(includes, app_c, out_dir)
         pic = @target ? [] : ["-fPIC"]
         app_obj = File.join(out_dir, "app.o")
-        @runner.run([*cc, *self.class::CFLAGS, *pic, *includes, "-c", app_c, "-o", app_obj], log: "cc.log")
+        @runner.run([*@cc, *self.class::CFLAGS, *pic, *includes, "-c", app_c, "-o", app_obj], log: "cc.log")
 
         sqlite_headers = header_entries([File.join(sqlite_src, "sqlite3.h")])
         native_shim_headers = header_entries([
@@ -311,8 +311,6 @@ module InstantRecord
             source: File.join(@pipeline_dir, "native_shim.c"),
             cflags: self.class::CFLAGS + pic,
             includes: includes,
-            cc: cc,
-            toolchain_identity: toolchain_identity,
             extra_inputs: native_shim_headers
           ),
           cached_object(
@@ -320,8 +318,6 @@ module InstantRecord
             source: File.join(@pipeline_dir, "native_pages.c"),
             cflags: self.class::CFLAGS + pic,
             includes: ["-I#{File.join(@pipeline_dir, 'native')}", "-I#{sqlite_src}"],
-            cc: cc,
-            toolchain_identity: toolchain_identity,
             extra_inputs: sqlite_headers + header_entries([File.join(@pipeline_dir, "native/instant_record_native.h")])
           ),
           cached_object(
@@ -329,8 +325,6 @@ module InstantRecord
             source: File.join(@pipeline_dir, "sqlite/rh_shim.c"),
             cflags: self.class::CFLAGS + pic,
             includes: ["-I#{sqlite_src}"],
-            cc: cc,
-            toolchain_identity: toolchain_identity,
             extra_inputs: sqlite_headers
           ),
           cached_object(
@@ -338,8 +332,6 @@ module InstantRecord
             source: File.join(sqlite_src, "sqlite3.c"),
             cflags: self.class::SQLITE_CFLAGS + pic,
             includes: ["-I#{sqlite_src}"],
-            cc: cc,
-            toolchain_identity: toolchain_identity,
             extra_inputs: sqlite_headers
           )
         ]
@@ -356,11 +348,11 @@ module InstantRecord
         library
       end
 
-      def link_host_binary(cc, includes, library)
+      def link_host_binary(includes, library)
         host = File.join(@build_dir, "host")
         @runner.run(
           [
-            *cc, "-O2", *includes,
+            *@cc, "-O2", *includes,
             File.join(@pipeline_dir, "native/host.c"),
             library,
             host_runtime_archive,
@@ -371,9 +363,9 @@ module InstantRecord
         host
       end
 
-      def link_shared_library(cc, library)
+      def link_shared_library(library)
         shared = File.join(@build_dir, self.class.shared_library_name)
-        @runner.run([*cc, *shared_library_linker_args(library), "-lm", "-o", shared], log: "link-shared.log")
+        @runner.run([*@cc, *shared_library_linker_args(library), "-lm", "-o", shared], log: "link-shared.log")
         shared
       end
 
@@ -452,7 +444,6 @@ module InstantRecord
       end
 
       def file_digest(path)
-        @file_digests ||= {}
         @file_digests[path] ||= Digest::SHA256.file(path).hexdigest
       end
 
@@ -469,7 +460,6 @@ module InstantRecord
       end
 
       def directory_headers_digest(dir, pattern: "**/*.{h,hh,hpp,inc,def}", exclude: [])
-        @dir_header_digests ||= {}
         excluded = exclude.map { |path| File.expand_path(path) }.sort
         @dir_header_digests[[dir, pattern, excluded]] ||= begin
           digest = Digest::SHA256.new
@@ -485,50 +475,31 @@ module InstantRecord
         end
       end
 
-      def object_cache_key(name:, source:, cflags:, toolchain_identity:, extra_inputs:)
+      def cache_key(kind, name:, cflags:, **inputs)
         payload = {
           "schema" => CACHE_SCHEMA_VERSION,
-          "kind" => "object",
-          "name" => name.to_s,
-          "toolchain" => toolchain_identity,
-          "cflags" => cflags.map(&:to_s),
-          "source" => file_digest(source),
-          "extra_inputs" => extra_inputs
+          "kind" => kind,
+          "name" => name,
+          "toolchain" => @toolchain_identity,
+          "cflags" => cflags,
+          **inputs
         }
         Digest::SHA256.hexdigest(JSON.generate(payload))
       end
 
-      def archive_cache_key(name:, cflags:, toolchain_identity:, member_keys:)
-        payload = {
-          "schema" => CACHE_SCHEMA_VERSION,
-          "kind" => "archive",
-          "name" => name.to_s,
-          "toolchain" => toolchain_identity,
-          "cflags" => cflags.map(&:to_s),
-          "members" => member_keys
-        }
-        Digest::SHA256.hexdigest(JSON.generate(payload))
+      def cached_object(**inputs)
+        compile_keyed_object(**keyed_object(**inputs))
       end
 
-      def cached_object(cc:, **inputs)
-        compile_keyed_object(cc: cc, **keyed_object(**inputs))
-      end
-
-      def keyed_object(name:, source:, cflags:, includes:, toolchain_identity:, extra_inputs:)
-        key = object_cache_key(
-          name: name,
-          source: source,
-          cflags: cflags,
-          toolchain_identity: toolchain_identity,
-          extra_inputs: extra_inputs
-        )
+      def keyed_object(name:, source:, cflags:, includes:, extra_inputs:)
+        key = cache_key("object", name: name, cflags: cflags, source: file_digest(source), extra_inputs: extra_inputs)
         { name: name, source: source, cflags: cflags, includes: includes, key: key }
       end
 
-      def compile_keyed_object(name:, source:, cflags:, includes:, key:, cc:)
+      def compile_keyed_object(name:, source:, cflags:, includes:, key:)
         cached_path = File.join(object_cache_dir, "#{name}-#{key}.o")
         fetch_cached_file(cached_path) do |tmp_path|
-          @runner.run([*cc, *cflags, *includes, "-c", source, "-o", tmp_path], log: "cc.log")
+          @runner.run([*@cc, *cflags, *includes, "-c", source, "-o", tmp_path], log: "cc.log")
         end
       end
 
@@ -567,13 +538,13 @@ module InstantRecord
         value.to_s.gsub(/[^A-Za-z0-9_.-]+/, "_")
       end
 
-      def cross_runtime(cc, runtime, toolchain_identity)
-        members = cross_runtime_members(toolchain_identity)
-        build_cross_runtime_archive(cc, members, runtime, toolchain_identity)
-        cross_package_objects(cc, toolchain_identity)
+      def cross_runtime(runtime)
+        members = cross_runtime_members
+        build_cross_runtime_archive(members, runtime)
+        cross_package_objects
       end
 
-      def cross_runtime_members(toolchain_identity)
+      def cross_runtime_members
         lib = File.join(spinel_home, "lib")
         regexp_dir = File.join(lib, "regexp")
         regexp_includes = ["-I#{regexp_dir}", "-I#{File.join(regexp_dir, 'shim')}"]
@@ -593,8 +564,7 @@ module InstantRecord
             source: File.join(spinel_home, path),
             cflags: runtime_cflags,
             includes: regexp_includes,
-            extra_inputs: regexp_headers,
-            toolchain_identity: toolchain_identity
+            extra_inputs: regexp_headers
           )
         end
 
@@ -604,32 +574,31 @@ module InstantRecord
             source: File.join(lib, "#{member}.c"),
             cflags: runtime_cflags,
             includes: ["-I#{lib}", *regexp_includes],
-            extra_inputs: lib_headers,
-            toolchain_identity: toolchain_identity
+            extra_inputs: lib_headers
           )
         end
 
         re_members + rt_members
       end
 
-      def build_cross_runtime_archive(cc, members, runtime, toolchain_identity)
-        archive_key = archive_cache_key(
+      def build_cross_runtime_archive(members, runtime)
+        archive_key = cache_key(
+          "archive",
           name: "libspinel_rt",
           cflags: self.class::RUNTIME_CFLAGS,
-          toolchain_identity: toolchain_identity,
-          member_keys: members.map { |member| [member[:name], member[:key]] }
+          members: members.map { |member| [member[:name], member[:key]] }
         )
         cached_archive = File.join(object_cache_dir, "libspinel_rt-#{archive_key}.a")
 
         fetch_cached_file(cached_archive) do |tmp_archive|
-          objects = members.map { |member| compile_keyed_object(cc: cc, **member) }
+          objects = members.map { |member| compile_keyed_object(**member) }
           @runner.run(["ar", "rcs", tmp_archive, *objects])
         end
 
         copy_atomically(cached_archive, runtime)
       end
 
-      def cross_package_objects(cc, toolchain_identity)
+      def cross_package_objects
         lib = File.join(spinel_home, "lib")
         lib_headers = spinel_lib_headers
         runtime_cflags = self.class::RUNTIME_CFLAGS
@@ -646,8 +615,6 @@ module InstantRecord
             source: source,
             cflags: runtime_cflags,
             includes: ["-I#{lib}", "-I#{folder}"],
-            cc: cc,
-            toolchain_identity: toolchain_identity,
             extra_inputs: pkg_headers
           )
         end
