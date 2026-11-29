@@ -136,6 +136,10 @@ public final class DevelopmentEngine: Engine {
     public func notice() -> String { developing ? last.notice ?? "" : library.notice() }
     public func error() -> String { developing ? problem : library.error() }
 
+    /// The library's while it draws. The engine's database is on the Mac, so
+    /// no release may be lent the phone's beside it.
+    public func pages(of database: String) -> EnginePages? { developing ? nil : library.pages(of: database) }
+
     public func onExchange(_ answer: @escaping (String) -> String) {
         exchange = answer
         library.onExchange(answer)

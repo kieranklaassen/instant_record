@@ -68,6 +68,41 @@ final class DevelopmentTests: XCTestCase {
         XCTAssertEqual([], posts)
     }
 
+    func testTheLibrarysPagesAreLentWhileItDrawsAndTheEnginesNever() async throws {
+        let database = folder + "/app.sqlite3"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: database, contents: Data("x".utf8))
+
+        library.lends = FakePages()
+        let drawn = host(engine(found: false))
+        let lent = await ask(drawn)
+        XCTAssertTrue(lent, "a debug build the library draws shares the phone's database, as a release build does")
+        XCTAssertEqual([database], library.lent)
+
+        library.lent = []
+        let developed = host(engine())
+        let kept = await ask(developed)
+        XCTAssertFalse(kept, "the engine's rows are in a database on the Mac")
+        XCTAssertEqual([], library.lent)
+
+        fails["boot"] = .answered(403, Data())
+        let left = await ask(host(engine()))
+        XCTAssertTrue(left, "one that could not be booted leaves the library")
+    }
+
+    private func ask(_ host: AppHost) async -> Bool {
+        await withCheckedContinuation { done in host.lender.open { done.resume(returning: $0.status == 200) } }
+    }
+
+    private final class FakePages: EnginePages {
+        func begin() -> (size: Int, count: Int, version: Int)? { (16, 1, 1) }
+        func read(first: Int, count: Int) -> Data? { nil }
+        func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { false }
+        func rollback() {}
+        func copy(to path: String) -> Bool { false }
+        func close() {}
+    }
+
     func testOneThatCannotBeBootedLeavesTheLibrary() {
         fails["boot"] = .answered(403, Data())
         let engine = engine()
