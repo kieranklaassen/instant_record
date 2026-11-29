@@ -1,5 +1,5 @@
 # InstantRecord configuration.
-# See README.md and compiled/README.md for full details.
+# See docs/guides/configuration.md and compiled/README.md for full details.
 
 InstantRecord.configure do |config|
   # Identify who is making each sync request (for models declaring `sync_scope`
@@ -29,6 +29,6 @@ end
 #   config.instant_record.mount_path = "/instant_record"   # or false to mount manually
 #   config.instant_record.compiled_host = "app.example.com"
 #   config.instant_record.build_on_precompile = :compiled  # publish during assets:precompile
-#   config.instant_record.native_dev = true                # serve app/screens over HTTP in development
+#   bin/rails instant_record:dev                           # edit app/screens and see them at once
 #   config.instant_record.sse_window_seconds = 25.0        # raise under Falcon (e.g. 600.0)
 #   config.instant_record.sse_heartbeat_seconds = 15.0
