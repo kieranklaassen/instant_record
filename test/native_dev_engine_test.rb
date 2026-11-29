@@ -328,6 +328,17 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     assert_equal %w[Salt Tea], texts
   end
 
+  test "open saves the other phone's memory before it clears the client" do
+    ready
+    other = "p#{SecureRandom.hex(4)}"
+    assert call("boot", "sim-#{SecureRandom.hex(8)}", phone: other)["ok"]
+    event = "id: 8\ndata: #{JSON.generate(operation: "create", **note("n2", "Salt"))}\n\n"
+    call("stream", event[0, 20])
+    assert call("open", "sim-#{SecureRandom.hex(8)}", phone: other)["ok"]
+    call("stream", event[20..])
+    assert_equal %w[Salt Tea], texts
+  end
+
   test "a database that is opened begins with no half event" do
     ready
     event = "id: 8\ndata: #{JSON.generate(operation: "create", **note("n2", "Salt"))}\n\n"
@@ -346,6 +357,18 @@ class NativeDevEngineTest < ActiveSupport::TestCase
       assert call("boot", @name)["ok"]
       assert_equal ["Tea"], texts
     end
+  end
+
+  # Its new session holds what the one before held, and is another.
+  test "a phone that boots again after a boot that failed keeps its half event" do
+    ready
+    assert_not call("boot", not_a_database)["ok"]
+    assert call("boot", @name)["ok"]
+    event = "id: 8\ndata: #{JSON.generate(operation: "create", **note("n2", "Salt"))}\n\n"
+    call("stream", event[0, 20])
+    assert call("boot", "sim-#{SecureRandom.hex(8)}", phone: "p#{SecureRandom.hex(4)}")["ok"]
+    call("stream", event[20..])
+    assert_equal %w[Salt Tea], texts
   end
 
   test "what it does not know is said as the library says it" do
