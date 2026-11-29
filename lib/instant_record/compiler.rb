@@ -4,7 +4,7 @@ require "pathname"
 require "tmpdir"
 require_relative "compiler/runner"
 require_relative "compiler/toolchain"
-require_relative "compiler/toolchain_gem"
+require_relative "compiler/packed_toolchain"
 require_relative "compiler/path_scrubber"
 require_relative "compiler/browser_migrations"
 require_relative "compiler/schema_lock"
@@ -37,8 +37,8 @@ module InstantRecord
       Pathname(__dir__).join("../..").realpath
     end
 
-    def self.demo_toolchain(toolchain = nil)
-      Toolchain.resolve(given: toolchain, files: [gem_root.join("compiled/toolchain.env").to_s])
+    def self.demo_toolchain(toolchain = nil, fetch: true)
+      Toolchain.resolve(given: toolchain, fetch: fetch, files: [gem_root.join("compiled/toolchain.env").to_s])
     end
 
     def self.build(root:, toolchain:, endpoint:, models: nil, sync_windows: nil, mount_path: nil, baseline: nil, migration_paths: nil, island: nil, overrides: nil, shell_snapshot: nil)

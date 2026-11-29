@@ -14,7 +14,7 @@ module InstantRecord
 
           Next steps for InstantRecord:
 
-            1. Make the compiler toolchain ready:
+            1. The first compile fetches its tools. To fetch them now:
                  bin/rails instant_record:setup
                (tools you built yourself go in config/instant_record_toolchain.env:
                 compiled/README.md and compiled/toolchain.env.example in the gem).

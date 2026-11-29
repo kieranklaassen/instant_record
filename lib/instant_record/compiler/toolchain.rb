@@ -80,12 +80,17 @@ module InstantRecord
 
       # A toolchain, or an error with the one command to run. In order: the one
       # given, INSTANT_RECORD_TOOLCHAIN, the first of files that is filled in,
-      # the toolchain gem.
-      def self.resolve(given: nil, files: [])
-        find(given: given, files: files) || raise(Missing, "No compiler toolchain. Run #{setup_command}.")
+      # the packed tools, which are fetched when they are not there yet.
+      def self.resolve(given: nil, files: [], fetch: true)
+        found = find(given: given, files: files)
+        return found if found
+
+        raise Missing, PackedToolchain.unavailable || "No compiler toolchain yet. The first compile fetches it, as does #{setup_command}." unless fetch
+
+        PackedToolchain.fetch
       end
 
-      # The same, or nil where there is none.
+      # The same, or nil where there is none. It fetches nothing.
       def self.find(given: nil, files: [])
         named = given || ENV[ENV_NAME]
         unless named.nil? || named.to_s.empty?
@@ -101,8 +106,8 @@ module InstantRecord
           toolchain = load(file)
           return toolchain if toolchain.filled_in?
         end
-        require_relative "toolchain_gem"
-        ToolchainGem.find
+        require_relative "packed_toolchain"
+        PackedToolchain.find
       end
 
       def self.setup_command
@@ -196,7 +201,7 @@ module InstantRecord
       # True where the identity covers the web build's packages.
       def own_web_modules? = false
 
-      # Only a toolchain gem fetches.
+      # Only the packed tools fetch.
       def fetch_downloads
       end
 

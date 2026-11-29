@@ -13,7 +13,7 @@ class NativeSpinelTest < ActiveSupport::TestCase
 
   test "a screen compiled with Spinel prints what CRuby prints" do
     spinel = spinel_binary
-    skip "Install the toolchain gem, or set INSTANT_RECORD_TOOLCHAIN to a toolchain file that names SPINEL_HOME, to run this." unless spinel
+    skip "Fetch the toolchain (rake toolchain:setup), or set INSTANT_RECORD_TOOLCHAIN to a toolchain file that names SPINEL_HOME, to run this." unless spinel
 
     expected, status = Open3.capture2(RbConfig.ruby, SAMPLE, binmode: true)
     assert status.success?

@@ -193,7 +193,7 @@ namespace :instant_record do
     require "instant_record/compiler"
     Rails.application.eager_load!
     report = InstantRecord::Compiler.doctor(
-      toolchain: toolchain.call,
+      toolchain: InstantRecord::Compiler::Toolchain.resolve(files: toolchain_files.call, fetch: false),
       target: args[:target] || :wasm,
       web_dir: Rails.root.join("tmp/instant_record/compiled/web"),
       **schema_options.call,

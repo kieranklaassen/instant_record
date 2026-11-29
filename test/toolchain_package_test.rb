@@ -2,20 +2,19 @@ require "test_helper"
 require "instant_record/compiler"
 require "instant_record/compiler/toolchain_package"
 require "instant_record/compiler/toolchain_setup"
-require "open3"
-require "rubygems/package"
 require "stringio"
 require "tmpdir"
 
 class ToolchainPackageTest < ActiveSupport::TestCase
   Package = InstantRecord::Compiler::ToolchainPackage
-  ToolchainGem = InstantRecord::Compiler::ToolchainGem
+  PackedToolchain = InstantRecord::Compiler::PackedToolchain
   Setup = InstantRecord::Compiler::ToolchainSetup
   BuildError = InstantRecord::Compiler::BuildError
 
   setup do
     @dir = File.realpath(Dir.mktmpdir("toolchain-package"))
-    @saved = %w[INSTANT_RECORD_TOOLCHAIN INSTANT_RECORD_TOOLCHAIN_DIGEST GEM_HOME GEM_PATH XDG_CACHE_HOME].to_h { |name| [name, ENV[name]] }
+    @saved = %w[INSTANT_RECORD_TOOLCHAIN INSTANT_RECORD_TOOLCHAIN_MIRROR INSTANT_RECORD_TOOLCHAIN_OFFLINE XDG_CACHE_HOME].to_h { |name| [name, ENV.delete(name)] }
+    ENV["XDG_CACHE_HOME"] = File.join(@dir, "cache")
   end
 
   teardown do
@@ -23,17 +22,13 @@ class ToolchainPackageTest < ActiveSupport::TestCase
     FileUtils.remove_entry(@dir)
   end
 
-  test "a folder of tools becomes a gem that holds them, their licences, no link and no path of this machine" do
+  test "a folder of tools becomes an archive that holds them, their licences, no link and no path of this machine" do
     path, digest = build(tools("home/someone/tools"))
-    spec = Gem::Package.new(path).spec
-    assert_equal "instant_record-toolchain", spec.name
-    assert_equal Gem::Platform.new(ToolchainGem.platform), spec.platform
-
-    out = File.join(@dir, "out")
-    Gem::Package.new(path).extract_files(out)
+    assert_equal "instant_record-toolchain-0.1.0-#{PackedToolchain.platform}.tar.gz", File.basename(path)
+    out = PackedToolchain.fetch(lock: lock(path, digest), file: path).dir
     data = JSON.parse(File.read(File.join(out, "toolchain.json")))
     assert_equal digest, data["digest"]
-    assert_equal ToolchainGem.digest_of(data), digest
+    assert_equal PackedToolchain.digest_of(data), digest
     assert_equal "3.54.1", data["parts"]["sqlite"]
 
     files = data["files"].map(&:first)
@@ -45,13 +40,18 @@ class ToolchainPackageTest < ActiveSupport::TestCase
       refute File.symlink?(file), file
       refute_includes File.binread(file), @dir, file if File.file?(file)
     end
-    assert_empty ToolchainGem.new(dir: out, data: data).altered
+    assert_empty PackedToolchain.new(dir: out, data: data).altered
   end
 
   test "the same tools at another path under a home of the same length give the same digest" do
-    one = build(tools("home/someone/tools")).last
-    two = build(tools("home/anybody/tools"), home: "home/anybody").last
-    assert_equal one, two
+    before = ENV["SOURCE_DATE_EPOCH"]
+    one, two = [["1000000000", "someone"], ["1500000000", "anybody"]].map do |epoch, who|
+      ENV["SOURCE_DATE_EPOCH"] = epoch
+      build(tools("home/#{who}/tools"), home: "home/#{who}").tap { assert_equal epoch, ENV["SOURCE_DATE_EPOCH"] }
+    end
+    ENV["SOURCE_DATE_EPOCH"] = before
+    assert_equal one.last, two.last
+    assert_equal(*[one, two].map { |path, _| Digest::SHA256.file(path).hexdigest })
   end
 
   test "a tool that is missing, an SDK of another version and packages of another lock are named" do
@@ -77,59 +77,17 @@ class ToolchainPackageTest < ActiveSupport::TestCase
     assert_raises(BuildError) { Package.wasi_download("x86_64-plan9") }
   end
 
-  test "the gem of no platform holds no tools" do
-    path = Package.new(toolchain: nil, out_dir: "#{@dir}/pkg", out: StringIO.new).build
-    spec = Gem::Package.new(path).spec
-    assert_equal "ruby", spec.platform
-    refute_includes spec.files, "toolchain.json"
-  end
-
-  test "neither gemspec makes RubyGems warn" do
-    Package.new(toolchain: nil, out_dir: "#{@dir}/pkg", out: StringIO.new).build
-    output, status = Open3.capture2e({ "RUBYOPT" => nil }, "gem", "build", "instant_record-toolchain.gemspec", "--output", "#{@dir}/x.gem", chdir: "#{@dir}/pkg/stage-ruby")
-    assert status.success?, output
-    refute_match(/WARNING/, output)
-  end
-
-  test "setup refuses a gem that is not the toolchain, is broken, or is not pinned, before RubyGems installs it" do
-    assert_match(/No gem at/, assert_raises(BuildError) { setup_with("#{@dir}/none.gem") }.message)
-    File.write("#{@dir}/broken.gem", "no")
-    assert_match(/not a whole gem/, assert_raises(BuildError) { setup_with("#{@dir}/broken.gem") }.message)
-
-    path, = build(tools("home/someone/tools"))
-    ENV["GEM_HOME"] = "#{@dir}/gems"
-    assert_match(/pinned/, assert_raises(BuildError) { setup_with(path) }.message)
-    refute Dir.exist?("#{@dir}/gems/gems")
-  end
-
-  test "setup refuses a pinned list with another file beside it, changed bytes, or something to run" do
+  test "setup takes a copy of the pinned archive, and no other" do
     path, digest = build(tools("home/someone/tools"))
-    ENV["INSTANT_RECORD_TOOLCHAIN_DIGEST"] = digest
-    ENV["GEM_HOME"] = "#{@dir}/gems"
-    stage = "#{@dir}/pkg-home-someone/stage-#{ToolchainGem.platform}"
-    {
-      /rubygems_plugin.rb is not listed/ => -> { File.write("#{stage}/rubygems_plugin.rb", "exit") },
-      /sqlite3.c has other bytes/ => -> { File.delete("#{stage}/rubygems_plugin.rb"); File.write("#{stage}/sqlite/sqlite3.c", "d") },
-      /names rails/ => lambda {
-        File.write("#{stage}/sqlite/sqlite3.c", "c")
-        spec = "#{stage}/instant_record-toolchain.gemspec"
-        File.write(spec, File.read(spec).sub(/^end\s*\z/, %(  spec.bindir = "spinel/bin"\n  spec.executables = ["rails"]\n  spec.files += ["spinel/bin/rails"]\nend\n)))
-        File.write("#{stage}/spinel/bin/rails", "#!ruby")
-      }
-    }.each do |message, change|
-      change.call
-      output, status = Open3.capture2e({ "RUBYOPT" => nil, "INSTANT_RECORD_TOOLCHAIN_PLATFORM" => ToolchainGem.platform }, "gem", "build", "instant_record-toolchain.gemspec", "--output", path, chdir: stage)
-      assert status.success?, output
-      assert_match message, assert_raises(BuildError) { setup_with(path) }.message
-      refute Dir.exist?("#{@dir}/gems/gems")
-    end
-  end
-
-  test "setup with a gem of another version says what to do, and does not send the reader in a circle" do
-    stub_singleton(ToolchainGem, :find, -> { raise ToolchainGem::Refused, "another version" }) do
-      ENV.delete("INSTANT_RECORD_TOOLCHAIN")
-      message = assert_raises(ToolchainGem::Refused) { Setup.new(out: StringIO.new).run }.message
-      assert_match(/another version.*GEM=/m, message)
+    assert_raises(BuildError) { setup_with("#{@dir}/none.tar.gz") }
+    assert_match(/is not the pinned toolchain/, assert_raises(BuildError) { setup_with(path) }.message) if PackedToolchain.lock.dig("platforms", PackedToolchain.platform)
+    pinned = lock(path, digest)
+    stub_singleton(PackedToolchain, :lock, -> { pinned }) do
+      out = StringIO.new
+      ENV["INSTANT_RECORD_TOOLCHAIN_OFFLINE"] = "1"
+      # Its SDK is fetched next, and there is no network.
+      assert_match(/wasi-sdk is not in/, assert_raises(BuildError) { Setup.new(archive: path, out: out).run }.message)
+      assert PackedToolchain.find
     end
   end
 
@@ -141,15 +99,13 @@ class ToolchainPackageTest < ActiveSupport::TestCase
   end
 
   test "setup with nothing says what to give it, and takes a toolchain.env as it is" do
-    stub_singleton(ToolchainGem, :find, -> {}) do
-      ENV.delete("INSTANT_RECORD_TOOLCHAIN")
-      message = assert_raises(InstantRecord::Compiler::Toolchain::Missing) { Setup.new(out: StringIO.new).run }.message
-      assert_includes message, "GEM="
-      assert_includes message, "FROM="
+    unpublished = { "version" => "0.1.0", "platforms" => {} }
+    stub_singleton(PackedToolchain, :lock, -> { unpublished }) do
+      assert_match(/toolchain.env/, assert_raises(InstantRecord::Compiler::Toolchain::Missing) { Setup.new(out: StringIO.new).run }.message)
       out = StringIO.new
       Setup.new(files: [tools("home/someone/tools")], out: out).run
       assert_match(/^Ready.*toolchain.env, digest \h{64}/, out.string)
-      File.delete(File.join(File.dirname(tools("home/someone/bare")), "wasi/VERSION"))
+      tools("home/someone/bare")
       bare = "#{@dir}/bare.env"
       File.write(bare, File.read("#{@dir}/home/someone/bare/toolchain.env").lines.grep_v(/WASI_SDK|WEB_NODE/).join)
       out = StringIO.new
@@ -176,7 +132,11 @@ class ToolchainPackageTest < ActiveSupport::TestCase
     end
   end
 
-  def setup_with(path) = Setup.new(gem_file: path, out: StringIO.new).run
+  def setup_with(path) = Setup.new(archive: path, out: StringIO.new).run
+
+  def lock(path, digest)
+    { "version" => "0.1.0", "platforms" => { PackedToolchain.platform => { "archive" => Digest::SHA256.file(path).hexdigest, "digest" => digest } } }
+  end
 
   # strip and codesign need real programs, and these are text.
   def build(env, home: "home/someone")

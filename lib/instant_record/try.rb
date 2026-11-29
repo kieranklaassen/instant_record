@@ -61,14 +61,14 @@ module InstantRecord
       File.open(out, "wb") do |file|
         gzip = Zlib::GzipWriter.new(file, Zlib::BEST_COMPRESSION)
         gzip.mtime = 1
-        Gem::Package::TarWriter.new(gzip) do |tar|
+        Compiler::PinnedArchive.dated { Gem::Package::TarWriter.new(gzip) do |tar|
           names.each do |name|
             next if COPIES.include?(File.extname(name))
 
             body = File.binread(File.join(site, name))
             tar.add_file_simple(name, 0o644, body.bytesize) { |entry| entry.write(body) }
           end
-        end
+        end }
         gzip.finish
       end
       out
