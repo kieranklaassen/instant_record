@@ -126,7 +126,8 @@ module InstantRecord
           previous = session.path
           begin
             session.path = prepared(name)
-            enter(session, connect: true)
+            resume(session)
+            connect(session.path)
           rescue *FAILURES
             # Its screens go on working in the one it had.
             session.path = previous
@@ -145,20 +146,25 @@ module InstantRecord
           replica.path
         end
 
-        # Put back what the client held in memory for this phone, and its database.
-        def enter(session, connect: false)
-          if @current != session
-            @current.memory = remembered if @current
-            forget
-            session.memory.each { |name, value| InstantRecord::Client.instance_variable_set(name, value) }
-            @current = session
-          end
-          return if !connect && @connected == session.path
-
+        def enter(session)
+          resume(session)
           # The schema may have changed since.
-          prepared(File.basename(session.path, ".sqlite3")) unless connect
-          Boot::OnlyReplicas.open(session.path)
-          @connected = session.path
+          connect(prepared(File.basename(session.path, ".sqlite3"))) unless @connected == session.path
+        end
+
+        # Put back what the client held in memory for this phone.
+        def resume(session)
+          return if @current == session
+
+          @current.memory = remembered if @current
+          forget
+          session.memory.each { |name, value| InstantRecord::Client.instance_variable_set(name, value) }
+          @current = session
+        end
+
+        def connect(path)
+          Boot::OnlyReplicas.open(path)
+          @connected = path
           settle_models
         end
 
