@@ -1,5 +1,15 @@
 require "test_helper"
 
+ActiveRecord::Schema.define do
+  create_table :dated_items, id: :string, force: true do |t|
+    t.string :title
+    t.datetime :due_at
+    t.integer :server_version, null: false, default: 0
+    t.string :sync_state, null: false, default: "synced"
+    t.timestamps
+  end
+end
+
 # A compiled model's attributes hold a time as its column stores it: UTC, with no
 # zone written. Such a time gets into snapshots and queued mutations, and the client
 # reads it back on a machine in any zone. CRuby's own attributes always carry a zone,
@@ -25,6 +35,7 @@ class ZonelessTimesTest < Minitest::Test
     @model = syncable_model("Note")
     InstantRecord.sync(@model)
     InstantRecord::Client.notifier = SilentNotifier.new
+    ActiveRecord::Base.connection.execute("DELETE FROM dated_items")
     reset_instant_record_tables!
   end
 
@@ -149,6 +160,104 @@ class ZonelessTimesTest < Minitest::Test
     end
   end
 
+  def test_a_pending_edit_of_a_time_stands_unless_the_server_changed_that_time
+    dated = syncable_model("Dated") { self.table_name = "dated_items" }
+    InstantRecord.sync(dated)
+    each_zone_and_time do |at, label, id|
+      { "another column" => [at, at + 7200], "that time" => [at + 3600, at + 3600] }.each do |changed, (due, expected)|
+        row = "#{id}-#{changed}"
+        in_browser { InstantRecord::Client.apply_change(dated_change(row, Time.now.utc - 60, "first", 1, due: at)) }
+        in_browser { dated.find(row).update!(due_at: at + 7200) }
+        write_snapshot_without_zones(row, type: "Dated", columns: %w[due_at created_at updated_at])
+
+        in_browser { InstantRecord::Client.apply_change(dated_change(row, Time.now.utc + 2, "server", 2, due: due)) }
+
+        note = dated.find(row)
+        assert_equal ["server", expected], [note.title, note.due_at.to_time.utc], "#{label}: the server changed #{changed}"
+      end
+    end
+  end
+
+  # A text column may hold what looks like a time: it is compared as written, unless one
+  # text is the other's stored form.
+  def test_a_pending_edit_of_a_text_column_gives_way_to_any_newer_text
+    {
+      "no such month" => ["2026-13-01 10:00:00", "2026-14-01 10:00:00"],
+      "no such hour" => ["2026-01-01 25:00:00", "2026-01-01 26:00:00"],
+      "no such month, one with a zone" => ["2026-13-01 10:00:00", "2026-14-01T10:00:00Z"],
+      "no text before" => [nil, "2026-06-01 10:00:00"],
+      "words and the same time" => ["June 1 2026 10:00:00", "2026-06-01T10:00:00Z"],
+      "one time at two offsets" => ["2026-06-01T10:00:00+00:00", "2026-06-01T12:00:00+02:00"],
+      "a day its month does not have" => ["2026-02-30 10:00:00", "2026-03-02 10:00:00"],
+      "the end of a day" => ["2026-06-01 24:00:00", "2026-06-02 00:00:00"],
+      "the sixtieth second" => ["2026-06-01 10:00:60", "2026-06-01 10:01:00"],
+      "one time with and without a fraction" => ["2026-06-01 10:00:00", "2026-06-01 10:00:00.000"]
+    }.each.with_index do |(label, (was, now)), index|
+      row = "text-#{index}"
+      in_browser { InstantRecord::Client.apply_change(change(row, Time.now.utc - 60, was, 1, clock: true)) }
+      in_browser { @model.find(row).update!(title: "pending") }
+
+      in_browser { InstantRecord::Client.apply_change(change(row, Time.now.utc + 2, now, 2, clock: true)) }
+
+      assert_equal now, @model.find(row).title, label
+    end
+  end
+
+  # A branch's approved edit, or one kept through a rebuild of the database, is queued
+  # with no clock: the server orders it by its time.
+  def test_the_server_takes_an_edit_with_no_clock_made_after_the_row_changed
+    each_app_zone do |zone|
+      id = "later-#{zone}"
+      seed_on_server(id, minutes_ago: 30)
+
+      result = push(id, 1, minutes_ago: 1)
+
+      assert_equal [nil, "client"], [result[:skipped], @model.find(id).title], zone
+    end
+  end
+
+  def test_the_server_drops_an_edit_with_no_clock_made_before_the_column_changed
+    each_app_zone do |zone|
+      id = "earlier-#{zone}"
+      seed_on_server(id, minutes_ago: 60)
+      push(id, 1, minutes_ago: 5, title: "other", clock: true)
+
+      result = push(id, 1, minutes_ago: 30)
+
+      assert_equal [true, "other"], [result[:skipped], @model.find(id).title], zone
+    end
+  end
+
+  def test_the_server_keeps_the_time_an_edit_names_without_a_zone
+    each_app_zone do |zone|
+      id = "kept-#{zone}"
+      seed_on_server(id, minutes_ago: 30)
+      at = Time.now.utc.round(6) - 60
+
+      push(id, 1, at: at)
+
+      assert_equal at, @model.find(id).updated_at.to_time.utc, zone
+    end
+  end
+
+  # Any other form of updated_at is ordered and stored as one and the same time.
+  def test_the_server_orders_and_stores_a_date_alone_as_utc
+    day = Time.now.utc.to_date - 1
+    midnight = Time.utc(day.year, day.month, day.day)
+    each_app_zone do |zone|
+      { "before" => [midnight - 3600, "client"], "after" => [midnight + 3600, "first"] }.each do |label, (changed_at, title)|
+        id = "date-#{label}-#{zone}"
+        seed_on_server(id, minutes_ago: (Time.now.utc - changed_at) / 60)
+
+        push(id, 1, at: midnight, text: day.iso8601)
+
+        note = @model.find(id)
+        assert_equal title, note.title, "#{zone}: the row changed #{label}"
+        assert_equal midnight, note.updated_at.to_time.utc, zone if label == "before"
+      end
+    end
+  end
+
   private
 
   def each_zone_and_time
@@ -159,6 +268,36 @@ class ZonelessTimesTest < Minitest::Test
     end
   ensure
     ENV["TZ"] = zone_before
+  end
+
+  # Rails casts an assigned time in the app's zone.
+  def each_app_zone
+    zone_before = Time.zone
+    @model.time_zone_aware_attributes = true
+    @model.reset_column_information
+    ZONES.each do |zone|
+      Time.zone = zone
+      on_server { yield zone }
+    end
+  ensure
+    Time.zone = zone_before
+  end
+
+  def seed_on_server(id, minutes_ago:)
+    at = Time.now.utc - minutes_ago * 60
+    InstantRecord::MutationApplier.apply(
+      mutation_id: "create-#{id}", record_type: "Note", record_id: id, operation: "create",
+      changes: { "title" => "first", "updated_at" => at.iso8601(6) }, hlc: InstantRecord::HLC.from_time(at, node: "seed")
+    )
+  end
+
+  def push(id, base_version, minutes_ago: nil, at: Time.now.utc - minutes_ago * 60, title: "client", clock: false, text: stored(at))
+    mutation = {
+      mutation_id: "#{title}-#{id}", record_type: "Note", record_id: id, operation: "update", base_version: base_version,
+      changes: { "title" => title, "updated_at" => text }
+    }
+    mutation[:hlc] = InstantRecord::HLC.from_time(at, node: "other") if clock
+    InstantRecord::MutationApplier.apply(mutation)
   end
 
   # The text a datetime(6) column holds.
@@ -182,13 +321,19 @@ class ZonelessTimesTest < Minitest::Test
     @model.find(id)
   end
 
-  def write_snapshot_without_zones(id)
+  def dated_change(id, at, title, version, due:)
+    event = change(id, at, title, version, clock: true).merge("type" => "Dated")
+    event["attributes"] = event["attributes"].except("state", "owner").merge("due_at" => due.iso8601(6))
+    event
+  end
+
+  def write_snapshot_without_zones(id, type: "Note", columns: %w[created_at updated_at])
     rebaser = InstantRecord::Client::Rebaser
-    snapshot = rebaser.confirmed_snapshot("Note", id)
+    snapshot = rebaser.confirmed_snapshot(type, id)
     %w[attributes initial_attributes].each do |part|
-      %w[created_at updated_at].each { |column| snapshot[part][column] = stored(Time.parse(snapshot[part][column]).utc) }
+      columns.each { |column| snapshot[part][column] = stored(Time.parse(snapshot[part][column]).utc) }
     end
-    rebaser.send(:write_confirmed_snapshot, "Note", id, snapshot)
+    rebaser.send(:write_confirmed_snapshot, type, id, snapshot)
   end
 
   def advance(snapshot, mutation, changes)
