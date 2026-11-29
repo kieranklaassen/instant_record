@@ -21,6 +21,7 @@ export function createWriteStatusesStore({ recordType, call, onChange = () => {}
   let error = null
   let timer = null
   let asked = 0
+  let reading = 0
 
   const snapshot = () => ({ statuses, error })
   const of = (id) => statuses[String(id)] || NO_WRITE
@@ -58,10 +59,13 @@ export function createWriteStatusesStore({ recordType, call, onChange = () => {}
       return { ok: true, statuses: [] }
     }
     let reply
+    reading++
     try {
       reply = await call({ action: "write_statuses", type: recordType, ids })
     } catch (failure) {
       reply = { ok: false, error: failure?.message || String(failure) }
+    } finally {
+      reading--
     }
     // A later question has been asked: its answer counts.
     if (turn !== asked) return reply
@@ -75,11 +79,13 @@ export function createWriteStatusesStore({ recordType, call, onChange = () => {}
     return reply
   }
 
-  async function act(action, id, overrides = {}) {
+  // On the write that was shown, and on no later one: `shown` is its mutation_id.
+  async function act(action, id, overrides = {}, shown = of(id).mutation_id) {
     asked++
+    const overtaken = reading > 0
     let reply
     try {
-      reply = await call({ action: `write_${action}`, type: recordType, id: String(id), overrides })
+      reply = await call({ action: `write_${action}`, type: recordType, id: String(id), mutation_id: shown || "", overrides })
     } catch (failure) {
       reply = { ok: false, error: failure?.message || String(failure) }
     }
@@ -88,6 +94,10 @@ export function createWriteStatusesStore({ recordType, call, onChange = () => {}
       keep(reply.statuses)
     } else {
       error = reply?.error || "The write could not be changed"
+      // The read this overtook is not counted, and nothing else will ask again.
+      const said = error
+      if (overtaken) await refresh()
+      error = said
     }
     onChange(snapshot())
     return reply
@@ -104,7 +114,7 @@ export function createWriteStatusesStore({ recordType, call, onChange = () => {}
       ids = list
       return refresh()
     },
-    amend: (id, overrides) => act("amend", id, overrides),
+    amend: (id, overrides, shown) => act("amend", id, overrides, shown),
     retry: (id) => act("retry", id),
     letGo: (id) => act("let_go", id),
     // What was watched is asked about anew by the next `watch`.

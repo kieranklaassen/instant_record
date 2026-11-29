@@ -187,6 +187,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         // route of the app's. Then back to the page it stood on.
         if !drawn, method == "POST", let app, let form = WriteForm(path: url.path, mount: mount, body: text) {
             if let problem = await app.take(form) {
+                if turbo { return Answer(url: url, status: 422, headers: ["Content-Type": "text/vnd.turbo-stream.html; charset=utf-8"], body: Data(form.failureStream(problem).utf8)) }
                 return Answer(url: url, status: 422, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(form.failure(problem).utf8))
             }
             let back = URL(string: form.returnTo, relativeTo: Self.root)?.absoluteURL ?? Self.root

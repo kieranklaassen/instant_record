@@ -12,6 +12,8 @@ public struct WriteStatus: Equatable {
     public let label: String
     public let recordType: String
     public let recordId: String
+    /// The write this is about: an action is on it, and on no later one.
+    public let mutation: String
     public let at: Date?
     /// When a held write is let on its way.
     public let releaseAt: Date?
@@ -28,6 +30,7 @@ public struct WriteStatus: Equatable {
         label = facts["label"] ?? ""
         recordType = facts["type"] ?? ""
         recordId = facts["id"] ?? ""
+        mutation = facts["mutation"] ?? ""
         at = facts["at"].flatMap(Moment.date)
         releaseAt = facts["release_at"].flatMap(Moment.date)
         reason = facts["reason"] ?? ""
@@ -43,7 +46,7 @@ public struct WriteStatus: Equatable {
     /// The same, once a hold has run out by the clock alone.
     func after(_ moment: Date) -> WriteStatus {
         guard state == .held, let releaseAt, releaseAt <= moment else { return self }
-        var facts = ["state": "waiting", "label": "Saved on this device. Waiting for the server.", "type": recordType, "id": recordId, "returned": String(returned)]
+        var facts = ["state": "waiting", "label": "Saved on this device. Waiting for the server.", "type": recordType, "id": recordId, "mutation": mutation, "returned": String(returned)]
         // It may be on its way, so it is not changed from here before it is read again.
         for (name, value) in wrote { facts["wrote:" + name] = value }
         return WriteStatus(facts)
@@ -64,6 +67,7 @@ struct WriteForm: Equatable {
     let action: WriteAction
     let type: String
     let id: String
+    let mutation: String
     let overrides: [String: String]
     let returnTo: String
 
@@ -85,6 +89,7 @@ struct WriteForm: Equatable {
         self.action = action
         self.type = type
         self.id = id
+        mutation = fields["mutation_id"] ?? ""
         self.overrides = overrides
         let back = fields["return_to"] ?? "/"
         returnTo = back.hasPrefix("/") && !back.hasPrefix("//") && !back.contains("\\") ? back : "/"
@@ -97,6 +102,17 @@ struct WriteForm: Equatable {
             text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: "\"", with: "&quot;")
         }
         return "<!doctype html><title>Not changed</title><p role=\"alert\">\(safe(problem))</p><p><a href=\"\(safe(returnTo))\">Back</a></p>"
+    }
+
+    /// The same for Turbo, beside the form, which keeps what was typed.
+    func failureStream(_ problem: String) -> String {
+        func safe(_ text: String) -> String {
+            text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "'", with: "&#39;")
+        }
+        func quoted(_ text: String) -> String { "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+        let form = "[data-write-type=\(quoted(type))][data-write-id=\(quoted(id))] form[data-write-action=\(quoted(action.rawValue))]"
+        return "<turbo-stream action=\"remove\" targets=\"\(safe(form)) [data-write-failure]\"></turbo-stream>"
+            + "<turbo-stream action=\"prepend\" targets=\"\(safe(form))\"><template><p role=\"alert\" data-write-failure>\(safe(problem))</p></template></turbo-stream>"
     }
 
     /// A page of the library's that shows a write still to be answered.
@@ -132,7 +148,7 @@ struct WriteStanding: View {
         }
         .sheet(item: $amending) { one in
             AmendSheet(status: one.status, fields: one.fields, theme: theme) { values, done in
-                host.changeWrite(.amend, type: one.status.recordType, id: one.status.recordId, overrides: values, done: done)
+                host.changeWrite(.amend, type: one.status.recordType, id: one.status.recordId, mutation: one.status.mutation, overrides: values, done: done)
             }
         }
     }
@@ -169,7 +185,7 @@ struct WriteStanding: View {
     }
 
     private func change(_ action: WriteAction, _ status: WriteStatus) {
-        host.changeWrite(action, type: status.recordType, id: status.recordId)
+        host.changeWrite(action, type: status.recordType, id: status.recordId, mutation: status.mutation)
     }
 
     private func symbol(_ state: WriteStatus.State) -> String {

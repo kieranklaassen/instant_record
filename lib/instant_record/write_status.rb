@@ -66,6 +66,8 @@ module InstantRecord
 
     # One sentence for a person. See LABELS.
     def label
+      return "The server did not confirm it." if @kind == "failed"
+
       LABELS.fetch(@state, "")
     end
 
@@ -143,6 +145,7 @@ module InstantRecord
       out["label"] = label
       out["type"] = @record_type
       out["id"] = @record_id
+      out["mutation"] = @mutation_id
       out["at"] = WriteStatus.stamp(@at).to_s
       out["release_at"] = WriteStatus.stamp(@release_at).to_s
       out["reason"] = @reason
@@ -213,6 +216,8 @@ module InstantRecord
       @returned = returned.size
       if waiting.any?
         read_queued(waiting.last, now)
+        # There is no row to change until what created it is sent again.
+        @actions.delete("amend") if returned.any? { |notice| notice.operation == "create" }
       elsif returned.any?
         read_returned(returned)
       elsif settled_at
@@ -230,7 +235,8 @@ module InstantRecord
     # -- Acting, from a page, a worker or an app: one JSON-ready answer.
 
     # `input` has "action" ("write_statuses", "write_amend", "write_retry" or
-    # "write_let_go"), "type", and "ids" or "id" and "overrides".
+    # "write_let_go"), "type", and "ids" or "id" and "overrides". With
+    # "mutation_id" it acts on the write that was shown, and on no later one.
     def self.answer(input)
       action = input["action"].to_s
       type = input["type"].to_s
@@ -240,7 +246,11 @@ module InstantRecord
         return { "ok" => true, "statuses" => list.map { |status| status.as_status } }
       end
 
-      status = act_on(find(type, input["id"].to_s), action, input["overrides"])
+      shown = input["mutation_id"].to_s
+      standing = find(type, input["id"].to_s)
+      raise ArgumentError, "This write has changed since it was shown" unless shown.empty? || shown == standing.mutation_id
+
+      status = act_on(standing, action, input["overrides"])
       {
         "ok" => true,
         "action" => action,
@@ -419,6 +429,20 @@ module InstantRecord
       @actions = last.operation == "destroy" ? %w[retry let_go] : %w[amend retry let_go]
     end
 
+    def row?
+      model = InstantRecord.synced_model(@record_type)
+      !model.nil? && !model.find_by(id: @record_id).nil?
+    end
+
+    # The columns that writes still queued on the record hold, as they stand.
+    def queued_changes
+      out = {}
+      OutboxMutation.where(record_type: @record_type, record_id: @record_id).ordered.each do |mutation|
+        out = out.merge(written(mutation.changes_payload)) unless mutation.mutator?
+      end
+      out
+    end
+
     # What a person wrote, without the gem's own columns.
     def written(payload)
       out = {}
@@ -480,12 +504,14 @@ module InstantRecord
     # away with it.
     def resend(changes)
       SyncNotice.transaction do
+        unconfirmed = WriteStatus.failed_notices(@record_type).map { |notice| notice.mutation_id.to_s }
         notices = WriteStatus.claim_notices(@record_type, @record_id)
         last = notices.last
         raise ArgumentError, "Nothing has come back" unless last
 
         if last.operation == "mutator"
-          last.retry!(changes)
+          same = changes.empty? && unconfirmed.include?(last.mutation_id.to_s) ? last.mutation_id.to_s : nil
+          last.retry!(changes, mutation_id: same)
         else
           rows = notices.reject { |notice| notice.operation == "mutator" }
           base = last
@@ -494,7 +520,23 @@ module InstantRecord
             base = rows.find { |notice| notice.operation == "create" } || last
             rows.each { |notice| merged = merged.merge(SyncNotice.normalize_hash(notice.attempted_changes)) }
           end
-          base.retry!(merged.merge(changes))
+          newer = queued_changes
+          if base.operation == "destroy"
+            raise ArgumentError, "A newer change of this record is waiting" if newer.any?
+          elsif base.operation == "create"
+            merged = merged.merge(newer)
+          else
+            raise ArgumentError, "The record is gone" if SyncNotice.normalize_hash(base.server_attributes).empty? && !row?
+            # What was written since stays.
+            merged = merged.reject { |name, _value| newer.key?(name) }
+          end
+          sent = merged.merge(changes)
+          if newer.any? && base.operation == "update" && written(sent).empty?
+            base.dismiss!
+          else
+            base.update!(attempted_changes: merged) unless newer.empty?
+            base.retry!(sent)
+          end
           rows.each { |notice| notice.dismiss! unless notice.id == base.id }
         end
       end

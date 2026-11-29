@@ -25,6 +25,7 @@
           <%= form_with url: "#{write_status.base_path}/amend", method: :post, data: { write_action: "amend" } do %>
             <input type="hidden" name="record_type" value="<%= write_status.standing.record_type %>">
             <input type="hidden" name="record_id" value="<%= write_status.standing.record_id %>">
+            <input type="hidden" name="mutation_id" value="<%= write_status.standing.mutation_id %>">
             <input type="hidden" name="return_to" value="<%= write_status.return_to %>">
             <% write_status.amendable.each do |name| %>
               <label><%= name %> <textarea name="overrides[<%= name %>]" rows="2"><%= write_status.standing.wrote[name].to_s %></textarea></label>
@@ -37,6 +38,7 @@
         <%= form_with url: "#{write_status.base_path}/retry", method: :post, data: { write_action: "retry" } do %>
           <input type="hidden" name="record_type" value="<%= write_status.standing.record_type %>">
           <input type="hidden" name="record_id" value="<%= write_status.standing.record_id %>">
+          <input type="hidden" name="mutation_id" value="<%= write_status.standing.mutation_id %>">
           <input type="hidden" name="return_to" value="<%= write_status.return_to %>">
           <button type="submit">Retry</button>
         <% end %>
@@ -45,6 +47,7 @@
         <%= form_with url: "#{write_status.base_path}/let_go", method: :post, data: { write_action: "let_go" } do %>
           <input type="hidden" name="record_type" value="<%= write_status.standing.record_type %>">
           <input type="hidden" name="record_id" value="<%= write_status.standing.record_id %>">
+          <input type="hidden" name="mutation_id" value="<%= write_status.standing.mutation_id %>">
           <input type="hidden" name="return_to" value="<%= write_status.return_to %>">
           <button type="submit"><%= write_status.standing.held? ? "Undo" : "Let go" %></button>
         <% end %>

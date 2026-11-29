@@ -85,7 +85,9 @@ class Note < ApplicationRecord
 end
 ```
 
-It runs on the device only, once for each write that came back. It does not run on the server. An error in it is logged and the sync goes on. Do not `retry!` in it without a limit: a write the server always refuses would come back each time.
+It runs on the device only, once for each write that came back. It does not run on the server. An error in it is logged and the sync goes on. Do not `retry!` in it without a limit: a write the server always refuses would come back each time. A retry never takes the place of a newer change that is still queued.
+
+An action is on the write that was shown. When another has been made since, it is refused and says so.
 
 ## Several writes on one record
 

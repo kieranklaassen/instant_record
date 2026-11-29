@@ -37,7 +37,7 @@ module InstantRecord
     # A record's own write (InstantRecord::WriteStatus): amend, retry or let go.
     def write
       answer do
-        WriteStatus.answer("action" => params[:write].to_s, "type" => params[:record_type].to_s, "id" => params[:record_id].to_s, "overrides" => override_params)
+        WriteStatus.answer("action" => params[:write].to_s, "type" => params[:record_type].to_s, "id" => params[:record_id].to_s, "mutation_id" => params[:mutation_id].to_s, "overrides" => override_params)
       end
     end
 

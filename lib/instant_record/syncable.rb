@@ -426,7 +426,8 @@ module InstantRecord
       kept = mutation.changes_payload || {}
       if mutation.operation == "update"
         current = InstantRecord.wire_attributes(attributes)
-        kept = kept.select { |name, value| current[name] == value }
+        # A date or a decimal in the payload is text by now, and is not here.
+        kept = kept.select { |name, value| current[name] == value || (!value.nil? && !current[name].nil? && current[name].to_s == value.to_s) }
       end
       mutation.update!(changes_payload: kept.merge(changes))
       InstantRecord::HLC.set_mutation_hlc(mutation.id, hlc)

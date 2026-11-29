@@ -85,6 +85,14 @@ final class WriteStatusTests: XCTestCase {
         XCTAssertFalse(WriteForm.shown(in: "<div data-write-state=\"settled\">"))
     }
 
+    func testARefusalIsPutBesideItsFormAndHoldsNoMarkup() throws {
+        let form = try XCTUnwrap(WriteForm(path: "/ir/sync_notices/writes/amend", mount: "/ir", body: "record_type=Note&record_id=a%22%5D&mutation_id=m1"))
+        XCTAssertEqual("m1", form.mutation)
+        let stream = form.failureStream("<b>Title</b> can't")
+        XCTAssertTrue(stream.contains("&lt;b>Title&lt;/b> can&#39;t"))
+        XCTAssertTrue(stream.contains("[data-write-id=&quot;a\\&quot;]&quot;]"), stream)
+    }
+
     func testAFormGoesBackToAPageOfThisAppOnly() {
         func back(_ to: String) -> String? { WriteForm(path: "/ir/sync_notices/writes/retry", mount: "/ir", body: "record_type=A&record_id=1&return_to=" + to)?.returnTo }
         XCTAssertEqual("/notes", back("/notes"))

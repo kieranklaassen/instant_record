@@ -704,11 +704,11 @@ test("how writes stand is read without a save, and an action or a form saves and
   assert.ok(tab.messages.some(m => m.type === "records_changed"));
 
   const form = fields => ({ method: "POST", path: "/instant_record/sync_notices/writes/amend", body: new URLSearchParams(fields).toString(), contentType: "application/x-www-form-urlencoded" });
-  const fields = { record_type: "Note", record_id: "n 1", return_to: "/notes" };
+  const fields = { record_type: "Note", record_id: "n 1", mutation_id: "m1", return_to: "/notes" };
   const sent = await tab.rpc("request", form({ ...fields, "overrides[title]": "tea & milk" }));
   assert.equal(sent.status, 303);
   assert.deepEqual(sent.headers, [["Location", "/notes"]]);
-  assert.deepEqual(sent.noticeResult.asked.at(-1), { action: "write_amend", type: "Note", id: "n 1", overrides: { title: "tea & milk" } });
+  assert.deepEqual(sent.noticeResult.asked.at(-1), { action: "write_amend", type: "Note", id: "n 1", mutation_id: "m1", overrides: { title: "tea & milk" } });
 
   const refused = await tab.rpc("request", form({ ...fields, "overrides[title]": "" }));
   assert.equal(refused.status, 422);

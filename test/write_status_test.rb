@@ -538,7 +538,106 @@ class WriteStatusTest < Minitest::Test
     end
   end
 
+  def test_an_unconfirmed_action_sent_again_as_it_was_keeps_its_id_and_a_changed_one_does_not
+    model = @model
+    @model.define_singleton_method(:rename_note) { |args| model.find(args["id"]).update!(title: args["title"]) }
+    @model.sync_action :rename_note
+    in_browser do
+      note = settled_note
+      again = lambda do |changes|
+        InstantRecord.mutate("Note.rename_note", { "id" => note.id, "title" => "Renamed" })
+        sent = InstantRecord::OutboxMutation.sole
+        fail_on_server(sent)
+        status = note.reload.write_status
+        assert_equal "The server did not confirm it.", status.label
+        changes.empty? ? status.retry! : status.amend!(changes)
+        now = InstantRecord::OutboxMutation.sole
+        now.destroy!
+        [sent.id, now.id]
+      end
+      assert_equal(*again.call({}))
+      refute_equal(*again.call({ "title" => "Other" }))
+    end
+  end
+
+  # -- Beside a newer change.
+
+  def test_a_retry_leaves_a_newer_queued_edit_as_it_is
+    model = syncable_model("Note") { on_returned_write { |status| status.retry! } }
+    InstantRecord.sync(model)
+    in_browser do
+      note = settled_note(model)
+      note.update!(title: "Old", owner: "me")
+      note.update!(title: "New")
+      apply(note, "status" => "rejected", "reason" => "No", "server_attributes" => row(note, title: "First").merge("owner" => nil), "version" => 1)
+      assert_equal "New", model.find(note.id).title
+      titles = InstantRecord::OutboxMutation.ordered.map { |mutation| mutation.changes_payload["title"] }
+      assert_equal ["New", nil], titles
+      assert_equal "me", InstantRecord::OutboxMutation.ordered.last.changes_payload["owner"]
+      assert_equal 0, InstantRecord::SyncNotice.active.count
+    end
+  end
+
+  def test_a_failed_edit_of_a_record_that_is_gone_makes_no_half_of_it
+    in_browser do
+      note = settled_note
+      note.update!(title: "Edit")
+      fail_on_server(note)
+      InstantRecord::Client.apply_change("type" => "Note", "id" => note.id, "operation" => "destroy")
+      assert_raises(ArgumentError) { InstantRecord.write_status("Note", note.id).retry! }
+      refute @model.exists?(id: note.id)
+      assert_equal "returned", InstantRecord.write_status("Note", note.id).state, "and it is still there to read"
+    end
+  end
+
+  def test_no_amend_is_offered_where_there_is_no_row_to_change
+    in_browser do
+      note = @model.create!(title: "First")
+      note.update!(title: "Second")
+      mutation = InstantRecord::OutboxMutation.ordered.first
+      was = InstantRecord.config.max_server_error_retries
+      InstantRecord.config.max_server_error_retries = 1
+      InstantRecord::Client.apply_prepared_sync(push: { status: 500, body: "", mutation_ids: [mutation.id] })
+      InstantRecord.config.max_server_error_retries = was
+      status = InstantRecord.write_status("Note", note.id)
+      assert_equal ["waiting", 1, []], [status.state, status.returned, status.actions]
+    end
+  end
+
+  def test_a_held_edit_amended_keeps_its_other_dates_and_decimals
+    ActiveRecord::Schema.define { create_table(:priced, id: :string, force: true) { |t| t.string :title; t.date :due; t.decimal :price, precision: 8, scale: 2; t.boolean :done; t.integer :server_version, null: false, default: 0; t.string :sync_state, null: false, default: "synced"; t.timestamps } }
+    model = syncable_model("Priced") { self.table_name = "priced" }
+    InstantRecord.sync(model)
+    in_browser do
+      row = model.create!(title: "First")
+      accept(row)
+      row.reload
+      row.hold_for = 60
+      row.update!(title: "Edit", due: Date.new(2026, 1, 1), price: BigDecimal("1.5"), done: true)
+      model.find(row.id).write_status.amend!("title" => "Edited")
+      payload = InstantRecord::OutboxMutation.sole.changes_payload
+      assert_equal ["Edited", "2026-01-01", "1.5", true], payload.values_at("title", "due", "price", "done")
+    end
+  ensure
+    ActiveRecord::Base.connection.drop_table(:priced, if_exists: true)
+  end
+
   # -- For the bridges.
+
+  def test_an_action_is_on_the_write_that_was_shown_and_on_no_later_one
+    in_browser do
+      note = settled_note
+      note.update!(title: "Refused")
+      refuse_first(note, "No")
+      shown = note.reload.write_status.mutation_id
+      note.hold_for = 60
+      note.update!(title: "Held")
+      ask = ->(id) { InstantRecord::WriteStatus.answer("action" => "write_let_go", "type" => "Note", "id" => note.id, "mutation_id" => id) }
+      assert_match(/has changed/, assert_raises(ArgumentError) { ask.call(shown) }.message)
+      assert_equal "Held", @model.find(note.id).title
+      assert ask.call(note.write_status.mutation_id)["ok"]
+    end
+  end
 
   def test_the_bridge_reads_many_and_settles_one
     in_browser do

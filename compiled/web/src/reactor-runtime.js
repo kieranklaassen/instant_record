@@ -312,9 +312,9 @@ export function createWorkerRuntime({
     if (contentType && contentType.includes("application/json")) {
       try {
         const parsed = JSON.parse(text || "{}");
-        return { overrides: parsed.overrides || {}, returnTo: parsed.return_to || "", type: parsed.record_type || "", record: parsed.record_id || "" };
+        return { overrides: parsed.overrides || {}, returnTo: parsed.return_to || "", type: parsed.record_type || "", record: parsed.record_id || "", mutation: parsed.mutation_id || "" };
       } catch {
-        return { overrides: {}, returnTo: "", type: "", record: "" };
+        return { overrides: {}, returnTo: "", type: "", record: "", mutation: "" };
       }
     }
     const params = new URLSearchParams(text);
@@ -323,14 +323,14 @@ export function createWorkerRuntime({
       const match = /^overrides\[(.+)\]$/.exec(key);
       if (match) overrides[match[1]] = value;
     }
-    return { overrides, returnTo: params.get("return_to") || "", type: params.get("record_type") || "", record: params.get("record_id") || "" };
+    return { overrides, returnTo: params.get("return_to") || "", type: params.get("record_type") || "", record: params.get("record_id") || "", mutation: params.get("mutation_id") || "" };
   }
 
   function handleSyncNoticeHttp(route, body, contentType, targetHost = host) {
-    const { overrides, returnTo, type, record } = parseNoticeForm(body, contentType);
+    const { overrides, returnTo, type, record, mutation } = parseNoticeForm(body, contentType);
     const result = targetHost.notices(
       route.action === "list" ? { action: "list" }
-        : isWriteAction(route.action) ? { action: route.action, type, id: record, overrides }
+        : isWriteAction(route.action) ? { action: route.action, type, id: record, mutation_id: mutation, overrides }
           : { action: route.action, id: route.id, overrides },
     );
     const status = result.ok ? (route.json || route.action === "list" ? 200 : 303) : 422;

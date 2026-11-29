@@ -57,11 +57,12 @@ final class LocalPagesTests: XCTestCase {
         site.draw(with: app, pages: pages)
     }
 
-    private func post(_ path: String, _ body: String, origin: String = "instant-record://app") async -> LocalPages.Answer {
+    private func post(_ path: String, _ body: String, origin: String = "instant-record://app", turbo: Bool = false) async -> LocalPages.Answer {
         var request = URLRequest(url: URL(string: "instant-record://app" + path)!)
         request.httpMethod = "POST"
         request.setValue(origin, forHTTPHeaderField: "Origin")
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        if turbo { request.setValue("1", forHTTPHeaderField: "X-Turbo-Request-Id") }
         request.httpBody = Data(body.utf8)
         return await pages.answer(request)
     }
@@ -79,6 +80,10 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertEqual(422, refused.status)
         XCTAssertTrue(String(decoding: refused.body, as: UTF8.self).contains("Title can't be blank"))
         XCTAssertTrue(refused.headers["Content-Type"]?.hasPrefix("text/html") ?? false)
+
+        let beside = await post("/instant_record/sync_notices/writes/amend", fields + "&overrides%5Btitle%5D=blank", turbo: true)
+        XCTAssertEqual(422, beside.status)
+        XCTAssertTrue(beside.headers["Content-Type"]?.hasPrefix("text/vnd.turbo-stream.html") ?? false)
 
         let foreign = await post("/instant_record/sync_notices/writes/let_go", fields, origin: "null")
         XCTAssertEqual(403, foreign.status)

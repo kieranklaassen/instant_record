@@ -104,6 +104,30 @@ test("a watch begun, disposed of and begun again has its answer, as React does i
   assert.equal(store.of("a").state, "waiting")
 })
 
+test("an action that fails while a list is read leaves the list read, and its reason", async () => {
+  let done
+  const { store, asked } = setup((input) => {
+    if (input.action === "write_retry") return { ok: false, error: "Not now" }
+    if (!done) return new Promise((resolve) => { done = () => resolve({ ok: true, statuses: [] }) })
+    return { ok: true, statuses: input.ids.map((id) => status(id, "waiting")) }
+  })
+  const first = store.watch(["a", "b"])
+  await store.retry("a")
+  done()
+  await first
+  assert.equal(store.of("b").state, "waiting")
+  assert.equal(store.snapshot().error, "Not now")
+  assert.equal(asked.length, 3)
+})
+
+test("an action names the write that was shown", async () => {
+  const { store, asked } = setup((input) => ({ ok: true, statuses: [status("a", "returned", { mutation_id: "m1" })] }))
+  await store.watch(["a"])
+  await store.letGo("a")
+  await store.amend("a", { title: "x" }, "m0")
+  assert.deepEqual(asked.slice(1).map((one) => one.mutation_id), ["m1", "m0"])
+})
+
 test("a hold that ends is read again", async () => {
   let state = "held"
   const { store, asked } = setup(() => ({ ok: true, statuses: [status("a", state, { release_at: new Date(Date.now() + 20).toISOString() })] }))

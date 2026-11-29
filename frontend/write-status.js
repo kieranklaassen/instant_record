@@ -61,7 +61,7 @@ export function useWriteStatus(recordType, id) {
     status: writes.of(id),
     error: writes.error,
     refresh: writes.refresh,
-    amend: (overrides) => writes.amend(id, overrides),
+    amend: (overrides, shown) => writes.amend(id, overrides, shown),
     retry: () => writes.retry(id),
     letGo: () => writes.letGo(id),
   }
@@ -85,7 +85,7 @@ export function WriteStatus({ status = NO_WRITE, writes, amend = [], settled = f
     event.preventDefault()
     const typed = Object.fromEntries(new FormData(form.current))
     const changed = Object.fromEntries(Object.entries(typed).filter(([name, value]) => value !== String(editing.wrote[name] ?? "")))
-    const reply = await does("amend", changed)
+    const reply = await does("amend", changed, editing.mutation_id)
     if (reply?.ok) setDraft(null)
   }
 
