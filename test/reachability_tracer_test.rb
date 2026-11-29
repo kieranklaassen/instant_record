@@ -323,6 +323,14 @@ class ReachabilityTracerTest < ActiveSupport::TestCase
     end
   end
 
+  test "a model file called exactly .rb is not named as the model its directory is named after" do
+    with_views do
+      write_app("app/models/item/.rb", "")
+      metadata = trace_app(include: { models: %w[app/models/item/.rb] }).model_metadata
+      assert_equal({ "Item::" => "app/models/item/.rb" }, metadata.transform_values { |model| model["file"] })
+    end
+  end
+
   test "ERB fallback handles heredocs spanning static text and preserves trimmed code-tag rspace errors" do
     with_views do
       write_app("config/routes.rb", "Rails.application.routes.draw { local_first { resources :tasks, only: [:index] } }")
@@ -427,6 +435,24 @@ class ReachabilityTracerTest < ActiveSupport::TestCase
         routes = InstantRecord::Compiler::RouteAnalyzer.analyze(source_root: @app)
         result = InstantRecord::Compiler::ReachabilityTracer.trace(source_root: @app, route_analysis: routes)
         assert_equal ["app/controllers/tasks_controller.rb"], result.controllers
+      end
+    end
+  end
+
+  test "a file reached through a symlink is traced only when it lies inside the app" do
+    with_views do
+      write_app("lib/record.rb", "")
+      link = File.join(@app, "app/models/application_record.rb")
+      FileUtils.mkdir_p(File.dirname(link))
+      File.symlink(File.join(@app, "lib/record.rb"), link)
+      assert_equal %w[app/models/application_record.rb], trace_app.models
+
+      Dir.mktmpdir do |outside|
+        target = File.join(outside, "record.rb")
+        File.write(target, "")
+        File.unlink(link)
+        File.symlink(target, link)
+        assert_equal [], trace_app.models
       end
     end
   end
