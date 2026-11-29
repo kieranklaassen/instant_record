@@ -58,27 +58,53 @@ module InstantRecord
       def widget_sources = @widgets ? swift_files(@widgets) : []
 
       def pbxproj
-        app = sources
-        tests = ui_tests
-        others = [("#{@name}-Bridging-Header.h" if @libraries), "Info.plist", ("#{@name}.entitlements" if @widgets)].compact
+        app, tests, widgets = app_target, test_target, (widget_target if @widgets)
+        targets = [app, tests, widgets].compact
+        linked = [app, widgets].compact
 
         sections = [
-          build_files_section(app, tests),
-          container_item_proxy_section,
-          *embed_section,
-          file_references_section(app, others, tests),
-          frameworks_build_phase_section,
-          *resources_build_phase_section,
-          groups_section(app, others, tests),
-          native_targets_section,
-          project_section,
-          sources_build_phases_section(app, tests),
-          target_dependency_section,
-          build_configurations_section,
-          configuration_lists_section,
-          local_swift_package_reference_section,
-          swift_package_product_dependency_section
-        ].join("\n\n")
+          pbxproj_section("PBXBuildFile", [
+            source_build_files(app),
+            source_build_files(tests),
+            package_build_files(app),
+            (build_file(:pages_build, "Pages", "Resources", ref: :pages_file) if @pages),
+            *(widget_build_files(widgets) if widgets)
+          ]),
+          pbxproj_section("PBXContainerItemProxy", linked.map { |target| container_item_proxy(target) }),
+          (pbxproj_section("PBXCopyFilesBuildPhase", [embed_phase(widgets)]) if widgets),
+          pbxproj_section("PBXFileReference", [
+            source_references(app),
+            other_references(app),
+            source_references(tests),
+            (pages_reference if @pages),
+            product_reference(app),
+            product_reference(tests),
+            *(widget_references(widgets) if widgets)
+          ]),
+          pbxproj_section("PBXFrameworksBuildPhase", linked.map { |target| frameworks_phase(target) }),
+          (pbxproj_section("PBXResourcesBuildPhase", [resources_phase]) if @pages),
+          pbxproj_section("PBXGroup", groups(targets)),
+          pbxproj_section("PBXNativeTarget", targets.map { |target| native_target(target) }),
+          pbxproj_section("PBXProject", [project_object(targets)]),
+          pbxproj_section("PBXSourcesBuildPhase", targets.map { |target| sources_phase(target) }),
+          pbxproj_section("PBXTargetDependency", [
+            target_dependency(app),
+            (target_dependency(widgets, filter: "\n\tplatformFilter = ios;") if widgets)
+          ]),
+          pbxproj_section("XCBuildConfiguration", [
+            configuration(:project_debug, "Debug", PROJECT_SETTINGS + PROJECT_DEBUG_SETTINGS),
+            configuration(:project_release, "Release", PROJECT_SETTINGS + PROJECT_RELEASE_SETTINGS),
+            *targets.flat_map { |target|
+              [configuration(target.kind(:debug), "Debug", target.settings), configuration(target.kind(:release), "Release", target.settings)]
+            }
+          ]),
+          pbxproj_section("XCConfigurationList", [
+            configuration_list(:project, "PBXProject", @name),
+            *targets.map { |target| configuration_list(target.prefix, "PBXNativeTarget", target.name) }
+          ]),
+          pbxproj_section("XCLocalSwiftPackageReference", [package_references]),
+          pbxproj_section("XCSwiftPackageProductDependency", linked.map { |target| package_products(target) })
+        ].compact.join("\n\n")
 
         <<~PBXPROJ
           // !$*UTF8*$!
@@ -126,15 +152,23 @@ module InstantRecord
 
       private
 
-      KINDS = %i[project root_group app_group test_group products_group app_target test_target app_sources test_sources frameworks
-        app_product test_product proxy dependency package package_product package_build
+      KINDS = %i[project root_group app_group test_group products_group app_target test_target app_sources test_sources app_frameworks
+        app_product test_product app_proxy app_dependency package app_package_product app_package_build
         project_configurations app_configurations test_configurations
         project_debug project_release app_debug app_release test_debug test_release
-        file other build test_file test_build resources pages_file pages_build
+        app_file app_other app_build test_file test_build resources pages_file pages_build
         widget_target widget_group widget_product widget_file widget_build widget_other widget_sources widget_frameworks
         widget_package_product widget_package_build widget_embed widget_embed_build widget_proxy widget_dependency
         widget_configurations widget_debug widget_release].freeze
       KIND_INDEX = KINDS.each_with_index.to_h.freeze
+
+      PROJECT_SETTINGS = [
+        "ALWAYS_SEARCH_USER_PATHS = NO",
+        "CLANG_ENABLE_MODULES = YES",
+        "IPHONEOS_DEPLOYMENT_TARGET = 17.0",
+        "SDKROOT = iphoneos",
+        "SWIFT_VERSION = 5.0"
+      ].freeze
 
       PROJECT_DEBUG_SETTINGS = [
         "DEBUG_INFORMATION_FORMAT = dwarf",
@@ -150,15 +184,42 @@ module InstantRecord
         "SWIFT_COMPILATION_MODE = wholemodule"
       ].freeze
 
+      # `kind` names one of a target's objects for `id`: the app's `:sources`
+      # are `:app_sources`. `others` are its files that are not compiled.
+      Target = Struct.new(:prefix, :name, :product, :file_type, :type, :sources, :others, :packages, :extra_phases, :dependencies, :settings, keyword_init: true) do
+        def kind(part) = :"#{prefix}_#{part}"
+      end
+      private_constant :Target
+
+      def app_target
+        Target.new(prefix: :app, name: @name, product: "#{@name}.app", file_type: "wrapper.application",
+          type: "com.apple.product-type.application",
+          sources: sources,
+          others: [("#{@name}-Bridging-Header.h" if @libraries), "Info.plist", ("#{@name}.entitlements" if @widgets)].compact,
+          packages: @packages,
+          extra_phases: [([:resources, "Resources"] if @pages), ([:widget_embed, "Embed Widgets"] if @widgets)].compact,
+          dependencies: @widgets ? [:widget_dependency] : [],
+          settings: app_settings)
+      end
+
+      def test_target
+        Target.new(prefix: :test, name: "#{@name}UITests", product: "#{@name}UITests.xctest", file_type: "wrapper.cfbundle",
+          type: "com.apple.product-type.bundle.ui-testing",
+          sources: ui_tests, others: [], packages: [], extra_phases: [], dependencies: [:app_dependency], settings: test_settings)
+      end
+
+      def widget_target
+        renderer_package = @packages.first
+        Target.new(prefix: :widget, name: @widgets, product: "#{@widgets}.appex", file_type: '"wrapper.app-extension"',
+          type: "com.apple.product-type.app-extension",
+          sources: widget_sources, others: ["Info.plist", "#{@widgets}.entitlements"], packages: [renderer_package],
+          extra_phases: [], dependencies: [], settings: widget_settings)
+      end
+
       # An object's id: 24 hex digits that say what it is and which one.
       def id(kind, index = 0)
         kind_index = KIND_INDEX.fetch(kind) { raise KeyError, "unknown XcodeProject object kind: #{kind.inspect}" }
         format("1D%02X%020X", kind_index, index)
-      end
-
-      # A line, or a few, for every package the app links.
-      def each_package
-        @packages.each_with_index.map { |(product, path), n| yield product, path, n }.join("\n")
       end
 
       def swift_files(subfolder)
@@ -168,95 +229,65 @@ module InstantRecord
         []
       end
 
-      def pbxproj_section(name, body)
-        "/* Begin #{name} section */\n#{body}\n/* End #{name} section */"
+      def pbxproj_section(name, objects)
+        "/* Begin #{name} section */\n#{objects.compact.join("\n")}\n/* End #{name} section */"
       end
 
       def pbx_object(body)
         body.chomp.gsub(/^(?=.)/, "\t\t")
       end
 
-      def build_files_section(app, tests)
-        pbxproj_section("PBXBuildFile", [
-          build_file_entries(app, :build, :file),
-          build_file_entries(tests, :test_build, :test_file),
-          each_package { |product, _, n| package_build_file_entry(product, n) },
-          *("\t\t#{id(:pages_build)} /* Pages in Resources */ = {isa = PBXBuildFile; fileRef = #{id(:pages_file)} /* Pages */; };" if @pages),
-          *widget_build_files
-        ].join("\n"))
+      def entry(object_id, label)
+        "\t\t#{object_id} /* #{label} */,"
       end
 
-      def build_file_entries(files, build_kind, file_kind)
-        files.each_with_index.map do |file, n|
-          "\t\t#{id(build_kind, n)} /* #{file} in Sources */ = {isa = PBXBuildFile; fileRef = #{id(file_kind, n)} /* #{file} */; };"
-        end.join("\n")
+      def numbered(list)
+        list.each_with_index.map { |item, n| yield item, n }.join("\n")
       end
 
-      def package_build_file_entry(product, index)
-        "\t\t#{id(:package_build, index)} /* #{product} in Frameworks */ = {isa = PBXBuildFile; productRef = #{id(:package_product, index)} /* #{product} */; };"
+      def source_build_files(target)
+        numbered(target.sources) { |file, n| build_file(target.kind(:build), file, "Sources", ref: target.kind(:file), index: n) }
       end
 
-      def container_item_proxy_section
-        pbxproj_section("PBXContainerItemProxy", [
-          container_item_proxy(:proxy, :app_target, @name),
-          *(container_item_proxy(:widget_proxy, :widget_target, @widgets) if @widgets)
-        ].join("\n"))
+      def package_build_files(target)
+        numbered(target.packages) do |(product, _), n|
+          build_file(target.kind(:package_build), product, "Frameworks", ref_name: "productRef", ref: target.kind(:package_product), index: n)
+        end
       end
 
-      def container_item_proxy(kind, target, name)
-        pbx_object(<<~PBX)
-          #{id(kind)} /* PBXContainerItemProxy */ = {
-          	isa = PBXContainerItemProxy;
-          	containerPortal = #{id(:project)} /* Project object */;
-          	proxyType = 1;
-          	remoteGlobalIDString = #{id(target)};
-          	remoteInfo = #{name};
-          };
-        PBX
-      end
-
-      # The extension's files, in the order its group lists them.
-      def widget_others = ["Info.plist", "#{@widgets}.entitlements"]
-
-      def widget_build_files
-        return [] unless @widgets
-
+      # An empty list still puts a blank line in the app's and the tests' place,
+      # and none in the widgets'.
+      def widget_build_files(widgets)
         [
-          *(build_file_entries(widget_sources, :widget_build, :widget_file) unless widget_sources.empty?),
-          "\t\t#{id(:widget_package_build)} /* InstantRecordNative in Frameworks */ = {isa = PBXBuildFile; productRef = #{id(:widget_package_product)} /* InstantRecordNative */; };",
-          "\t\t#{id(:widget_embed_build)} /* #{@widgets}.appex in Embed Widgets */ = {isa = PBXBuildFile; fileRef = #{id(:widget_product)} /* #{@widgets}.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };"
+          (source_build_files(widgets) unless widgets.sources.empty?),
+          package_build_files(widgets),
+          build_file(:widget_embed_build, widgets.product, "Embed Widgets", ref: :widget_product,
+            extra: " platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); };")
         ]
       end
 
-      # Puts the extension in the app's PlugIns folder.
-      def embed_section
-        return [] unless @widgets
+      def build_file(kind, label, phase, ref:, ref_name: "fileRef", index: 0, extra: "")
+        "\t\t#{id(kind, index)} /* #{label} in #{phase} */ = {isa = PBXBuildFile; #{ref_name} = #{id(ref, index)} /* #{label} */;#{extra} };"
+      end
 
-        [pbxproj_section("PBXCopyFilesBuildPhase", pbx_object(<<~PBX))]
-          #{id(:widget_embed)} /* Embed Widgets */ = {
-          	isa = PBXCopyFilesBuildPhase;
-          	buildActionMask = 2147483647;
-          	dstPath = "";
-          	dstSubfolderSpec = 13;
-          	files = (
-          		#{id(:widget_embed_build)} /* #{@widgets}.appex in Embed Widgets */,
-          	);
-          	name = "Embed Widgets";
-          	runOnlyForDeploymentPostprocessing = 0;
+      def container_item_proxy(target)
+        pbx_object(<<~PBX)
+          #{id(target.kind(:proxy))} /* PBXContainerItemProxy */ = {
+          	isa = PBXContainerItemProxy;
+          	containerPortal = #{id(:project)} /* Project object */;
+          	proxyType = 1;
+          	remoteGlobalIDString = #{id(target.kind(:target))};
+          	remoteInfo = #{target.name};
           };
         PBX
       end
 
-      def file_references_section(app, others, tests)
-        pbxproj_section("PBXFileReference", [
-          file_reference_entries(app, :file) { "sourcecode.swift" },
-          file_reference_entries(others, :other) { |file| other_type(file) },
-          file_reference_entries(tests, :test_file) { "sourcecode.swift" },
-          *(pages_reference if @pages),
-          product_reference(:app_product, "#{@name}.app", "wrapper.application"),
-          product_reference(:test_product, "#{@name}UITests.xctest", "wrapper.cfbundle"),
-          *widget_references
-        ].join("\n"))
+      def source_references(target)
+        file_references(target.sources, target.kind(:file)) { "sourcecode.swift" }
+      end
+
+      def other_references(target)
+        file_references(target.others, target.kind(:other)) { |file| other_type(file) }
       end
 
       def other_type(file)
@@ -264,42 +295,46 @@ module InstantRecord
         file.end_with?(".entitlements") ? "text.plist.entitlements" : "text.plist.xml"
       end
 
-      def widget_references
-        return [] unless @widgets
-
+      def widget_references(widgets)
         [
-          *(file_reference_entries(widget_sources, :widget_file) { "sourcecode.swift" } unless widget_sources.empty?),
-          file_reference_entries(widget_others, :widget_other) { |file| other_type(file) },
-          product_reference(:widget_product, "#{@widgets}.appex", '"wrapper.app-extension"')
+          (source_references(widgets) unless widgets.sources.empty?),
+          other_references(widgets),
+          product_reference(widgets)
         ]
       end
 
-      def file_reference_entries(files, kind)
-        files.each_with_index.map { |file, n| file_reference(id(kind, n), file, yield(file)) }.join("\n")
+      def file_references(files, kind)
+        numbered(files) do |file, n|
+          quoted = file.match?(/\A[\w.]+\z/) ? file : %("#{file}")
+          "\t\t#{id(kind, n)} /* #{file} */ = {isa = PBXFileReference; lastKnownFileType = #{yield file}; path = #{quoted}; sourceTree = \"<group>\"; };"
+        end
       end
 
-      def file_reference(object_id, file, type)
-        quoted = file.match?(/\A[\w.]+\z/) ? file : %("#{file}")
-        "\t\t#{object_id} /* #{file} */ = {isa = PBXFileReference; lastKnownFileType = #{type}; path = #{quoted}; sourceTree = \"<group>\"; };"
+      def product_reference(target)
+        "\t\t#{id(target.kind(:product))} /* #{target.product} */ = {isa = PBXFileReference; explicitFileType = #{target.file_type}; includeInIndex = 0; path = #{target.product}; sourceTree = BUILT_PRODUCTS_DIR; };"
       end
 
-      def product_reference(kind, product, file_type)
-        "\t\t#{id(kind)} /* #{product} */ = {isa = PBXFileReference; explicitFileType = #{file_type}; includeInIndex = 0; path = #{product}; sourceTree = BUILT_PRODUCTS_DIR; };"
+      def pages_reference
+        "\t\t#{id(:pages_file)} /* Pages */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Pages; path = \"#{@pages}\"; sourceTree = SOURCE_ROOT; };"
       end
 
-      def frameworks_build_phase_section
-        files = each_package { |product, _, n| "\t\t#{id(:package_build, n)} /* #{product} in Frameworks */," }
-        widget_files = "\t\t#{id(:widget_package_build)} /* InstantRecordNative in Frameworks */,"
-        pbxproj_section("PBXFrameworksBuildPhase", [
-          frameworks_phase(:frameworks, files),
-          *(frameworks_phase(:widget_frameworks, widget_files) if @widgets)
-        ].join("\n"))
+      def sources_phase(target)
+        build_phase(target.kind(:sources), "Sources", numbered(target.sources) { |file, n| entry(id(target.kind(:build), n), "#{file} in Sources") })
       end
 
-      def frameworks_phase(kind, files)
+      def frameworks_phase(target)
+        build_phase(target.kind(:frameworks), "Frameworks",
+          numbered(target.packages) { |(product, _), n| entry(id(target.kind(:package_build), n), "#{product} in Frameworks") })
+      end
+
+      def resources_phase
+        build_phase(:resources, "Resources", entry(id(:pages_build), "Pages in Resources"))
+      end
+
+      def build_phase(kind, label, files)
         pbx_object(<<~PBX)
-          #{id(kind)} /* Frameworks */ = {
-          	isa = PBXFrameworksBuildPhase;
+          #{id(kind)} /* #{label} */ = {
+          	isa = PBX#{label}BuildPhase;
           	buildActionMask = 2147483647;
           	files = (
           #{files}
@@ -309,48 +344,38 @@ module InstantRecord
         PBX
       end
 
-      def pages_reference
-        "\t\t#{id(:pages_file)} /* Pages */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Pages; path = \"#{@pages}\"; sourceTree = SOURCE_ROOT; };"
-      end
-
-      def resources_build_phase_section
-        return [] unless @pages
-
-        [pbxproj_section("PBXResourcesBuildPhase", pbx_object(<<~PBX))]
-          #{id(:resources)} /* Resources */ = {
-          	isa = PBXResourcesBuildPhase;
+      # Puts the extension in the app's PlugIns folder.
+      def embed_phase(widgets)
+        pbx_object(<<~PBX)
+          #{id(:widget_embed)} /* Embed Widgets */ = {
+          	isa = PBXCopyFilesBuildPhase;
           	buildActionMask = 2147483647;
+          	dstPath = "";
+          	dstSubfolderSpec = 13;
           	files = (
-          		#{id(:pages_build)} /* Pages in Resources */,
+          #{entry(id(:widget_embed_build), "#{widgets.product} in Embed Widgets")}
           	);
+          	name = "Embed Widgets";
           	runOnlyForDeploymentPostprocessing = 0;
           };
         PBX
       end
 
-      def groups_section(app, others, tests)
-        pbxproj_section("PBXGroup", [
-          group(:root_group, children: [
-            group_child(id(:app_group), @name),
-            *(group_child(id(:pages_file), "Pages") if @pages),
-            group_child(id(:test_group), "#{@name}UITests"),
-            *(group_child(id(:widget_group), @widgets) if @widgets),
-            group_child(id(:products_group), "Products")
-          ]),
-          group(:app_group, comment: @name, path: @name, children: group_children(app, :file) + group_children(others, :other)),
-          group(:test_group, comment: "#{@name}UITests", path: "#{@name}UITests", children: group_children(tests, :test_file)),
-          *widget_groups,
-          group(:products_group, comment: "Products", name: "Products", children: [
-            group_child(id(:app_product), "#{@name}.app"),
-            group_child(id(:test_product), "#{@name}UITests.xctest"),
-            *(group_child(id(:widget_product), "#{@widgets}.appex") if @widgets)
-          ])
-        ].join("\n"))
+      def groups(targets)
+        folders = targets.map { |target| entry(id(target.kind(:group)), target.name) }
+        folders.insert(1, entry(id(:pages_file), "Pages")) if @pages
+        [
+          group(:root_group, children: [*folders, entry(id(:products_group), "Products")]),
+          *targets.map { |target| group(target.kind(:group), comment: target.name, path: target.name, children: target_files(target)) },
+          group(:products_group, comment: "Products", name: "Products",
+            children: targets.map { |target| entry(id(target.kind(:product)), target.product) })
+        ]
       end
 
-      def widget_groups
-        return [] unless @widgets
-        [group(:widget_group, comment: @widgets, path: @widgets, children: group_children(widget_sources, :widget_file) + group_children(widget_others, :widget_other))]
+      def target_files(target)
+        { file: target.sources, other: target.others }.flat_map do |part, files|
+          files.each_with_index.map { |file, n| entry(id(target.kind(part), n), file) }
+        end
       end
 
       def group(kind, children:, comment: nil, path: nil, name: nil)
@@ -371,95 +396,31 @@ module InstantRecord
         PBX
       end
 
-      def group_children(files, kind)
-        files.each_with_index.map { |file, n| group_child(id(kind, n), file) }
-      end
-
-      def group_child(object_id, label)
-        "\t\t#{object_id} /* #{label} */,"
-      end
-
-      def native_targets_section
-        pbxproj_section("PBXNativeTarget", [
-          app_native_target,
-          test_native_target,
-          *(widget_native_target if @widgets)
-        ].join("\n"))
-      end
-
-      def app_native_target
-        package_deps = each_package { |product, _, n| "\t\t#{id(:package_product, n)} /* #{product} */," }
+      def native_target(target)
+        phases = [[target.kind(:sources), "Sources"], ([target.kind(:frameworks), "Frameworks"] if target.packages.any?), *target.extra_phases].compact
+        products = numbered(target.packages) { |(product, _), n| entry(id(target.kind(:package_product), n), product) }
         pbx_object(<<~PBX)
-          #{id(:app_target)} /* #{@name} */ = {
+          #{id(target.kind(:target))} /* #{target.name} */ = {
           	isa = PBXNativeTarget;
-          	buildConfigurationList = #{id(:app_configurations)} /* Build configuration list for PBXNativeTarget "#{@name}" */;
+          	buildConfigurationList = #{id(target.kind(:configurations))} /* Build configuration list for PBXNativeTarget "#{target.name}" */;
           	buildPhases = (
-          		#{id(:app_sources)} /* Sources */,
-          		#{id(:frameworks)} /* Frameworks */,#{"\n\t\t#{id(:resources)} /* Resources */," if @pages}#{"\n\t\t#{id(:widget_embed)} /* Embed Widgets */," if @widgets}
+          #{phases.map { |kind, label| entry(id(kind), label) }.join("\n")}
           	);
           	buildRules = (
           	);
-          	dependencies = (#{"\n\t\t#{id(:widget_dependency)} /* PBXTargetDependency */," if @widgets}
+          	dependencies = (#{target.dependencies.map { |kind| "\n#{entry(id(kind), "PBXTargetDependency")}" }.join}
           	);
-          	name = #{@name};
-          	packageProductDependencies = (
-          #{package_deps}
-          	);
-          	productName = #{@name};
-          	productReference = #{id(:app_product)} /* #{@name}.app */;
-          	productType = "com.apple.product-type.application";
+          	name = #{target.name};#{"\n\tpackageProductDependencies = (\n#{products}\n\t);" if target.packages.any?}
+          	productName = #{target.name};
+          	productReference = #{id(target.kind(:product))} /* #{target.product} */;
+          	productType = "#{target.type}";
           };
         PBX
       end
 
-      def test_native_target
+      def project_object(targets)
+        package_refs = numbered(@packages) { |(_, path), n| entry(id(:package, n), %(XCLocalSwiftPackageReference "#{path}")) }
         pbx_object(<<~PBX)
-          #{id(:test_target)} /* #{@name}UITests */ = {
-          	isa = PBXNativeTarget;
-          	buildConfigurationList = #{id(:test_configurations)} /* Build configuration list for PBXNativeTarget "#{@name}UITests" */;
-          	buildPhases = (
-          		#{id(:test_sources)} /* Sources */,
-          	);
-          	buildRules = (
-          	);
-          	dependencies = (
-          		#{id(:dependency)} /* PBXTargetDependency */,
-          	);
-          	name = #{@name}UITests;
-          	productName = #{@name}UITests;
-          	productReference = #{id(:test_product)} /* #{@name}UITests.xctest */;
-          	productType = "com.apple.product-type.bundle.ui-testing";
-          };
-        PBX
-      end
-
-      def widget_native_target
-        pbx_object(<<~PBX)
-          #{id(:widget_target)} /* #{@widgets} */ = {
-          	isa = PBXNativeTarget;
-          	buildConfigurationList = #{id(:widget_configurations)} /* Build configuration list for PBXNativeTarget "#{@widgets}" */;
-          	buildPhases = (
-          		#{id(:widget_sources)} /* Sources */,
-          		#{id(:widget_frameworks)} /* Frameworks */,
-          	);
-          	buildRules = (
-          	);
-          	dependencies = (
-          	);
-          	name = #{@widgets};
-          	packageProductDependencies = (
-          		#{id(:widget_package_product)} /* InstantRecordNative */,
-          	);
-          	productName = #{@widgets};
-          	productReference = #{id(:widget_product)} /* #{@widgets}.appex */;
-          	productType = "com.apple.product-type.app-extension";
-          };
-        PBX
-      end
-
-      def project_section
-        package_refs = each_package { |_, path, n| %(\t\t#{id(:package, n)} /* XCLocalSwiftPackageReference "#{path}" */,) }
-        pbxproj_section("PBXProject", pbx_object(<<~PBX))
           #{id(:project)} /* Project object */ = {
           	isa = PBXProject;
           	attributes = {
@@ -482,103 +443,42 @@ module InstantRecord
           	projectDirPath = "";
           	projectRoot = "";
           	targets = (
-          		#{id(:app_target)} /* #{@name} */,
-          		#{id(:test_target)} /* #{@name}UITests */,#{"\n\t\t#{id(:widget_target)} /* #{@widgets} */," if @widgets}
+          #{targets.map { |target| entry(id(target.kind(:target)), target.name) }.join("\n")}
           	);
           };
         PBX
       end
 
-      def sources_build_phases_section(app, tests)
-        pbxproj_section("PBXSourcesBuildPhase", [
-          sources_phase(:app_sources, :build, app),
-          sources_phase(:test_sources, :test_build, tests),
-          *(sources_phase(:widget_sources, :widget_build, widget_sources) if @widgets)
-        ].join("\n"))
-      end
-
-      def sources_phase(phase_kind, build_kind, files)
-        entries = files.each_with_index.map { |file, n| "\t\t#{id(build_kind, n)} /* #{file} in Sources */," }.join("\n")
+      def target_dependency(target, filter: "")
         pbx_object(<<~PBX)
-          #{id(phase_kind)} /* Sources */ = {
-          	isa = PBXSourcesBuildPhase;
-          	buildActionMask = 2147483647;
-          	files = (
-          #{entries}
-          	);
-          	runOnlyForDeploymentPostprocessing = 0;
-          };
-        PBX
-      end
-
-      def target_dependency_section
-        pbxproj_section("PBXTargetDependency", [
-          target_dependency(:dependency, :app_target, @name, :proxy),
-          *(target_dependency(:widget_dependency, :widget_target, @widgets, :widget_proxy, filter: "\n\tplatformFilter = ios;") if @widgets)
-        ].join("\n"))
-      end
-
-      def target_dependency(kind, target, name, proxy, filter: "")
-        pbx_object(<<~PBX)
-          #{id(kind)} /* PBXTargetDependency */ = {
+          #{id(target.kind(:dependency))} /* PBXTargetDependency */ = {
           	isa = PBXTargetDependency;#{filter}
-          	target = #{id(target)} /* #{name} */;
-          	targetProxy = #{id(proxy)} /* PBXContainerItemProxy */;
+          	target = #{id(target.kind(:target))} /* #{target.name} */;
+          	targetProxy = #{id(target.kind(:proxy))} /* PBXContainerItemProxy */;
           };
         PBX
       end
 
-      def build_configurations_section
-        pbxproj_section("XCBuildConfiguration", [
-          configuration(:project_debug, "Debug", project_settings + PROJECT_DEBUG_SETTINGS),
-          configuration(:project_release, "Release", project_settings + PROJECT_RELEASE_SETTINGS),
-          configuration(:app_debug, "Debug", app_settings),
-          configuration(:app_release, "Release", app_settings),
-          configuration(:test_debug, "Debug", test_settings),
-          configuration(:test_release, "Release", test_settings),
-          *(configuration(:widget_debug, "Debug", widget_settings) if @widgets),
-          *(configuration(:widget_release, "Release", widget_settings) if @widgets)
-        ].join("\n"))
-      end
-
-      def configuration_lists_section
-        pbxproj_section("XCConfigurationList", [
-          configuration_list(:project_configurations, %(PBXProject "#{@name}"), :project_debug, :project_release),
-          configuration_list(:app_configurations, %(PBXNativeTarget "#{@name}"), :app_debug, :app_release),
-          configuration_list(:test_configurations, %(PBXNativeTarget "#{@name}UITests"), :test_debug, :test_release),
-          *(configuration_list(:widget_configurations, %(PBXNativeTarget "#{@widgets}"), :widget_debug, :widget_release) if @widgets)
-        ].join("\n"))
-      end
-
-      def local_swift_package_reference_section
-        pbxproj_section("XCLocalSwiftPackageReference", each_package do |_, path, n|
+      def package_references
+        numbered(@packages) do |(_, path), n|
           pbx_object(<<~PBX)
             #{id(:package, n)} /* XCLocalSwiftPackageReference "#{path}" */ = {
             	isa = XCLocalSwiftPackageReference;
             	relativePath = #{path};
             };
           PBX
-        end)
+        end
       end
 
-      def swift_package_product_dependency_section
-        pbxproj_section("XCSwiftPackageProductDependency", [
-          each_package { |product, _, n| package_product(id(:package_product, n), product) },
-          *(package_product(id(:widget_package_product), "InstantRecordNative") if @widgets)
-        ].join("\n"))
-      end
-
-      def package_product(object_id, product)
-        pbx_object(<<~PBX)
-          #{object_id} /* #{product} */ = {
-          	isa = XCSwiftPackageProductDependency;
-          	productName = #{product};
-          };
-        PBX
-      end
-
-      def project_settings
-        ["ALWAYS_SEARCH_USER_PATHS = NO", "CLANG_ENABLE_MODULES = YES", "IPHONEOS_DEPLOYMENT_TARGET = 17.0", "SDKROOT = iphoneos", "SWIFT_VERSION = 5.0"]
+      def package_products(target)
+        numbered(target.packages) do |(product, _), n|
+          pbx_object(<<~PBX)
+            #{id(target.kind(:package_product), n)} /* #{product} */ = {
+            	isa = XCSwiftPackageProductDependency;
+            	productName = #{product};
+            };
+          PBX
+        end
       end
 
       def app_settings
@@ -635,13 +535,13 @@ module InstantRecord
         PBX
       end
 
-      def configuration_list(kind, owner, debug, release)
+      def configuration_list(prefix, isa, name)
         pbx_object(<<~PBX)
-          #{id(kind)} /* Build configuration list for #{owner} */ = {
+          #{id(:"#{prefix}_configurations")} /* Build configuration list for #{isa} "#{name}" */ = {
           	isa = XCConfigurationList;
           	buildConfigurations = (
-          		#{id(debug)} /* Debug */,
-          		#{id(release)} /* Release */,
+          		#{id(:"#{prefix}_debug")} /* Debug */,
+          		#{id(:"#{prefix}_release")} /* Release */,
           	);
           	defaultConfigurationIsVisible = 0;
           	defaultConfigurationName = Debug;
