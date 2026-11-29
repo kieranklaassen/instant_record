@@ -1,4 +1,7 @@
 require "test_helper"
+# All of Rails's own module, not the part of it a controller loads when it
+# first answers: the shell asks `Rails.application` wherever Rails is.
+require "rails"
 require "instant_record/shell"
 require "sqlite3"
 require "tmpdir"
