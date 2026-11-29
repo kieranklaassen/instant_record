@@ -3,6 +3,7 @@ require "json"
 require "net/http"
 require "rbconfig"
 require "socket"
+require "timeout"
 require "tmpdir"
 require "instant_record/native/dev"
 require "instant_record/native/dev/command"
@@ -142,6 +143,23 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     RUBY
   }.freeze
 
+  # A phone that goes away is waited for a fifth of the engine's patience when
+  # it asks for this address, and the next phone's call has a fifth of the
+  # minute a call has to be answered in.
+  GONE = "http://gone.test/ir"
+  SOONER = 5
+  IMPATIENT = <<~RUBY
+    InstantRecord::Native::Dev::Server.prepend(Module.new do
+      def ask(call, request)
+        patience = @patience
+        @patience = patience / #{SOONER}.0 if request.include?("#{GONE}")
+        super
+      ensure
+        @patience = patience
+      end
+    end)
+  RUBY
+
   class << self
     attr_accessor :app
 
@@ -170,7 +188,8 @@ class NativeDevEngineTest < ActiveSupport::TestCase
       env = { "RAILS_ENV" => "development", "SERVER_DATABASE" => @server, "DATABASE_URL" => "sqlite3:#{@server}" }
       lib = File.expand_path("../lib", __dir__)
       @log = File.join(@root, "engine.log")
-      @pid = spawn(env, RbConfig.ruby, "-I#{lib}", "-e", InstantRecord::Native::Dev::Command::ENGINE, chdir: @root, out: @log, err: [:child, :out], in: File::NULL)
+      engine = InstantRecord::Native::Dev::Command::ENGINE.sub(/(?=InstantRecord::Native::Dev::Boot\.run)/) { IMPATIENT }
+      @pid = spawn(env, RbConfig.ruby, "-I#{lib}", "-e", engine, chdir: @root, out: @log, err: [:child, :out], in: File::NULL)
       600.times do
         break if (@state = InstantRecord::Native::Dev.running(@root))
         raise "The engine did not start:\n#{File.read(@log)}" if Process.wait(@pid, Process::WNOHANG)
@@ -433,13 +452,13 @@ class NativeDevEngineTest < ActiveSupport::TestCase
 
   test "a phone that goes away in the middle of a call does not stop the others" do
     socket = TCPSocket.new(@app.url.host, @app.url.port)
-    body = JSON.generate(session: @phone, entry: "sync", input: "http://server.test/ir")
+    body = JSON.generate(session: @phone, entry: "sync", input: GONE)
     socket.write("POST /call HTTP/1.1\r\nHost: 127.0.0.1\r\n#{@app.headers.map { |name, value| "#{name}: #{value}\r\n" }.join}Content-Length: #{body.bytesize}\r\n\r\n#{body}")
     assert_includes socket.readpartial(4096), "200 OK"
     socket.close
 
     # It is waited for, and then is one with no network.
-    assert_equal [], texts
+    Timeout.timeout(60.0 / SOONER) { assert_equal [], texts }
   end
 
   test "a save is drawn within a second, and a mistake is said until the next good one" do
