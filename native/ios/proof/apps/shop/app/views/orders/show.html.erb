@@ -1,0 +1,4 @@
+<%= native_bar "Order", buttons: [native_button("Delete", click: "#delete", destructive: true)] %>
+<%= native_toast notice %>
+<h1>Order <%= @order.name %></h1>
+<%= button_to "Delete order", order_path(@order), method: :delete, id: "delete", class: "web-only", form: { data: { turbo_confirm: "Delete this order?" } } %>

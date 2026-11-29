@@ -398,10 +398,13 @@ module InstantRecord
         raise ArgumentError, "Unsupported manifest: #{manifest.inspect}"
       end
 
-      def app_models(manifest: nil, models: nil)
+      # `none` allows a native app whose records are the phone's alone.
+      def app_models(manifest: nil, models: nil, none: false)
         parsed = coerce_manifest(manifest)
         from_manifest = parsed && (parsed.island? || parsed.synced_model_names.any?)
         list = from_manifest ? parsed.synced_model_names : Array(models)
+        return list if none && list.empty?
+
         if list.empty? || !list.all? { |name| name.is_a?(String) && MODEL_NAME_PATTERN.match?(name) }
           raise BuildError, "Declare at least one named model that includes InstantRecord::Syncable."
         end
@@ -538,7 +541,7 @@ module InstantRecord
         fill(START, { "config" => cfg, "windows" => declarations, "models" => models.join(", "), "streaming" => flag })
       end
 
-      def write_wasm_entry(emit_dir:, demo: false, manifest: nil, models: nil, migration_plan:, pipeline_dir:, app_dir: nil, sync_windows: nil, endpoint: nil, mount_path: nil, shell_fingerprint: "")
+      def write_wasm_entry(emit_dir:, demo: false, manifest: nil, models: nil, migration_plan:, pipeline_dir:, app_dir: nil, sync_windows: nil, endpoint: nil, mount_path: nil, shell_fingerprint: "", none: false)
         if demo
           FileUtils.cp(
             File.join(pipeline_dir, "sqlite_release.rb"),
@@ -552,7 +555,7 @@ module InstantRecord
         raise BuildError, "Expected sidekiq marker in #{File.join(emit_dir, 'main.rb')}" unless cut
 
         head = source[0...cut]
-        resolved_models = app_models(manifest: manifest, models: models)
+        resolved_models = app_models(manifest: manifest, models: models, none: none)
         entry = BANNER + " for wasm32-wasi (see EntryBuilder) ─────────\n" +
           PRELUDE +
           sync_actions_module(app_dir) +
@@ -612,7 +615,7 @@ module InstantRecord
         head = wasm_main[0...wasm_main.index(BANNER)]
         found = discover_screens(app_dir)
         screens_block = native_screens_module(found)
-        resolved_models = app_models(manifest: manifest, models: models)
+        resolved_models = app_models(manifest: manifest, models: models, none: true)
         previous = 'InstantRecord::SyncMetadata.get("schema_version").to_s'
         applied = 'InstantRecord::SyncMetadata.set("schema_version", "<<version>>")'
         db_body = database(

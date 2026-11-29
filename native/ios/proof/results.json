@@ -1,0 +1,438 @@
+[
+  {
+    "scenario": "accounts",
+    "check": "testAPageIsTheOtherAccountsAfterASwitch",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "accounts",
+    "check": "testAnAccountIsThereOfflineAndItsWriteStaysItsOwn",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "accounts",
+    "check": "testEachAccountHasItsOwnRecords",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "broken_release",
+    "check": "testABrokenReleaseIsRefusedAndTheOneBeforeStays",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "broken_release",
+    "check": "testAReleaseInUseThatNeverOpensIsRolledBack",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Did not see: Edition one"
+  },
+  {
+    "scenario": "broken_release",
+    "check": "testAReleaseSignedWithAnotherKeyIsNotTaken",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "compiled",
+    "check": "testAFormsWriteIsKeptThroughAKill",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "compiled",
+    "check": "testALinkLeadsToAnotherPageDrawnHere",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "compiled",
+    "check": "testAPageIsDrawnWithNoServerAndItsStylesAndScriptsAreThere",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAConfirmationIsAskedAndHeard",
+    "device": "iPad",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAPickerReachesRuby",
+    "device": "iPad",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAToggleAndAStepperReachRuby",
+    "device": "iPad",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testControlsInOrderCanBeScrolledTo",
+    "device": "iPad",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testTypedWordsReachRuby",
+    "device": "iPad",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAConfirmationIsAskedAndHeard",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAPickerReachesRuby",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAToggleAndAStepperReachRuby",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testControlsInOrderCanBeScrolledTo",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testTypedWordsReachRuby",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAConfirmationIsAskedAndHeard",
+    "device": "iPhone Duo",
+    "os": "iOS 27.2 (24B91016s)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAPickerReachesRuby",
+    "device": "iPhone Duo",
+    "os": "iOS 27.2 (24B91016s)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testAToggleAndAStepperReachRuby",
+    "device": "iPhone Duo",
+    "os": "iOS 27.2 (24B91016s)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testControlsInOrderCanBeScrolledTo",
+    "device": "iPhone Duo",
+    "os": "iOS 27.2 (24B91016s)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "gallery",
+    "check": "testTypedWordsReachRuby",
+    "device": "iPhone Duo",
+    "os": "iOS 27.2 (24B91016s)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testABarsButtonFollowsItsAddress",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testAConfirmedDeleteAndACancelledOne",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "fail",
+    "note": "XCTAssertTrue failed - Not there to tap: \"Cancel\" Button"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testAFormShowsItsToastAndBackPassesOverIt",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testALinkLeadsToAnotherPageAndBack",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testALinkOpensARubyScreenAsASheet",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testALinkOpensARubyScreenWithSwiftUIAndAPageInIt",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testALinkOpensASwiftUIView",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testALostServerOffersARetry",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testAMenusLineClicksAnElementThePageHides",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testARubyTabOpensAPageAViewAndASheet",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testASwiftUITabIsDrawn",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testSegmentsChangeThePage",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testStylesAndScriptsArePresent",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "hybrid",
+    "check": "testTabsComeFromTheServersConfig",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "f95344a",
+    "state": "pass"
+  },
+  {
+    "scenario": "mac",
+    "check": "testTheMacAppBuilds",
+    "device": "Mac",
+    "os": "macOS 27.0",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "mac",
+    "check": "testTheMacAppLaunchesAndLoadsItsFirstPage",
+    "device": "Mac",
+    "os": "macOS 27.0",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass",
+    "note": "its first page and script were asked for; nothing was tapped"
+  },
+  {
+    "scenario": "release",
+    "check": "testASignedReleaseIsTakenAndUsedOffline",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "standalone",
+    "check": "testAFormsWordsAreKept",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "standalone",
+    "check": "testAModelThatIsNotSyncableKeepsNoOutbox",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass",
+    "note": "2 rows written, 0 in instant_record_outbox"
+  },
+  {
+    "scenario": "standalone",
+    "check": "testARowIsWrittenAndIsThereAfterAKill",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "standalone",
+    "check": "testItSpeaksOfNoServer",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "synced",
+    "check": "testARubyScreenSeesWhatAPageWrote",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "synced",
+    "check": "testAWriteMadeOfflineReachesTheServerWhenItReturns",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  },
+  {
+    "scenario": "widgets",
+    "check": "testASnapshotForEachSizeIsOnDiskAndFollowsTheData",
+    "device": "iPhone",
+    "os": "iOS 27.2 (24B8117)",
+    "date": "2026-11-29",
+    "commit": "0c9c140",
+    "state": "pass"
+  }
+]

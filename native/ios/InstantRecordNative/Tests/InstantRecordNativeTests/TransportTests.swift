@@ -18,6 +18,17 @@ final class TransportTests: XCTestCase {
         XCTAssertNil(get?.httpBody)
     }
 
+    func testADownloadCarriesTheHeadersGivenWithItsAddress() {
+        var sent: [URLRequest] = []
+        let transport = Transport(timeout: 2, prepare: { sent.append($0) })
+
+        // Nothing listens on port 9. What was about to go is what counts.
+        XCTAssertNil(transport.download("http://127.0.0.1:9/shell/file?token=x\nX-Instant-Record-Scope: anna\n\n"))
+        XCTAssertNil(transport.download("http://127.0.0.1:9/shell/file?token=y"))
+        XCTAssertEqual(["/shell/file", "/shell/file"], sent.map { $0.url?.path })
+        XCTAssertEqual(["anna", nil], sent.map { $0.value(forHTTPHeaderField: "X-Instant-Record-Scope") })
+    }
+
     func testARequestNobodyPreparedCarriesNoAuthorization() {
         XCTAssertNil(Transport().request("GET http://example.test/events\n")?.value(forHTTPHeaderField: "Authorization"))
     }

@@ -1,0 +1,7 @@
+<%= native_form %>
+<%= native_bar "New order", submit: native_button("Save order", click: "#save") %>
+<h1>A new order</h1>
+<%= form_with url: orders_path do %>
+  <input type="text" name="name" aria-label="Order name">
+  <button type="submit" id="save" class="web-only">Save</button>
+<% end %>

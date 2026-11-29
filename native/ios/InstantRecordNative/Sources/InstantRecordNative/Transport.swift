@@ -77,15 +77,13 @@ public struct Transport {
     /// Downloads raw binary bytes (such as a prebuilt SQLite shell) without
     /// UTF-8 decoding. Runs `prepare` so auth headers travel with the request,
     /// and ignores caches so private shells are never reused across callers.
-    public func download(_ urlString: String) -> (status: Int, data: Data)? {
-        guard let url = URL(string: urlString), url.scheme != nil else { return nil }
+    /// The address may be followed by headers, as in an exchange.
+    public func download(_ address: String) -> (status: Int, data: Data)? {
         #if DEBUG
         if Development.offline { return nil }
         #endif
-        var call = URLRequest(url: url)
-        call.httpMethod = "GET"
+        guard var call = request("GET " + address) else { return nil }
         call.cachePolicy = .reloadIgnoringLocalCacheData
-        prepare(&call)
         var result: (status: Int, data: Data)?
         let done = DispatchSemaphore(value: 0)
         session.dataTask(with: call) { data, response, _ in

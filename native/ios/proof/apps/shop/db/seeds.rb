@@ -1,0 +1,6 @@
+Product.create!(id: "tea", name: "Green tea")
+Product.create!(id: "cup", name: "Blue cup")
+Product.create!(id: "annas", name: "Only for Anna", owner: "anna")
+Product.create!(id: "bens", name: "Only for Ben", owner: "ben")
+Order.create!(name: "First order")
+Order.create!(name: "Old order", state: "done")
