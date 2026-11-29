@@ -74,6 +74,48 @@ class RakeTasksTest < ActiveSupport::TestCase
     end
   end
 
+  test "instant_record:mcp hands the CLI what comes after the first --, and nothing without one" do
+    cases = {
+      [] => [],
+      %w[serve --pretty] => [],
+      %w[--] => [],
+      %w[-- models --pretty] => %w[models --pretty],
+      %w[PORT=4000 -- call -- --build] => %w[call -- --build]
+    }
+
+    Dir.mktmpdir do |dir|
+      cases.each do |arguments, expected|
+        out, err, status = run_rake_task("instant_record:mcp", root: dir, toolchain: File.join(dir, "toolchain.env"), arguments: arguments, prepare: <<~RUBY)
+          require "instant_record/mcp"
+
+          InstantRecord::Mcp::Cli.define_singleton_method(:run) do |arguments, **|
+            puts JSON.generate(arguments)
+            3
+          end
+        RUBY
+
+        assert_equal 3, status.exitstatus, out + err
+        assert_equal expected, parse(out, err), arguments.inspect
+      end
+    end
+  end
+
+  test "instant_record:native builds with options build_native takes" do
+    Dir.mktmpdir do |dir|
+      dir = File.realpath(dir)
+      toolchain = File.join(dir, "toolchain.env")
+      File.write(toolchain, "TOOLS=#{dir}\n")
+
+      # The real build_native runs; only the compile behind it is left out.
+      out, err, status = run_rake_task("instant_record:native", root: dir, toolchain: toolchain, prepare: <<~RUBY)
+        InstantRecord::Compiler::NativeBuild.define_method(:run) { @build_dir }
+      RUBY
+
+      assert status.success?, "expected the libraries to be built:\n#{out}#{err}"
+      assert_equal "Native libraries: #{File.join(dir, "tmp/instant_record/compiled/.build-native")}\n", out
+    end
+  end
+
   test "run_rake_task ignores RAKEOPT from the caller environment" do
     previous = ENV["RAKEOPT"]
     ENV["RAKEOPT"] = "--dry-run"
