@@ -210,6 +210,7 @@ module InstantRecord
       def authorize_create!(record)
         model = record.class
         note_ref(model.name, record.id)
+        permit_operation!(model, "create")
 
         if (part = model.instant_record_sync_partition)
           part_value = part.extract(@partition)
@@ -252,6 +253,7 @@ module InstantRecord
       def authorize_update_before!(record)
         model = record.class
         note_ref(model.name, record.id)
+        permit_operation!(model, "update")
 
         if (part = model.instant_record_sync_partition)
           part_value = part.extract(@partition)
@@ -289,6 +291,7 @@ module InstantRecord
       def authorize_destroy!(record)
         model = record.class
         note_ref(model.name, record.id)
+        permit_operation!(model, "destroy")
 
         if (part = model.instant_record_sync_partition)
           part_value = part.extract(@partition)
@@ -330,6 +333,12 @@ module InstantRecord
       def hidden?(model, id)
         model.instant_record_visibility && model.exists?(id: id) &&
           !SyncScope.visible(model, @identity, partition: @partition).exists?(id: id)
+      end
+
+      # What no client may do to a model, none may have an action do.
+      def permit_operation!(model, operation)
+        allowed = model.instant_record_writable_operations
+        raise MutationApplier::NotPermitted if allowed && !allowed.include?(operation)
       end
 
       def permit_writable!(model, id)

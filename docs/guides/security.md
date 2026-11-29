@@ -116,7 +116,7 @@ server_only do
 end
 ```
 
-**Neither `sync_operations` nor `only:` is asked inside a `sync_action`.** There `authorize_sync_action` decides, and what is written must still be inside `sync_scope`, `sync_partition` and `writable_by`.
+They hold inside a `sync_action` too, with `sync_scope`, `sync_partition` and `writable_by`: an action does nothing to a row that its sender could not.
 
 ## Who may run an action
 

@@ -388,6 +388,32 @@ class SyncActionsTest < Minitest::Test
     assert_equal 1, MutatorTestJob.queue_adapter.enqueued_jobs.size
   end
 
+  def test_an_action_may_do_to_a_model_only_what_clients_may
+    item = syncable_model("Item") { sync_operations :create }
+    item.define_singleton_method(:work) do |args|
+      create!(id: args["new"], title: "new") if args["new"]
+      find(args["edit"]).update!(title: "edited") if args["edit"]
+      find(args["gone"]).destroy! if args["gone"]
+    end
+    item.sync_action(:work)
+    InstantRecord.sync(item)
+    on_server do
+      item.create!(id: "kept", title: "kept")
+      ask = ->(id, args) { InstantRecord::MutationApplier.apply({ mutator: "Item.work", args: args, mutation_id: id }, Person.new("ada")) }
+      assert_equal "applied", ask.("op-1", { new: "one" })[:status]
+      [{ edit: "kept" }, { gone: "kept" }, { new: "two", edit: "kept" }].each_with_index do |args, index|
+        said = ask.("op-#{index + 2}", args)
+        assert_equal ["rejected", "not permitted"], said.values_at(:status, :reason)
+        assert_includes said[:records].map { |record| record["id"] || record[:id] }, "kept", "the device puts back what it changed"
+      end
+      assert_equal "kept", item.find("kept").title
+      refute item.exists?(id: "two")
+      # The server's own code is not a client.
+      item.perform_sync_action(:work, { "edit" => "kept" })
+      assert_equal "edited", item.find("kept").title
+    end
+  end
+
   def test_unified_sync_scope_and_writable_by_enforced_across_multi_row_mutator
     scoped_item = scoped_model("Item")
     scoped_item.sync_action(:swap_and_create)

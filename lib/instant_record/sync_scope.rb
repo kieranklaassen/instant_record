@@ -68,6 +68,68 @@ module InstantRecord
   module SyncScope
     RESET = "reset".freeze
 
+    # Who asks, for rows that a shape's `include` brings of any model.
+    class Asker
+      def initialize(identity, partition: nil, request: nil)
+        @identity = identity
+        @partition = partition
+        @request = request
+      end
+
+      # Those of them that may be sent, in their order: rows of synced models,
+      # each by its own model's rules.
+      def permitted(rows)
+        if rows.is_a?(ActiveRecord::Relation)
+          return [] unless synced?(rows.klass)
+
+          asked = rules(rows.klass)
+          asked.each { |model| rows = rows.where(model.primary_key => ids(model)) }
+          rows = rows.to_a
+          # Rows of a subclass have its rules too, and are looked at below.
+          return rows if rows.all? { |row| (rules(row.class) - asked).empty? }
+        end
+
+        rows = Array(rows)
+        kept = rows.group_by(&:class).to_h { |model, some| [model, kept(model, some)] }
+        rows.select { |row| kept[row.class].include?(row.id) }
+      end
+
+      private
+
+      def synced?(model)
+        !InstantRecord.synced_model(model.name).nil? || !InstantRecord.synced_model(model.base_class.name).nil?
+      end
+
+      # A subclass's, and those of the class whose table it has.
+      def rules(model)
+        [model, model.base_class].uniq.select { |one| one.respond_to?(:instant_record_syncable?) && SyncScope.scoped?(one) }
+      end
+
+      def ids(model)
+        rows = allowed(model)
+        rows = rows.reorder(nil) unless rows.limit_value
+        rows.select(model.arel_table[model.primary_key])
+      end
+
+      def allowed(model)
+        if SyncScope.partitioned?(model)
+          value = SyncScope.partition_value(model, @partition)
+          return model.none if value.nil?
+
+          SyncScope.authorize_partition!(model, value, @identity, @request)
+        end
+        SyncScope.visible(model, @identity, partition: @partition)
+      rescue InstantRecord::Forbidden
+        model.none
+      end
+
+      def kept(model, rows)
+        return [] unless synced?(model)
+
+        rules(model).reduce(rows.map(&:id)) { |left, one| left & allowed(one).where(one.primary_key => left).pluck(one.arel_table[one.primary_key]) }
+      end
+    end
+
     class << self
       # Run the host app's optional request authenticator (may raise
       # Unauthorized or Forbidden).

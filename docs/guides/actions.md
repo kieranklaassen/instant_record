@@ -37,4 +37,4 @@ server_only do
 end
 ```
 
-`identity` is what [`scope_from`](security.md) answered. What the action writes must be inside `sync_scope`, `sync_partition` and `writable_by` too, but `sync_operations` is [not asked](security.md#which-operations).
+`identity` is what [`scope_from`](security.md) answered. What the action writes must be allowed by `sync_scope`, `sync_partition`, `writable_by` and [`sync_operations`](security.md#which-operations) too. Code of the server's own that calls it is not held to them.

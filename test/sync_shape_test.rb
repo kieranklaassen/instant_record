@@ -103,6 +103,62 @@ class SyncShapeTest < Minitest::Test
     connection&.remove_index :items, name: "items_shape_page", if_exists: true
   end
 
+  # What an include brings is each model's own to give.
+  def test_an_include_sends_only_what_the_asker_may_see
+    scoped = scoped_model("Note")
+    owned = syncable_model("Owned") { sync_scope :owner }
+    open_to_all = syncable_model("Open")
+    unsynced = Class.new(ActiveRecord::Base) { self.table_name = "items"; define_singleton_method(:name) { "Unsynced" } }
+    InstantRecord.sync(scoped, owned, open_to_all)
+    ada = Data.define(:id) { def to_s = id }.new("ada")
+    on_server do
+      open_to_all.create!(id: "root", title: "root")
+      open_to_all.create!(id: "mine", title: "x", state: "ada", owner: "ada")
+      open_to_all.create!(id: "theirs", title: "x", state: "ben", owner: "ben")
+      open_to_all.create!(id: "public", title: "x", state: "public")
+
+      asker = InstantRecord::SyncScope::Asker.new(ada)
+      sent = lambda do |include|
+        shape = InstantRecord::SyncShape.new(open_to_all, include: include)
+        base = open_to_all.where(id: "root")
+        lists = [shape.bootstrap_records(base, asker: asker), shape.page(base, asker: asker)[:records], shape.lookup(base, "root", asker: asker)]
+        assert_equal 1, lists.map { |list| list.map(&:id) }.uniq.size
+        lists.first.map(&:id).drop(1)
+      end
+      assert_equal %w[public mine], sent.(->(_roots) { scoped.where.not(id: "root").order(id: :desc) })
+      assert_equal %w[mine public], sent.(->(_roots) { scoped.where.not(id: "root").order(:id).to_a })
+      assert_equal %w[mine], sent.(->(_roots) { scoped.where.not(id: "root").order(:id).limit(1) }), "the limit is of those that may be sent"
+      assert_equal %w[mine public], sent.(->(_roots) { owned.where.not(id: "root").order(:id) })
+      assert_equal %w[mine theirs], sent.(->(_roots) { [scoped.find("theirs"), owned.find("mine"), open_to_all.find("theirs")] })
+      assert_equal %w[mine public theirs], sent.(->(_roots) { open_to_all.where.not(id: "root").order(:id) })
+      assert_empty sent.(->(_roots) { unsynced.where(id: "mine") })
+      assert_empty sent.(->(_roots) { unsynced.where(id: "mine").to_a })
+      assert_empty sent.(->(_roots) { nil })
+    end
+  ensure
+    InstantRecord.sync
+  end
+
+  def test_an_include_of_another_partition_or_one_that_is_not_permitted_sends_nothing
+    roots = syncable_model("Root") { sync_partition :owner }
+    part = syncable_model("Part") do
+      sync_partition :owner
+      authorize_partition { |partition, who| who == partition }
+    end
+    InstantRecord.sync(roots, part)
+    on_server do
+      roots.create!(id: "a", title: "x", owner: "acme")
+      roots.create!(id: "b", title: "x", owner: "other")
+      shape = InstantRecord::SyncShape.new(roots, include: ->(_roots) { part.order(:id) })
+      ids = ->(who, partition) { shape.bootstrap_records(roots.where(id: "a"), asker: InstantRecord::SyncScope::Asker.new(who, partition: partition)).map(&:id).drop(1) }
+      assert_equal %w[a], ids.("acme", "acme")
+      assert_empty ids.("nobody", "acme")
+      assert_empty ids.("acme", nil)
+    end
+  ensure
+    InstantRecord.sync
+  end
+
   def test_validates_fill_page_size_and_fill_budget_bytes
     model = syncable_model("ValidatedShape")
 

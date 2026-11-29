@@ -57,15 +57,15 @@ module InstantRecord
     end
 
     # First-sync bootstrap page: newest `limit` root rows plus any related rows.
-    def bootstrap_records(base)
+    def bootstrap_records(base, asker: nil)
       pk = @model.primary_key
       roots = root_scope(base).order(created_at: :desc, pk => :desc).limit(@limit).to_a
-      expand(base, roots)
+      expand(base, roots, asker)
     end
 
     # Keyset page below (before_at, before_id) — or from newest when omitted —
     # optionally narrowed by `search`. Returns { records:, has_more:, next_before: }.
-    def page(base, before_at: nil, before_id: nil, limit: nil, search: nil)
+    def page(base, before_at: nil, before_id: nil, limit: nil, search: nil, asker: nil)
       pk = @model.primary_key
       size = (limit ? limit.to_i : @limit).clamp(@min_limit, @max_limit)
       relation = root_scope(base)
@@ -98,14 +98,14 @@ module InstantRecord
           }
         end
       has_more = fetched.size > size && !next_before.nil?
-      { records: expand(base, roots), has_more: has_more, next_before: next_before }
+      { records: expand(base, roots, asker), has_more: has_more, next_before: next_before }
     end
 
     # Single-root lookup (e.g. deep link to a record outside the bootstrap window),
     # expanded with its related rows.
-    def lookup(base, id)
+    def lookup(base, id, asker: nil)
       relation = @lookup ? base.instance_exec(id, &@lookup) : base.where(@model.primary_key => id)
-      expand(base, relation.to_a)
+      expand(base, relation.to_a, asker)
     end
 
     # Descriptor sent in bootstrap JSON so the browser/native worker knows how
@@ -121,11 +121,13 @@ module InstantRecord
 
     private
 
-    def expand(base, roots)
+    # `asker` says which rows of a model may be sent (SyncScope::Asker). Code of
+    # the server's own that gives none is sent what the block answers.
+    def expand(base, roots, asker)
       return roots if roots.empty? || @include.nil?
 
-      related = base.instance_exec(roots, &@include).to_a
-      roots + related
+      related = base.instance_exec(roots, &@include)
+      roots + (asker ? asker.permitted(related) : related.to_a)
     end
   end
 end
