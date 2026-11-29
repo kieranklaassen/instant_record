@@ -63,6 +63,50 @@ class NativeBuildCacheTest < ActiveSupport::TestCase
     end
   end
 
+  test "a fresh cross build compiles in order and keys cached files by their inputs" do
+    Dir.mktmpdir do |dir|
+      env = create_stub_environment(dir)
+      run_native_build(env, target: "iphoneos")
+
+      packages = InstantRecord::Compiler::NativeBuild::PACKAGES.map { |name| "sp_#{name}.c" }
+      assert_equal %w[app.c native_shim.c native_pages.c rh_shim.c sqlite3.c re.c rt_core.c] + packages,
+        compiled_sources(env[:call_log])
+
+      toolchain = {
+        "target" => "iphoneos",
+        "triple" => "arm64-apple-ios17.0",
+        "sdk_path" => "/FakeSDK/iphoneos",
+        "sdk_version" => "26.2",
+        "sdk_build_version" => "23C53",
+        "compiler_version" => "clang 17.0.0"
+      }
+      object_key = Digest::SHA256.hexdigest(JSON.generate(
+        "schema" => 1,
+        "kind" => "object",
+        "name" => "sqlite3",
+        "toolchain" => toolchain,
+        "cflags" => InstantRecord::Compiler::NativeBuild::SQLITE_CFLAGS,
+        "source" => Digest::SHA256.file(File.join(env[:sqlite_dir], "sqlite3.c")).hexdigest,
+        "extra_inputs" => [["sqlite3.h", Digest::SHA256.file(File.join(env[:sqlite_dir], "sqlite3.h")).hexdigest]]
+      ))
+      entries = cached_entries(env[:cache_dir])
+      assert_includes entries, "sqlite3-#{object_key}.o"
+
+      members = %w[re_lib_regexp_re rt_rt_core].map do |name|
+        [name, entries.filter_map { |entry| entry[/\A#{name}-(\h{64})\.o\z/, 1] }.sole]
+      end
+      archive_key = Digest::SHA256.hexdigest(JSON.generate(
+        "schema" => 1,
+        "kind" => "archive",
+        "name" => "libspinel_rt",
+        "toolchain" => toolchain,
+        "cflags" => InstantRecord::Compiler::NativeBuild::RUNTIME_CFLAGS,
+        "members" => members
+      ))
+      assert_includes entries, "libspinel_rt-#{archive_key}.a"
+    end
+  end
+
   test "switching targets misses for a new target and re-hits an earlier target" do
     Dir.mktmpdir do |dir|
       env = create_stub_environment(dir)
