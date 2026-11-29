@@ -505,6 +505,42 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     news&.pop(timeout: 10)
   end
 
+  test "a schema that is saved keeps half an event" do
+    ready
+    news = listen
+    event = "id: 8\ndata: #{JSON.generate(operation: "create", **note("n2", "Salt"))}\n\n"
+    file = File.join(@app.root, "db/schema.rb")
+    call("stream", event[0, 20])
+    File.write(file, "#{SCHEMA}\n")
+    assert_equal "redraw", news.pop(timeout: 10)["type"]
+    call("stream", event[20..])
+    assert_equal %w[Salt Tea], texts
+  ensure
+    File.write(file, SCHEMA) if file
+    nil while news&.pop(timeout: 1.5)
+  end
+
+  # Its end would write the cursor, and no bootstrap would fill the column.
+  test "a schema with a column to fetch drops half an event, also another phone's" do
+    ready
+    [nil, "p#{SecureRandom.hex(4)}"].each do |other|
+      assert call("boot", "sim-#{SecureRandom.hex(8)}", phone: other)["ok"] if other
+      news = listen
+      event = "id: 8\ndata: #{JSON.generate(operation: "create", **note("n2", "Salt"))}\n\n"
+      file = File.join(@app.root, "db/schema.rb")
+      call("stream", event[0, 20])
+      call("cursor", phone: other) if other
+      File.write(file, SCHEMA.sub(%q(t.string "owner_id"), %(t.string "owner_id"\n    t.string "headline")))
+      assert_equal "redraw", news.pop(timeout: 10)["type"]
+      call("stream", event[20..])
+      assert_equal %w[needed Tea], [position["bootstrap"], *texts]
+    ensure
+      File.write(file, SCHEMA) if file
+      nil while news&.pop(timeout: 1.5)
+      ready
+    end
+  end
+
   test "jobs and caches stay in it, also in bulk and where a framework keeps its own" do
     ready
     assert act("jobs")["ok"]
