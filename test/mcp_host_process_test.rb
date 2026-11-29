@@ -2,6 +2,7 @@ require "test_helper"
 require "instant_record/mcp"
 require "fileutils"
 require "json"
+require "shellwords"
 require "timeout"
 require "tmpdir"
 
@@ -257,7 +258,7 @@ class McpHostProcessTest < ActiveSupport::TestCase
 
   def write_fake_host(dir)
     path = File.join(dir, "fake_host")
-    File.write(path, "#!#{RbConfig.ruby}\n" + <<~'RUBY')
+    File.write(path, "#!/bin/sh\nunset RUBYOPT\nexec #{RbConfig.ruby.shellescape} --disable-gems -x \"$0\" \"$@\"\n#!ruby\n" + <<~'RUBY')
       $stdin.binmode
       $stdout.binmode
 
