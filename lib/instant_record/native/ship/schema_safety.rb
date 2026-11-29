@@ -70,9 +70,9 @@ module InstantRecord
           end
         end
 
-        # Tables with their columns, [type, required, default], and what else
-        # a row must keep to.
+        # A table's columns by name, and what else a row must keep to.
         Table = Struct.new(:columns, :rules)
+        Column = Struct.new(:type, :required, :has_default)
 
         def schema_at(lock, versions, version)
           entry = versions.reverse.find { |candidate| candidate["version"].to_i <= version }
@@ -82,7 +82,7 @@ module InstantRecord
           tables = db.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").flatten
           (tables - InstantRecord::Compiler::SchemaLock::INTERNAL_TABLES).to_h do |table|
             quoted = %("#{table.gsub('"', '""')}")
-            columns = db.execute("PRAGMA table_info(#{quoted})").to_h { |_, name, type, required, default, _| [name, [type.to_s.downcase, required == 1, !default.nil?]] }
+            columns = db.execute("PRAGMA table_info(#{quoted})").to_h { |_, name, type, required, default, _| [name, Column.new(type.to_s.downcase, required == 1, !default.nil?)] }
             [table, Table.new(columns, rules(db, table, quoted))]
           end
         ensure
@@ -102,34 +102,40 @@ module InstantRecord
         end
 
         def differences(phone, olds, news)
-          olds.flat_map do |table, had|
-            next ["Schema #{phone} has the table #{table}, which is gone"] unless news[table]
+          olds.flat_map do |table, old|
+            new = news[table]
+            next ["Schema #{phone} has the table #{table}, which is gone"] unless new
 
-            columns = had.columns
-            new = { table => news[table].columns }
-            # A phone may have rows, or queued writes, that break a new rule.
-            # An old one's rule may refuse rows that are now allowed.
-            rules = (news[table].rules - had.rules).map { |rule| "#{table} now asks for #{rule}, which rows and queued writes of schema #{phone} may not keep" } +
-              (had.rules - news[table].rules).map { |rule| "#{table} no longer asks for #{rule}, which a build with schema #{phone} still does of what it is sent" }
-
-            gone = columns.filter_map do |name, (type, required, default)|
-              if !new[table].key?(name)
-                # An upcaster answers for what an old build sends. It cannot
-                # answer for a column the old build must be given.
-                "#{table}.#{name} is gone, and a build with schema #{phone} cannot store a row without it" if required && !default
-              elsif required && !new[table][name][1]
-                "#{table}.#{name} may now be empty, and a build with schema #{phone} cannot store such a row"
-              elsif new[table][name][1] && !required
-                "#{table}.#{name} is now required: a write a build with schema #{phone} has queued may have none"
-              elsif new[table][name].first != type
-                "#{table}.#{name} was #{type} in schema #{phone} and is #{new[table][name].first}"
-              end
-            end
-            added = new[table].filter_map do |name, (_, required, default)|
-              "#{table}.#{name} is new and required, with no default: a write a build with schema #{phone} has queued lacks it" if !columns.key?(name) && required && !default
-            end
-            gone + added + rules
+            column_differences(phone, table, old.columns, new.columns) + rule_differences(phone, table, old.rules, new.rules)
           end
+        end
+
+        def column_differences(phone, table, olds, news)
+          changed = olds.filter_map do |name, old|
+            new = news[name]
+            if new.nil?
+              # An upcaster answers for what an old build sends. It cannot
+              # answer for a column the old build must be given.
+              "#{table}.#{name} is gone, and a build with schema #{phone} cannot store a row without it" if old.required && !old.has_default
+            elsif old.required && !new.required
+              "#{table}.#{name} may now be empty, and a build with schema #{phone} cannot store such a row"
+            elsif new.required && !old.required
+              "#{table}.#{name} is now required: a write a build with schema #{phone} has queued may have none"
+            elsif new.type != old.type
+              "#{table}.#{name} was #{old.type} in schema #{phone} and is #{new.type}"
+            end
+          end
+          added = news.except(*olds.keys).filter_map do |name, new|
+            "#{table}.#{name} is new and required, with no default: a write a build with schema #{phone} has queued lacks it" if new.required && !new.has_default
+          end
+          changed + added
+        end
+
+        # A phone may have rows, or queued writes, that break a new rule. An
+        # old one's rule may refuse rows that are now allowed.
+        def rule_differences(phone, table, olds, news)
+          (news - olds).map { |rule| "#{table} now asks for #{rule}, which rows and queued writes of schema #{phone} may not keep" } +
+            (olds - news).map { |rule| "#{table} no longer asks for #{rule}, which a build with schema #{phone} still does of what it is sent" }
         end
       end
     end

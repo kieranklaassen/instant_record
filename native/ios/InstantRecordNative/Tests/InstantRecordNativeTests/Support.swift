@@ -47,7 +47,7 @@ final class ManualReachability: Reachability {
 /// test looks at is kept behind one lock and read as a copy.
 final class FakeEngine: Engine {
     private let lock = NSLock()
-    private var kept: (calls: [String], answered: [String], push: String, rows: [String]) = ([], [], "", ["m2", "m1"])
+    private var kept: (calls: [String], answered: [String], push: String, rows: [String], lent: [String]) = ([], [], "", ["m2", "m1"], [])
     var calls: [String] {
         get { lock.withLock { kept.calls } }
         set { lock.withLock { kept.calls = newValue } }
@@ -65,6 +65,11 @@ final class FakeEngine: Engine {
         get { lock.withLock { kept.rows } }
         set { lock.withLock { kept.rows = newValue } }
     }
+    /// The databases whose pages were asked for.
+    var lent: [String] {
+        get { lock.withLock { kept.lent } }
+        set { lock.withLock { kept.lent = newValue } }
+    }
     var noticeAfter: [String: String] = [:]
     var noticesCount = 0
     var noticesResponses: [String: String] = [:]
@@ -80,6 +85,8 @@ final class FakeEngine: Engine {
     var cursorValue = 7
     var identityValue = ""
     var onOpen: ((String) -> Bool)?
+    /// Its pages of any database.
+    var lends: EnginePages?
     private var last = ""
     private var endpoint = ""
     private var answer: (String) -> String = { _ in Transport.offline }
@@ -95,6 +102,11 @@ final class FakeEngine: Engine {
         guard !database.contains("locked") else { return false }
         rows = database.contains("billing") ? ["b1"] : ["m2", "m1"]
         return true
+    }
+
+    func pages(of database: String) -> EnginePages? {
+        lock.withLock { kept.lent.append(database) }
+        return lends
     }
 
     func call(_ entry: String, _ input: String) -> String? {

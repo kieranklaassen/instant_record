@@ -308,6 +308,69 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     assert_equal ["Tea"], texts
   end
 
+  test "a database that will not open leaves the phone its own, and half an event" do
+    ready
+    other = "p#{SecureRandom.hex(4)}"
+    assert call("boot", "sim-#{SecureRandom.hex(8)}", phone: other)["ok"]
+    event = "id: 8\ndata: #{JSON.generate(operation: "create", **note("n2", "Salt"))}\n\n"
+    call("stream", event[0, 20])
+    call("cursor", phone: other)
+
+    failures = ["no/name", not_a_database, unsettled].map { |name| call("open", name) }
+    assert_equal [[false, "", ""]], failures.map { |said| said.values_at("ok", "reads", "out") }.uniq
+    assert_equal 'ArgumentError: Not a replica\'s name: "no/name"', failures[0]["error"].lines.first.strip
+    assert_match(/\ASQLite3::NotADatabaseException: file is not a database/, failures[1]["error"])
+    assert_match(/not now/, failures[2]["error"])
+
+    call("stream", event[20..])
+    assert_equal %w[Salt Tea], texts
+    assert_equal [], texts(phone: other)
+    assert_equal %w[Salt Tea], texts
+  end
+
+  test "open saves the other phone's memory before it clears the client" do
+    ready
+    other = "p#{SecureRandom.hex(4)}"
+    assert call("boot", "sim-#{SecureRandom.hex(8)}", phone: other)["ok"]
+    event = "id: 8\ndata: #{JSON.generate(operation: "create", **note("n2", "Salt"))}\n\n"
+    call("stream", event[0, 20])
+    assert call("open", "sim-#{SecureRandom.hex(8)}", phone: other)["ok"]
+    call("stream", event[20..])
+    assert_equal %w[Salt Tea], texts
+  end
+
+  test "a database that is opened begins with no half event" do
+    ready
+    event = "id: 8\ndata: #{JSON.generate(operation: "create", **note("n2", "Salt"))}\n\n"
+    call("stream", event[0, 20])
+    assert call("open", @name)["ok"]
+    call("stream", event[20..])
+    assert_equal ["Tea"], texts
+  end
+
+  test "a phone whose boot fails is not known, and can boot again" do
+    ready
+    [not_a_database, unsettled, "no/name"].each do |name|
+      said = call("boot", name)
+      assert_equal [false, ""], said.values_at("ok", "reads")
+      assert_equal "unknown", call("render", '{"screen":"list"}')["reads"]
+      assert call("boot", @name)["ok"]
+      assert_equal ["Tea"], texts
+    end
+  end
+
+  # Its new session holds what the one before held, and is another.
+  test "a phone that boots again after a boot that failed keeps its half event" do
+    ready
+    assert_not call("boot", not_a_database)["ok"]
+    assert call("boot", @name)["ok"]
+    event = "id: 8\ndata: #{JSON.generate(operation: "create", **note("n2", "Salt"))}\n\n"
+    call("stream", event[0, 20])
+    assert call("boot", "sim-#{SecureRandom.hex(8)}", phone: "p#{SecureRandom.hex(4)}")["ok"]
+    call("stream", event[20..])
+    assert_equal %w[Salt Tea], texts
+  end
+
   test "what it does not know is said as the library says it" do
     assert_equal "ArgumentError: No screen named nowhere", call("render", '{"screen":"nowhere"}')["error"]
     assert_equal "ArgumentError: No screen named object", call("render", '{"screen":"object"}')["error"]
@@ -454,6 +517,7 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     File.rename(schema, "#{schema}.away")
     said = call("boot", "sim-#{SecureRandom.hex(8)}", phone: "other")
     assert_equal [false, "none"], said.values_at("ok", "reads")
+    assert_equal [false, ""], call("open", "sim-#{SecureRandom.hex(8)}").values_at("ok", "reads")
   ensure
     File.rename("#{schema}.away", schema)
     sleep 1.5
@@ -506,6 +570,26 @@ class NativeDevEngineTest < ActiveSupport::TestCase
   end
 
   private
+
+  def replica(name) = File.join(InstantRecord::Native::Dev.replicas(@app.root), "#{name}.sqlite3")
+
+  def not_a_database
+    "sim-#{SecureRandom.hex(8)}".tap { |name| File.write(replica(name), "This is text. " * 100) }
+  end
+
+  # One that is connected to before it fails.
+  def unsettled
+    name = "sim-#{SecureRandom.hex(8)}"
+    call("boot", name, phone: "p#{SecureRandom.hex(4)}")
+    # A reload now is another database's.
+    call("cursor")
+    db = SQLite3::Database.new(replica(name))
+    db.execute("DELETE FROM instant_record_sync_metadata WHERE key = 'compiled_models'")
+    db.execute("CREATE TRIGGER settled BEFORE INSERT ON instant_record_sync_metadata BEGIN SELECT RAISE(ABORT, 'not now'); END")
+    name
+  ensure
+    db&.close
+  end
 
   # What is told over the kept connection, after the greeting.
   def listen(greeting: false)
