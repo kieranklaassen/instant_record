@@ -9,7 +9,7 @@ bundle exec rake "native:prove[hybrid mac]"   # some
 bundle exec rake native:prove:table           # write the table again, running nothing
 ```
 
-You need a Mac with Xcode. A scenario marked "needs the toolchain" also needs a toolchain file, as [compiled/README.md](../../../compiled/README.md) describes: `INSTANT_RECORD_TOOLCHAIN`, or `compiled/toolchain.env`. Without one it does not run, and the table says so.
+You need a Mac with Xcode. A scenario marked "needs the toolchain" also needs the compilers, as [compiled/README.md](../../../compiled/README.md) describes: the packed ones, once fetched, or your own. Without one it does not run, and the table says so.
 
 ## What a run does
 

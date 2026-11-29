@@ -53,6 +53,8 @@ module Proof
       out = +"# What was proven, and where\n\n"
       out << "Written by `bundle exec rake native:prove` from `native/ios/proof/results.json`. Do not edit it. Each line is the last run of one check, and a check that has not run says so. [How to run them](../../native/ios/proof/README.md).\n\n"
       out << "#{counts["pass"]} passed, #{counts["fail"]} failed, #{counts["not_run"]} did not run. A commit with a `+` had changes that were not committed.\n\n"
+      commits = lines.filter_map { |_, row| row["commit"] }.uniq
+      out << "The checks are of #{commits.size} commits: #{commits.join(", ")}. What came after a line's commit was not seen by it.\n\n" if commits.size > 1
       out << "Nothing here ran on a real iPhone unless a line names one. A check that passed was seen in that place, on that commit, and no more than that.\n"
       scenarios.each do |scenario|
         out << "\n## #{scenario.title}\n\n`#{scenario.key}`. "

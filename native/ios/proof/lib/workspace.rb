@@ -12,9 +12,14 @@ module Proof
     LOCK = ENV.fetch("PROOF_LOCK", "/tmp/ir-compile.lock")
     attr_reader :path, :log, :name
 
+    # What a compile here would use, when it is there: it is not fetched for this.
     def self.toolchain
-      file = ENV["INSTANT_RECORD_TOOLCHAIN"] || File.join(REPO, "compiled/toolchain.env")
-      File.expand_path(file) if File.file?(file)
+      return @toolchain if defined?(@toolchain)
+
+      require File.join(REPO, "lib/instant_record/compiler")
+      @toolchain = InstantRecord::Compiler::Toolchain.find(files: [File.join(REPO, "compiled/toolchain.env")])
+    rescue InstantRecord::Compiler::BuildError
+      @toolchain = nil
     end
 
     # `edition` is another copy of the same app, with another word on its page.
@@ -89,7 +94,7 @@ module Proof
       FileUtils.mkdir_p(File.dirname(done))
       tell "Compiling #{File.basename(@path)} for #{target}, when the lock is free"
       task = target == "wasm" ? ["instant_record:compile"] : ["instant_record:native[#{target}]"]
-      Sh.run!("lockf", "-k", LOCK, "bin/rails", *task, log: @log, env: env.merge("INSTANT_RECORD_TOOLCHAIN" => self.class.toolchain), chdir: @path, seconds: 4 * 3600)
+      Sh.run!("lockf", "-k", LOCK, "bin/rails", *task, log: @log, env: env.merge("INSTANT_RECORD_TOOLCHAIN" => env_file), chdir: @path, seconds: 4 * 3600)
       raise Trouble, "The compiler left nothing for #{target}" unless compiled?(target)
 
       File.write(done, digest)
@@ -121,17 +126,17 @@ module Proof
     end
 
     def sources
-      files = Dir[File.join(ROOT, "apps", @name, "{app,config,db}/**/*")] + Dir[File.join(REPO, "{lib,app,compiled/pipeline,compiled/web/src,sig}/**/*")] + [self.class.toolchain]
+      files = Dir[File.join(ROOT, "apps", @name, "{app,config,db}/**/*")] + Dir[File.join(REPO, "{lib,app,compiled/pipeline,compiled/web/src,sig}/**/*")] + Dir[File.join(REPO, "compiled/web/*.{html,js,json}")]
       files.select { |file| File.file?(file) }.sort.reduce(Digest::SHA256.new) { |all, file| all << file << Digest::SHA256.file(file).hexdigest }.hexdigest + @edition.to_s + tools
     end
 
-    # The compilers themselves, which may change where they are.
-    def tools
-      File.readlines(self.class.toolchain).filter_map { |line| line[/\A(?:SPINEL_HOME|ROUNDHOUSE_BIN|WASI_SDK|SQLITE_SRC)=(.+)/, 1] }.map do |value|
-        home = File.read(self.class.toolchain)[/^TOOLS=(.+)/, 1].to_s
-        path = value.gsub("$TOOLS", home)
-        File.directory?(path) ? Sh.say("git", "-C", path, "rev-parse", "HEAD").to_s[0, 60] : File.mtime(path).to_i.to_s
-      end.join("-")
+    # The compilers themselves, by what is in them.
+    def tools = self.class.toolchain.identity.to_s
+
+    # A file of one's own. Packed tools are found by each build.
+    def env_file
+      path = self.class.toolchain.path
+      path if path.end_with?(".env")
     end
   end
 end

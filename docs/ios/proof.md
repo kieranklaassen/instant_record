@@ -4,6 +4,8 @@ Written by `bundle exec rake native:prove` from `native/ios/proof/results.json`.
 
 46 passed, 2 failed, 0 did not run. A commit with a `+` had changes that were not committed.
 
+The checks are of 2 commits: f95344a, 0c9c140. What came after a line's commit was not seen by it.
+
 Nothing here ran on a real iPhone unless a line names one. A check that passed was seen in that place, on that commit, and no more than that.
 
 ## Rails pages under native tabs and bars

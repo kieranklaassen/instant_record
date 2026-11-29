@@ -20,7 +20,7 @@ class ProofCase: XCTestCase {
     }
 
     func launch(_ arguments: [String] = [], server: String? = nil) {
-        app.launchArguments = ["-server", server ?? self.server] + arguments
+        app.launchArguments = ["-server", server ?? self.server, "-dev", "NO"] + arguments
         app.launch()
     }
 

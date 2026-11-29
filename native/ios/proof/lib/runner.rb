@@ -90,7 +90,7 @@ module Proof
 
     def reason_not_to(scenario)
       return "needs the simulator's disk, or a server on this Mac" if phone? && !scenario.device_ready
-      return "no compiler toolchain (INSTANT_RECORD_TOOLCHAIN or compiled/toolchain.env)" if scenario.compiled? && @toolchain.nil?
+      return "no compiler toolchain (bundle exec rake toolchain:setup)" if scenario.compiled? && @toolchain.nil?
       "needs a Mac with Xcode" unless RUBY_PLATFORM.include?("darwin")
     end
 
