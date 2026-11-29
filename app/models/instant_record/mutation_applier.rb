@@ -131,7 +131,7 @@ module InstantRecord
     # A column of times that Rails itself reads: a type of the app's own, an encrypted
     # or a serialized attribute gets the text as it was sent.
     def time_column?(model, name)
-      column = model.columns_hash[name]
+      column = model.columns_hash[model.attribute_aliases.fetch(name, name)]
       return false unless column && TIME_COLUMN_TYPES.include?(column.type)
 
       type = model.type_for_attribute(name)

@@ -298,6 +298,49 @@ class ZonelessDatetimesTest < Minitest::Test
     end
   end
 
+  def test_a_time_sent_under_an_alias_means_utc
+    (ZONES + ["Asia/Kolkata"]).each do |zone|
+      Time.zone = zone
+      @model = event_model do
+        alias_attribute :deadline, :due_at
+        alias_attribute :heading, :title
+      end
+      InstantRecord.sync(@model)
+      TIMES.each do |at|
+        ["due_at", "deadline"].each do |name|
+          created = next_id
+          push(created, "create", { name => stored(at) })
+          assert_times created, { "due_at" => at }, "#{zone} #{at}: created as #{name}"
+
+          updated = seed
+          push(updated, "update", { name => stored(at) }, base_version: 1)
+          assert_times updated, { "due_at" => at }, "#{zone} #{at}: updated as #{name}"
+        end
+      end
+
+      id = seed
+      push(id, "update", { "heading" => stored(TIMES.first) }, base_version: 1)
+      assert_equal stored(TIMES.first), @model.find(id).title, zone
+      result = push(seed, "update", { "gone_at" => stored(TIMES.first) }, base_version: 1)
+      assert_equal "rejected", result[:status], zone
+    end
+  end
+
+  # A name that is no column and no alias, but has a setter, gets the text as sent.
+  def test_a_setter_that_is_no_attribute_gets_the_text_as_sent
+    each_zone do |zone|
+      @model = event_model do
+        alias_attribute :deadline, :due_at
+        define_method(:note_at=) { |text| self.label = text }
+      end
+      InstantRecord.sync(@model)
+      id = seed
+      push(id, "update", { "note_at" => stored(TIMES.first) }, base_version: 1)
+
+      assert_equal stored(TIMES.first), @model.find(id).label, zone
+    end
+  end
+
   # An action's arguments are the app's own: none of them names a column.
   def test_an_actions_arguments_are_passed_as_sent
     seen = []
