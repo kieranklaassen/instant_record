@@ -331,7 +331,7 @@ InstantRecord.write_statuses(notes)[note.id]  # a list: the queries do not grow 
 InstantRecord.write_status("Note", id)        # a refused create, whose record is gone
 ```
 
-`settled` means the server accepted the write. It does not mean that another client has seen it. A `returned` write was refused, overwritten by a newer change, or set aside after the server kept failing on it; it is kept across restarts until someone amends it, sends it again or lets it go. On the server every record says `none`.
+`settled` means the server accepted the write. It does not mean that another client has seen it. A `returned` write was refused, overwritten by a newer change, or set aside after the server itself kept failing on it (a 500, and not a 502, 503 or 504 of a proxy's, during which it waits); it is kept across restarts until someone amends it, sends it again or lets it go. On the server every record says `none`.
 
 Each surface has a ready-made part:
 

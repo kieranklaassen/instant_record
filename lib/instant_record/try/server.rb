@@ -108,8 +108,7 @@ module InstantRecord
         return plain(403, "This server is for 127.0.0.1") unless headers["host"].to_s.match?(/\A(127\.0\.0\.1|localhost)(:\d+)?\z/)
 
         path = URI.decode_uri_component(target.split("?", 2).first)
-        # Closed with no answer, as where no server is. The sync client gives up a
-        # write after three answers of 5xx, and keeps it while nothing answers.
+        # Closed with no answer, as where no server is.
         return if path == SYNC || path.start_with?("#{SYNC}/")
 
         return plain(405, "GET and HEAD only") unless %w[GET HEAD].include?(method)

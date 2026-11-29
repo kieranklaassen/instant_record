@@ -1104,6 +1104,11 @@ module InstantRecord
           return { quarantined: 0, reconciled: false, bisected: true }
         end
 
+        # The server was not there to fail on it: that is a proxy's word. The
+        # write waits, as it does with no network. (A batch is halved above all
+        # the same, since it may be what was too much.)
+        return { quarantined: 0, reconciled: false, bisected: false } if server_away?(status)
+
         mutation = live_mutations.first
         retry_key = "#{RETRY_PREFIX}#{mutation.id}"
         attempts = SyncMetadata.get(retry_key).to_i + 1
@@ -1118,6 +1123,11 @@ module InstantRecord
           SyncMetadata.set(retry_key, attempts)
           { quarantined: 0, reconciled: false, bisected: false }
         end
+      end
+
+      # Bad gateway, unavailable and timed out, and those a CDN says of its own.
+      def server_away?(status)
+        [502, 503, 504].include?(status) || (status >= 520 && status <= 530)
       end
 
       def isolate_poison_pill(mutation, status:, error:, attempts:)
