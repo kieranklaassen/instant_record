@@ -37,6 +37,20 @@ class BootstrapsControllerTest < Minitest::Test
     assert_empty bootstrapped_ids
   end
 
+  def test_what_an_include_brings_is_held_to_its_own_rules
+    note = syncable_model("Note") { sync_scope :owner }
+    root = syncable_model("Root") { sync_shape limit: 5, roots: -> { where(state: "root") }, include: ->(_roots) { note.where(state: "note").order(:id) } }
+    InstantRecord.sync(root, note)
+    InstantRecord.config.scope_from = ->(request) { request.params["scope"] }
+    on_server do
+      create_row(root, "r", owner: nil, at: 1.minute.ago, state: "root")
+      create_row(root, "n-ada", owner: "ada", at: 1.minute.ago, state: "note")
+      create_row(root, "n-bob", owner: "bob", at: 1.minute.ago, state: "note")
+    end
+    refute_includes bootstrapped_ids(scope: "ada"), "n-bob"
+    assert_includes bootstrapped_ids(scope: "ada"), "n-ada"
+  end
+
   def test_quiet_tenant_receives_limit_rows_per_shared_partition_with_syncable_to
     model = syncable_model("TenantMessage") do
       sync_window limit: 2, partition_by: :state

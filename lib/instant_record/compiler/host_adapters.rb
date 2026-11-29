@@ -64,7 +64,7 @@ module InstantRecord
         server_authorize_create! server_finalize_create!
         server_authorize_update_before! server_finalize_update!
         server_authorize_destroy! server_finalize_destroy!
-        server_note_read with_server_frame execute_on_server
+        server_note_read with_server_frame execute_on_server writing
         registry reset_registry! register resolve dispatch
         defer_active_job? install_active_job_guard! invoke_callable
       ].freeze
