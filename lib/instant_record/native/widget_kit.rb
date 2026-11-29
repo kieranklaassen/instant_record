@@ -193,15 +193,11 @@ module InstantRecord
         return lock_tile(title, count, "") if lock_screen_tile?
         tile_frame do
           tile_head(title + " " + count, "checklist", color)
-          shown = 0
-          row_lines(rows).each do |line|
-            if shown < tile_room
-              shown += 1
-              ticked = row_value(line).length > 0
-              stack("horizontal") do
-                image(ticked ? "checkmark.circle.fill" : "circle").styled("color", ticked ? color : "secondary")
-                text(row_name(line), style: "subheadline", tone: ticked ? "secondary" : "", lines: 1)
-              end
+          each_tile_row(rows, tile_room) do |name, value|
+            ticked = value.length > 0
+            stack("horizontal") do
+              image(ticked ? "checkmark.circle.fill" : "circle").styled("color", ticked ? color : "secondary")
+              text(name, style: "subheadline", tone: ticked ? "secondary" : "", lines: 1)
             end
           end
           spacer
@@ -231,15 +227,13 @@ module InstantRecord
         tile_frame do
           tile_head(title, "trophy.fill", color)
           place = 0
-          row_lines(rows).each do |line|
+          each_tile_row(rows, tile_room) do |name, value|
             place += 1
-            if place <= tile_room
-              stack("horizontal") do
-                text(place.to_s, style: "caption", tone: "secondary").styled("monospaced")
-                text(row_name(line), style: "subheadline", lines: 1)
-                spacer
-                text(row_value(line), style: "subheadline", lines: 1).styled("bold").styled("monospaced")
-              end
+            stack("horizontal") do
+              text(place.to_s, style: "caption", tone: "secondary").styled("monospaced")
+              text(name, style: "subheadline", lines: 1)
+              spacer
+              text(value, style: "subheadline", lines: 1).styled("bold").styled("monospaced")
             end
           end
           spacer
@@ -295,10 +289,8 @@ module InstantRecord
         return lock_rows(title, rows) if lock_screen_tile?
         tile_frame do
           tile_head(title, "", color)
-          shown = 0
-          row_lines(rows).each do |line|
-            shown += 1
-            progress(row_name(line), value: row_value(line), total: total).styled("tint", color).styled("font", "caption") if shown <= tile_room
+          each_tile_row(rows, tile_room) do |name, value|
+            progress(name, value: value, total: total).styled("tint", color).styled("font", "caption")
           end
           spacer
         end
@@ -365,16 +357,12 @@ module InstantRecord
         return lock_rows(title, rows) if lock_screen_tile?
         tile_frame do
           tile_head(title, "", "tint")
-          shown = 0
-          row_lines(rows).each do |line|
-            shown += 1
-            if shown <= tile_room
-              stack("horizontal") do
-                tile_dot(status_color(row_value(line)))
-                text(row_name(line), style: "subheadline", lines: 1)
-                spacer
-                text(row_value(line), style: "caption", tone: "secondary", lines: 1)
-              end
+          each_tile_row(rows, tile_room) do |name, value|
+            stack("horizontal") do
+              tile_dot(status_color(value))
+              text(name, style: "subheadline", lines: 1)
+              spacer
+              text(value, style: "caption", tone: "secondary", lines: 1)
             end
           end
           spacer
@@ -412,14 +400,11 @@ module InstantRecord
               text(left, style: "caption", tone: "secondary", lines: 1)
               text(right, style: "caption", tone: "secondary", lines: 1)
             end
-            shown = 0
-            row_lines(rows).each do |line|
-              shown += 1
-              if shown < tile_room
-                table_line do
-                  text(row_name(line), style: "subheadline", lines: 1)
-                  text(row_value(line), style: "subheadline", lines: 1).styled("monospaced")
-                end
+            # The line above takes the room of a row.
+            each_tile_row(rows, tile_room - 1) do |name, value|
+              table_line do
+                text(name, style: "subheadline", lines: 1)
+                text(value, style: "subheadline", lines: 1).styled("monospaced")
               end
             end
           end
@@ -461,15 +446,11 @@ module InstantRecord
       end
 
       def tile_rows(rows)
-        shown = 0
-        row_lines(rows).each do |line|
-          shown += 1
-          if shown <= tile_room
-            stack("horizontal") do
-              text(row_name(line), style: "subheadline", lines: 1)
-              spacer
-              text(row_value(line), style: "subheadline", tone: "secondary", lines: 1)
-            end
+        each_tile_row(rows, tile_room) do |name, value|
+          stack("horizontal") do
+            text(name, style: "subheadline", lines: 1)
+            spacer
+            text(value, style: "subheadline", tone: "secondary", lines: 1)
           end
         end
       end
@@ -578,6 +559,15 @@ module InstantRecord
 
       def row_lines(rows)
         rows.split("\n").reject { |line| line.length == 0 }
+      end
+
+      # The name and value of each row there is room for. Answers with all rows.
+      def each_tile_row(rows, room)
+        shown = 0
+        row_lines(rows).each do |line|
+          shown += 1
+          yield row_name(line), row_value(line) if shown <= room
+        end
       end
 
       # Where the last "=" is, or -1.
