@@ -14,6 +14,20 @@ class NativeProofTest < Minitest::Test
     Proof::Results.new(file)
   end
 
+  def test_a_simulator_that_does_not_start_is_no_failure_of_the_app
+    sh = Proof::Sh.singleton_class
+    kept = %i[say run run!].to_h { |name| [name, Proof::Sh.method(name)] }
+    asked = []
+    sh.define_method(:say) { |*_command, **_rest| "0" * 8 + "-0000-0000-0000-" + "0" * 12 }
+    sh.define_method(:run) { |*command, **_rest| asked << command[2] }
+    sh.define_method(:run!) { |*_command, **_rest| raise Proof::Trouble, "bootstatus took longer than 600 seconds" }
+    error = assert_raises(Proof::Trouble) { Proof::Simulator.new("iPhone", "type", { "version" => "27.2", "buildversion" => "x", "identifier" => "y" }, "log") }
+    assert_match(/\ANot run: the simulator did not start/, error.message)
+    assert_includes asked, "delete", "and is not left behind"
+  ensure
+    kept&.each { |name, method| sh.define_method(name, method) }
+  end
+
   def runner(keys, **given)
     Proof::Runner.new(Proof.choose(keys), **{ out: StringIO.new, team: nil, device: nil, results: results, table: File.join(@folder, "proof.md"), commit: "abc1234", lock: File.join(@folder, "lock") }.merge(given))
   end

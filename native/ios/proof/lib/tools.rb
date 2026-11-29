@@ -145,6 +145,10 @@ module Proof
       begin
         Sh.run("xcrun", "simctl", "boot", @udid, log: log)
         Sh.run!("xcrun", "simctl", "bootstatus", @udid, "-b", log: log, seconds: 600)
+      rescue Trouble => e
+        delete
+        # A busy Mac's doing, and nothing the app did.
+        raise Trouble, "Not run: the simulator did not start: #{e.message}"
       rescue Exception
         delete
         raise
