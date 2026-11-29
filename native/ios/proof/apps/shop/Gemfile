@@ -1,0 +1,11 @@
+source "https://rubygems.org"
+
+# INSTANT_RECORD_PATH is set by the runner: this folder is copied before it runs.
+gem "instant_record", path: ENV.fetch("INSTANT_RECORD_PATH")
+gem "rails", "~> 8.1.3"
+gem "json", "< 3"
+gem "sqlite3"
+gem "puma"
+gem "propshaft"
+gem "importmap-rails"
+gem "turbo-rails"

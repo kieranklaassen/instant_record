@@ -221,6 +221,9 @@ module InstantRecord
           out: @out
         )
         emitted = wasm_build.emit_tree(native: true)
+        if !@demo && @models.empty? && emitted[:manifest]&.synced_model_names.to_a.empty?
+          @out.puts "No model includes InstantRecord::Syncable: this app's records are the phone's alone."
+        end
 
         screens = EntryBuilder.write_native_entry(
           tree_dir: emitted[:tree],

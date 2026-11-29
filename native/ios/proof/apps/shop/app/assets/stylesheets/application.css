@@ -1,0 +1,4 @@
+/* The tests read these: a page whose styles did not come says so. */
+body { font: -apple-system-body; margin: 16px; }
+.unstyled { display: none; }
+.styled::after { content: "The styles are here"; }

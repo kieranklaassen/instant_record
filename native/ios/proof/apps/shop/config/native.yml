@@ -1,0 +1,11 @@
+tint: "#2F6CA3"
+tabs:
+  - { title: Shop,    path: /,        icon: house }
+  - { title: Orders,  path: /orders,  icon: shippingbox, key: orders }
+  - { title: Catalog, path: /catalog, icon: list.bullet, screen: catalog }
+  - { title: Place,   path: /place,   icon: map, view: PlaceView }
+routes:
+  - { path: "/gallery", screen: gallery }
+  - { path: "/native/product/:id", screen: product }
+  - { path: "/native/sheet/:id", screen: product, sheet: true }
+  - { path: "/native/place/:name", view: PlaceView }

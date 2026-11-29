@@ -1,0 +1,14 @@
+<%= native_bar "Shop" %>
+<h1>Products</h1>
+<%= render "edition" %>
+<p class="unstyled">The styles are missing</p>
+<p class="styled"></p>
+<p id="script">The script is missing</p>
+<% @products.each do |product| %>
+  <p><a href="/products/<%= product.id %>"><%= product.name %></a></p>
+<% end %>
+<%= form_with url: "/products" do |f| %>
+  <input type="text" name="name" aria-label="Product name">
+  <button type="submit">Add product</button>
+<% end %>
+<p><a href="/orders">To the orders</a></p>

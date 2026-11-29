@@ -165,6 +165,9 @@ class EntryBuilderTest < ActiveSupport::TestCase
     nameless = "Declare at least one named model that includes InstantRecord::Syncable."
     assert_refused(nameless) { EntryBuilder.app_models(manifest: { "mode" => "island" }, models: ["Note"]) }
     [nil, [], ["note"], [:Note]].each { |models| assert_refused(nameless) { EntryBuilder.app_models(models: models) } }
+    # A native app whose records are the phone's alone has none. A bad name is still one.
+    assert_equal [], EntryBuilder.app_models(models: [], none: true)
+    assert_refused(nameless) { EntryBuilder.app_models(models: ["note"], none: true) }
     error = assert_raises(ArgumentError) { EntryBuilder.app_models(manifest: 42) }
     assert_equal "Unsupported manifest: 42", error.message
   end

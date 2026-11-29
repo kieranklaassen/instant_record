@@ -334,6 +334,7 @@ class NativeCodegenTest < ActiveSupport::TestCase
   test "generated Swift contracts compile cleanly against InstantRecordNative when swift is installed" do
     swift_bin = InstantRecord::Compiler::Toolchain.which("swift")
     skip "swift toolchain not installed" unless swift_bin
+    skip "the package is for Apple's platforms" unless RUBY_PLATFORM.include?("darwin")
 
     package_dir = File.join(GEM_ROOT, "native/ios/InstantRecordNative")
     build_log, status = Open3.capture2e(swift_bin, "build", "--package-path", package_dir)
