@@ -54,11 +54,18 @@ module Proof
     end
 
     def stop(pid)
-      Process.kill("TERM", -pid)
+      signal("TERM", pid)
       20.times { return if Process.wait(pid, Process::WNOHANG); sleep 0.25 }
-      Process.kill("KILL", -pid)
+      signal("KILL", pid)
       Process.wait(pid)
-    rescue Errno::ESRCH, Errno::ECHILD
+    rescue Errno::ECHILD
+      nil
+    end
+
+    # macOS says EPERM of a group whose processes have ended and not been waited for.
+    def signal(name, pid)
+      Process.kill(name, -pid)
+    rescue Errno::ESRCH, Errno::EPERM
       nil
     end
 
@@ -157,7 +164,11 @@ module Proof
     end
 
     def delete
-      Sh.run("xcrun", "simctl", "shutdown", @udid, log: @log, seconds: 120)
+      begin
+        Sh.run("xcrun", "simctl", "shutdown", @udid, log: @log, seconds: 120)
+      rescue StandardError
+        nil
+      end
       Sh.run("xcrun", "simctl", "delete", @udid, log: @log, seconds: 120)
     end
   end

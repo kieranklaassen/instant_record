@@ -153,6 +153,16 @@ class NativeProofTest < Minitest::Test
     assert subject.run
   end
 
+  def test_a_group_that_has_ended_and_one_that_will_not_are_both_stopped
+    ended = Process.spawn("true", pgroup: true)
+    sleep 0.3
+    Proof::Sh.stop(ended)
+    Proof::Sh.stop(ended)
+    running = Process.spawn("sleep", "60", pgroup: true)
+    Proof::Sh.stop(running)
+    assert_raises(Errno::ESRCH) { Process.kill(0, running) }
+  end
+
   def test_names_read_as_sentences
     assert_equal "A link opens a SwiftUI view", Proof::Results.words("testALinkOpensASwiftUIView")
     assert_equal "The Mac app builds", Proof::Results.words("testTheMacAppBuilds")
