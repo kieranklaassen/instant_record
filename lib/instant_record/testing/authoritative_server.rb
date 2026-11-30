@@ -189,23 +189,11 @@ module InstantRecord
               "application/x-www-form-urlencoded"
             end
 
-          env = Rack::MockRequest.env_for(
-            path_with_query,
-            method: verb,
-            input: body.to_s,
-            "CONTENT_TYPE" => content_type,
-            "HTTP_HOST" => "localhost",
-            "HTTP_COOKIE" => cookie.to_s
-          )
-          status, headers, response_body = @app.call(env)
-          chunks = +""
-          begin
-            response_body.each { |part| chunks << part.to_s }
-          ensure
-            response_body.close if response_body.respond_to?(:close)
+          call_app(path_with_query, method: verb, input: body.to_s, content_type: content_type, headers: { "HTTP_COOKIE" => cookie }) do |status, headers, parts|
+            chunks = +""
+            parts.each { |part| chunks << part.to_s }
+            { status: status.to_i, headers: headers, body: chunks }
           end
-
-          { status: status.to_i, headers: headers, body: chunks }
         end
 
         private
@@ -215,23 +203,29 @@ module InstantRecord
           return @cookies_by_identity[person_id] if @cookies_by_identity.key?(person_id)
 
           # Establish a real Rails session cookie via the JSON auth session endpoint.
-          env = Rack::MockRequest.env_for(
-            "/auth/session",
-            method: "POST",
-            input: JSON.generate(person: person_id),
-            "CONTENT_TYPE" => "application/json",
-            "HTTP_HOST" => "localhost"
-          )
-          status, headers, body = @app.call(env)
-          begin
+          call_app("/auth/session", method: "POST", input: JSON.generate(person: person_id), content_type: "application/json") do |status, headers|
             raise InstantRecord::Testing::Error, "POST /auth/session failed for #{person_id.inspect}: status=#{status}" unless status.to_i == 200
 
             set_cookie = headers["set-cookie"] || headers["Set-Cookie"]
             pair = Array(set_cookie).flat_map { |line| line.to_s.split("\n") }.map { |c| c.split(";").first }.join("; ")
             @cookies_by_identity[person_id] = pair
-          ensure
-            body.close if body.respond_to?(:close)
           end
+        end
+
+        # Yields the app's answer and closes its body, whatever the block does.
+        def call_app(path, method:, input:, content_type:, headers: {})
+          env = Rack::MockRequest.env_for(
+            path,
+            method: method,
+            input: input,
+            "CONTENT_TYPE" => content_type,
+            "HTTP_HOST" => "localhost",
+            **headers
+          )
+          status, response_headers, body = @app.call(env)
+          yield status, response_headers, body
+        ensure
+          body.close if body.respond_to?(:close)
         end
       end
 
@@ -283,23 +277,9 @@ module InstantRecord
 
           @closed = true
           begin
-            InstantRecord.sync(*@previous_synced)
+            restore_configuration
           ensure
-            begin
-              InstantRecord.config.scope_from = @previous_scope_from
-            ensure
-              begin
-                if defined?(ActiveRecord::Base)
-                  ActiveRecord::Base.connection_handler.remove_connection_pool(
-                    ActiveRecord::Base.name,
-                    role: :writing,
-                    shard: @shard
-                  )
-                end
-              ensure
-                FileUtils.remove_entry(@tmpdir) if @tmpdir && Dir.exist?(@tmpdir)
-              end
-            end
+            release_database
           end
         end
 
@@ -339,6 +319,25 @@ module InstantRecord
         end
 
         private
+
+        # Each cleanup step runs even when the one before it raises.
+        def restore_configuration
+          InstantRecord.sync(*@previous_synced)
+        ensure
+          InstantRecord.config.scope_from = @previous_scope_from
+        end
+
+        def release_database
+          if defined?(ActiveRecord::Base)
+            ActiveRecord::Base.connection_handler.remove_connection_pool(
+              ActiveRecord::Base.name,
+              role: :writing,
+              shard: @shard
+            )
+          end
+        ensure
+          FileUtils.remove_entry(@tmpdir) if @tmpdir && Dir.exist?(@tmpdir)
+        end
 
         def with_server_shard(&block)
           ActiveRecord::Base.connected_to(role: :writing, shard: @shard, &block)
@@ -436,7 +435,7 @@ module InstantRecord
 
         def handle_bootstrap(asker)
           payload = ActiveRecord::Base.transaction do
-            cursor = InstantRecord::Change.maximum(:id) || 0
+            cursor = current_cursor
             records = models.flat_map do |model|
               visible = InstantRecord::SyncScope.visible(model, asker)
               window = model.instant_record_sync_window
