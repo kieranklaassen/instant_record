@@ -463,7 +463,9 @@ export class FileStore {
   }
 
   // One file to the server, from wherever its upload stands. Answers whether
-  // the server now holds it.
+  // the server now holds it. A file removed on the way, or replaced by another
+  // attached to the same record, is let go of: what comes of it says nothing
+  // about the file that is here now.
   async #send(meta) {
     const blob = await this.get(meta.type, meta.id, { touch: false })
     if (!blob) return false
@@ -476,6 +478,7 @@ export class FileStore {
     let step = within(this.pieceSize, serverChunkSize)
 
     for (let turns = 0; !complete; turns++) {
+      if (!(await this.#current(meta))) return false
       // Every turn moves the offset forward. One that does not is a server
       // and a browser that disagree, which no number of tries will settle.
       if (turns > Math.ceil(meta.size / step) + 8) throw new Error("The upload is not moving")
@@ -499,17 +502,20 @@ export class FileStore {
         }
         // The server will not take this file however often it is sent.
         const failed = body.error || `refused (${reply.status})`
-        await this.#mark(meta.type, meta.id, { failed })
-        this.#announce("failed", meta, { reason: failed })
+        if (await this.#mark(meta.type, meta.id, { failed }, meta.upload)) {
+          this.#announce("failed", meta, { reason: failed })
+        }
         return false
       }
       if (!reply.ok) throw new Error(`The server answered ${reply.status}`)
       const accepted = await reply.json()
       ;({ complete, offset } = accepted)
       step = within(step, accepted.chunk_size)
-      this.#tell({ event: "progress", type: meta.type, id: meta.id, sent: offset, size: meta.size })
+      if (await this.#current(meta)) {
+        this.#tell({ event: "progress", type: meta.type, id: meta.id, sent: offset, size: meta.size })
+      }
     }
-    await this.#mark(meta.type, meta.id, { uploaded: true })
+    if (!(await this.#mark(meta.type, meta.id, { uploaded: true }, meta.upload))) return false
     this.#announce("uploaded", meta)
     return true
   }
@@ -620,11 +626,17 @@ export class FileStore {
     return held
   }
 
-  async #mark(type, id, change) {
+  // Whether the file here is still the one `meta` was read from.
+  async #current({ type, id, upload }) {
+    return (await this.#meta(type, id))?.upload === upload
+  }
+
+  // Given an `upload`, only the file of that upload is changed.
+  async #mark(type, id, change, upload) {
     const lock = { type: String(type), id: String(id) }
     return this.#locked(lock, async () => {
       const meta = await this.#meta(type, id)
-      if (!meta) return false
+      if (!meta || (upload && meta.upload !== upload)) return false
       await this.#writeMeta(await this.#folder(type, id), { ...meta, ...change })
       return true
     })

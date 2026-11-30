@@ -154,6 +154,43 @@ test("a file the server refuses is marked failed and is not sent again", async (
   assert.equal(await text(await files.get("Clip", "one")), "more than eight bytes", "the file is still here")
 })
 
+// `old` is let go and a new file attached while a piece of `old` is on its way.
+for (const [what, old, options] of [
+  ["took it whole", "old"],
+  ["has more of it to come", "old bytes"],
+  ["refuses it", "far too old", { maxSize: 8 }],
+]) {
+  test(`a file attached again during an upload is sent, though the server ${what}`, async () => {
+    const server = fakeServer({ records: ["Clip/one"], ...options })
+    const ask = server.fetch
+    let replaced = false
+    const fetch = async (url, options) => {
+      const reply = await ask(url, options)
+      if (options.method === "PUT" && !replaced) {
+        replaced = true
+        // The record was deleted and made again, so the server let the old file go.
+        server.files.clear()
+        await files.remove("Clip", "one")
+        await files.attach("Clip", "one", take("newer"))
+      }
+      return reply
+    }
+    const files = open(fakeDisk(), { fetch })
+    const seen = []
+    files.subscribe((detail) => seen.push(`${detail.event} ${detail.sent ?? ""}`.trim()))
+    await files.attach("Clip", "one", take(old))
+
+    assert.deepEqual(await files.sync(), { sent: 0, waiting: 1 })
+    const waiting = await files.stat("Clip", "one")
+    assert.deepEqual([waiting.uploaded, waiting.failed], [false, null])
+    assert.equal(await files.free(1), 0)
+
+    assert.deepEqual(await files.sync(), { sent: 1, waiting: 0 })
+    assert.equal(await server.files.get("Clip/one").text(), "newer")
+    assert.deepEqual(seen, ["added", "removed", "added", "synced 0", "progress 4", "progress 5", "uploaded", "synced 1"])
+  })
+}
+
 test("a file made on another device is fetched in pieces when it is opened, and kept", async () => {
   const disk = fakeDisk()
   const server = fakeServer()
