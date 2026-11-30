@@ -19,6 +19,9 @@ module InstantRecord
 
     CONFLICT_STRATEGIES = %w[lww branch_wins].freeze
 
+    # 10 usec (Float-safe in Spinel), so a time stored to the microsecond is still the later one.
+    TIME_STEP = 0.00001
+
     class << self
       attr_accessor :current, :store_class
 
@@ -146,15 +149,11 @@ module InstantRecord
               next
             end
 
-            model = InstantRecord.synced_model(record_type)
-            unless model
-              skipped += 1
-              conflicts << conflict_entry(mutation_id, record_type, record_id, operation, "unknown record type")
-              next
-            end
-
-            outcome = Client.applying_remote do
-              apply_one_mutation(model, mutation_id, record_type, record_id, operation, changes, strategy)
+            outcome = { status: :skipped, reason: "unknown record type" }
+            if (model = InstantRecord.synced_model(record_type))
+              outcome = Client.applying_remote do
+                apply_one_mutation(model, mutation_id, record_type, record_id, operation, changes, strategy)
+              end
             end
 
             if outcome[:status] == :applied
@@ -196,53 +195,58 @@ module InstantRecord
 
       def apply_one_mutation(model, _mutation_id, _record_type, record_id, operation, changes, strategy)
         case operation
-        when "create"
-          if model.find_by(id: record_id)
-            return { status: :skipped, reason: "id already exists" }
-          end
-
-          attrs = changes.slice(*model.column_names)
-          record = model.new
-          record.id = record_id
-          record.assign_attributes(attrs.except("id", "server_version", "sync_state"))
-          record.server_version = 0
-          record.sync_state = "pending"
-          record.save!(validate: false)
-          { status: :applied, base_version: 0, changes: changes }
-        when "update"
-          record = model.find_by(id: record_id)
-          return { status: :skipped, reason: "record not found" } unless record
-
-          incoming_at = parse_timestamp(changes["updated_at"])
-          local_at = record.respond_to?(:updated_at) ? record.updated_at : nil
-          effective_changes = changes
-
-          if incoming_at && local_at && incoming_at < local_at
-            if strategy == "branch_wins"
-              now_utc = Time.now.utc
-              # Add 10 usec (Float-safe in Spinel) so iso8601(6) never truncates back to local_at.
-              stamped = now_utc > local_at ? now_utc : (local_at.utc + 0.00001)
-              effective_changes = changes.merge("updated_at" => stamped.iso8601(InstantRecord::TIME_PRECISION))
-            else
-              return { status: :skipped, reason: "stale" }
-            end
-          end
-
-          attrs = effective_changes.except("id", "server_version", "sync_state").slice(*model.column_names)
-          record.assign_attributes(attrs)
-          record.sync_state = "pending"
-          record.save!(validate: false)
-          { status: :applied, base_version: record[:server_version] || 0, changes: effective_changes }
-        when "destroy"
-          record = model.find_by(id: record_id)
-          return { status: :skipped, reason: "already destroyed" } unless record
-
-          base_version = record[:server_version] || 0
-          record.destroy!
-          { status: :applied, base_version: base_version, changes: {} }
-        else
-          { status: :skipped, reason: "unknown operation" }
+        when "create" then apply_create(model, record_id, changes)
+        when "update" then apply_update(model, record_id, changes, strategy)
+        when "destroy" then apply_destroy(model, record_id)
+        else { status: :skipped, reason: "unknown operation" }
         end
+      end
+
+      def apply_create(model, record_id, changes)
+        return { status: :skipped, reason: "id already exists" } if model.find_by(id: record_id)
+
+        record = model.new
+        record.id = record_id
+        record.assign_attributes(replayable_attributes(model, changes))
+        record.server_version = 0
+        record.sync_state = "pending"
+        record.save!(validate: false)
+        { status: :applied, base_version: 0, changes: changes }
+      end
+
+      def apply_update(model, record_id, changes, strategy)
+        record = model.find_by(id: record_id)
+        return { status: :skipped, reason: "record not found" } unless record
+
+        incoming_at = parse_timestamp(changes["updated_at"])
+        local_at = record.respond_to?(:updated_at) ? record.updated_at : nil
+        effective_changes = changes
+
+        if incoming_at && local_at && incoming_at < local_at
+          return { status: :skipped, reason: "stale" } unless strategy == "branch_wins"
+
+          now_utc = Time.now.utc
+          stamped = now_utc > local_at ? now_utc : (local_at.utc + TIME_STEP)
+          effective_changes = changes.merge("updated_at" => stamped.iso8601(InstantRecord::TIME_PRECISION))
+        end
+
+        record.assign_attributes(replayable_attributes(model, effective_changes))
+        record.sync_state = "pending"
+        record.save!(validate: false)
+        { status: :applied, base_version: record[:server_version] || 0, changes: effective_changes }
+      end
+
+      def apply_destroy(model, record_id)
+        record = model.find_by(id: record_id)
+        return { status: :skipped, reason: "already destroyed" } unless record
+
+        base_version = record[:server_version] || 0
+        record.destroy!
+        { status: :applied, base_version: base_version, changes: {} }
+      end
+
+      def replayable_attributes(model, changes)
+        changes.slice(*model.column_names).except("id", "server_version", "sync_state")
       end
 
       def parse_timestamp(value)
@@ -261,7 +265,7 @@ module InstantRecord
       def next_outbox_time(raw_created_at, previous)
         candidate = parse_timestamp(raw_created_at) || Time.now.utc
         if previous && candidate <= previous
-          previous + 0.00001
+          previous + TIME_STEP
         else
           candidate
         end
@@ -337,11 +341,7 @@ module InstantRecord
     # replay the mutations onto `main`, and optionally run a sync pass.
     def approve!(sync: false, conflict: :lww)
       ensure_active!
-      mutations = self.class.extract_mutations(since_ids: @base_outbox_ids)
-      @store.restore_main!
-      @state = :approved
-      self.class.current = nil
-      Client.forget_database
+      mutations = close_and_extract(:approved)
 
       replay = self.class.replay_mutations(mutations, conflict: conflict)
       @store.cleanup!
@@ -365,11 +365,7 @@ module InstantRecord
     # mutations applied to `main` and zero server impact.
     def discard!
       ensure_active!
-      dropped = self.class.extract_mutations(since_ids: @base_outbox_ids).size
-      @store.restore_main!
-      @state = :discarded
-      self.class.current = nil
-      Client.forget_database
+      dropped = close_and_extract(:discarded).size
       @store.cleanup!
 
       {
@@ -380,6 +376,15 @@ module InstantRecord
     end
 
     private
+
+    def close_and_extract(state)
+      mutations = self.class.extract_mutations(since_ids: @base_outbox_ids)
+      @store.restore_main!
+      @state = state
+      self.class.current = nil
+      Client.forget_database
+      mutations
+    end
 
     def ensure_active!
       raise Error, "Staging branch '#{@name}' is already #{@state}" unless active?

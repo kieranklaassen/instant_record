@@ -627,6 +627,110 @@ class BranchTest < Minitest::Test
     end
   end
 
+  def test_every_refused_mutation_is_reported_with_what_it_was_and_writes_nothing
+    in_browser do
+      seed_synced_record(id: "t-there", title: "Here first")
+      refused = {
+        ["Missing", "t-1", "create"] => "unknown record type",
+        ["Task", "t-there", "create"] => "id already exists",
+        ["Task", "t-gone", "update"] => "record not found",
+        ["Task", "t-gone", "destroy"] => "already destroyed",
+        ["Task", "t-there", "rename"] => "unknown operation"
+      }
+      mutations = refused.keys.each_with_index.map do |(type, id, operation), index|
+        { "id" => "mut-#{index}", "record_type" => type, "record_id" => id, "operation" => operation, "changes" => { "title" => "No" } }
+      end
+
+      report = InstantRecord::Branch.replay_mutations(mutations)
+
+      expected = refused.each_with_index.map do |((type, id, operation), reason), index|
+        { "mutation_id" => "mut-#{index}", "record_type" => type, "record_id" => id, "operation" => operation, "reason" => reason }
+      end
+      assert_equal({ "applied" => 0, "skipped" => 5, "conflicts" => expected }, report)
+      assert_equal 0, InstantRecord.pending_count
+      assert_equal [["t-there", "Here first", "synced"]], @model.pluck(:id, :title, :sync_state)
+      assert_empty @notifier.notices
+    end
+  end
+
+  def test_a_replay_writes_neither_the_id_nor_the_sync_columns_nor_unknown_columns
+    in_browser do
+      seed_synced_record(id: "t-old", title: "Before", version: 4)
+      extra = { "id" => "t-other", "server_version" => 9, "sync_state" => "synced", "bogus" => 1 }
+      mutations = [["mut-c", "t-new", "create", "New"], ["mut-u", "t-old", "update", "After"]].map do |id, record_id, operation, title|
+        { id: id, record_type: "Task", record_id: record_id, operation: operation, changes: extra.merge("title" => title) }
+      end
+
+      report = InstantRecord::Branch.replay_mutations(mutations)
+
+      assert_equal({ "applied" => 2, "skipped" => 0, "conflicts" => [] }, report)
+      assert_equal [["t-new", "New", 0, "pending"], ["t-old", "After", 4, "pending"]], @model.order(:id).pluck(:id, :title, :server_version, :sync_state)
+      assert_equal [["mut-c", 0, extra.merge("title" => "New")], ["mut-u", 4, extra.merge("title" => "After")]],
+        InstantRecord::OutboxMutation.ordered.map { |row| [row.id, row.base_version, row.changes_payload] }
+
+      InstantRecord::Branch.replay_mutations([{ id: "mut-d", record_type: "Task", record_id: "t-old", operation: "destroy", changes: extra }])
+
+      destroyed = InstantRecord::OutboxMutation.find("mut-d")
+      assert_equal [4, {}], [destroyed.base_version, destroyed.changes_payload]
+      assert_equal ["t-new"], @model.pluck(:id)
+    end
+  end
+
+  def test_replayed_mutations_queue_after_what_is_queued_and_in_their_own_order
+    in_browser do
+      queued_at = Time.utc(2026, 11, 1, 12)
+      InstantRecord::OutboxMutation.create!(id: "mut-z", record_type: "Task", record_id: "t-0", operation: "destroy", changes_payload: {}, base_version: 0, created_at: queued_at, updated_at: queued_at)
+      times = { "mut-c" => "2026-11-01T11:00:00.000000Z", "mut-b" => "2026-11-01T11:00:00.000000Z", "mut-a" => "2026-11-01T13:00:00.000000Z" }
+      mutations = times.map do |id, at|
+        { "id" => id, "record_type" => "Task", "record_id" => "t-#{id}", "operation" => "create", "created_at" => at, "changes" => { "title" => id } }
+      end
+
+      InstantRecord::Branch.replay_mutations(mutations)
+
+      rows = InstantRecord::OutboxMutation.ordered.to_a
+      assert_equal %w[mut-z mut-c mut-b mut-a], rows.map(&:id)
+      assert_in_delta 0.00001, rows[1].created_at - queued_at, 0.000002
+      assert_operator rows[2].created_at, :>, rows[1].created_at
+      assert_in_delta 0.00001, rows[2].created_at - rows[1].created_at, 0.000002
+      assert_equal queued_at + 3600, rows[3].created_at
+      assert_equal rows.map(&:created_at), rows.map(&:updated_at)
+    end
+  end
+
+  def test_a_replay_that_raises_writes_nothing
+    in_browser do
+      mutations = %w[t-1 t-2].map do |id|
+        { "id" => "mut-#{id}", "record_type" => "Task", "record_id" => id, "operation" => "create", "changes" => { "title" => id } }
+      end
+
+      with_stubbed_method(InstantRecord::Client, :note_change, ->(_type, id) { raise "stopped" if id == "t-2" }) do
+        assert_raises(RuntimeError) { InstantRecord::Branch.replay_mutations(mutations) }
+      end
+
+      assert_equal 0, @model.count
+      assert_equal 0, InstantRecord.pending_count
+    end
+  end
+
+  def test_a_branch_stays_open_when_main_cannot_be_restored
+    in_browser do
+      branch = InstantRecord.branch!(name: "held")
+      %i[approve! discard!].each do |leave|
+        with_stubbed_instance_method(InstantRecord::Branch::SqliteStore, :restore_main!, -> { raise "no main" }) do
+          assert_raises(RuntimeError) { branch.public_send(leave) }
+        end
+        assert branch.active?
+        assert_same branch, InstantRecord.current_branch
+      end
+
+      assert_equal({ approved: true, name: "held", applied: 0, skipped: 0, conflicts: [], synced: false }, branch.approve!)
+      assert branch.approved?
+      refute InstantRecord.branched?
+      error = assert_raises(InstantRecord::Branch::Error) { branch.discard! }
+      assert_equal "Staging branch 'held' is already approved", error.message
+    end
+  end
+
   def test_double_approve_or_discard_is_refused
     in_browser do
       branch = InstantRecord.branch!(name: "once")
