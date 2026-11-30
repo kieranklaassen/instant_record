@@ -76,73 +76,54 @@ module InstantRecord
       # to avoid per-node `compact_child_nodes` array allocations.
       class FastVisitor < Prism::Visitor
         def visit_string_node(_); end
-        def visit_symbol_node(_); end
-        def visit_integer_node(_); end
-        def visit_float_node(_); end
-        def visit_true_node(_); end
-        def visit_false_node(_); end
-        def visit_nil_node(_); end
-        def visit_self_node(_); end
-        def visit_local_variable_read_node(_); end
-        def visit_instance_variable_read_node(_); end
-        def visit_class_variable_read_node(_); end
-        def visit_global_variable_read_node(_); end
-        def visit_constant_read_node(_); end
-        def visit_required_parameter_node(_); end
-        def visit_required_keyword_parameter_node(_); end
-        def visit_local_variable_target_node(_); end
-        def visit_instance_variable_target_node(_); end
-        def visit_constant_target_node(_); end
-        def visit_regular_expression_node(_); end
 
-        def visit_program_node(node)
-          node.statements.accept(self)
-        end
+        %i[
+          symbol integer float true false nil self regular_expression
+          local_variable_read instance_variable_read class_variable_read global_variable_read constant_read
+          local_variable_target instance_variable_target constant_target
+          required_parameter required_keyword_parameter
+        ].each { |leaf| alias_method :"visit_#{leaf}_node", :visit_string_node }
 
         def visit_statements_node(node)
-          node.body.each { |s| s.accept(self) }
+          node.body.each { |child| child.accept(self) }
         end
 
         def visit_arguments_node(node)
-          node.arguments.each { |a| a.accept(self) }
+          node.arguments.each { |child| child.accept(self) }
         end
+
+        def visit_array_node(node)
+          node.elements.each { |child| child.accept(self) }
+        end
+        alias visit_hash_node visit_array_node
+        alias visit_keyword_hash_node visit_array_node
 
         def visit_assoc_node(node)
           node.key.accept(self)
           node.value.accept(self)
         end
 
-        def visit_keyword_hash_node(node)
-          node.elements.each { |e| e.accept(self) }
-        end
-
-        def visit_hash_node(node)
-          node.elements.each { |e| e.accept(self) }
-        end
-
-        def visit_array_node(node)
-          node.elements.each { |e| e.accept(self) }
-        end
-
         def visit_local_variable_write_node(node)
           node.value.accept(self)
         end
-
-        def visit_instance_variable_write_node(node)
-          node.value.accept(self)
-        end
+        alias visit_instance_variable_write_node visit_local_variable_write_node
+        alias visit_optional_parameter_node visit_local_variable_write_node
+        alias visit_optional_keyword_parameter_node visit_local_variable_write_node
 
         def visit_constant_path_node(node)
           node.parent&.accept(self)
         end
 
         def visit_interpolated_string_node(node)
-          node.parts.each { |p| p.accept(self) }
+          node.parts.each { |child| child.accept(self) }
         end
 
-        def visit_embedded_statements_node(node)
+        def visit_else_node(node)
           node.statements&.accept(self)
         end
+        alias visit_ensure_node visit_else_node
+        alias visit_embedded_statements_node visit_else_node
+        alias visit_program_node visit_else_node
 
         def visit_parentheses_node(node)
           node.body&.accept(self)
@@ -156,11 +137,7 @@ module InstantRecord
           node.left.accept(self)
           node.right.accept(self)
         end
-
-        def visit_or_node(node)
-          node.left.accept(self)
-          node.right.accept(self)
-        end
+        alias visit_or_node visit_and_node
 
         def visit_begin_node(node)
           node.statements&.accept(self)
@@ -170,18 +147,10 @@ module InstantRecord
         end
 
         def visit_rescue_node(node)
-          node.exceptions.each { |e| e.accept(self) }
+          node.exceptions.each { |child| child.accept(self) }
           node.reference&.accept(self)
           node.statements&.accept(self)
           node.subsequent&.accept(self)
-        end
-
-        def visit_else_node(node)
-          node.statements&.accept(self)
-        end
-
-        def visit_ensure_node(node)
-          node.statements&.accept(self)
         end
 
         def visit_block_node(node)
@@ -189,21 +158,13 @@ module InstantRecord
           node.body&.accept(self)
         end
 
-        def visit_parameters_node(node)
-          node.optionals.each { |o| o.accept(self) }
-          node.keywords.each { |k| k.accept(self) }
-        end
-
-        def visit_optional_parameter_node(node)
-          node.value.accept(self)
-        end
-
-        def visit_optional_keyword_parameter_node(node)
-          node.value.accept(self)
-        end
-
         def visit_block_parameters_node(node)
           node.parameters&.accept(self)
+        end
+
+        def visit_parameters_node(node)
+          node.optionals.each { |child| child.accept(self) }
+          node.keywords.each { |child| child.accept(self) }
         end
 
         def visit_def_node(node)
@@ -243,18 +204,54 @@ module InstantRecord
       end
       private_constant :FastVisitor
 
-      class MutateDefVisitor < FastVisitor
-        def initialize(adapter, source, edits)
-          @adapter = adapter
-          @source = source
-          @edits = edits
+      class EditVisitor < FastVisitor
+        def self.rewrite(source, root)
+          visitor = new(source)
+          visitor.visit(root)
+          AstLowerer.apply_edits(source, visitor.edits)
         end
 
+        attr_reader :edits
+
+        def initialize(source)
+          @source = source
+          @edits = []
+        end
+
+        private
+
+        def edit(start_offset, end_offset, replacement)
+          @edits << AstLowerer::Edit.new(start_offset:, end_offset:, replacement:)
+        end
+
+        def replace_node(node, replacement)
+          edit(node.location.start_offset, node.location.end_offset, replacement)
+        end
+
+        def replace_lines(node, replacement)
+          edit(
+            AstLowerer.line_start_of(@source, node.location.start_offset),
+            AstLowerer.line_end_after(@source, node.location.end_offset),
+            replacement
+          )
+        end
+
+        def delete_lines(node) = replace_lines(node, "")
+
+        def replace_def(node, signature:, body:)
+          indent = indent_of(node)
+          replace_node(node, "def #{signature}\n#{indent}  #{body}\n#{indent}end")
+        end
+
+        def indent_of(node) = AstLowerer.leading_indent(@source, node.location.start_offset)
+      end
+      private_constant :EditVisitor
+
+      class MutateDefVisitor < EditVisitor
         def visit_def_node(node)
           if node.name == :mutate && node.parameters&.keyword_rest
-            @edits << @adapter.send(
-              :replace_def_edit,
-              @source, node,
+            replace_def(
+              node,
               signature: "mutate(mutator_name, args = {}, mutation_id: nil)",
               body: "SyncActions.mutate(mutator_name, args, mutation_id: mutation_id)"
             )
@@ -264,50 +261,55 @@ module InstantRecord
       end
       private_constant :MutateDefVisitor
 
-      class SyncActionsVisitor < FastVisitor
-        def initialize(adapter, source, edits)
-          @adapter = adapter
-          @source = source
-          @edits = edits
-          @stub_inserted = false
-        end
-
+      class SyncActionsVisitor < EditVisitor
         def visit_class_node(node)
-          if AstLowerer.constant_name(node.constant_path) == "ServerFrame"
-            @edits << @adapter.send(:delete_lines_edit, @source, node)
-            return
-          end
+          return delete_lines(node) if AstLowerer.constant_name(node.constant_path) == "ServerFrame"
+
           super
         end
 
         def visit_module_node(node)
-          if AstLowerer.constant_name(node.constant_path) == "ActiveJobCommitGuard"
-            @edits << @adapter.send(:delete_lines_edit, @source, node)
-            return
-          end
+          return delete_lines(node) if AstLowerer.constant_name(node.constant_path) == "ActiveJobCommitGuard"
+
           super
         end
 
         def visit_def_node(node)
           name = node.name
           if name == :perform_sync_action && node.parameters&.keyword_rest
-            @edits << @adapter.send(
-              :replace_def_edit,
-              @source, node,
+            replace_def(
+              node,
               signature: "perform_sync_action(action_name, args = {}, mutation_id: nil)",
               body: 'InstantRecord::SyncActions.mutate("#{name}.#{action_name}", args, mutation_id: mutation_id)'
             )
-            return
           elsif name == :mutate && node.parameters&.keyword_rest
-            @edits.concat(@adapter.send(:sync_mutate_edits, @source, node))
-            return
+            rewrite_mutate(node)
           elsif CRUBY_SYNC_ACTION_METHODS_MAP[name]
-            @edits << (@stub_inserted ? @adapter.send(:delete_lines_edit, @source, node) : @adapter.send(:sync_actions_stub_edit, @source, node))
+            replace_lines(node, @stub_inserted ? "" : stub_for(node))
             @stub_inserted = true
-            return
+          else
+            super
           end
+        end
 
-          super
+        private
+
+        def rewrite_mutate(node)
+          signature_end = node.rparen_loc || node.parameters.location
+          edit(
+            node.location.start_offset, signature_end.end_offset,
+            "def mutate(mutator_name, args = {}, mutation_id: nil)"
+          )
+          Array(node.body&.body).grep(Prism::LocalVariableWriteNode).each do |write|
+            case write.name
+            when :merged then delete_lines(write)
+            when :normalized then replace_node(write, "normalized = normalize_args(args)")
+            end
+          end
+        end
+
+        def stub_for(node)
+          AstLowerer.reindent_block(SPINEL_SYNC_ACTIONS_STUB, target_indent: indent_of(node))
         end
       end
       private_constant :SyncActionsVisitor
@@ -341,22 +343,15 @@ module InstantRecord
           parsed = Prism.parse(source)
           return source unless parsed.success?
 
-          edits = []
-          MutateDefVisitor.new(self, source, edits).visit(parsed.value)
-          return source if edits.empty?
-
-          AstLowerer.apply_edits(source, edits)
+          MutateDefVisitor.rewrite(source, parsed.value)
         end
 
         def adapt_sync_actions_source(source, rel: "lib/instant_record/sync_actions.rb")
           parsed = Prism.parse(source)
           raise BuildError, "Cannot parse #{rel}" unless parsed.success?
 
-          edits = []
-          SyncActionsVisitor.new(self, source, edits).visit(parsed.value)
-          return source if edits.empty?
-
-          adapted = AstLowerer.apply_edits(source, edits)
+          adapted = SyncActionsVisitor.rewrite(source, parsed.value)
+          return source if adapted.equal?(source)
           raise BuildError, "Invalid Ruby after adapting sync_actions.rb" unless Prism.parse_success?(adapted)
 
           adapted
@@ -367,70 +362,26 @@ module InstantRecord
         # Spinel does not support `**kwargs` splats; rewrite `InstantRecord.mutate`
         # via Prism AST to accept a plain `args = {}` hash.
         def adapt_compiled_mutate_signatures(app_dir)
-          path = File.join(app_dir, "lib/instant_record.rb")
-          return unless File.file?(path)
-
-          source = File.read(path, encoding: Encoding::UTF_8)
-          adapted = adapt_compiled_mutate_source(source)
-          File.binwrite(path, adapted) unless adapted.equal?(source)
+          adapt_file(app_dir, "lib/instant_record.rb") { |source| adapt_compiled_mutate_source(source) }
         end
 
         # Strip CRuby-only server frame, ActiveJob guard, and dynamic dispatch from
         # `lib/instant_record/sync_actions.rb` using Prism's AST; EntryBuilder emits
         # the static `case` dispatcher in `main_*.rb`.
         def adapt_sync_actions(app_dir)
-          rel = "lib/instant_record/sync_actions.rb"
+          adapt_file(app_dir, "lib/instant_record/sync_actions.rb") do |source, rel|
+            adapt_sync_actions_source(source, rel: rel)
+          end
+        end
+
+        def adapt_file(app_dir, rel)
           path = File.join(app_dir, rel)
           return unless File.file?(path)
 
           source = File.read(path, encoding: Encoding::UTF_8)
-          adapted = adapt_sync_actions_source(source, rel: rel)
+          adapted = yield(source, rel)
           File.binwrite(path, adapted) unless adapted.equal?(source)
         end
-
-        def sync_mutate_edits(source, node)
-          signature_end = node.rparen_loc || node.parameters.location
-          signature = AstLowerer::Edit.new(
-            start_offset: node.location.start_offset,
-            end_offset: signature_end.end_offset,
-            replacement: "def mutate(mutator_name, args = {}, mutation_id: nil)"
-          )
-          assignments = Array(node.body&.body).grep(Prism::LocalVariableWriteNode).filter_map do |write|
-            case write.name
-            when :merged then delete_lines_edit(source, write)
-            when :normalized then replace_node_edit(write, "normalized = normalize_args(args)")
-            end
-          end
-          [signature, *assignments]
-        end
-
-        def sync_actions_stub_edit(source, node)
-          indent = AstLowerer.leading_indent(source, node.location.start_offset)
-          replace_lines_edit(source, node, AstLowerer.reindent_block(SPINEL_SYNC_ACTIONS_STUB, target_indent: indent))
-        end
-
-        def replace_def_edit(source, node, signature:, body:)
-          indent = AstLowerer.leading_indent(source, node.location.start_offset)
-          replace_node_edit(node, "def #{signature}\n#{indent}  #{body}\n#{indent}end")
-        end
-
-        def replace_node_edit(node, replacement)
-          AstLowerer::Edit.new(
-            start_offset: node.location.start_offset,
-            end_offset: node.location.end_offset,
-            replacement: replacement
-          )
-        end
-
-        def replace_lines_edit(source, node, replacement)
-          AstLowerer::Edit.new(
-            start_offset: AstLowerer.line_start_of(source, node.location.start_offset),
-            end_offset: AstLowerer.line_end_after(source, node.location.end_offset),
-            replacement: replacement
-          )
-        end
-
-        def delete_lines_edit(source, node) = replace_lines_edit(source, node, "")
 
         def build_host_source(adapter_comment:, blank_id_comment:, blank_id_body:, read_channel_body:, write_channel_body:)
           indented_comment = blank_id_comment.lines(chomp: true).map { |line| "    #{line}" }.join("\n")
@@ -544,25 +495,12 @@ module InstantRecord
           auth_session_sign_out_path: "/auth/session/sign_out"
         }.freeze
 
-        class ServerUrlVisitor < FastVisitor
-          def initialize(edits)
-            @edits = edits
-          end
-
+        class ServerUrlVisitor < EditVisitor
           def visit_call_node(node)
-            if node.name == :server_url &&
-               SERVER_URL_RECEIVERS.include?(AstLowerer.constant_name(node.receiver))
+            if node.name == :server_url && SERVER_URL_RECEIVERS.include?(AstLowerer.constant_name(node.receiver))
               args = node.arguments&.arguments
-              if args&.length == 1
-                resolved = Demo.resolve_demo_route(args.first)
-                if resolved
-                  @edits << AstLowerer::Edit.new(
-                    start_offset: node.location.start_offset,
-                    end_offset: node.location.end_offset,
-                    replacement: %("#{resolved}?#{InstantRecord::NETWORK_MARKER}")
-                  )
-                end
-              end
+              route = Demo.resolve_demo_route(args.first) if args&.length == 1
+              replace_node(node, %("#{route}?#{InstantRecord::NETWORK_MARKER}")) if route
             end
 
             super
@@ -570,19 +508,15 @@ module InstantRecord
         end
         private_constant :ServerUrlVisitor
 
-        class ThreadParentTernaryVisitor < FastVisitor
-          def initialize(edits)
-            @edits = edits
-          end
-
+        class ThreadParentTernaryVisitor < EditVisitor
           def visit_if_node(node)
             if Demo.thread_parent_ternary?(node)
               replies = node.statements&.body&.first
               fallback = node.subsequent&.statements&.body&.first
               if replies.is_a?(Prism::CallNode) && replies.name != :to_a &&
                  fallback.is_a?(Prism::ArrayNode) && fallback.elements.empty?
-                end_off = replies.location.end_offset
-                @edits << AstLowerer::Edit.new(start_offset: end_off, end_offset: end_off, replacement: ".to_a")
+                end_offset = replies.location.end_offset
+                edit(end_offset, end_offset, ".to_a")
               end
             end
 
@@ -615,18 +549,11 @@ module InstantRecord
           stylesheets_dir = File.join(app_dir, "app/assets/stylesheets")
           return unless File.directory?(stylesheets_dir)
 
-          names = []
-          Dir.each_child(stylesheets_dir) do |name|
-            next if name.start_with?(".") || !name.end_with?(".css")
-
-            names << name
-          end
-          names.sort!
-          names.each do |name|
+          names = Dir.children(stylesheets_dir).select { |name| name.end_with?(".css") && !name.start_with?(".") }
+          names.sort.each do |name|
             sheet = "#{stylesheets_dir}/#{name}"
             digest = Digest::SHA256.hexdigest(File.binread(sheet))[0, 10]
-            stem = name.byteslice(0, name.bytesize - 4)
-            File.rename(sheet, "#{stylesheets_dir}/#{stem}-#{digest}.css")
+            File.rename(sheet, "#{stylesheets_dir}/#{name.delete_suffix(".css")}-#{digest}.css")
           end
         end
 
@@ -715,11 +642,9 @@ module InstantRecord
           parsed = Prism.parse(source)
           raise BuildError, "Cannot parse #{rel}" unless parsed.success?
 
-          edits = []
-          visitor_class.new(edits).visit(parsed.value)
-          raise BuildError, "demo seam did not apply: #{rel}: #{missing_reason}" if edits.empty?
+          rewritten = visitor_class.rewrite(source, parsed.value)
+          raise BuildError, "demo seam did not apply: #{rel}: #{missing_reason}" if rewritten.equal?(source)
 
-          rewritten = AstLowerer.apply_edits(source, edits)
           if modified_ruby
             modified_ruby[rel] = rewritten
           else
