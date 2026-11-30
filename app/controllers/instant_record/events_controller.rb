@@ -29,18 +29,17 @@ module InstantRecord
         @identity = identity
         @partition = partition
         @partition_spec = partition_spec
-        @deadline = deadline
+        @deadline = deadline.getutc
         @heartbeat = heartbeat
-        @last_write = Time.current
+        @last_write = Time.now
       end
 
+      # Time.now throughout, not Time.current: an elapsed time needs no zone, and
+      # each poll and each event reads the clock.
       def each
         loop do
-          changes = Change.poll(@cursor, scope: SyncScope.token(@identity), partition: @partition)
-          SyncScope.events_for(changes, @identity, partition: @partition_spec).each do |id, event|
+          SyncScope.events_for(poll, @identity, partition: @partition_spec).each do |id, event|
             @cursor = id
-            # Time.now, not Time.current: an elapsed time needs no zone, and
-            # this runs once per event.
             @last_write = Time.now
             event[:server_time] = InstantRecord::HLC.iso_now
             yield "id: #{id}\nevent: change\ndata: #{event.to_json}\n\n"
@@ -49,16 +48,44 @@ module InstantRecord
           # An SSE comment, written only when the stream has been quiet for a
           # full interval. Keeps idle-connection reapers (reverse proxies) at
           # bay, and doubles as the write that discovers a vanished client.
-          if @heartbeat.positive? && Time.current - @last_write >= @heartbeat
-            @last_write = Time.current
+          if @heartbeat.positive? && Time.now - @last_write >= @heartbeat
+            @last_write = Time.now
             yield ": hb\n\n"
           end
 
-          break if Time.current >= @deadline
+          break if Time.now >= @deadline
           sleep 0.5
         end
       rescue Errno::EPIPE, Errno::ECONNRESET, IOError
         # The client hung up mid-stream — the normal end of an SSE stream.
+      end
+
+      private
+
+      # Change.poll, with its query built once for the stream: building it is
+      # most of what a quiet poll costs, and only the cursor in it differs. The
+      # first poll is Change.poll's own, as it is the only one of a window=0
+      # request. So are those whose partition selects nothing, which need no
+      # query, or whose cursor is no id.
+      def poll
+        scope = SyncScope.token(@identity)
+        repeated = defined?(@scope) && @scope == scope
+        @query = nil unless repeated
+        # A copy: the identity may be the app's own String, changed in place.
+        @scope = scope.dup
+        unless repeated && @partition != [] && Change.type_for_attribute("id").serializable?(@cursor)
+          return Change.poll(@cursor, scope: scope, partition: @partition)
+        end
+
+        Change.connection_pool.with_connection do |connection|
+          Change.uncached do
+            @query ||= ActiveRecord::StatementCache.create(connection) do |params|
+              id = ActiveRecord::Relation::QueryAttribute.new("id", params.bind, Change.type_for_attribute("id"))
+              Change.where("id > ?", Arel::Nodes::BindParam.new(id)).order(:id).in_partition(@partition).visible_to(scope)
+            end
+            @query.execute([@cursor], connection)
+          end
+        end
       end
     end
 

@@ -182,10 +182,65 @@ class EventStreamTest < Minitest::Test
     InstantRecord.sync(previous_synced) if previous_synced
   end
 
+  def test_later_polls_send_what_the_asker_and_the_partition_allow
+    reset_instant_record_tables!
+    asker = Struct.new(:to_s).new("alice")
+    keep = ->(id) { log("Item", id, "update", 1, {}, scope: "alice", partition: "owner:a") }
+    steps = [
+      -> { keep.("a-1") },
+      -> { log("Item", "x-1", "update", 1, {}, scope: "bob", partition: "owner:a") },
+      -> { log("Item", "x-2", "update", 1, {}, scope: "alice", partition: "owner:b") },
+      -> { log("Item", "x-3", "update", 1, {}, scope: "alice") },
+      -> { keep.("a-2") },
+      -> { log("Item", "a-3", "update", 1, {}, partition: "owner:a") },
+      -> { asker.to_s = "bob"; keep.("x-4") },
+      -> { log("Item", "b-1", "update", 1, {}, scope: "bob", partition: "owner:a") }
+    ]
+    stream = Stream.new(cursor: 0, deadline: Time.current + 60, heartbeat: 0, identity: asker, partition: ["owner:a"])
+    stream.define_singleton_method(:sleep) { |_| steps.empty? ? raise(IOError) : steps.shift.call }
+
+    chunks = []
+    stream.each { |chunk| chunks << chunk }
+
+    assert_equal %w[a-1 a-2 a-3 b-1], chunks.map { |chunk| JSON.parse(chunk[/^data: (.*)$/, 1])["id"] }
+  end
+
+  def test_an_identity_changed_in_place_is_the_one_asked_for
+    reset_instant_record_tables!
+    asker = +"alice"
+    steps = [
+      -> {},
+      -> { asker.replace("bob"); log("Item", "x-1", "update", 1, {}, scope: "alice") },
+      -> { log("Item", "b-1", "update", 1, {}, scope: "bob") }
+    ]
+    stream = Stream.new(cursor: 0, deadline: Time.current + 60, heartbeat: 0, identity: asker)
+    stream.define_singleton_method(:sleep) { |_| steps.empty? ? raise(IOError) : steps.shift.call }
+
+    chunks = []
+    stream.each { |chunk| chunks << chunk }
+
+    assert_equal %w[b-1], chunks.map { |chunk| JSON.parse(chunk[/^data: (.*)$/, 1])["id"] }
+  end
+
+  def test_a_partition_of_nothing_is_never_asked_for
+    reset_instant_record_tables!
+    log("Item", "i-1", "update", 1, {})
+    ticks = 0
+    stream = Stream.new(cursor: 0, deadline: Time.current + 60, heartbeat: 0, partition: [])
+    stream.define_singleton_method(:sleep) { |_| raise IOError if (ticks += 1) == 3 }
+
+    queries = []
+    counter = ->(*, payload) { queries << payload[:sql] if payload[:name] == "InstantRecord::Change Load" }
+    ActiveSupport::Notifications.subscribed(counter, "sql.active_record") { stream.each { flunk } }
+
+    assert_equal 3, ticks
+    assert_empty queries
+  end
+
   private
 
-  def log(type, id, operation, version, attributes)
+  def log(type, id, operation, version, attributes, **columns)
     InstantRecord::Change.create!(record_type: type, record_id: id, operation: operation, version: version,
-                                  attributes_payload: attributes)
+                                  attributes_payload: attributes, **columns)
   end
 end
