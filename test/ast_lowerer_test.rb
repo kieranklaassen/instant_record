@@ -1052,7 +1052,8 @@ class AstLowererTest < ActiveSupport::TestCase
     blocks = ["  server_only { a }\n", "  include InstantRecord::Syncable\n", "  def b? = InstantRecord.browser?\n"]
     lowered = ["", "  include Syncable\n", "  def b? = true\n"]
 
-    [0, 1, 2].permutation do |order|
+    # Pairs too: the keyword search runs per kind, so any two kinds can come out of source order.
+    [2, 3].flat_map { |size| [0, 1, 2].permutation(size).to_a }.each do |order|
       source = padding + order.map { |i| "class C#{i}\n#{blocks[i]}end\n" }.join
       expected = padding + order.map { |i| "class C#{i}\n#{lowered[i]}end\n" }.join
       assert_equal expected, AstLowerer.lower(source, rewrite_syncable_include: true)
