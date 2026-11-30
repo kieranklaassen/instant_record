@@ -16,10 +16,21 @@ module InstantRecord
         end
 
         def start_bridge!(*command, label:)
+          launch_bridge(*command, label: label)
+          await_bridge!
+        end
+
+        # Starts the process without waiting until it is ready.
+        def launch_bridge(*command, label:)
           @bridge_label = label
           @stdin, @stdout, @stderr, @wait_thr = Open3.popen3(*command)
           @stdin.sync = true
+        rescue StandardError
+          close_bridge_io
+          raise
+        end
 
+        def await_bridge!
           ready = read_message
           return ready if ready && ready["type"] == "ready"
 

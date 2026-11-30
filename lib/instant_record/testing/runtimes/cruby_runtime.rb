@@ -19,6 +19,12 @@ module InstantRecord
         include StdioBridge
 
         BRIDGE_SCRIPT = File.expand_path("../cruby_host_bridge.rb", __dir__)
+        TMPDIR_PREFIX = "instant-record-cruby-clients"
+
+        def self.bridge_command(tmpdir)
+          lib_dir = File.join(InstantRecord::Testing.gem_root.to_s, "lib")
+          [RbConfig.ruby, "-I#{lib_dir}", BRIDGE_SCRIPT, tmpdir]
+        end
 
         class ClientHandle < Runtimes::ClientHandle
           attr_reader :db_path
@@ -33,15 +39,46 @@ module InstantRecord
           end
         end
 
+        # A bridge process that starts while something else runs. The runtime
+        # that takes it over owns it; close ends one that no runtime took.
+        class StandbyBridge
+          include StdioBridge
+
+          def initialize
+            @tmpdir = Dir.mktmpdir(TMPDIR_PREFIX)
+            launch_bridge(*CRubyRuntime.bridge_command(@tmpdir), label: "CRuby")
+          rescue StandardError
+            close
+            raise
+          end
+
+          def take_over
+            taken = [@stdin, @stdout, @stderr, @wait_thr, @tmpdir]
+            @stdin = @stdout = @stderr = @wait_thr = @tmpdir = nil
+            taken
+          end
+
+          def close
+            close_bridge_io
+          ensure
+            FileUtils.remove_entry(@tmpdir) if @tmpdir && Dir.exist?(@tmpdir)
+          end
+        end
+
         attr_reader :network, :server
 
-        def initialize(network:, server:, model_names: %w[Issue AuthNote])
+        def initialize(network:, server:, model_names: %w[Issue AuthNote], bridge: nil)
           @network = network
           @server = server
           @model_names = Array(model_names)
-          @tmpdir = Dir.mktmpdir("instant-record-cruby-clients")
-          lib_dir = File.join(InstantRecord::Testing.gem_root.to_s, "lib")
-          start_bridge!(RbConfig.ruby, "-I#{lib_dir}", BRIDGE_SCRIPT, @tmpdir, label: "CRuby")
+          if bridge
+            @bridge_label = "CRuby"
+            @stdin, @stdout, @stderr, @wait_thr, @tmpdir = bridge.take_over
+            await_bridge!
+          else
+            @tmpdir = Dir.mktmpdir(TMPDIR_PREFIX)
+            start_bridge!(*CRubyRuntime.bridge_command(@tmpdir), label: "CRuby")
+          end
         rescue StandardError
           close
           raise

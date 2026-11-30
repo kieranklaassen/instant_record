@@ -368,4 +368,84 @@ class TestingDriverLifecycleTest < Minitest::Test
     assert_equal first, again
     refute_equal first.first, other.first
   end
+
+  # A standby bridge is taken over by the seed after it, or closed when no seed takes it.
+  def test_run_chaos_gives_each_later_seed_its_own_standby_bridge_and_closes_the_rest
+    [nil, 2].each do |failing_seed|
+      standbys = []
+      used = {}
+      standby_class = InstantRecord::Testing::Runtimes::CRubyRuntime::StandbyBridge
+      simulator = ->(seed:, cruby_bridge:, **) {
+        used[seed] = cruby_bridge
+        Object.new.tap do |sim|
+          sim.define_singleton_method(:run) do
+            raise "seed failed" if seed == failing_seed
+
+            seed
+          end
+        end
+      }
+      with_stubs([
+        [standby_class, :new, -> { FakeDriver.new(name: :standby, closed: false).tap { |standby| standbys << standby } }],
+        [InstantRecord::Testing::ChaosSimulator, :new, simulator]
+      ]) do
+        run = -> { InstantRecord::Testing.run_chaos(seeds: [1, 2, 3], runtimes: "cruby", out: StringIO.new) }
+        if failing_seed
+          assert_raises(RuntimeError) { run.call }
+        else
+          assert_equal [1, 2, 3], run.call
+        end
+      end
+
+      assert_nil used[1]
+      assert_same standbys[0], used[2]
+      failing_seed ? assert_nil(used[3]) : assert_same(standbys[1], used[3])
+      assert_equal 2, standbys.size
+      assert standbys.last.closed, "a standby no runtime took must be closed"
+    end
+  end
+
+  def test_run_chaos_runs_every_seed_when_a_standby_bridge_does_not_start
+    used = {}
+    simulator = ->(seed:, cruby_bridge:, **) {
+      used[seed] = cruby_bridge
+      Object.new.tap { |sim| sim.define_singleton_method(:run) { seed } }
+    }
+    with_stubs([
+      [InstantRecord::Testing::Runtimes::CRubyRuntime::StandbyBridge, :new, -> { raise Errno::EAGAIN }],
+      [InstantRecord::Testing::ChaosSimulator, :new, simulator]
+    ]) do
+      assert_equal [1, 2], InstantRecord::Testing.run_chaos(seeds: [1, 2], runtimes: "cruby", out: StringIO.new)
+    end
+
+    assert_equal({ 1 => nil, 2 => nil }, used)
+  end
+
+  def test_run_chaos_closes_every_standby_bridge_and_reports_the_seed_when_a_close_fails
+    closes = 0
+    simulator = ->(seed:, **) {
+      Object.new.tap { |sim| sim.define_singleton_method(:run) { seed == 2 ? raise("seed failed") : seed } }
+    }
+    with_stubs([
+      [InstantRecord::Testing::Runtimes::CRubyRuntime::StandbyBridge, :new, -> {
+        Object.new.tap { |standby| standby.define_singleton_method(:close) { closes += 1; raise Errno::EACCES } }
+      }],
+      [InstantRecord::Testing::ChaosSimulator, :new, simulator]
+    ]) do
+      error = assert_raises(RuntimeError) { InstantRecord::Testing.run_chaos(seeds: [1, 2, 3], runtimes: "cruby", out: StringIO.new) }
+      assert_equal "seed failed", error.message
+    end
+
+    assert_equal 2, closes
+  end
+
+  def test_a_standby_bridge_that_is_closed_leaves_no_process_or_directory
+    standby = InstantRecord::Testing::Runtimes::CRubyRuntime::StandbyBridge.new
+    pid, dir = standby.instance_variable_get(:@wait_thr).pid, standby.instance_variable_get(:@tmpdir)
+
+    standby.close
+
+    assert_raises(Errno::ESRCH) { Process.kill(0, pid) }
+    refute Dir.exist?(dir)
+  end
 end

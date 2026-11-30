@@ -31,7 +31,7 @@ module InstantRecord
 
       Report = Struct.new(:seed, :steps, :clients, :runtimes, :backend, :elapsed_ms, :stats, :trace, keyword_init: true)
 
-      def initialize(seed:, steps: 60, client_count: 3, runtimes:, artifacts:, rails_app: nil, database_url: nil, out: $stdout)
+      def initialize(seed:, steps: 60, client_count: 3, runtimes:, artifacts:, rails_app: nil, database_url: nil, out: $stdout, cruby_bridge: nil)
         @seed = Integer(seed)
         @steps = [Integer(steps), 1].max
         @client_count = [Integer(client_count), 1].max
@@ -40,6 +40,7 @@ module InstantRecord
         @rails_app = rails_app
         @database_url = database_url
         @out = out
+        @cruby_bridge = cruby_bridge
         @rng = Random.new(@seed)
         @trace = []
         @stats = Hash.new(0)
@@ -54,7 +55,8 @@ module InstantRecord
           artifacts: @artifacts,
           rails_app: @rails_app,
           database_url: @database_url,
-          models: MODELS
+          models: MODELS,
+          cruby_bridge: @cruby_bridge
         ) do |server, network, drivers|
           @server = server
           @network = network
