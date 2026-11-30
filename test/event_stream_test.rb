@@ -237,6 +237,47 @@ class EventStreamTest < Minitest::Test
     assert_empty queries
   end
 
+  def test_a_row_another_process_logs_is_sent_under_the_query_cache
+    reset_instant_record_tables!
+    steps = [
+      -> {},
+      # As another process writes it: this one's query cache is not cleared.
+      -> { InstantRecord::Change.uncached(dirties: false) { log("Item", "i-1", "update", 1, {}) } }
+    ]
+    stream = Stream.new(cursor: 0, deadline: Time.current + 60, heartbeat: 0)
+    stream.define_singleton_method(:sleep) { |_| steps.empty? ? raise(IOError) : steps.shift.call }
+
+    chunks = []
+    InstantRecord::Change.cache { stream.each { |chunk| chunks << chunk } }
+
+    assert_equal %w[i-1], chunks.map { |chunk| JSON.parse(chunk[/^data: (.*)$/, 1])["id"] }
+  end
+
+  def test_a_later_poll_of_two_partitions_sends_in_log_order
+    reset_instant_record_tables!
+    rows = { "y-1" => "owner:y", "x-1" => "owner:x", "z-1" => "owner:y" }
+    steps = [-> { rows.each { |id, partition| log("Item", id, "update", 1, {}, partition: partition) } }]
+    stream = Stream.new(cursor: 0, deadline: Time.current + 60, heartbeat: 0, partition: rows.values.uniq)
+    stream.define_singleton_method(:sleep) { |_| steps.empty? ? raise(IOError) : steps.shift.call }
+
+    chunks = []
+    stream.each { |chunk| chunks << chunk }
+
+    assert_equal %w[y-1 x-1 z-1], chunks.map { |chunk| JSON.parse(chunk[/^data: (.*)$/, 1])["id"] }
+  end
+
+  def test_a_later_poll_answers_a_cursor_no_id_can_be
+    reset_instant_record_tables!
+    steps = [-> { log("Item", "i-1", "update", 1, {}) }]
+    stream = Stream.new(cursor: -(2**70), deadline: Time.current + 60, heartbeat: 0)
+    stream.define_singleton_method(:sleep) { |_| steps.empty? ? raise(IOError) : steps.shift.call }
+
+    chunks = []
+    stream.each { |chunk| chunks << chunk }
+
+    assert_equal %w[i-1], chunks.map { |chunk| JSON.parse(chunk[/^data: (.*)$/, 1])["id"] }
+  end
+
   private
 
   def log(type, id, operation, version, attributes, **columns)
