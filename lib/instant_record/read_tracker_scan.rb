@@ -207,14 +207,14 @@ module InstantRecord
       [outer, parts, bind_index, has_qmark, has_doubled]
     end
 
-    def compile_where_predicates(sql, tables, single_from)
-      ctx = extract_where_context(sql)
-      return EMPTY_PREDICATES unless ctx
-
-      outer, parts, bind_index, has_qmark, has_doubled = ctx
+    # Yields each condition of an extract_where_context that compares one column
+    # of a known table: the table, the column, the PREDICATE_RE match (3 is the
+    # right side of an =, 4 the inside of an IN list), and the index of the first
+    # bind the condition takes.
+    def each_where_predicate(where_context, tables, single_from)
+      outer, parts, bind_index, has_qmark, has_doubled = where_context
       primary_table = tables.length == 1 ? tables[0] : nil
       aliases = nil
-      compiled = []
 
       parts.each do |part|
         clause = part.strip
@@ -236,7 +236,7 @@ module InstantRecord
         qual = m[1]
         if qual
           qual.downcase!
-          if single_from && primary_table && qual == primary_table
+          if single_from && qual == primary_table
             table = primary_table
           else
             aliases ||= extract_outer_aliases_from(outer)
@@ -249,17 +249,22 @@ module InstantRecord
 
         col = m[2]
         col.downcase!
+        yield table, col, m, current_bind
+      end
+    end
+
+    def compile_where_predicates(sql, tables, single_from)
+      ctx = extract_where_context(sql)
+      return EMPTY_PREDICATES unless ctx
+
+      compiled = []
+
+      each_where_predicate(ctx, tables, single_from) do |table, col, m, bind_index|
         col.freeze
         is_id = col == "id" || col.end_with?("_id")
-        table_frozen = tables.find { |t| t == table } || table.freeze
-
-        if (eq_rhs = m[3])
-          kind, spec = compile_value_spec(eq_rhs, current_bind)
-          compiled << [table_frozen, col, is_id, kind, spec].freeze
-        else
-          kind, spec = compile_in_spec(m[4], current_bind)
-          compiled << [table_frozen, col, is_id, kind, spec].freeze
-        end
+        table_frozen = (i = tables.index(table)) ? tables[i] : table.freeze
+        kind, spec = (eq_rhs = m[3]) ? compile_value_spec(eq_rhs, bind_index) : compile_in_spec(m[4], bind_index)
+        compiled << [table_frozen, col, is_id, kind, spec].freeze
       end
 
       compiled.empty? ? EMPTY_PREDICATES : compiled.freeze
@@ -1031,56 +1036,21 @@ module InstantRecord
       ctx = extract_where_context(sql)
       return result unless ctx
 
-      outer, parts, bind_index, has_qmark, has_doubled = ctx
-      primary_table = tables.length == 1 ? tables[0] : nil
-      aliases = nil
       syncable_models = nil
 
-      parts.each do |part|
-        clause = part.strip
-        current_bind = bind_index
-        if has_qmark && clause.byteindex("?")
-          bind_index += count_placeholders(clause)
-        end
-
-        unwrapped = false
-        if clause.start_with?("(") && clause.end_with?(")")
-          orig_len = clause.bytesize
-          clause = unwrap_outer_parens(clause)
-          unwrapped = clause.bytesize != orig_len
-        end
-        next if (unwrapped || has_doubled) && contains_top_level_keyword?(clause, "OR")
-
-        next unless (m = PREDICATE_RE.match(clause))
-
-        qual = m[1]
-        if qual
-          qual.downcase!
-          if single_from && primary_table && qual == primary_table
-            table = primary_table
-          else
-            aliases ||= extract_outer_aliases_from(outer)
-            table = aliases[qual] || (tables.include?(qual) ? qual : nil)
-          end
-        else
-          table = primary_table
-        end
-        next unless table
-
-        col = m[2]
-        col.downcase!
+      each_where_predicate(ctx, tables, single_from) do |table, col, m, bind_index|
         unless col == "id" || col.end_with?("_id")
           syncable_models ||= InstantRecord.syncable_models
           next unless model_partition_column?(syncable_models, col)
         end
 
         if (eq_rhs = m[3])
-          val = resolve_value(eq_rhs, binds, current_bind)
+          val = resolve_value(eq_rhs, binds, bind_index)
           next if val.nil?
 
-          add_partition_value(result, table, col, val)
+          ((result[table] ||= {})[col] ||= []) << val.to_s
         else
-          values = resolve_in_values(m[4], binds, current_bind)
+          values = resolve_in_values(m[4], binds, bind_index)
           next unless values && !values.empty?
 
           entry = (result[table] ||= {})
