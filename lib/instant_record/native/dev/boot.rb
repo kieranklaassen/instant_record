@@ -40,7 +40,7 @@ module InstantRecord
             # Open a file, for everything that asks Active Record::Base.
             def open(path)
               @current = path
-              ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: path)
+              ActiveRecord::Base.establish_connection(file(path))
               (@roles.keys - [[ActiveRecord::Base.current_role, ActiveRecord::Base.current_shard]]).each do |role, shard|
                 ActiveRecord::Base.connection_handler.establish_connection(file(path), owner_name: ActiveRecord::Base, role: role, shard: shard)
               end
@@ -49,7 +49,7 @@ module InstantRecord
             # A schema is read into a file that nobody works in yet.
             def building(path)
               before, @current = @current, path
-              ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: path)
+              ActiveRecord::Base.establish_connection(file(path))
               yield
             ensure
               @current = before
@@ -61,14 +61,16 @@ module InstantRecord
                 @roles[[role, shard]] = true if role && shard
                 return @current ? file(@current) : config
               end
-              ours?(ActiveRecord::Base.configurations.resolve(config)) ? config : file(File.join(folder, "none", "elsewhere.sqlite3"))
+              ours?(ActiveRecord::Base.configurations.resolve(config)) ? config : elsewhere
             rescue ActiveRecord::AdapterNotSpecified, ArgumentError
-              file(File.join(folder, "none", "elsewhere.sqlite3"))
+              elsewhere
             end
 
             private
 
             def file(path) = { adapter: "sqlite3", database: path }
+
+            def elsewhere = file(File.join(folder, "none", "elsewhere.sqlite3"))
           end
 
           def establish_connection(config, owner_name: ActiveRecord::Base, role: nil, shard: nil, **options)
@@ -266,14 +268,18 @@ module InstantRecord
           @runner.run do
             whole = @app.executor.wrap { @runtime.changes(paths) }
             names = paths.map { |path| path.delete_prefix("#{@root}/") }
-            number = @lock.synchronize do
-              @redraws.delete(@redraws.keys.first) if @redraws.size > 20
-              @count += 1
-              @redraws[@count] = { at: at, names: names }
-              @count
-            end
+            number = remember(at, names)
             say "#{names.first(3).join(", ")}: #{whole ? "reloaded in #{((Time.now - at) * 1000).round} ms" : @runtime.trouble}"
             @server.tell("type" => "redraw", "number" => number)
+          end
+        end
+
+        def remember(at, names)
+          @lock.synchronize do
+            @redraws.delete(@redraws.keys.first) if @redraws.size > 20
+            @count += 1
+            @redraws[@count] = { at: at, names: names }
+            @count
           end
         end
 
