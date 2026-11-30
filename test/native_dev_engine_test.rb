@@ -94,6 +94,7 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     "app/models/note.rb" => "class Note < ApplicationRecord\n  include InstantRecord::Syncable\n  validates :title, presence: true\nend\n",
     "app/models/elsewhere.rb" => "class Elsewhere < ActiveRecord::Base\n  self.abstract_class = true\n  connects_to database: { writing: :other }\nend\nclass Elsewhere::Row < Elsewhere\n  self.table_name = 'server_rows'\nend\n",
     "app/models/warehouse.rb" => "class Warehouse < ActiveRecord::Base\n  establish_connection 'postgresql://127.0.0.1:9/none'\nend\n",
+    "app/models/nowhere.rb" => "class Nowhere < ActiveRecord::Base\n  self.abstract_class = true\n  self.connection_specification_name = name\n  connection_handler.establish_connection(:nowhere, owner_name: self)\nend\n",
     "config/initializers/escape.rb" => <<~RUBY,
       module Escape
         def self.run
@@ -135,6 +136,8 @@ class NativeDevEngineTest < ActiveSupport::TestCase
           when "rename" then Note.find(args["id"]).update!(title: values["title"])
           when "elsewhere" then Elsewhere::Row.create!(name: "x")
           when "warehouse" then Warehouse.connection.execute("SELECT * FROM notes")
+          when "nowhere" then Nowhere.connection.execute("SELECT * FROM notes")
+          when "file" then Note.create!(title: File.basename(values["of"].constantize.connection_db_config.database))
           when "jobs" then Escape.run
           when "held" then InstantRecord.hold_for(600) { Note.create!(title: "held") }
           end
@@ -415,8 +418,10 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     ready
     assert_not act("elsewhere")["ok"]
     assert_includes act("warehouse")["error"], "no such table"
-    assert_equal ["Tea"], texts
-    assert_includes call("render", '{"screen":"reading"}')["out"], '"text":"1"', "the reading role is the replica too"
+    assert_includes act("nowhere")["error"], "no such table"
+    %w[Warehouse Nowhere].each { |model| assert act("file", values: { of: model })["ok"] }
+    assert_equal %w[Tea elsewhere.sqlite3 elsewhere.sqlite3], texts
+    assert_includes call("render", '{"screen":"reading"}')["out"], '"text":"3"', "the reading role is the replica too"
 
     assert @app.untouched?
   end
@@ -498,7 +503,28 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     assert_equal %w[Queued Tea], texts
   ensure
     File.write(file, good) if good
+    nil while news&.pop(timeout: 1.5)
     until_true { call("render", '{"screen":"list"}')["ok"] }
+  end
+
+  test "the terminal says how long a save took to reload, and to be on the screen" do
+    ready
+    news = listen
+    path = "app/screens/timed_screen.rb"
+    numbers = ["", " # Again."].map do |more|
+      File.write(File.join(@app.root, path), "class TimedScreen < InstantRecord::Native::Screen#{more}\nend\n")
+      news.pop(timeout: 10).fetch("number")
+    end
+    assert_equal numbers[0] + 1, numbers[1]
+    assert_equal 2, @app.log.scan(/^\[native\] #{path}: reloaded in \d+ ms$/).size
+
+    assert_equal "200", @app.post("/drawn", { redraw: numbers[1] + 1 }).code
+    assert_not_includes @app.log, "#{path}: on the screen"
+    numbers.each { |number| assert_equal "200", @app.post("/drawn", { redraw: number }).code }
+    assert_equal 2, @app.log.scan(/^\[native\] #{path}: on the screen \d+ ms after the save$/).size
+  ensure
+    FileUtils.rm_f(File.join(@app.root, path)) if path
+    nil while news&.pop(timeout: 1.5)
   end
 
   test "a schema that changes keeps the rows, what is queued and what is held" do
