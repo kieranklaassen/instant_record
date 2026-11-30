@@ -262,6 +262,35 @@ module InstantRecord
         end
       end
 
+      # A transaction of this library's own: one that rolls back takes the notes made
+      # in it along, so that no later notice tells of a row that was never written,
+      # unless it is the COMMIT that fails.
+      # One inside the app's transaction ends with that, which keeps its notes, as does
+      # one that was committed before a commit callback of the app's raised.
+      def transaction_with_notes
+        own = !OutboxMutation.connection.transaction_open?
+        # At most MAX_LISTED_CHANGES.
+        records = changed_records.dup
+        notices = recorded_notices.size
+        unlisted = @unlisted_changes
+        finished = false
+        OutboxMutation.transaction do
+          begin
+            yield
+            finished = true
+          ensure
+            # Before any rollback callback of the app's, which may write and note again.
+            if own && !finished
+              changed_records.replace(records)
+              changed_index.clear
+              records.each_with_index { |delta, idx| changed_index["#{delta["type"]}\0#{delta["id"]}"] = idx }
+              recorded_notices.pop while recorded_notices.size > notices
+              @unlisted_changes = unlisted
+            end
+          end
+        end
+      end
+
       def notify_changed
         notifier.records_changed
         changed_records.clear
@@ -1009,7 +1038,7 @@ module InstantRecord
           next unless mutation
 
           notice = nil
-          OutboxMutation.transaction do
+          transaction_with_notes do
             kept = Rebaser.kept_for(mutation)
             retry_key = "#{RETRY_PREFIX}#{mutation.id}"
             SyncMetadata.delete(retry_key) if mutation.mutator? || kept.key?(retry_key)
@@ -1246,7 +1275,7 @@ module InstantRecord
       end
 
       def apply_history_page(model, partition, records, has_more:)
-        SyncMetadata.transaction do
+        transaction_with_notes do
           records.each { |record| apply_record(record) }
           extend_history_mark(model, partition, records, has_more: has_more)
         end
@@ -1305,7 +1334,7 @@ module InstantRecord
         observe_server_time(page["server_time"])
         records = Array(page["records"])
         more = page["has_more"] == true
-        SyncMetadata.transaction do
+        transaction_with_notes do
           records.each { |record| apply_record(record) }
           SyncMetadata.set(meta_key, more ? "more" : "end")
         end

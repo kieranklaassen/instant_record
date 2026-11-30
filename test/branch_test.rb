@@ -1075,4 +1075,116 @@ class BranchTest < Minitest::Test
       long_store.cleanup!
     end
   end
+
+  def test_a_replay_that_rolls_back_announces_none_of_its_rows_later
+    with_file_sqlite do |_db_path, _dir|
+      refuse_second_outbox_row
+      in_browser do
+        assert_raises(ActiveRecord::StatementInvalid) do
+          InstantRecord::Branch.replay_mutations([branch_create("m-1", "ghost"), branch_create("m-2", "refused")])
+        end
+        InstantRecord::Branch.replay_mutations([branch_create("m-3", "written")])
+      end
+
+      assert_equal ["written"], @model.pluck(:id)
+      assert_equal ["written"], told(@notifier.notices.sole).map { |delta| delta["id"] }
+    end
+  end
+
+  def test_what_was_noted_before_a_replay_survives_its_rollback
+    with_file_sqlite do |_db_path, _dir|
+      refuse_second_outbox_row
+      in_browser do
+        InstantRecord::Client.capture_local_changes do
+          @model.create!(id: "before", title: "kept")
+          assert_raises(ActiveRecord::StatementInvalid) do
+            InstantRecord::Branch.replay_mutations([branch_create("m-1", "ghost"), branch_create("m-2", "refused")])
+          end
+          @model.create!(id: "after", title: "kept")
+          @model.find("before").update!(title: "later")
+        end
+      end
+
+      deltas = told(@notifier.notices.sole)
+      assert_equal %w[before after], deltas.map { |delta| delta["id"] }
+      assert_equal "create", deltas.first["op"]
+      assert_equal "later", deltas.first.dig("attrs", "title")
+    end
+  end
+
+  def test_a_rolled_back_replay_takes_back_its_mark_that_not_all_changes_are_listed
+    with_file_sqlite do |_db_path, _dir|
+      ghosts = Array.new(InstantRecord::Client::MAX_LISTED_CHANGES + 1) { |i| branch_create("g-#{i}", "ghost-#{i}") }
+      refuse_second_outbox_row
+      in_browser do
+        assert_raises(ActiveRecord::StatementInvalid) do
+          InstantRecord::Branch.replay_mutations(ghosts + [branch_create("m-2", "refused")])
+        end
+        InstantRecord::Branch.replay_mutations([branch_create("m-3", "written")])
+      end
+
+      assert_equal ["written"], told(@notifier.notices.sole).map { |delta| delta["id"] }
+    end
+  end
+
+  def test_what_a_rollback_callback_writes_after_a_failed_replay_is_announced
+    with_file_sqlite do |_db_path, _dir|
+      refuse_second_outbox_row
+      @model.after_rollback { self.class.create!(id: "from-rollback", title: "kept") unless self.class.exists?("from-rollback") }
+      in_browser do
+        InstantRecord::Client.capture_local_changes do
+          assert_raises(ActiveRecord::StatementInvalid) do
+            InstantRecord::Branch.replay_mutations([branch_create("m-1", "ghost"), branch_create("m-2", "refused")])
+          end
+        end
+      end
+
+      assert_equal ["from-rollback"], @model.pluck(:id)
+      assert_equal ["from-rollback"], told(@notifier.notices.sole).map { |delta| delta["id"] }
+    end
+  end
+
+  # The app's transaction is the one that ends: what it keeps stays announced.
+  def test_a_replay_that_fails_in_the_apps_own_transaction_leaves_its_notes
+    with_file_sqlite do |_db_path, _dir|
+      refuse_second_outbox_row
+      in_browser do
+        @model.transaction do
+          InstantRecord::Branch.replay_mutations([branch_create("m-1", "kept"), branch_create("m-2", "refused")])
+        rescue ActiveRecord::StatementInvalid
+          nil
+        end
+      end
+
+      assert @model.exists?("kept")
+      assert_includes InstantRecord::Client.changed_records.map { |delta| delta["id"] }, "kept"
+    end
+  end
+
+  def test_a_replay_whose_commit_callback_raises_keeps_the_notes_of_what_it_wrote
+    @model.after_commit { raise "boom" }
+    in_browser do
+      assert_raises(RuntimeError) { InstantRecord::Branch.replay_mutations([branch_create("m-1", "written")]) }
+
+      assert @model.exists?("written")
+      assert_equal ["written"], InstantRecord::Client.changed_records.map { |delta| delta["id"] }
+    end
+  end
+
+  private
+
+  def branch_create(id, record_id)
+    { "id" => id, "record_type" => "Task", "record_id" => record_id, "operation" => "create", "changes" => { "title" => id } }
+  end
+
+  def refuse_second_outbox_row
+    ActiveRecord::Base.connection.execute(<<~SQL)
+      CREATE TRIGGER refuse BEFORE INSERT ON instant_record_outbox WHEN NEW.id = 'm-2'
+      BEGIN SELECT RAISE(ABORT, 'refused'); END
+    SQL
+  end
+
+  def told(notice)
+    notice.lines.drop(1).map { |line| JSON.parse(line) }
+  end
 end

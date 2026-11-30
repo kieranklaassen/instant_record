@@ -629,6 +629,114 @@ class SyncLoopTest < Minitest::Test
     assert_equal "loc-1", d2.sole["id"]
   end
 
+  def test_a_server_result_that_rolls_back_is_not_announced
+    in_browser do
+      @model.create!(id: "refused", title: "local")
+      refuse_result_for("refused")
+
+      assert_equal "local", @model.find("refused").title
+      assert_empty InstantRecord::Client.changed_records
+      assert_empty InstantRecord::Client.recorded_notices
+    end
+  end
+
+  def test_a_server_result_that_rolls_back_leaves_what_was_noted_before
+    in_browser do
+      InstantRecord::Client.capture_local_changes do
+        @model.create!(id: "refused", title: "local")
+        refuse_result_for("refused")
+      end
+    end
+
+    _header, deltas = parse_notice(@notifier.notices.sole)
+    assert_equal ["create", "local"], [deltas.sole["op"], deltas.sole["attrs"]["title"]]
+  end
+
+  def test_a_history_page_that_rolls_back_announces_no_notice
+    in_browser do
+      memo = @model.create!(id: "contested", title: "local")
+      InstantRecord::OutboxMutation.delete_all
+      page = {
+        "records" => [{ "type" => @model.name, "id" => memo.id, "version" => 2, "attributes" => {
+          "id" => memo.id, "title" => "server", "updated_at" => (Time.now.utc + 60).iso8601(6)
+        } }],
+        "has_more" => false
+      }
+      refusing("INSERT ON instant_record_sync_metadata WHEN NEW.key LIKE 'history:%'") do
+        InstantRecord::Client.handle_history(key: "q=1", response: JSON.generate(page))
+      end
+      refusing("INSERT ON instant_record_sync_metadata WHEN NEW.key LIKE 'history:%'") do
+        InstantRecord::Client.send(:apply_history_page, @model, nil, page["records"], has_more: false)
+      end
+
+      assert_equal 0, InstantRecord::SyncNotice.count
+      assert_empty InstantRecord::Client.recorded_notices
+    end
+  end
+
+  def test_a_write_in_a_commit_callback_is_told_after_the_write_that_caused_it
+    @model.after_create_commit { update!(title: "final") }
+    in_browser do
+      InstantRecord::Client.capture_local_changes { @model.create!(id: "updated", title: "draft") }
+    end
+
+    _header, deltas = parse_notice(@notifier.notices.sole)
+    assert_equal ["create", "final"], [deltas.sole["op"], deltas.sole["attrs"]["title"]]
+  end
+
+  def test_a_destroy_in_a_commit_callback_is_told_after_the_create_that_caused_it
+    @model.after_create_commit { self.class.find(id).destroy! }
+    in_browser do
+      InstantRecord::Client.capture_local_changes { @model.create!(id: "destroyed", title: "draft") }
+    end
+
+    _header, deltas = parse_notice(@notifier.notices.sole)
+    assert_equal "destroy", deltas.sole["op"]
+  end
+
+  def test_a_commit_callback_that_raises_leaves_its_write_announced
+    @model.after_create_commit { raise "boom" }
+    in_browser do
+      InstantRecord::Client.capture_local_changes do
+        assert_raises(RuntimeError) { @model.create!(id: "written", title: "kept") }
+      end
+    end
+
+    _header, deltas = parse_notice(@notifier.notices.sole)
+    assert_equal "written", deltas.sole["id"]
+  end
+
+  def test_a_rollback_in_a_commit_callback_leaves_the_outer_write_announced
+    @model.after_create_commit { self.class.transaction { raise ActiveRecord::Rollback } }
+    in_browser do
+      InstantRecord::Client.capture_local_changes { @model.create!(id: "written", title: "kept") }
+    end
+
+    _header, deltas = parse_notice(@notifier.notices.sole)
+    assert_equal "written", deltas.sole["id"]
+  end
+
+  # A rejection that writes the server's row and notes it, and then cannot be stored.
+  def refuse_result_for(record_id)
+    mutation = InstantRecord::OutboxMutation.find_by!(record_id: record_id)
+    result = {
+      "mutation_id" => mutation.id, "status" => "rejected", "reason" => "no", "hlc" => InstantRecord::HLC.tick,
+      "server_attributes" => { "id" => record_id, "title" => "server", "updated_at" => (Time.now.utc + 60).iso8601(6) }
+    }
+    refusing("UPDATE ON instant_record_sync_metadata WHEN NEW.key LIKE 'hlc_row:%'") do
+      InstantRecord::Client.apply_results([result])
+    end
+  end
+
+  # The database refuses that write for as long as the block runs, as a full disk would.
+  def refusing(write)
+    connection = ActiveRecord::Base.connection
+    connection.execute("CREATE TRIGGER refuse BEFORE #{write} BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    assert_raises(ActiveRecord::StatementInvalid) { yield }
+  ensure
+    connection.execute("DROP TRIGGER IF EXISTS refuse")
+  end
+
   def test_bootstrapped_drain_emits_typed_deltas_for_rejected_and_keeps_self_ack_quiet
     InstantRecord::Client.cursor = 5
     in_browser do

@@ -132,7 +132,7 @@ module InstantRecord
         list = Array(mutations)
         return { "applied" => 0, "skipped" => 0, "conflicts" => [] } if list.empty?
 
-        OutboxMutation.transaction do
+        Client.transaction_with_notes do
           last_outbox_at = latest_outbox_time
 
           list.each do |raw|
