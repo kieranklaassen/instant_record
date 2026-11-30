@@ -405,45 +405,50 @@ module InstantRecord
         list = from_manifest ? parsed.synced_model_names : Array(models)
         return list if none && list.empty?
 
-        if list.empty? || !list.all? { |name| name.is_a?(String) && MODEL_NAME_PATTERN.match?(name) }
+        if list.empty? || !list.all? { |name| model_name?(name) }
           raise BuildError, "Declare at least one named model that includes InstantRecord::Syncable."
         end
         list
       end
 
+      def model_name?(name)
+        name.is_a?(String) && MODEL_NAME_PATTERN.match?(name)
+      end
+      private_class_method :model_name?
+
+      def given?(value)
+        value && !value.to_s.empty?
+      end
+      private_class_method :given?
+
       def ruby_string_literal(value)
-        JSON.generate(value.to_s)
-          .gsub('#{', '\\#{')
-          .gsub('#@', '\\#@')
-          .gsub('#$', '\\#$')
+        JSON.generate(value.to_s).gsub(/#(?=[{@$])/) { "\\#" }
       end
 
       def sync_windows_code(demo: false, manifest: nil, sync_windows: nil)
         parsed = coerce_manifest(manifest)
         resolved = sync_windows || parsed&.sync_windows || {}
-        resolved.sort_by { |name, _| name.to_s }.map do |model_name, spec|
-          name = model_name.to_s
-          unless MODEL_NAME_PATTERN.match?(name)
-            raise BuildError, "Invalid sync_window model name: #{name.inspect}"
-          end
-
-          limit = spec[:limit] || spec["limit"]
-          unless limit.is_a?(Integer) && limit.positive?
-            raise BuildError, "Invalid sync_window limit for #{name}: #{limit.inspect}"
-          end
-
-          partition = spec[:partition_by] || spec["partition_by"]
-          if partition && !partition.to_s.empty?
-            col = partition.to_s
-            unless COLUMN_NAME_PATTERN.match?(col)
-              raise BuildError, "Invalid sync_window partition_by column for #{name}: #{col.inspect}"
-            end
-            "#{name}.sync_window(limit: #{limit}, partition_by: :#{col})\n"
-          else
-            "#{name}.sync_window(limit: #{limit})\n"
-          end
-        end.join
+        resolved.sort_by { |name, _| name.to_s }.map { |name, spec| sync_window_code(name.to_s, spec) }.join
       end
+
+      def sync_window_code(name, spec)
+        raise BuildError, "Invalid sync_window model name: #{name.inspect}" unless model_name?(name)
+
+        limit = spec[:limit] || spec["limit"]
+        unless limit.is_a?(Integer) && limit.positive?
+          raise BuildError, "Invalid sync_window limit for #{name}: #{limit.inspect}"
+        end
+
+        partition = spec[:partition_by] || spec["partition_by"]
+        return "#{name}.sync_window(limit: #{limit})\n" unless given?(partition)
+
+        column = partition.to_s
+        unless COLUMN_NAME_PATTERN.match?(column)
+          raise BuildError, "Invalid sync_window partition_by column for #{name}: #{column.inspect}"
+        end
+        "#{name}.sync_window(limit: #{limit}, partition_by: :#{column})\n"
+      end
+      private_class_method :sync_window_code
 
       def sync_scopes_code(manifest:)
         parsed = coerce_manifest(manifest)
@@ -451,10 +456,10 @@ module InstantRecord
 
         parsed.models.filter_map do |entry|
           name = entry["name"]
-          next unless name.is_a?(String) && MODEL_NAME_PATTERN.match?(name)
+          next unless model_name?(name)
 
           column = entry.dig("sync_scope", "column")
-          next unless column && !column.to_s.empty?
+          next unless given?(column)
 
           unless COLUMN_NAME_PATTERN.match?(column.to_s)
             raise BuildError, "Invalid sync_scope column #{column.inspect} on #{name}"
@@ -464,33 +469,32 @@ module InstantRecord
       end
 
       def config_code(endpoint:, mount_path:)
-        lines = []
-        lines << "InstantRecord.config.endpoint = #{ruby_string_literal(endpoint)}\n" if endpoint && !endpoint.to_s.empty?
-        lines << "InstantRecord.config.mount_path = #{ruby_string_literal(mount_path)}\n" if mount_path && !mount_path.to_s.empty?
-        lines.join
+        { "endpoint" => endpoint, "mount_path" => mount_path }.filter_map do |name, value|
+          "InstantRecord.config.#{name} = #{ruby_string_literal(value)}\n" if given?(value)
+        end.join
       end
 
       def migrations(demo:, plan:, previous:, applied: "")
         return "" if demo
 
+        stamp = ->(version) { applied.gsub("<<version>>") { padded_version(version) } }
         steps = ["if restored", "  previous = #{previous}"]
         migrations_map = plan.fetch("migrations", {})
         migrations_map.sort_by { |version, _| version.to_i }.each do |version, statements|
-          padded = format("%020d", version.to_i)
-          steps << %(  if previous < "#{padded}")
+          steps << %(  if previous < "#{padded_version(version)}")
           steps << indent(migration_transaction(statements), "    ").chomp if statements.any?
-          unless applied.empty?
-            steps << "    " + applied.gsub("<<version>>") { padded }
-          end
+          steps << "    #{stamp.call(version)}" unless applied.empty?
           steps << "  end"
         end
         steps << "end"
-        unless applied.empty?
-          latest = [plan["version"].to_i, *migrations_map.keys.map(&:to_i)].max
-          steps << applied.gsub("<<version>>") { format("%020d", latest) }
-        end
+        steps << stamp.call([plan["version"], *migrations_map.keys].max_by(&:to_i)) unless applied.empty?
         "\n#{steps.join("\n")}\n"
       end
+
+      def padded_version(version)
+        format("%020d", version.to_i)
+      end
+      private_class_method :padded_version
 
       def migration_transaction(statements)
         runs = statements.map { |sql| "  Db.exec(#{ruby_string_literal(sql)})\n" }.join
@@ -532,17 +536,20 @@ module InstantRecord
         statements = pragmas.map { |pragma| %(SqliteAdapter.execute_ddl("PRAGMA #{pragma}")\n) }
         # A file another writes too: each transaction looks whether it changed.
         statements.insert(1, %(SqliteAdapter.execute_ddl("PRAGMA locking_mode = NORMAL") if #{shared}\n)) if shared
-        lines = statements.join
-        indented_steps = steps.empty? ? "" : indent(steps, "  ")
-        fill(DATABASE, { "pragmas" => lines, "migrations" => indented_steps, "model_set" => models.sort.join(","), "recovery" => recovery })
+        fill(DATABASE, { "pragmas" => statements.join, "migrations" => indent(steps, "  "), "model_set" => models.sort.join(","), "recovery" => recovery })
       end
 
-      def start(streaming:, comment:, models:, demo: false, manifest: nil, sync_windows: nil, endpoint: nil, mount_path: nil)
+      def start(streaming:, comment:, models:, manifest: nil, sync_windows: nil, endpoint: nil, mount_path: nil)
         cfg = config_code(endpoint: endpoint, mount_path: mount_path)
-        declarations = sync_windows_code(demo: demo, manifest: manifest, sync_windows: sync_windows) + sync_scopes_code(manifest: manifest)
+        declarations = sync_windows_code(manifest: manifest, sync_windows: sync_windows) + sync_scopes_code(manifest: manifest)
         flag = "#{comment}\nInstantRecord::Client.streaming = #{streaming ? 'true' : 'false'}"
         fill(START, { "config" => cfg, "windows" => declarations, "models" => models.join(", "), "streaming" => flag })
       end
+
+      def opening(target, app_dir)
+        BANNER + " for #{target} (see EntryBuilder) ─────────\n" + PRELUDE + sync_actions_module(app_dir)
+      end
+      private_class_method :opening
 
       def write_wasm_entry(emit_dir:, demo: false, manifest: nil, models: nil, migration_plan:, pipeline_dir:, app_dir: nil, sync_windows: nil, endpoint: nil, mount_path: nil, shell_fingerprint: "", none: false)
         if demo
@@ -559,9 +566,7 @@ module InstantRecord
 
         head = source[0...cut]
         resolved_models = app_models(manifest: manifest, models: models, none: none)
-        entry = BANNER + " for wasm32-wasi (see EntryBuilder) ─────────\n" +
-          PRELUDE +
-          sync_actions_module(app_dir) +
+        entry = opening("wasm32-wasi", app_dir) +
           bridge(
             "WasmBridge",
             read: ->(name) { %(File.read("/host/#{name}")) },
@@ -579,7 +584,6 @@ module InstantRecord
           start(
             streaming: true,
             comment: "# JS worker owns non-blocking inbound polling; Client#sync_pass handles bootstrap + outbox drain.",
-            demo: demo,
             models: resolved_models,
             manifest: manifest,
             sync_windows: sync_windows,
@@ -611,14 +615,10 @@ module InstantRecord
       private_class_method :native_screens_module
 
       def write_native_entry(tree_dir:, app_dir:, demo: false, manifest: nil, models: nil, migration_plan:, sync_windows: nil, endpoint: nil, mount_path: nil, shell_fingerprint: "")
-        wasm_main = File.read(File.join(tree_dir, "main_wasm.rb"))
-        unless wasm_main.scan(BANNER).length == 1
-          raise BuildError, "main_wasm.rb has no entry to start from"
-        end
+        head, *entries = File.read(File.join(tree_dir, "main_wasm.rb")).split(BANNER, -1)
+        raise BuildError, "main_wasm.rb has no entry to start from" unless entries.one?
 
-        head = wasm_main[0...wasm_main.index(BANNER)]
         found = discover_screens(app_dir)
-        screens_block = native_screens_module(found)
         resolved_models = app_models(manifest: manifest, models: models, none: true)
         previous = 'InstantRecord::SyncMetadata.get("schema_version").to_s'
         applied = 'InstantRecord::SyncMetadata.set("schema_version", "<<version>>")'
@@ -628,11 +628,9 @@ module InstantRecord
           models: resolved_models
         )
 
-        entry = BANNER + " for a native host (see EntryBuilder) ─────────\n" +
-          PRELUDE +
-          sync_actions_module(app_dir) +
+        entry = opening("a native host", app_dir) +
           NATIVE_HOST +
-          screens_block +
+          native_screens_module(found) +
           bridge(
             "NativeBridge",
             read: ->(name) { %(NativeHost.ir_host_take("#{name}")) },
@@ -645,7 +643,6 @@ module InstantRecord
           start(
             streaming: false,
             comment: "# A sync pass pulls through the host: Client#sync_pass handles bootstrap, outbox drain and the poll.",
-            demo: demo,
             models: resolved_models,
             manifest: manifest,
             sync_windows: sync_windows,
