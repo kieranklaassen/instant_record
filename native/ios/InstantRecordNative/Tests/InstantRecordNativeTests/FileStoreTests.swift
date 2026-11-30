@@ -209,6 +209,22 @@ final class TestClock: @unchecked Sendable {
     }
 }
 
+/// Runs `onReply` after the server has answered and before the store hears it.
+final class AfterReplyClient: FileHTTPClient, @unchecked Sendable {
+    let server: FakeFilesServer
+    var onReply: ((URLRequest) async throws -> Void)?
+
+    init(server: FakeFilesServer) {
+        self.server = server
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let reply = try await server.send(request)
+        try await onReply?(request)
+        return reply
+    }
+}
+
 /// Captures `FileEvent` values safely across concurrent tasks.
 final class EventRecorder: @unchecked Sendable {
     private let lock = NSLock()
@@ -436,6 +452,45 @@ final class FileStoreTests: XCTestCase {
         XCTAssertEqual(server.requests.count, before)
         let keptBytes = try await store.get(type: "Clip", id: "one")
         XCTAssertEqual(keptBytes, Data("more than eight bytes".utf8))
+    }
+
+    func testFileAttachedAgainDuringAnUploadIsStillSent() async throws {
+        // The server took the old file whole, has more of it to come, or refuses it.
+        for (id, old) in [("whole", "old"), ("partway", "old bytes"), ("refused", "far too old")] {
+            let server = FakeFilesServer(records: ["Clip/\(id)"], maxSize: 9)
+            let client = AfterReplyClient(server: server)
+            let store = try FileStore(
+                directory: root.appendingPathComponent(id),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+            let recorder = EventRecorder()
+            _ = await store.subscribe { recorder.record($0) }
+            try await store.attach(type: "Clip", id: id, data: Data(old.utf8))
+            client.onReply = { request in
+                guard request.httpMethod == "PUT" else { return }
+                client.onReply = nil
+                // The record was deleted and made again, so the server let the old file go.
+                server.files.removeAll()
+                await store.remove(type: "Clip", id: id)
+                try await store.attach(type: "Clip", id: id, data: Data("new bytes".utf8))
+            }
+
+            let stale = await store.sync()
+            XCTAssertEqual(stale, FileSyncResult(sent: 0, waiting: 1), id)
+            let added = FileEvent.added(type: "Clip", id: id)
+            XCTAssertEqual(recorder.events, [added, .removed(type: "Clip", id: id), added], id)
+            let waiting = await store.stat(type: "Clip", id: id)
+            XCTAssertEqual(waiting?.uploaded, false, id)
+            XCTAssertNil(waiting?.failed, id)
+            let freed = await store.free(bytes: 1)
+            XCTAssertEqual(freed, 0, id)
+
+            let next = await store.sync()
+            XCTAssertEqual(next, FileSyncResult(sent: 1, waiting: 0), id)
+            XCTAssertEqual(server.fileData(for: "Clip/\(id)"), Data("new bytes".utf8), id)
+        }
     }
 
     func testDownloadFetchesInChunksCachesOfflineAndResumesAfterCutOff() async throws {

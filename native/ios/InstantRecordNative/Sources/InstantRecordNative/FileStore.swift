@@ -773,6 +773,9 @@ public actor FileStore {
         return FileSyncResult(sent: sent, waiting: left)
     }
 
+    /// Answers whether the server now holds the file. A file removed on the way,
+    /// or replaced by another attached to the same record, is let go of: what
+    /// comes of it says nothing about the file that is here now.
     private func sendFile(_ meta: StoredMeta) async throws -> Bool {
         guard let contentURL = fileURL(forType: meta.type, id: meta.id, touch: false),
               let uploadToken = meta.upload else {
@@ -797,6 +800,7 @@ public actor FileStore {
 
         var turns = 0
         while !complete {
+            guard isCurrent(meta) else { return false }
             let maxTurns = Int(ceil(Double(meta.size) / Double(step))) + 8
             guard turns <= maxTurns else { throw FileStoreError.uploadStalled }
             turns += 1
@@ -826,8 +830,9 @@ public actor FileStore {
                     }
                 }
                 let reason = payload?.error ?? "refused (\(replyResponse.statusCode))"
-                _ = try await mark(type: meta.type, id: meta.id) { $0.failed = reason }
-                emit(.failed(type: meta.type, id: meta.id, reason: reason))
+                if try await mark(type: meta.type, id: meta.id, upload: uploadToken, mutate: { $0.failed = reason }) {
+                    emit(.failed(type: meta.type, id: meta.id, reason: reason))
+                }
                 return false
             case 409, 200..<300:
                 let standing = try JSONDecoder().decode(UploadStanding.self, from: replyData)
@@ -835,13 +840,17 @@ public actor FileStore {
                 step = Self.narrowed(step, to: standing.chunkSize)
                 if replyResponse.statusCode == 409 { continue }
                 complete = standing.complete
-                emit(.progress(type: meta.type, id: meta.id, transferred: offset, size: meta.size))
+                if isCurrent(meta) {
+                    emit(.progress(type: meta.type, id: meta.id, transferred: offset, size: meta.size))
+                }
             default:
                 throw FileStoreError.httpError(status: replyResponse.statusCode, message: nil)
             }
         }
 
-        _ = try await mark(type: meta.type, id: meta.id) { $0.uploaded = true }
+        guard try await mark(type: meta.type, id: meta.id, upload: uploadToken, mutate: { $0.uploaded = true }) else {
+            return false
+        }
         emit(.uploaded(type: meta.type, id: meta.id))
         return true
     }
@@ -890,10 +899,22 @@ public actor FileStore {
 
     // MARK: - Disk Helpers
 
-    private func mark(type: String, id: String, mutate: (inout StoredMeta) -> Void) async throws -> Bool {
+    /// Whether the file here is still the one `meta` was read from.
+    private func isCurrent(_ meta: StoredMeta) -> Bool {
+        readMeta(type: meta.type, id: meta.id)?.upload == meta.upload
+    }
+
+    /// Given an `upload`, only the file of that upload is changed.
+    private func mark(
+        type: String,
+        id: String,
+        upload: String? = nil,
+        mutate: (inout StoredMeta) -> Void
+    ) async throws -> Bool {
         let key = Self.recordKey(type, id)
         return try await withRecordLock(key) {
-            guard var meta = readMeta(type: type, id: id) else { return false }
+            guard var meta = readMeta(type: type, id: id),
+                  upload == nil || meta.upload == upload else { return false }
             mutate(&meta)
             try writeMeta(meta, in: recordFolderURL(type: type, id: id))
             return true
