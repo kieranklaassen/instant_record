@@ -181,13 +181,13 @@ module InstantRecord
         ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round(1)
       end
 
-      def build_drivers(runtime_names:, artifacts:, network:, server:, models: DEFAULT_MODELS)
+      def build_drivers(runtime_names:, artifacts:, network:, server:, models: DEFAULT_MODELS, cruby_bridge: nil)
         drivers = {}
         Array(runtime_names).map(&:to_sym).uniq.each do |sym|
           drivers[sym] =
             case sym
             when :cruby
-              Runtimes::CRubyRuntime.new(network: network, server: server, model_names: models)
+              Runtimes::CRubyRuntime.new(network: network, server: server, model_names: models, **{ bridge: cruby_bridge }.compact)
             when :wasm
               Runtimes::WasmRuntime.new(
                 wasm_path: artifacts.wasm_path,
@@ -218,7 +218,7 @@ module InstantRecord
         server&.close
       end
 
-      def with_runtime_harness(runtime_names:, artifacts:, rails_app: nil, database_url: nil, models: DEFAULT_MODELS)
+      def with_runtime_harness(runtime_names:, artifacts:, rails_app: nil, database_url: nil, models: DEFAULT_MODELS, cruby_bridge: nil)
         server = AuthoritativeServer.build(rails_app: rails_app, database_url: database_url, models: models)
         network = FaultNetwork.new(server)
         drivers = build_drivers(
@@ -226,7 +226,8 @@ module InstantRecord
           artifacts: artifacts,
           network: network,
           server: server,
-          models: models
+          models: models,
+          cruby_bridge: cruby_bridge
         )
         yield server, network, drivers
       ensure
@@ -291,7 +292,14 @@ module InstantRecord
         )
         seed_list = resolve_seeds(seeds)
 
-        seed_list.map do |seed|
+        # Each seed has a bridge process of its own. The next seed's starts while
+        # this one runs, so its boot is not waited for in full.
+        bridge = nil
+        next_bridge = nil
+        seed_list.each_with_index.map do |seed, index|
+          bridge = next_bridge
+          next_bridge = nil
+          next_bridge = standby_bridge if selected.include?(:cruby) && index + 1 < seed_list.size
           sim = ChaosSimulator.new(
             seed: seed,
             steps: steps,
@@ -300,13 +308,28 @@ module InstantRecord
             artifacts: artifacts,
             rails_app: rails_app,
             database_url: database_url,
-            out: out
+            out: out,
+            cruby_bridge: bridge
           )
           sim.run
+        end
+      ensure
+        [bridge, next_bridge].each do |unused|
+          unused&.close
+        rescue StandardError
+          nil
         end
       end
 
       private
+
+      # Nil when it does not start: its seed then starts a bridge of its own and
+      # reports what is wrong in its turn.
+      def standby_bridge
+        Runtimes::CRubyRuntime::StandbyBridge.new
+      rescue StandardError
+        nil
+      end
 
       def prepare_runtimes(root:, runtimes:, wasm_path:, native_lib_path:, toolchain:, build:, require_compiled:)
         artifacts = resolve_artifacts(
