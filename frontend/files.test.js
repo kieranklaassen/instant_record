@@ -449,6 +449,198 @@ test("a 413 response with a smaller chunk_size shrinks upload pieces and succeed
   assert.deepEqual(server.asked("PUT").map((request) => request.bodySize), [8, 3, 3, 2])
 })
 
+// Answers `reply` to the first request `when` picks, and lets the rest through.
+function answerOnce(server, when, reply) {
+  const ask = server.fetch
+  let answered = false
+  server.fetch = async (url, options = {}) => {
+    const answer = await ask(url, options)
+    if (answered || !when(options)) return answer
+    answered = true
+    return reply()
+  }
+}
+const put = ({ method }) => method === "PUT"
+const head = ({ method }) => method === "HEAD"
+const ranged = ({ headers }) => !!headers?.Range
+
+for (const status of [400, 413, 415, 422]) {
+  test(`a ${status} with no reason marks the file failed under its status`, async () => {
+    const server = fakeServer({ records: ["Clip/one"] })
+    answerOnce(server, put, () => new Response("not json", { status }))
+    const files = open(fakeDisk(), server)
+    await files.attach("Clip", "one", take("0123456789"))
+
+    assert.deepEqual(await files.sync(), { sent: 0, waiting: 1 })
+    assert.equal((await files.stat("Clip", "one")).failed, `refused (${status})`)
+    assert.equal(server.asked("PUT").length, 1)
+  })
+}
+
+test("a smaller chunk_size is a reason to go on only beside a 413", async () => {
+  const server = fakeServer({ records: ["Clip/one"] })
+  answerOnce(server, put, () => Response.json({ error: "unreadable", chunk_size: 2 }, { status: 422 }))
+  const files = open(fakeDisk(), server)
+  const failures = []
+  files.subscribe((detail) => detail.event === "failed" && failures.push(detail))
+  await files.attach("Clip", "one", take("0123456789"))
+  await files.sync()
+
+  assert.deepEqual(failures, [{ event: "failed", type: "Clip", id: "one", reason: "unreadable" }])
+})
+
+test("a server in trouble keeps the file waiting, and does not mark it failed", async () => {
+  const server = fakeServer({ records: ["Clip/one"] })
+  answerOnce(server, put, () => Response.json({ complete: true, offset: 10 }, { status: 503 }))
+  const files = open(fakeDisk(), server)
+  await files.attach("Clip", "one", take("0123456789"))
+
+  assert.deepEqual(await files.sync(), { sent: 0, waiting: 1 })
+  assert.equal((await files.stat("Clip", "one")).failed, null)
+  assert.deepEqual(await files.sync(), { sent: 1, waiting: 0 })
+})
+
+for (const [said, sizes] of [[2, [2, 2, 2, 2]], [0, [4, 4]], [1.5, [4, 4]], ["2", [4, 4]], [9, [4, 4]]]) {
+  test(`a chunk_size of ${JSON.stringify(said)} with an answer makes the pieces that follow ${sizes[0]} bytes`, async () => {
+    for (const status of [200, 409]) {
+      const server = fakeServer({ records: ["Clip/one"] })
+      answerOnce(server, put, () => Response.json({ complete: false, offset: 4, chunk_size: said }, { status }))
+      const files = open(fakeDisk(), server)
+      await files.attach("Clip", "one", take("0123456789ab"))
+
+      assert.deepEqual(await files.sync(), { sent: 1, waiting: 0 })
+      assert.deepEqual(server.asked("PUT").map((request) => request.bodySize), [4, ...sizes], `answered ${status}`)
+      assert.equal(await server.files.get("Clip/one").text(), "0123456789ab")
+    }
+  })
+
+  test(`a chunk_size of ${JSON.stringify(said)} at the start sizes the pieces both ways`, async () => {
+    const server = fakeServer({ records: ["Clip/one"] })
+    const uploads = ({ method }) => !method
+    answerOnce(server, uploads, () => Response.json({ complete: false, offset: 0, chunk_size: said }))
+    const files = open(fakeDisk(), server)
+    await files.attach("Clip", "one", take("01234567"))
+    await files.sync()
+    assert.equal(server.asked("PUT")[0].bodySize, sizes[0])
+
+    const theirs = fakeServer()
+    answerOnce(theirs, head, () => new Response(null, { headers: { "content-length": "8", "x-instant-record-chunk-size": String(said) } }))
+    theirs.hold("Clip", "theirs", "01234567")
+    await open(fakeDisk(), theirs).open("Clip", "theirs")
+    // A header is text, so "2" is a size there.
+    assert.equal(theirs.asked("GET")[0].range, `bytes=0-${Number(said) === 2 ? 1 : 3}`)
+  })
+}
+
+test("a fetch the server fails says what it answered, and one it no longer holds is missing", async () => {
+  for (const [when, options] of [[head, {}], [ranged, {}], [() => true, { storage: {} }]]) {
+    const server = fakeServer()
+    server.hold("Clip", "theirs", "0123456789")
+    const ask = server.fetch
+    answerOnce(server, when, () => new Response(null, { status: 503 }))
+    await assert.rejects(open(fakeDisk(), server, options).open("Clip", "theirs"), { name: "Error", message: "The server answered 503 for Clip theirs" })
+
+    server.fetch = ask
+    answerOnce(server, when, () => new Response(null, { status: 404 }))
+    await assert.rejects(open(fakeDisk(), server, options).open("Clip", "theirs"), { name: "FileMissing", message: "Clip theirs has no file on the server" })
+  }
+})
+
+test("a piece of the wrong size, and a file of no size, are not kept", async () => {
+  const disk = fakeDisk()
+  const server = fakeServer()
+  server.hold("Clip", "theirs", "0123456789")
+  answerOnce(server, ranged, () => new Response("01", { status: 206 }))
+  await assert.rejects(open(disk, server).open("Clip", "theirs"), /A piece of Clip theirs arrived the wrong size/)
+  assert.deepEqual(await names(disk, "theirs"), ["meta"])
+
+  server.hold("Clip", "empty", "")
+  await assert.rejects(open(disk, server).open("Clip", "empty"), /The server gave no size for Clip empty/)
+  assert.equal(await open(disk, server).stat("Clip", "empty"), null)
+})
+
+test("what is stored for a file is its meta and its numbered pieces", async () => {
+  const disk = fakeDisk()
+  const server = fakeServer({ records: ["Clip/mine"] })
+  const files = open(disk, server)
+  await files.attach("Clip", "mine", take("01234567"))
+  await files.sync()
+  const { upload, addedAt, usedAt, ...mine } = await stored(disk, "mine")
+  assert.match(upload, /^[\w-]+$/)
+  assert.deepEqual([typeof addedAt, typeof usedAt], ["number", "number"])
+  assert.deepEqual(mine, { type: "Clip", id: "mine", name: "", contentType: "audio/wav", size: 8, piece: 4, complete: true, uploaded: true, pinned: false })
+  assert.deepEqual(await names(disk, "mine"), ["meta", "0", "1"])
+
+  server.hold("Clip", "theirs", "012345678")
+  await files.open("Clip", "theirs")
+  const theirs = await stored(disk, "theirs")
+  assert.equal(theirs.upload, null)
+  assert.deepEqual([theirs.size, theirs.piece, theirs.complete, theirs.uploaded, theirs.pinned], [9, 4, true, true, false])
+  assert.deepEqual(await names(disk, "theirs"), ["meta", "0", "1", "2"])
+})
+
+test("reading a file notes its use, at most once a minute", async () => {
+  const disk = fakeDisk()
+  const files = open(disk, fakeServer())
+  await files.attach("Clip", "one", take("0123"))
+  await age(disk, "one", 50000)
+  const recent = await stored(disk, "one")
+  await files.get("Clip", "one")
+  await settled()
+  assert.deepEqual(await stored(disk, "one"), recent)
+
+  await age(disk, "one", 50000)
+  const old = await stored(disk, "one")
+  await files.get("Clip", "one", { touch: false })
+  await settled()
+  assert.deepEqual(await stored(disk, "one"), old)
+  await files.get("Clip", "one")
+  await settled()
+  const { usedAt, ...rest } = await stored(disk, "one")
+  assert.ok(usedAt > old.usedAt)
+  assert.deepEqual({ ...rest, usedAt: old.usedAt }, old)
+})
+
+test("a file half fetched takes its room once, and is dropped before a whole one", async () => {
+  const disk = fakeDisk()
+  const server = fakeServer()
+  server.hold("Clip", "whole", "01234567")
+  server.hold("Clip", "half", "01234567")
+  const files = open(disk, server, { budget: 16 })
+  await files.open("Clip", "whole")
+  server.failAfter = server.requests.length + 2
+  await assert.rejects(files.open("Clip", "half"))
+  server.failAfter = Infinity
+  await files.open("Clip", "half")
+  assert.equal((await files.list()).length, 2)
+
+  const other = open(fakeDisk(), server, { budget: 16 })
+  const gone = []
+  other.subscribe((detail) => detail.event === "evicted" && gone.push(detail.id))
+  await other.open("Clip", "whole")
+  server.failAfter = server.requests.length + 2
+  await assert.rejects(other.open("Clip", "half"))
+  assert.equal(await other.free(1), 8)
+  assert.deepEqual(gone, ["half"])
+})
+
+test("another type's file of the same id takes room like any other", async () => {
+  const files = open(fakeDisk(), fakeServer(), { budget: 15 })
+  await files.attach("Cover", "one", take("0123456789"))
+
+  await assert.rejects(files.attach("Clip", "one", take("0123456789")), { name: "QuotaExceededError" })
+})
+
+test("chunkSize can be set to a positive whole number and nothing else", () => {
+  const files = open(fakeDisk(), fakeServer())
+  files.chunkSize = 7
+  assert.equal(files.pieceSize, 7)
+  for (const bad of [0, -1, 1.5, "8", null]) {
+    assert.throws(() => { files.chunkSize = bad }, { name: "RangeError", message: "chunkSize must be a positive integer" })
+  }
+  assert.equal(files.pieceSize, 7)
+})
+
 // The disk a store was opened on, for a second page over the same files.
 function fakeDiskOf(store) {
   return { storage: store.storage }
@@ -460,14 +652,29 @@ async function write(folder, name, data) {
   await stream.close()
 }
 
+async function folderOf(disk, id) {
+  return await (await (await disk.root.getDirectoryHandle("instant-record-files")).getDirectoryHandle("type-Clip")).getDirectoryHandle(id)
+}
+
+// The names in a file's folder, and what is written beside its pieces.
+async function names(disk, id) {
+  return [...(await folderOf(disk, id)).children.keys()]
+}
+
+async function stored(disk, id) {
+  return JSON.parse(await (await (await (await folderOf(disk, id)).getFileHandle("meta")).getFile()).text())
+}
+
+// Time for a write nothing waits for.
+const settled = () => new Promise((resolve) => setTimeout(resolve, 20))
+
 async function metaSize(disk, id) {
-  const folder = await (await (await disk.root.getDirectoryHandle("instant-record-files")).getDirectoryHandle("type-Clip")).getDirectoryHandle(id)
+  const folder = await folderOf(disk, id)
   return (await (await folder.getFileHandle("meta")).getFile()).size
 }
 
 // Set a file's last use `ms` into the past.
 async function age(disk, id, ms) {
-  const folder = await (await (await disk.root.getDirectoryHandle("instant-record-files")).getDirectoryHandle("type-Clip")).getDirectoryHandle(id)
-  const meta = JSON.parse(await (await (await folder.getFileHandle("meta")).getFile()).text())
-  await write(folder, "meta", JSON.stringify({ ...meta, usedAt: meta.usedAt - ms }))
+  const meta = await stored(disk, id)
+  await write(await folderOf(disk, id), "meta", JSON.stringify({ ...meta, usedAt: meta.usedAt - ms }))
 }
