@@ -61,18 +61,8 @@ module InstantRecord
       @mutation, @changes = OutboxUpcaster.apply_global(@mutation, @changes)
 
       model = InstantRecord.synced_model(@mutation[:record_type])
-      if model && (part = model.instant_record_sync_partition)
-        part_value = part.extract(@partition)
-        return { mutation_id: @mutation_id, status: "rejected", reason: "a partition is required" } unless part_value
-
-        col = part.column
-        if @changes.key?(col) && @changes[col].present? && @changes[col].to_s != part_value
-          return { mutation_id: @mutation_id, status: "rejected", reason: "record not in active partition" }
-        end
-        existing_row = model.find_by(id: @mutation[:record_id])
-        if existing_row && existing_row[col].to_s != part_value
-          return { mutation_id: @mutation_id, status: "rejected", reason: "record not found" }
-        end
+      if model && (reason = partition_refusal(model))
+        return { mutation_id: @mutation_id, status: "rejected", reason: reason }
       end
 
       if (existing = AppliedMutation.find_by(mutation_id: @mutation_id))
@@ -93,23 +83,20 @@ module InstantRecord
     rescue RowGone
       record_result(status: "rejected", reason: "record not found")
     rescue NotPermitted
-      record_result(status: "rejected", reason: "not permitted", server_attributes: server_attributes_for(model))
+      reject_with_row(model, "not permitted")
     rescue ActiveRecord::RecordInvalid => e
-      record_result(status: "rejected", reason: e.record.errors.full_messages.to_sentence,
-        server_attributes: server_attributes_for(model))
+      reject_with_row(model, e.record.errors.full_messages.to_sentence)
     rescue ActiveRecord::RecordNotUnique
       # A create whose id already exists (e.g. a client replaying rows the
       # server already has). Rejecting lets the client roll back its local
       # copy instead of retrying the poisoned mutation forever; the server's
       # row comes back down through the change stream.
-      record_result(status: "rejected", reason: "id already exists",
-        server_attributes: server_attributes_for(model))
+      reject_with_row(model, "id already exists")
     rescue ActiveModel::UnknownAttributeError => e
       # Schema skew: this client is a migration ahead of this server and sent a
       # column that does not exist here. Rejecting is the only outcome that
       # cannot jam the queue.
-      record_result(status: "rejected", reason: e.message,
-        server_attributes: server_attributes_for(model))
+      reject_with_row(model, e.message)
     end
 
     private
@@ -148,6 +135,20 @@ module InstantRecord
       ActionReplay.new(@mutation, @mutation_id, identity: @identity, scope: @scope, partition: @partition).apply
     end
 
+    # Why a write may not be made in the sender's active partition, or nil.
+    def partition_refusal(model)
+      return unless (part = model.instant_record_sync_partition)
+
+      part_value = part.extract(@partition)
+      return "a partition is required" unless part_value
+
+      given = @changes[part.column]
+      return "record not in active partition" if given.present? && given.to_s != part_value
+
+      existing = model.find_by(id: @mutation[:record_id])
+      "record not found" if existing && existing[part.column].to_s != part_value
+    end
+
     def perform(model)
       # Partition ownership was verified before replay; stamp the column on
       # create and prevent moving it on update.
@@ -180,48 +181,41 @@ module InstantRecord
 
       case @mutation[:operation]
       when "create"
-        # An id that belongs to a record the sender cannot see is answered as
-        # any other create it may not make, before the database can say "id
-        # already exists" about a row the client was never shown.
-        raise NotPermitted if hidden?(model)
-
-        applied_hlc = resolve_incoming_hlc(server_now)
-        safe_changes = clamp_updated_at(@changes, server_now, applied_hlc)
-
-        record = model.new(safe_changes.merge("id" => @mutation[:record_id]))
-        record.server_version = 1
-        record.sync_state = "synced"
-        record.save!
-        permit!(model)
-        HLC.receive(applied_hlc, now: server_now, node: HLC::SERVER_NODE)
-        log_change(record, "create", hlc: applied_hlc)
-        { status: "applied", version: record.server_version, hlc: applied_hlc }
+        perform_create(model, server_now)
       when "update"
-        record = model.find_by(id: @mutation[:record_id])
-        return { status: "rejected", reason: "record not found" } if record.nil? || hidden?(model)
-
-        permit!(model)
-        perform_update(model, record, server_now)
+        perform_update(model, server_now)
       when "destroy"
-        record = model.find_by(id: @mutation[:record_id])
-        # A hidden record answers as a missing one does, and is left alone. No
-        # change is logged: a logged destroy would remove the record from the
-        # browsers of the people who may see it.
-        return { status: "applied" } if record && hidden?(model)
-
-        permit!(model) if record
-        applied_hlc = resolve_incoming_hlc(server_now)
-        cascaded = record ? cascaded_destroys(record) { record.destroy! } : []
-        cascaded.each { |other| other.send(:record_server_change, "destroy") }
-        HLC.receive(applied_hlc, now: server_now, node: HLC::SERVER_NODE)
-        log_destroy(model, record, hlc: applied_hlc)
-        { status: "applied" }
+        perform_destroy(model, server_now)
       else
         { status: "rejected", reason: "unknown operation" }
       end
     end
 
-    def perform_update(model, record, server_now)
+    def perform_create(model, server_now)
+      # An id that belongs to a record the sender cannot see is answered as
+      # any other create it may not make, before the database can say "id
+      # already exists" about a row the client was never shown.
+      raise NotPermitted if hidden?(model)
+
+      applied_hlc = resolve_incoming_hlc(server_now)
+      safe_changes = clamp_updated_at(@changes, server_now, applied_hlc)
+
+      record = model.new(safe_changes.merge("id" => @mutation[:record_id]))
+      record.server_version = 1
+      record.sync_state = "synced"
+      record.save!
+      permit!(model)
+      HLC.receive(applied_hlc, now: server_now, node: HLC::SERVER_NODE)
+      log_change(record, "create", hlc: applied_hlc)
+      { status: "applied", version: record.server_version, hlc: applied_hlc }
+    end
+
+    def perform_update(model, server_now)
+      record = model.find_by(id: @mutation[:record_id])
+      return { status: "rejected", reason: "record not found" } if record.nil? || hidden?(model)
+
+      permit!(model)
+
       # Reject schema skew loudly before conflict filtering can mask an unknown column.
       candidate_attrs = @changes.except("id", "server_version")
       unknown = candidate_attrs.keys.reject { |attr| record.respond_to?("#{attr}=") }
@@ -287,6 +281,22 @@ module InstantRecord
       }
     end
 
+    def perform_destroy(model, server_now)
+      record = model.find_by(id: @mutation[:record_id])
+      # A hidden record answers as a missing one does, and is left alone. No
+      # change is logged: a logged destroy would remove the record from the
+      # browsers of the people who may see it.
+      return { status: "applied" } if record && hidden?(model)
+
+      permit!(model) if record
+      applied_hlc = resolve_incoming_hlc(server_now)
+      cascaded = record ? cascaded_destroys(record) { record.destroy! } : []
+      cascaded.each { |other| other.send(:record_server_change, "destroy") }
+      HLC.receive(applied_hlc, now: server_now, node: HLC::SERVER_NODE)
+      log_destroy(model, record, hlc: applied_hlc)
+      { status: "applied" }
+    end
+
     # In a transaction of the model's own, which the save joins: a model in
     # another database would otherwise end its transaction with the save.
     def save_update!(record)
@@ -315,18 +325,13 @@ module InstantRecord
     end
 
     def resolve_incoming_hlc(server_now)
-      if HLC.valid?(@mutation[:hlc])
-        HLC.clamp(@mutation[:hlc], now: server_now)
-      elsif @changes["updated_at"].present?
-        parsed = parse_timestamp(@changes["updated_at"])
-        if parsed
-          HLC.clamp(HLC.from_time(parsed, node: HLC::LEGACY_NODE), now: server_now)
-        else
-          HLC.tick(now: server_now, node: HLC::SERVER_NODE)
-        end
-      else
-        HLC.tick(now: server_now, node: HLC::SERVER_NODE)
-      end
+      return HLC.clamp(@mutation[:hlc], now: server_now) if HLC.valid?(@mutation[:hlc])
+
+      sent_at = @changes["updated_at"].presence
+      written_at = sent_at && parse_timestamp(sent_at)
+      return HLC.tick(now: server_now, node: HLC::SERVER_NODE) unless written_at
+
+      HLC.clamp(HLC.from_time(written_at, node: HLC::LEGACY_NODE), now: server_now)
     end
 
     def record_current_hlc(record)
@@ -439,6 +444,11 @@ module InstantRecord
       return unless model.instant_record_writability
 
       raise NotPermitted unless SyncScope.writable(model, @identity, partition: @partition).exists?(id: @mutation[:record_id])
+    end
+
+    # A refusal the client rolls back from, with the row to roll back to.
+    def reject_with_row(model, reason)
+      record_result(status: "rejected", reason: reason, server_attributes: server_attributes_for(model))
     end
 
     def record_result(**result)
