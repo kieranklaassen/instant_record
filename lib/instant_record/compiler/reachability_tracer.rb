@@ -23,7 +23,6 @@ module InstantRecord
       ].freeze
 
       STAGED_DIRS = %i[controllers models views helpers screens].to_h { |kind| [kind, "app/#{kind}/"] }.freeze
-      ASSOCIATION_MACROS = %i[belongs_to has_many has_one has_and_belongs_to_many].freeze
       NON_TEMPLATE_RENDER_KEYS = %i[json plain html inline body xml js file head nothing].freeze
       DDL_TABLE_CALLS = %i[
         create_table change_table drop_table rename_table

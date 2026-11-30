@@ -11,9 +11,6 @@ module InstantRecord
     # Extracts local_first route subtrees, server routes, inline include overrides,
     # and emits a rewritten local-only config/routes.rb without executing app Ruby.
     class RouteAnalyzer
-      HTTP_VERBS = %i[get post put patch delete].freeze
-      CONTAINER_CALLS = %i[namespace scope resources resource member collection constraints defaults].freeze
-
       RESOURCE_ROUTES = [
         ["index", "GET", :collection, ""],
         ["new", "GET", :collection, "/new"],

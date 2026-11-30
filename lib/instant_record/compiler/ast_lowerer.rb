@@ -17,9 +17,6 @@ module InstantRecord
     class AstLowerer
       Edit = Struct.new(:start_offset, :end_offset, :replacement, keyword_init: true)
 
-      CLIENT_BLOCK_METHODS = %i[browser_only client_only].freeze
-      SCOPED_BLOCK_METHODS = %i[server_only browser_only client_only].freeze
-
       # Byte-level token boundary regexes (ASCII-8BIT /n) used only after fast
       # String#include? checks match. Every byte class is derived from Ruby's
       # lexer rules so valid lowerable constructs cannot be skipped.
