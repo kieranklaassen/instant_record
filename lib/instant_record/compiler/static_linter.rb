@@ -2,6 +2,7 @@ require "pathname"
 require "prism"
 require "set"
 require_relative "ast_lowerer"
+require_relative "fast_visitor"
 require_relative "runner"
 
 module InstantRecord
@@ -539,135 +540,13 @@ module InstantRecord
       end
       private_constant :AstHelpers
 
-      # Shared Prism::Visitor base with leaf no-ops and direct container dispatch
-      # so subclasses override only rule-specific hooks without duplicating AST
-      # traversal tables.
-      class FastVisitor < Prism::Visitor
+      class FastVisitor < Compiler::FastVisitor
         include AstHelpers
-
-        # Leaf no-ops
-        def visit_string_node(_); end
-        def visit_symbol_node(_); end
-        def visit_float_node(_); end
-        def visit_true_node(_); end
-        def visit_false_node(_); end
-        def visit_nil_node(_); end
-        def visit_self_node(_); end
-        def visit_local_variable_read_node(_); end
-        def visit_instance_variable_read_node(_); end
-        def visit_class_variable_read_node(_); end
-        def visit_global_variable_read_node(_); end
-        def visit_required_parameter_node(_); end
-        def visit_regular_expression_node(_); end
-
-        # Container hot paths (avoid Prism::Visitor#each_child_node array allocation)
-        def visit_program_node(node)
-          node.statements.accept(self)
-        end
-
-        def visit_statements_node(node)
-          node.body.each { |s| s.accept(self) }
-        end
-
-        def visit_arguments_node(node)
-          node.arguments.each { |a| a.accept(self) }
-        end
-
-        def visit_assoc_node(node)
-          node.key.accept(self)
-          node.value.accept(self)
-        end
-
-        def visit_keyword_hash_node(node)
-          node.elements.each { |e| e.accept(self) }
-        end
-        alias visit_hash_node visit_keyword_hash_node
-        alias visit_array_node visit_keyword_hash_node
-
-        def visit_local_variable_write_node(node)
-          node.value.accept(self)
-        end
-        alias visit_instance_variable_write_node visit_local_variable_write_node
-        alias visit_optional_parameter_node visit_local_variable_write_node
-        alias visit_optional_keyword_parameter_node visit_local_variable_write_node
-
-        def visit_interpolated_string_node(node)
-          node.parts.each { |p| p.accept(self) }
-        end
-
-        def visit_embedded_statements_node(node)
-          node.statements&.accept(self)
-        end
-        alias visit_else_node visit_embedded_statements_node
-        alias visit_ensure_node visit_embedded_statements_node
-
-        def visit_parentheses_node(node)
-          node.body&.accept(self)
-        end
-
-        def visit_return_node(node)
-          node.arguments&.accept(self)
-        end
-
-        def visit_and_node(node)
-          node.left.accept(self)
-          node.right.accept(self)
-        end
-        alias visit_or_node visit_and_node
-
-        def visit_begin_node(node)
-          node.statements&.accept(self)
-          node.rescue_clause&.accept(self)
-          node.else_clause&.accept(self)
-          node.ensure_clause&.accept(self)
-        end
-
-        def visit_rescue_node(node)
-          node.exceptions.each { |e| e.accept(self) }
-          node.reference&.accept(self)
-          node.statements&.accept(self)
-          node.subsequent&.accept(self)
-        end
-
-        def visit_block_node(node)
-          node.parameters&.accept(self)
-          node.body&.accept(self)
-        end
-
-        def visit_call_node(node)
-          node.receiver&.accept(self)
-          node.arguments&.accept(self)
-          node.block&.accept(self)
-        end
-
-        def visit_if_node(node)
-          node.predicate.accept(self)
-          node.statements&.accept(self)
-          node.subsequent&.accept(self)
-        end
-
-        def visit_unless_node(node)
-          node.predicate.accept(self)
-          node.statements&.accept(self)
-          node.else_clause&.accept(self)
-        end
-
-        def visit_block_parameters_node(node)
-          node.parameters&.accept(self)
-        end
-
-        def visit_parameters_node(node)
-          node.optionals.each { |o| o.accept(self) }
-          node.keywords.each { |k| k.accept(self) }
-        end
       end
       private_constant :FastVisitor
 
       # Shared constant-definition scanner. Subclasses set @namespace and record.
       class DefVisitor < FastVisitor
-        def visit_integer_node(_); end
-        def visit_constant_read_node(_); end
-
         def visit_class_node(node)
           name = defined_name(node, @namespace)
           record(name, node) if name
