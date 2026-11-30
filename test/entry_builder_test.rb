@@ -197,6 +197,32 @@ class EntryBuilderTest < ActiveSupport::TestCase
     end
   end
 
+  test "a setting is written when given and not empty, with nothing in it interpolated" do
+    assert_equal "", EntryBuilder.config_code(endpoint: nil, mount_path: "")
+    assert_equal "", EntryBuilder.config_code(endpoint: false, mount_path: nil)
+    assert_equal <<~'CODE', EntryBuilder.config_code(endpoint: 'a#{b}#@c#$d##{e}"\\', mount_path: :"/sync#")
+      InstantRecord.config.endpoint = "a\#{b}\#@c\#$d#\#{e}\"\\"
+      InstantRecord.config.mount_path = "/sync#"
+    CODE
+    ["\#{1}", "\\\#{1}", '#$stdout #@a #@@b', "#", "\u2028\n\t\0"].each do |text|
+      assert_equal text, eval(EntryBuilder.ruby_string_literal(text)), text.inspect
+    end
+  end
+
+  test "a window's partition is written when given and not empty" do
+    [nil, false, "", :""].each do |blank|
+      assert_equal "A.sync_window(limit: 1)\n", EntryBuilder.sync_windows_code(sync_windows: { "A" => { limit: 1, partition_by: blank } })
+    end
+    assert_equal "", EntryBuilder.sync_scopes_code(manifest: { "models" => [{ "name" => "A", "sync_scope" => { "column" => false } }, { "name" => :B, "sync_scope" => { "column" => "x" } }] })
+  end
+
+  test "a plan without migrations stamps its own version, and nothing when there is no stamp" do
+    plan = { "version" => "7" }
+    assert_equal "\nif restored\n  previous = before\nend\n", EntryBuilder.migrations(demo: false, plan: plan, previous: "before")
+    assert_equal "\nif restored\n  previous = before\nend\nstamp(00000000000000000007)\n",
+      EntryBuilder.migrations(demo: false, plan: plan, previous: "before", applied: "stamp(<<version>>)")
+  end
+
   test "each shape of sync action gets its own call" do
     {
       nil => "(args)", "" => "", "()" => "", "(&block)" => "",
