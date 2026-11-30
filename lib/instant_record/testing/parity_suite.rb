@@ -79,11 +79,15 @@ module InstantRecord
       end
 
       def spawn_clients(prefix, identity: nil)
-        @drivers.each_with_object({}) do |(rt, driver), acc|
+        @drivers.to_h do |rt, driver|
           cid = "#{prefix}_#{rt}"
           @network.register_client(cid, identity: identity)
-          acc[rt] = driver.create_client(cid)
+          [rt, driver.create_client(cid)]
         end
+      end
+
+      def spawn_synced_clients(prefix, identity: nil)
+        spawn_clients(prefix, identity: identity).tap { |clients| converge_all!(clients, rounds: 1) }
       end
 
       def assert_equal!(expected, actual, message)
@@ -100,11 +104,11 @@ module InstantRecord
         assert_true!(HTTP_SUCCESS_STATUSES.include?(response[:status]), "#{label} returned #{response[:status]}")
       end
 
-      def change_event_payload(record, type: "Issue", operation: "create", version: record.server_version)
+      def change_event_payload(record, version: record.server_version)
         JSON.generate(
-          "type" => type,
+          "type" => "Issue",
           "id" => record.id,
-          "operation" => operation,
+          "operation" => "create",
           "version" => version,
           "attributes" => InstantRecord.wire_attributes(record.attributes)
         )
@@ -154,10 +158,18 @@ module InstantRecord
         snapshots
       end
 
-      def converge_all!(clients, rounds: 4)
+      def converged_rows(snapshots, model)
+        snapshots.values.first[:tables][model]
+      end
+
+      def converge_all!(clients, rounds:)
         rounds.times do
           clients.each_value { |c| c.sync(ENDPOINT) }
         end
+      end
+
+      def submit_issue(client, id, fields)
+        client.request("POST", "/todo/issues/#{id}", body: URI.encode_www_form(fields))
       end
 
       # 1. Boot & 32-bit config safety (catches wasm32 RangeError on boot/first sync).
@@ -184,30 +196,27 @@ module InstantRecord
 
       # 2. Model & controller CRUD (GET/POST/PATCH/DELETE via _method) + outbox sync.
       def scenario_controller_crud_and_outbox_sync
-        clients = spawn_clients("crud")
-        converge_all!(clients, rounds: 1)
+        clients = spawn_synced_clients("crud")
 
-        created_ids = clients.each_with_object({}) do |(rt, client), acc|
-          acc[rt] = create_and_patch_issue(rt, client)
-        end
+        created_ids = clients.to_h { |rt, client| [rt, create_and_patch_issue(rt, client)] }
 
         # All runtimes now pull each other's issues and converge.
         converge_all!(clients, rounds: 2)
         snaps = assert_converged!(clients, label: "crud_after_create_and_patch")
-        assert_equal!(clients.size, snaps.values.first[:tables]["Issue"].size, "crud: all clients' issues must be present")
-        snaps.values.first[:tables]["Issue"].each do |row|
+        assert_equal!(clients.size, converged_rows(snaps, "Issue").size, "crud: all clients' issues must be present")
+        converged_rows(snaps, "Issue").each do |row|
           assert_equal!("done", row["state"], "crud: PATCH state=done must converge on #{row['id']}")
         end
 
         # DELETE via _method=delete from the first runtime and verify convergence everywhere.
         first_rt = clients.keys.first
         victim_id = created_ids[first_rt]
-        del_res = clients[first_rt].request("POST", "/todo/issues/#{victim_id}", body: URI.encode_www_form("_method" => "delete"))
+        del_res = submit_issue(clients[first_rt], victim_id, "_method" => "delete")
         assert_http_success!(del_res, "crud [#{first_rt}]: DELETE")
 
         converge_all!(clients, rounds: 2)
         snaps_after = assert_converged!(clients, label: "crud_after_delete")
-        assert_equal!(clients.size - 1, snaps_after.values.first[:tables]["Issue"].size, "crud: deleted issue must be gone everywhere")
+        assert_equal!(clients.size - 1, converged_rows(snaps_after, "Issue").size, "crud: deleted issue must be gone everywhere")
       end
 
       def create_and_patch_issue(rt, client)
@@ -228,7 +237,7 @@ module InstantRecord
         assert_true!(!created.nil?, "crud [#{rt}]: created Issue missing from local SQLite")
 
         # PATCH via Rails form _method=patch.
-        patch_res = client.request("POST", "/todo/issues/#{created['id']}", body: URI.encode_www_form("_method" => "patch", "done" => "1"))
+        patch_res = submit_issue(client, created["id"], "_method" => "patch", "done" => "1")
         assert_http_success!(patch_res, "crud [#{rt}]: PATCH")
 
         client.sync(ENDPOINT)
@@ -237,8 +246,7 @@ module InstantRecord
 
       # 3. Server-only validation rejection ("reject me") & rollback alongside a valid write.
       def scenario_server_only_validation_rejection_rollback
-        clients = spawn_clients("reject")
-        converge_all!(clients, rounds: 1)
+        clients = spawn_synced_clients("reject")
 
         clients.each do |rt, client|
           client.local_write(model: "Issue", operation: "create", attributes: { "title" => "reject me" })
@@ -251,7 +259,7 @@ module InstantRecord
 
         converge_all!(clients, rounds: 2)
         snaps = assert_converged!(clients, label: "server_only_validation_rejection")
-        titles = snaps.values.first[:tables]["Issue"].map { |r| r["title"] }
+        titles = converged_rows(snaps, "Issue").map { |r| r["title"] }
         assert_true!(!titles.include?("reject me"), "reject: 'reject me' must be rolled back everywhere")
         clients.each_key do |rt|
           assert_true!(titles.include?("keep from #{rt}"), "reject: valid write from #{rt} must survive")
@@ -298,7 +306,7 @@ module InstantRecord
         end
 
         snaps = assert_converged!(clients, label: "int32_after_max_stream")
-        row = snaps.values.first[:tables]["Issue"].find { |r| r["id"] == "int32-max-stream-row" }
+        row = converged_rows(snaps, "Issue").find { |r| r["id"] == "int32-max-stream-row" }
         assert_equal!(INT32_MAX, row["server_version"], "int32: server_version must round-trip INT32_MAX")
       end
 
@@ -314,10 +322,9 @@ module InstantRecord
         end
         @server.server_write(model_name: "Issue", operation: "create", id: "i-shared", attributes: { title: "Shared unscoped issue", state: "open" })
 
-        clients = spawn_clients("ident", identity: "ada")
-        converge_all!(clients, rounds: 1)
+        clients = spawn_synced_clients("ident", identity: "ada")
         snaps_ada = assert_converged!(clients, identity: "ada", label: "identity_as_ada")
-        ada_note_ids = snaps_ada.values.first[:tables]["AuthNote"].map { |r| r["id"] }
+        ada_note_ids = converged_rows(snaps_ada, "AuthNote").map { |r| r["id"] }
         assert_equal!(%w[n-ada n-admins n-everyone n-members], ada_note_ids, "identity: ada must see public, members, admins, and own")
 
         # Queue one scoped AuthNote and one unscoped Issue while offline, then switch identity to ben.
@@ -336,10 +343,10 @@ module InstantRecord
         converge_all!(clients, rounds: 3)
         snaps_ben = assert_converged!(clients, identity: "ben", label: "identity_after_switch_to_ben")
 
-        ben_note_ids = snaps_ben.values.first[:tables]["AuthNote"].map { |r| r["id"] }
+        ben_note_ids = converged_rows(snaps_ben, "AuthNote").map { |r| r["id"] }
         assert_equal!(%w[n-ben n-everyone n-members], ben_note_ids, "identity: ben must not see admin or ada-private notes")
 
-        issue_titles = snaps_ben.values.first[:tables]["Issue"].map { |r| r["title"] }
+        issue_titles = converged_rows(snaps_ben, "Issue").map { |r| r["title"] }
         clients.each_key do |rt|
           assert_true!(issue_titles.include?("Unscoped queued #{rt}"), "identity: unscoped Issue from #{rt} must survive reset")
         end
@@ -370,8 +377,7 @@ module InstantRecord
 
       # 7. Split SSE chunk framing (including multibyte UTF-8) & echo suppression.
       def scenario_split_sse_framing_and_echo_suppression
-        clients = spawn_clients("sse")
-        converge_all!(clients, rounds: 1)
+        clients = spawn_synced_clients("sse")
 
         stamp = Time.now.utc.iso8601(InstantRecord::TIME_PRECISION)
         seeded = @server.server_write(
@@ -412,15 +418,14 @@ module InstantRecord
       # 8. How a write stands, in every runtime: queued while offline, refused, read
       # again, amended and accepted.
       def scenario_write_status_from_waiting_to_settled
-        clients = spawn_clients("standing")
-        converge_all!(clients, rounds: 1)
+        clients = spawn_synced_clients("standing")
 
         told = {}
         ids = {}
         clients.each do |rt, client|
           @network.set_partition(client.id, :offline)
           ids[rt] = client.local_write(model: "Issue", operation: "create", attributes: { "title" => "reject me" })
-          client.request("POST", "/todo/issues/#{ids[rt]}", body: URI.encode_www_form("_method" => "patch", "done" => "1"))
+          submit_issue(client, ids[rt], "_method" => "patch", "done" => "1")
           3.times { client.sync(ENDPOINT) }
           told[rt] = [write_status(client, ids[rt])]
         end
@@ -439,10 +444,10 @@ module InstantRecord
         assert_equal!(["reject me", "done"], back["wrote"].values_at("title", "state"), "standing: what was written is kept")
 
         clients.each do |rt, client|
-          refused = client.notices("action" => "write_amend", "type" => "Issue", "id" => ids[rt], "overrides" => { "title" => "" })
+          refused = amend_title(client, ids[rt], "")
           assert_equal!(false, refused["ok"], "standing [#{rt}]: the model's own rules hold for an amend")
           assert_equal!("returned", write_status(client, ids[rt])["state"], "standing [#{rt}]: a failed amend changes nothing")
-          done = client.notices("action" => "write_amend", "type" => "Issue", "id" => ids[rt], "overrides" => { "title" => "allowed" })
+          done = amend_title(client, ids[rt], "allowed")
           assert_equal!(true, done["ok"], "standing [#{rt}]: amend")
           told[rt] << write_status(client, ids[rt])
           client.sync(ENDPOINT)
@@ -453,7 +458,7 @@ module InstantRecord
 
         converge_all!(clients, rounds: 2)
         snaps = assert_converged!(clients, label: "write_status_from_waiting_to_settled")
-        assert_equal!(Array.new(clients.size, %w[allowed done]), snaps.values.first[:tables]["Issue"].map { |row| row.values_at("title", "state") }, "standing: one write carried both edits")
+        assert_equal!(Array.new(clients.size, %w[allowed done]), converged_rows(snaps, "Issue").map { |row| row.values_at("title", "state") }, "standing: one write carried both edits")
         assert_returned_edit_is_drawn!(clients, ids)
       end
 
@@ -461,8 +466,8 @@ module InstantRecord
       # client answers with a page of its own.
       def assert_returned_edit_is_drawn!(clients, ids)
         clients.each do |rt, client|
-          client.request("POST", "/todo/issues/#{ids[rt]}", body: URI.encode_www_form("_method" => "patch", "done" => "0"))
-          client.notices("action" => "write_amend", "type" => "Issue", "id" => ids[rt], "overrides" => { "title" => "reject me" })
+          submit_issue(client, ids[rt], "_method" => "patch", "done" => "0")
+          amend_title(client, ids[rt], "reject me")
           client.sync(ENDPOINT)
           assert_equal!("returned", write_status(client, ids[rt])["state"], "standing [#{rt}]: refused edit")
           unless rt == :cruby
@@ -475,6 +480,10 @@ module InstantRecord
           assert_equal!("settled", done["state"], "standing [#{rt}]: let go")
           assert_true!(!client.request("GET", "/todo")[:body].include?("data-write-state"), "standing [#{rt}]: nothing left to draw")
         end
+      end
+
+      def amend_title(client, id, title)
+        client.notices("action" => "write_amend", "type" => "Issue", "id" => id, "overrides" => { "title" => title })
       end
 
       def write_status(client, id)

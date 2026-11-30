@@ -44,7 +44,6 @@ module InstantRecord
         @trace = []
         @stats = Hash.new(0)
         @known_issue_ids = []
-        @known_note_ids = []
         @boundary_ids = {}
       end
 
@@ -106,11 +105,7 @@ module InstantRecord
       end
 
       def seed_initial_records!
-        2.times do |i|
-          id = "seed-issue-#{@seed}-#{i}"
-          @server.server_write(model_name: "Issue", operation: "create", id: id, attributes: { title: "Seed issue #{i}", state: "open" })
-          @known_issue_ids << id
-        end
+        2.times { |i| create_server_issue("seed-issue-#{@seed}-#{i}", "Seed issue #{i}") }
         SEED_NOTES.each do |id, owner, audience|
           @server.server_write(
             model_name: "AuthNote",
@@ -118,7 +113,6 @@ module InstantRecord
             id: id,
             attributes: { title: "Seed #{audience}", body: "seed", audience: audience, owner_id: owner }
           )
-          @known_note_ids << id
         end
 
         # Guarantee at least one mid-bootstrap abort on step 0 for client 0.
@@ -162,19 +156,16 @@ module InstantRecord
           title = @rng.rand(6) == 0 ? "reject me" : "chaos-#{@seed}-s#{step_idx}-#{client.id}"
           id = client.local_write(model: "Issue", operation: "create", attributes: { "title" => title })
           @known_issue_ids << id if id && title != "reject me"
-          @stats[:local_issue_create] += 1
-          record_trace("step=#{step_idx} #{client.id} create Issue title=#{title.inspect} id=#{id}")
+          record_step(step_idx, :local_issue_create, "#{client.id} create Issue title=#{title.inspect} id=#{id}")
         elsif op_roll < 8
           target = sample(local_issues)
           new_state = target["state"] == "done" ? "open" : "done"
           client.local_write(model: "Issue", operation: "update", id: target["id"], attributes: { "state" => new_state })
-          @stats[:local_issue_update] += 1
-          record_trace("step=#{step_idx} #{client.id} update Issue id=#{target['id']} state=#{new_state}")
+          record_step(step_idx, :local_issue_update, "#{client.id} update Issue id=#{target['id']} state=#{new_state}")
         else
           target = sample(local_issues)
           client.local_write(model: "Issue", operation: "destroy", id: target["id"])
-          @stats[:local_issue_destroy] += 1
-          record_trace("step=#{step_idx} #{client.id} destroy Issue id=#{target['id']}")
+          record_step(step_idx, :local_issue_destroy, "#{client.id} destroy Issue id=#{target['id']}")
         end
       end
 
@@ -193,14 +184,11 @@ module InstantRecord
             operation: "create",
             attributes: { "title" => title, "body" => "chaos body #{step_idx}", "audience" => audience, "owner_id" => owner }
           )
-          @known_note_ids << id if id
-          @stats[:local_note_create] += 1
-          record_trace("step=#{step_idx} #{client.id} create AuthNote owner=#{owner} audience=#{audience} id=#{id}")
+          record_step(step_idx, :local_note_create, "#{client.id} create AuthNote owner=#{owner} audience=#{audience} id=#{id}")
         else
           target = sample(local_notes)
           client.local_write(model: "AuthNote", operation: "destroy", id: target["id"])
-          @stats[:local_note_destroy] += 1
-          record_trace("step=#{step_idx} #{client.id} destroy AuthNote id=#{target['id']}")
+          record_step(step_idx, :local_note_destroy, "#{client.id} destroy AuthNote id=#{target['id']}")
         end
       end
 
@@ -208,16 +196,8 @@ module InstantRecord
         skew = sample(CLOCK_SKEWS)
         if @rng.rand(2) == 0
           id = "srv-issue-#{@seed}-#{step_idx}"
-          @server.server_write(
-            model_name: "Issue",
-            operation: "create",
-            id: id,
-            attributes: { title: "Server issue s#{step_idx}", state: "open" },
-            clock_offset: skew
-          )
-          @known_issue_ids << id
-          @stats[:server_write] += 1
-          record_trace("step=#{step_idx} server create Issue id=#{id} clock_offset=#{skew}s")
+          create_server_issue(id, "Server issue s#{step_idx}", clock_offset: skew)
+          record_step(step_idx, :server_write, "server create Issue id=#{id} clock_offset=#{skew}s")
           return
         end
 
@@ -227,14 +207,17 @@ module InstantRecord
         victim = sample(mutable)
         if @rng.rand(3) == 0
           @server.server_write(model_name: "Issue", operation: "destroy", id: victim)
-          @stats[:server_destroy] += 1
-          record_trace("step=#{step_idx} server destroy Issue id=#{victim}")
+          record_step(step_idx, :server_destroy, "server destroy Issue id=#{victim}")
         else
           state = @rng.rand(2) == 0 ? "done" : "open"
           @server.server_write(model_name: "Issue", operation: "update", id: victim, attributes: { state: state }, clock_offset: skew)
-          @stats[:server_update] += 1
-          record_trace("step=#{step_idx} server update Issue id=#{victim} state=#{state} clock_offset=#{skew}s")
+          record_step(step_idx, :server_update, "server update Issue id=#{victim} state=#{state} clock_offset=#{skew}s")
         end
+      end
+
+      def create_server_issue(id, title, **options)
+        @server.server_write(model_name: "Issue", operation: "create", id: id, attributes: { title: title, state: "open" }, **options)
+        @known_issue_ids << id
       end
 
       def step_toggle_partition_or_skew(step_idx, client)
@@ -242,14 +225,12 @@ module InstantRecord
         skew = sample(CLOCK_SKEWS)
         @network.set_partition(client.id, mode)
         @network.set_clock_skew(client.id, skew)
-        @stats[:partition_changes] += 1
-        record_trace("step=#{step_idx} #{client.id} partition=#{mode} clock_skew=#{skew}s")
+        record_step(step_idx, :partition_changes, "#{client.id} partition=#{mode} clock_skew=#{skew}s")
       end
 
       def step_sync_pass(step_idx, client)
         res = client.sync(ENDPOINT)
-        @stats[:sync_passes] += 1
-        record_trace("step=#{step_idx} #{client.id} sync pending=#{res[:pending]} cursor=#{res[:cursor]} changed=#{res[:changed]} fault=#{res[:fault_fired]}")
+        record_step(step_idx, :sync_passes, "#{client.id} sync pending=#{res[:pending]} cursor=#{res[:cursor]} changed=#{res[:changed]} fault=#{res[:fault_fired]}")
       end
 
       def step_split_sse_stream(step_idx, client)
@@ -263,33 +244,24 @@ module InstantRecord
 
         body = reply[:body]
         parts = 2 + @rng.rand(3)
-        chunk_size = [(body.length / parts), 1].max
-        applied_total = 0
-        offset = 0
-        while offset < body.length
-          piece = body[offset, chunk_size]
-          offset += chunk_size
-          res = client.consume_stream(piece)
-          applied_total += res[:applied]
+        chunk_size = [body.length / parts, 1].max
+        applied_total = 0.step(body.length - 1, chunk_size).sum do |offset|
+          client.consume_stream(body[offset, chunk_size])[:applied]
         end
-        @stats[:split_sse] += 1
-        record_trace("step=#{step_idx} #{client.id} split_sse parts=#{parts} applied=#{applied_total}")
+        record_step(step_idx, :split_sse, "#{client.id} split_sse parts=#{parts} applied=#{applied_total}")
       end
 
       def step_switch_identity(step_idx, client)
         current = @network.policy(client.id).identity
-        choices = IDENTITIES - [current]
-        next_id = sample(choices)
+        next_id = sample(IDENTITIES - [current])
         @network.set_identity(client.id, next_id)
-        @stats[:identity_switches] += 1
-        record_trace("step=#{step_idx} #{client.id} switch_identity #{current.inspect} -> #{next_id.inspect}")
+        record_step(step_idx, :identity_switches, "#{client.id} switch_identity #{current.inspect} -> #{next_id.inspect}")
       end
 
       def step_arm_bootstrap_abort(step_idx, client)
         mode = sample(Testing::BOOTSTRAP_ABORT_MODES)
         @network.arm_bootstrap_abort(client.id, mode)
-        @stats[:bootstrap_aborts] += 1
-        record_trace("step=#{step_idx} #{client.id} arm_bootstrap_abort mode=#{mode}")
+        record_step(step_idx, :bootstrap_aborts, "#{client.id} arm_bootstrap_abort mode=#{mode}")
       end
 
       def step_int32_boundary_event(step_idx)
@@ -301,8 +273,7 @@ module InstantRecord
           title: "int32 #{INT32_MIN}..#{INT32_MAX} step #{step_idx}",
           server_version: INT32_MAX
         )
-        @stats[:int32_boundaries] += 1
-        record_trace("step=#{step_idx} server seed_boundary_record id=#{id} server_version=#{INT32_MAX}")
+        record_step(step_idx, :int32_boundaries, "server seed_boundary_record id=#{id} server_version=#{INT32_MAX}")
       end
 
       def verify_step_invariants!(step_idx, client)
@@ -318,7 +289,9 @@ module InstantRecord
       def heal_and_verify_convergence!
         drain_until_quiescent!
 
-        expected_by_identity = {}
+        expected_by_identity = Hash.new do |expected, identity|
+          expected[identity] = canonical_chaos_tables(@server.visible_state(identity: identity))
+        end
         snapshots_by_identity = Hash.new { |h, k| h[k] = [] }
         @clients.each do |client|
           identity, actual_json = verify_client_convergence!(client, expected_by_identity)
@@ -335,18 +308,22 @@ module InstantRecord
 
         # Drain every client's outbox and catch up all clients until quiescent.
         8.times do
-          @clients.each { |c| c.sync(ENDPOINT) }
+          sync_all_clients
           all_ready = @clients.all? do |c|
             st = c.sync_state
             st[:bootstrapped] && st[:pending] == 0
           end
-          if all_ready
-            # One final catch-up pass ensures every client sees writes drained by peers
-            # earlier in the same round.
-            @clients.each { |c| c.sync(ENDPOINT) }
-            break
-          end
+          next unless all_ready
+
+          # One final catch-up pass ensures every client sees writes drained by peers
+          # earlier in the same round.
+          sync_all_clients
+          break
         end
+      end
+
+      def sync_all_clients
+        @clients.each { |c| c.sync(ENDPOINT) }
       end
 
       def verify_client_convergence!(client, expected_by_identity)
@@ -371,9 +348,7 @@ module InstantRecord
         # intentionally clamps updated_at to server UTC while keeping HLC-anchored
         # ordering, so chaos convergence compares every domain column, created_at,
         # and server_version bit-for-bit across all clients and the server.
-        expected_json = expected_by_identity.fetch(identity) do
-          expected_by_identity[identity] = canonical_chaos_tables(@server.visible_state(identity: identity))
-        end
+        expected_json = expected_by_identity[identity]
         actual_json = canonical_chaos_tables(snap[:tables])
 
         unless actual_json == expected_json
@@ -404,6 +379,11 @@ module InstantRecord
             end
           end
         end
+      end
+
+      def record_step(step_idx, stat, line)
+        @stats[stat] += 1
+        record_trace("step=#{step_idx} #{line}")
       end
 
       def record_trace(line)
