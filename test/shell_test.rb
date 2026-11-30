@@ -5,6 +5,8 @@ require "rails"
 require "instant_record/shell"
 require "sqlite3"
 require "tmpdir"
+require "open3"
+require "rbconfig"
 
 class ShellTest < ActiveSupport::TestCase
   setup do
@@ -762,11 +764,57 @@ class ShellTest < ActiveSupport::TestCase
     InstantRecord.config.authenticate_request = previous_auth
   end
 
+  # What `rails new --skip-active-job` leaves: an app that names its railties,
+  # and Active Job is none of them. `eager_load` is production's boot, and
+  # without it the job is first met by the request that asks for a shell.
+  [true, false].each do |eager_load|
+    test "an app that does not load Active Job boots and has its shell built with eager_load #{eager_load}" do
+      Dir.mktmpdir("instant_record_skip_active_job") do |dir|
+        out, err, status = boot_without_active_job(dir, eager_load: eager_load)
+
+        assert status.success?, out + err
+        assert_equal "before: nil\nfirst: 204\nbuilt: 200\n", out, err
+      end
+    end
+  end
+
   class Client < ActiveRecord::Base
     self.abstract_class = true
   end
 
   private
+
+  # A process of its own: which frameworks are loaded is decided once in each.
+  def boot_without_active_job(dir, eager_load:)
+    script = <<~RUBY
+      require "rails"
+      require "active_record/railtie"
+      require "action_controller/railtie"
+      puts "before: \#{defined?(ActiveJob).inspect}"
+      require "instant_record"
+      require "rack/mock"
+
+      class BareApp < Rails::Application
+        config.root = #{dir.inspect}
+        config.load_defaults 8.0
+        config.eager_load = #{eager_load}
+        config.secret_key_base = "bare-app" * 8
+        config.hosts.clear
+        config.logger = Logger.new(File::NULL)
+        config.action_dispatch.show_exceptions = :none
+      end
+      BareApp.initialize!
+      ActiveRecord::Migration.verbose = false
+      ActiveRecord::MigrationContext.new(InstantRecord::Engine.root.join("db/migrate").to_s).migrate
+
+      ask = -> { Rack::MockRequest.new(BareApp).get("/instant_record/shell?fingerprint=\#{InstantRecord::Shell.fingerprint}").status }
+      puts "first: \#{ask.call}"
+      ActiveJob::Base.queue_adapter.shutdown
+      puts "built: \#{ask.call}"
+    RUBY
+    env = { "RAILS_ENV" => "development", "RACK_ENV" => nil, "DATABASE_URL" => "sqlite3:#{File.join(dir, "bare.sqlite3")}" }
+    Open3.capture3(env, RbConfig.ruby, "-I", File.expand_path("../lib", __dir__), "-e", script)
+  end
 
   # A second table whose columns differ from the items table's, for a model
   # named ShellRow.
