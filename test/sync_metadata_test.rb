@@ -235,6 +235,25 @@ class SyncMetadataTest < Minitest::Test
     end
   end
 
+  # PostgreSQL stores both in one statement: demo/test/models/change_clocks_test.rb.
+  def test_sqlite_stores_a_changes_two_clocks_one_by_one
+    model = syncable_model("ClockItem")
+    InstantRecord.sync(model)
+    statements = on_server do
+      sql_statements do
+        InstantRecord::MutationApplier.apply(id: "m1", record_type: "ClockItem", record_id: "c1",
+          operation: "create", changes: { "title" => "t" })
+      end
+    end
+    logged = statements.index { |sql| sql.start_with?("INSERT INTO \"instant_record_changes\"") }
+    clocks = statements[(logged + 1), 2]
+
+    clocks.each { |sql| assert_match(/VALUES \(\?, \?, \?, \?\) ON CONFLICT/, sql) }
+    assert_equal 2, Meta.where("key = 'hlc_rec:ClockItem:c1' OR key LIKE 'hlc_chg:%'").count
+  ensure
+    InstantRecord.sync
+  end
+
   def test_the_compiled_source_holds_only_the_browser_branch
     path = File.expand_path("../lib/instant_record/sync_metadata.rb", __dir__)
     lowered = InstantRecord::Compiler::AstLowerer.lower(File.read(path))
