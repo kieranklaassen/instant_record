@@ -14,6 +14,15 @@ module InstantRecord
       end
     end
 
+    # In one statement, as the seeds write their deep history.
+    def insert_messages(count, channel: "channel-general", base: 90.minutes.ago)
+      Message.insert_all!(count.times.map do |i|
+        at = base + i.minutes
+        { id: "hist-#{format('%03d', i)}", channel_id: channel, chat_user_id: "bot-max", body: "history #{i}",
+          server_version: 1, sync_state: "synced", created_at: at, updated_at: at }
+      end)
+    end
+
     def fetch_page(before_at:, before_id:, limit: nil, channel: "channel-general")
       params = { type: "Message", partition: channel,
                  before_created_at: before_at.iso8601(6), before_id: before_id }
@@ -58,7 +67,7 @@ module InstantRecord
 
     test "limit is clamped to the hard maximum" do
       ceiling = InstantRecord::RecordsController::HARD_LIMIT
-      create_messages(ceiling + 5, base: (ceiling + 20).minutes.ago)
+      insert_messages(ceiling + 5, base: (ceiling + 20).minutes.ago)
 
       page = fetch_page(before_at: Time.zone.now, before_id: "zzz", limit: 100_000)
 
