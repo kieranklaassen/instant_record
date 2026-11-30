@@ -188,6 +188,21 @@ class ReadTrackerScanTest < Minitest::Test
     end
   end
 
+  # A query seen before is read from its plan, which has to narrow the same parts.
+  def test_generated_queries_read_the_same_each_time_they_repeat
+    @random = Random.new(20_261_130)
+    narrowed = 0
+    300.times do
+      sql, binds = pick([-> { list_query }, -> { [select, %w[p q r s t]] }, -> { [broken(select), %w[p q r s t]] }]).call
+      [binds, binds.reverse, binds.rotate, nil].each_with_index do |binds, attempt|
+        expected = outcome { track(REFERENCE, [[sql, binds]]) }
+        assert_equal expected, outcome { track(SCAN, [[sql.dup, binds]]) }, "attempt #{attempt + 1} for #{sql.inspect}"
+        narrowed += 1 if expected.first == :ok && expected[1].first["partitions"].any?
+      end
+    end
+    assert_operator narrowed, :>, 20, "too few repeated queries narrow"
+  end
+
   def test_repeated_record_sql_only_asks_models_for_non_id_columns
     [
       ['SELECT * FROM items WHERE id = ?', ["1"], 0],
