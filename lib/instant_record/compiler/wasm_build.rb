@@ -21,7 +21,8 @@ module InstantRecord
     # Build the compiled browser app: Rails source -> seams -> Roundhouse -> Spinel -> wasm -> web/dist.
     class WasmBuild
       WASM_OPT_LEVEL = "-Oz"
-      WASM_OPT_PASS = "-Oz"
+      # Two rounds in one process. One round alone compresses worse.
+      WASM_OPT_PASSES = %w[-Os -Oz].freeze
       # A Ruby rescue is a setjmp, and every call inside a function that holds one is
       # wrapped. Inlining callees into it multiplies the wrapped calls: without this
       # flag the generated code is nearly twice the size.
@@ -681,6 +682,7 @@ module InstantRecord
         @runner.run(
           [
             clang, *WASI_CFLAGS, "-mexec-model=reactor", WASM_OPT_LEVEL, *REACTOR_SIZE_CFLAGS,
+            *driver_wasm_opt_flags,
             "-Wno-all", "-ffp-contract=off",
             "-DSP_INT_OVERFLOW_MODE_RAISE",
             "-I#{File.join(spinel_home, 'lib')}",
@@ -707,6 +709,11 @@ module InstantRecord
         wasm
       end
 
+      # clang runs a wasm-opt it finds on the PATH after linking; optimize_wasm does that.
+      def driver_wasm_opt_flags
+        Toolchain.which("wasm-opt") ? %w[--no-wasm-opt] : []
+      end
+
       def optimize_wasm(tree, wasm)
         stripped = File.join(tree, "build/app.stripped.wasm")
         @runner.run([@toolchain.join("WASI_SDK", "bin/llvm-strip"), "-o", stripped, wasm])
@@ -715,7 +722,7 @@ module InstantRecord
         wasm_opt = Toolchain.which("wasm-opt")
         if wasm_opt
           opted = File.join(tree, "build/app.opt.wasm")
-          @runner.run([wasm_opt, WASM_OPT_PASS, *WASM_OPT_FEATURES, final, "-o", opted], cwd: tree, log: "wasm-opt.log")
+          @runner.run([wasm_opt, *WASM_OPT_PASSES, *WASM_OPT_FEATURES, final, "-o", opted], cwd: tree, log: "wasm-opt.log")
           final = opted
         end
         final

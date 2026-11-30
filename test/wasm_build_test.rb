@@ -590,6 +590,37 @@ class WasmBuildTest < ActiveSupport::TestCase
     end
   end
 
+  test "wasm-opt runs once, in the build's own pass, and the driver is left as it is when there is none" do
+    Dir.mktmpdir do |dir|
+      env = create_app_fixture(dir)
+      build = build_for(env)
+      tree = File.join(dir, "tree")
+      bin = File.join(dir, "bin")
+      [tree, bin].each { |path| FileUtils.mkdir_p(path) }
+      commands = []
+      build.runner.define_singleton_method(:run) { |args, **| commands << args; "" }
+      reactor = lambda do
+        commands.clear
+        with_path(bin) do
+          wasm = build.send(:compile_reactor, tree, [], dir, {})
+          build.send(:optimize_wasm, tree, wasm)
+        end
+        commands.find { |args| args.include?("-mexec-model=reactor") }
+      end
+
+      refute_includes reactor.call, "--no-wasm-opt"
+      assert commands.none? { |args| File.basename(args.first) == "wasm-opt" }
+
+      wasm_opt = File.join(bin, "wasm-opt")
+      FileUtils.touch(wasm_opt)
+      File.chmod(0o755, wasm_opt)
+      assert_includes reactor.call, "--no-wasm-opt"
+      own = commands.select { |args| args.first == wasm_opt }
+      assert_equal 1, own.size
+      assert_equal %w[-Os -Oz], own.first.grep(/\A-O/)
+    end
+  end
+
   private
 
   def create_app_fixture(dir)
@@ -633,6 +664,14 @@ class WasmBuildTest < ActiveSupport::TestCase
     lines << "RAILS_GEMS=#{rails_gems}" if rails_gems
     File.write(path, lines.join("\n") + "\n")
     path
+  end
+
+  def with_path(path)
+    saved = ENV["PATH"]
+    ENV["PATH"] = path
+    yield
+  ensure
+    ENV["PATH"] = saved
   end
 
   def build_for(env, **overrides)
