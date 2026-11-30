@@ -291,6 +291,93 @@ class NativeContractTest < ActiveSupport::TestCase
       tree.call(prop("", "int"), prop(""))
   end
 
+  test "definitions are checked with their own messages, the name first" do
+    ["Title", "", "1a", "_a", "a-b", "a b", "a\n", "é"].each do |bad|
+      assert_argument_error("Invalid contract field name #{bad.inspect}: use lowerCamelCase or snake_case starting with a letter") { field(bad, :nope, type: "nope") }
+      assert_argument_error("Invalid action parameter name #{bad.inspect}") { InstantRecord::Native::ActionParam.new(name: bad, type: "nope", slot: :nope) }
+      assert_argument_error("Invalid contract action name #{bad.inspect}") { InstantRecord::Native::ContractAction.new(name: bad) }
+    end
+    %w[a itemCount item_count a1].each do |good|
+      assert_equal good, scalar(good.to_sym).name
+      assert_equal good, InstantRecord::Native::ActionParam.new(name: good.to_sym).name
+      assert_equal good, InstantRecord::Native::ContractAction.new(name: good.to_sym).name
+    end
+
+    ["card", "", "1A", "A_b", "A-b", "A\n"].each do |bad|
+      assert_argument_error("Invalid nested type name #{bad.inspect} for field \"lines\": use PascalCase") { many("lines", type_name: bad) }
+      assert_argument_error("Invalid native component name #{bad.inspect}: use PascalCase (e.g. ConversationView)") { InstantRecord::Native::Contract.new(component: bad) }
+    end
+    %w[A LineItem V2].each do |good|
+      assert_equal good, many("lines", type_name: good.to_sym).type_name
+      assert_equal good, InstantRecord::Native::Contract.new(component: good.to_sym).component
+    end
+
+    assert_argument_error("Unknown contract field kind :nope") { field("a", :nope, type_name: "bad") }
+    %i[scalar many_scalar].each do |kind|
+      assert_argument_error('Unknown contract type "text" for field "a" (expected one of string, int, float, bool, date)') { field("a", kind, type: :text, type_name: "bad") }
+      assert_argument_error('Unknown contract type nil for field "a" (expected one of string, int, float, bool, date)') { field("a", kind) }
+    end
+    assert_equal "text", field("a", :one, type: :text).type
+    assert_equal "text", field("a", :many, type: :text).type
+    assert_argument_error('Unknown action parameter type "text" for "a"') { InstantRecord::Native::ActionParam.new(name: "a", type: :text, slot: :nope) }
+    assert_argument_error("Unknown action parameter slot :nope") { InstantRecord::Native::ActionParam.new(name: "a", slot: :nope) }
+  end
+
+  test "the builder's one and many describe nested fields, and many may list scalars" do
+    received = []
+    built = InstantRecord::Native::ContractBuilder.new("View", screen: "ViewScreen").tap { |c|
+      c.one(:author, as: :Person, optional: true) { |nested| received << nested; nested.string(:name) }
+      c.many(:lines, as: "Line") do |nested|
+        received << nested
+        nested.one(:cell) { |cell| cell.int(:title) }
+      end
+      c.many(:tags, of: :string, as: :Ignored, optional: true)
+      c.many(:empty) { }
+    }.build
+
+    assert_equal [
+      one("author", scalar("name"), type_name: "Person", optional: true),
+      many("lines", one("cell", scalar("title", type: "int")), type_name: "Line"),
+      many_scalar("tags", optional: true),
+      many("empty")
+    ], built.fields
+    assert built.fields.all? { |field| field.fields.frozen? }
+    received.each do |nested|
+      assert_equal ["View", "ViewScreen"], [nested.build.component, nested.build.screen]
+      assert_argument_error("Actions may only be declared at the top level of a contract") { nested.action(:go) }
+    end
+  end
+
+  test "the builder refuses a missing or an extra block, and a name given twice on one level" do
+    c = InstantRecord::Native::ContractBuilder.new("View")
+    block = ->(*) { flunk "not to be called" }
+
+    assert_argument_error("one :author requires a block describing its fields") { c.one(:author) }
+    assert_argument_error("many :lines requires either of: or a block") { c.many(:lines) }
+    assert_argument_error("many :lines with of: cannot also take a block") { c.many(:lines, of: :string, &block) }
+    assert_empty c.fields
+
+    c.string(:title)
+    c.one(:author) { |nested| nested.string(:title) }
+    ran = []
+    assert_argument_error('Duplicate contract field "title" in View') { c.int("title") }
+    assert_argument_error('Duplicate contract field "author" in View') { c.one(:author) { ran << :one } }
+    assert_argument_error('Duplicate contract field "author" in View') { c.many(:author) { ran << :many } }
+    assert_argument_error('Duplicate contract field "author" in View') { c.many(:author, of: :int) }
+    assert_argument_error('Duplicate contract field "a" in View') { c.many(:rows) { |nested| 2.times { nested.int(:a) } } }
+    assert_equal %i[one many], ran
+    assert_equal %w[title author], c.fields.map(&:name)
+
+    c.action(:go) { |a| a.arg(:id) }
+    assert_argument_error('Duplicate contract action "go" in View') { c.action("go", &block) }
+    assert_argument_error('Duplicate action parameter "id" in action save') do
+      c.action(:save) do |a|
+        a.arg(:id)
+        a.value("id")
+      end
+    end
+  end
+
   test "a screen that renders a fallback instead of its declared component passes validation" do
     assert_equal "text", FallbackScreen.new("missing" => "1").render.children.sole.kind
     assert_equal "swift", FallbackScreen.new.render.children.sole.kind
@@ -506,6 +593,10 @@ class NativeContractTest < ActiveSupport::TestCase
   def prop(name, type = "string") = node("prop", { "name" => name, "type" => type })
   def record(name, *children) = node("record", { "name" => name }, children)
   def list(name, *children) = node("props", { "name" => name }, children)
+
+  def assert_argument_error(message, &block)
+    assert_equal message, assert_raises(ArgumentError, &block).message
+  end
 
   def assert_valid(contract, *children)
     assert_nil validation_error(contract, children)
