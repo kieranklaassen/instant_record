@@ -13,12 +13,8 @@ module InstantRecord
     class BrowserMigrations
       NATIVE_DATABASE_TYPES = ActiveRecord::ConnectionAdapters::SQLite3Adapter::NATIVE_DATABASE_TYPES
       PRIMARY_KEY_SQL = NATIVE_DATABASE_TYPES.fetch(:primary_key).freeze
-      SQLITE_TYPE_NAMES = NATIVE_DATABASE_TYPES.each_with_object({}) do |(type, spec), map|
-        map[type] = (spec.is_a?(Hash) ? spec[:name] : spec).freeze
-      end.freeze
-      ALLOWED_TABLE_DECLARATIONS = (NATIVE_DATABASE_TYPES.keys + %i[column timestamps index]).each_with_object({}) do |name, map|
-        map[name] = true
-      end.freeze
+      SQLITE_TYPE_NAMES = NATIVE_DATABASE_TYPES.transform_values { |spec| (spec.is_a?(Hash) ? spec[:name] : spec).freeze }.freeze
+      ALLOWED_TABLE_DECLARATIONS = (NATIVE_DATABASE_TYPES.keys + %i[column timestamps index]).to_h { |name| [name, true] }.freeze
       FAST_CREATE_TABLE_OPTS = { id: true, primary_key: true }.freeze
       FAST_COLUMN_OPTS = { null: true, default: true, primary_key: true, precision: true, scale: true, limit: true, index: true }.freeze
       FAST_ADD_COLUMN_OPTS = { null: true, default: true, precision: true, scale: true, limit: true }.freeze
@@ -47,16 +43,17 @@ module InstantRecord
         schema_path = File.join(root, "db/schema.rb")
         raise BuildError, "Missing #{schema_path}" unless File.file?(schema_path)
 
-        schema_head = File.read(schema_path, SCHEMA_HEAD_BYTES)
-        version_match = schema_head&.match(SCHEMA_VERSION_PATTERN)
-        if (version_match.nil? || version_match.end(0) >= schema_head.bytesize) &&
-            schema_head && schema_head.bytesize >= SCHEMA_HEAD_BYTES
+        schema_head = File.read(schema_path, SCHEMA_HEAD_BYTES).to_s
+        version_match = schema_head.match(SCHEMA_VERSION_PATTERN)
+        version_may_be_cut = schema_head.bytesize >= SCHEMA_HEAD_BYTES &&
+          (version_match.nil? || version_match.end(0) >= schema_head.bytesize)
+        if version_may_be_cut
           version_match = File.read(schema_path).match(SCHEMA_VERSION_PATTERN)
         end
         raise BuildError, "Missing db/schema.rb version" unless version_match
 
         version = Integer(version_match[1], 10)
-        baseline_int = baseline.nil? || baseline.to_s.empty? ? nil : Integer(baseline.to_s, 10)
+        baseline_int = Integer(baseline.to_s, 10) unless baseline.to_s.empty?
         raise BuildError, "Invalid browser migration baseline" if baseline_int && !(0..version).cover?(baseline_int)
 
         entries = collect_migration_entries(root, migration_paths, only_files)
@@ -65,10 +62,7 @@ module InstantRecord
         migrations = {}
         history = {}
         browser_migrate_dir = File.join(root, "db/browser_migrate")
-        companion_entries =
-          if File.directory?(browser_migrate_dir)
-            Dir.children(browser_migrate_dir).each_with_object({}) { |name, map| map[name] = true }
-          end
+        companions = Dir.children(browser_migrate_dir).to_set if File.directory?(browser_migrate_dir)
 
         entries.each do |number, file, base|
           raise BuildError, "Run db:migrate and dump the schema before compiling #{file}" if number > version
@@ -77,19 +71,16 @@ module InstantRecord
           raise BuildError, "Duplicate browser migration version #{number}" if migrations.key?(number_key)
 
           begin
-            if companion_entries && (sql_name = "#{base.delete_suffix('.rb')}.sql") &&
-                companion_entries.key?(sql_name) && File.file?(companion_path = File.join(browser_migrate_dir, sql_name))
-              stmts = [File.read(companion_path)]
-              migrations[number_key] = stmts
-              history[number_key] = Digest::SHA256.hexdigest(JSON.generate(stmts))
-            else
-              stmts, digest = compiler.compile_with_digest(file)
-              migrations[number_key] = stmts
-              history[number_key] = digest
-            end
+            migrations[number_key], history[number_key] =
+              if companions&.include?(companion = "#{base.delete_suffix('.rb')}.sql") &&
+                  File.file?(path = File.join(browser_migrate_dir, companion))
+                with_digest([File.read(path)])
+              else
+                compiler.compile_with_digest(file)
+              end
           rescue StandardError => e
-            companion = File.join(browser_migrate_dir, "#{base.delete_suffix('.rb')}.sql")
-            raise BuildError, "#{file}: #{e.message}. Supply portable SQLite SQL in #{companion}."
+            companion_path = File.join(browser_migrate_dir, "#{base.delete_suffix('.rb')}.sql")
+            raise BuildError, "#{file}: #{e.message}. Supply portable SQLite SQL in #{companion_path}."
           end
         end
 
@@ -99,38 +90,27 @@ module InstantRecord
       end
 
       def self.collect_migration_entries(root, migration_paths, only_files)
-        seen = {}
-        entries = []
-        if only_files
-          Array(only_files).each do |f|
-            raw = f.to_s
-            file = File.absolute_path?(raw) ? raw : File.join(root, raw)
-            next if seen.key?(file) || !File.file?(file)
-
-            seen[file] = true
-            base = File.basename(file)
-            entries << [base.to_i, file, base]
-          end
-        else
-          dirs = Array(migration_paths || [File.join(root, "db/migrate")])
-          dirs.each do |dir|
-            next unless File.directory?(dir)
-
-            Dir.children(dir).each do |name|
-              next unless MIGRATION_FILE_PATTERN.match?(name)
-
-              file = File.join(dir, name)
-              next if seen.key?(file)
-
-              seen[file] = true
-              entries << [name.to_i, file, name]
+        entries =
+          if only_files
+            Array(only_files).filter_map do |f|
+              file = File.absolute_path?(f.to_s) ? f.to_s : File.join(root, f.to_s)
+              base = File.basename(file)
+              [base.to_i, file, base] if File.file?(file)
+            end
+          else
+            Array(migration_paths || [File.join(root, "db/migrate")]).flat_map do |dir|
+              names = File.directory?(dir) ? Dir.children(dir) : []
+              names.grep(MIGRATION_FILE_PATTERN) { |name| [name.to_i, File.join(dir, name), name] }
             end
           end
-        end
+        entries.uniq! { |_, file, _| file }
         entries.sort_by!(&:first)
-        entries
       end
       private_class_method :collect_migration_entries
+
+      def self.with_digest(statements)
+        [statements, Digest::SHA256.hexdigest(JSON.generate(statements))]
+      end
 
       def initialize(connection = nil)
         @explicit_connection = !connection.nil?
@@ -152,24 +132,18 @@ module InstantRecord
 
       def compile_with_digest(path)
         source = File.binread(path)
-        unless fast_sqlite?
-          stmts = compile_source(source)
-          return [stmts, Digest::SHA256.hexdigest(JSON.generate(stmts))]
-        end
+        return self.class.with_digest(compile_source(source)) unless fast_sqlite?
 
         if (cached = CACHE_MUTEX.synchronize { COMPILE_CACHE[source] })
           return [cached[0].dup, cached[1]]
         end
 
-        stmts = compile_source(source)
-        frozen_stmts = stmts.map(&:freeze).freeze
-        digest = Digest::SHA256.hexdigest(JSON.generate(frozen_stmts)).freeze
-        entry = [frozen_stmts, digest].freeze
+        entry = self.class.with_digest(compile_source(source).map(&:freeze).freeze).each(&:freeze).freeze
         CACHE_MUTEX.synchronize do
           COMPILE_CACHE.shift if COMPILE_CACHE.size >= MAX_CACHE_ENTRIES && !COMPILE_CACHE.key?(source)
           COMPILE_CACHE[source.freeze] = entry
         end
-        [frozen_stmts.dup, digest]
+        [entry[0].dup, entry[1]]
       end
 
       private
@@ -225,45 +199,34 @@ module InstantRecord
       end
 
       def arguments(call)
-        raw_args = call.arguments&.arguments
-        return [EMPTY_ARGS, EMPTY_OPTS] if raw_args.nil? || raw_args.empty?
-
-        last = raw_args.last
-        if last.is_a?(Prism::KeywordHashNode)
+        raw_args = call.arguments&.arguments || EMPTY_ARGS
+        options = EMPTY_OPTS
+        if (last = raw_args.last).is_a?(Prism::KeywordHashNode)
           options = {}
           last.elements.each do |pair|
             raise "dynamic migration options" unless pair.is_a?(Prism::AssocNode)
 
             options[literal(pair.key)] = literal(pair.value)
           end
-          count = raw_args.length - 1
-          args = count == 0 ? EMPTY_ARGS : Array.new(count) { |i| literal(raw_args[i]) }
-          [args, options]
-        else
-          [raw_args.map { |arg| literal(arg) }, EMPTY_OPTS]
+          raw_args = raw_args[0...-1]
         end
+        [raw_args.map { |arg| literal(arg) }, options]
       end
 
       def statements(call)
         raise "expected a Rails migration operation" unless call.is_a?(Prism::CallNode) && call.receiver.nil?
 
         args, options = arguments(call)
-        if DESTRUCTIVE_DDL_OPTS.any? { |key| options.key?(key) }
-          raise "conditional or destructive DDL"
-        end
+        raise "conditional or destructive DDL" if options.any? { |key, _| DESTRUCTIVE_DDL_OPTS.include?(key) }
         raise "unexpected migration block" if call.block && call.name != :create_table
 
         case call.name
         when :add_column
-          if fast_sqlite? && (fast = fast_add_column(args, options))
-            return fast
-          end
-          [fallback_visitor.accept(fallback_connection.build_add_column_definition(*args, **options))]
+          fast = fast_add_column(args, options) if fast_sqlite?
+          fast || [fallback_visitor.accept(fallback_connection.build_add_column_definition(*args, **options))]
         when :add_index
-          if fast_sqlite? && args.size == 2 && (fast = fast_index_sql(args[0], args[1], options))
-            return [fast]
-          end
-          [index_sql(*args, **options)]
+          fast = fast_index_sql(*args, options) if fast_sqlite? && args.size == 2
+          [fast || index_sql(*args, **options)]
         when :execute
           raise "expected one literal SQL string" unless args.one? && args.first.is_a?(String) && options.empty?
 
@@ -282,9 +245,8 @@ module InstantRecord
             end
           end
 
-          if fast_sqlite? && (fast = fast_create_table(args, options, decls))
-            return fast
-          end
+          fast = fast_create_table(args, options, decls) if fast_sqlite?
+          return fast if fast
 
           definition = fallback_connection.build_create_table_definition(*args, **options)
           decls&.each do |method_name, values, keywords|
@@ -318,8 +280,23 @@ module InstantRecord
         str.include?("'") ? "'#{str.gsub("'", "''")}'" : "'#{str}'"
       end
 
-      def format_sql_type(type, options)
-        type = :datetime if type == :timestamp
+      def name?(value)
+        value.is_a?(Symbol) || value.is_a?(String)
+      end
+
+      def flag?(value)
+        value.nil? || value == true || value == false
+      end
+
+      def only_options?(options, allowed)
+        options.all? { |key, _| allowed.key?(key) }
+      end
+
+      def sized_type(base, *sizes)
+        "#{base}(#{sizes.join(',')})" if sizes.all?(Integer)
+      end
+
+      def fast_sql_type(type, options)
         return PRIMARY_KEY_SQL if type == :primary_key
         return nil if type == :virtual
 
@@ -330,307 +307,172 @@ module InstantRecord
         when :decimal
           precision = options[:precision]
           scale = options[:scale]
-          if precision
-            return nil unless precision.is_a?(Integer)
+          return (base unless scale) unless precision
 
-            if scale
-              return nil unless scale.is_a?(Integer)
-
-              "#{base}(#{precision},#{scale})"
-            else
-              "#{base}(#{precision})"
-            end
-          elsif scale
-            nil
-          else
-            base
-          end
+          return scale ? sized_type(base, precision, scale) : sized_type(base, precision)
         when :datetime, :time
-          precision = options.key?(:precision) ? options[:precision] : (type == :datetime ? 6 : nil)
-          if precision.nil?
-            if (limit = options[:limit])
-              return nil unless limit.is_a?(Integer)
-
-              "#{base}(#{limit})"
-            else
-              base
-            end
-          elsif precision.is_a?(Integer) && precision >= 0 && precision <= 6
-            "#{base}(#{precision})"
-          end
-        else
-          if (limit = options[:limit])
-            return nil unless limit.is_a?(Integer)
-
-            "#{base}(#{limit})"
-          else
-            base
+          precision = options.fetch(:precision) { 6 if type == :datetime }
+          unless precision.nil?
+            return (sized_type(base, precision) if precision.is_a?(Integer) && precision.between?(0, 6))
           end
         end
+
+        options[:limit] ? sized_type(base, options[:limit]) : base
       end
 
-      def format_default_value(type, default, limit: nil)
+      def fast_default_value(type, default, limit)
         return "NULL" if default.nil?
 
         case type
         when :string, :text
-          return nil unless default.is_a?(String) && default.encoding != Encoding::ASCII_8BIT
-
-          quote_sqlite_string(default)
+          quote_sqlite_string(default) if default.is_a?(String) && default.encoding != Encoding::ASCII_8BIT
         when :integer
-          return nil unless default.is_a?(Integer)
+          limit = 8 if limit.nil?
+          return nil unless default.is_a?(Integer) && limit.is_a?(Integer) && limit.between?(1, 8)
 
-          effective_limit = limit.nil? ? 8 : limit
-          return nil unless effective_limit.is_a?(Integer) && effective_limit >= 1 && effective_limit <= 8
-
-          bound = 1 << (effective_limit * 8 - 1)
-          (default >= -bound && default < bound) ? default.to_s : nil
+          bound = 1 << (limit * 8 - 1)
+          default.to_s if default >= -bound && default < bound
         when :float
-          if default.is_a?(Integer) || (default.is_a?(Float) && default.finite?)
-            f = default.to_f
-            f.finite? ? f.to_s : nil
-          end
+          return nil unless default.is_a?(Integer) || default.is_a?(Float)
+
+          float = default.to_f
+          float.to_s if float.finite?
         when :boolean
-          if default == true
-            "TRUE"
-          elsif default == false
-            "FALSE"
+          case default
+          when true then "TRUE"
+          when false then "FALSE"
           end
         end
       end
 
-      def format_column_def(name, type, options, for_create_table:)
-        return nil unless name.is_a?(Symbol) || name.is_a?(String)
+      def fast_column_def(name, type, options)
+        primary_key = options[:primary_key]
+        return nil unless flag?(primary_key)
 
-        if for_create_table
-          if options.key?(:primary_key) && !(options[:primary_key] == true || options[:primary_key] == false || options[:primary_key].nil?)
-            return nil
-          end
-
-          if options[:primary_key] == true && (type == :integer || type == :bigint) && !options.key?(:default)
-            type = :primary_key
-          end
-          type = :datetime if type == :timestamp
-          is_pk = options[:primary_key] == true || type == :primary_key
-          effective_null = is_pk ? false : options[:null]
-        else
-          type = :datetime if type == :timestamp
-          effective_null = options[:null]
-        end
-
-        sql_type = format_sql_type(type, options)
+        type = :datetime if type == :timestamp
+        type = :primary_key if primary_key && (type == :integer || type == :bigint) && !options.key?(:default)
+        sql_type = fast_sql_type(type, options)
         return nil unless sql_type
 
-        sql = +"#{quote_column_name(name)} #{sql_type}"
-        unless type == :primary_key
-          if options.key?(:default) && !(effective_null == false && options[:default].nil?)
-            dval = format_default_value(type, options[:default], limit: options[:limit])
-            return nil unless dval
+        sql = "#{quote_column_name(name)} #{sql_type}"
+        return sql if type == :primary_key
 
-            sql << " DEFAULT " << dval
-          end
-          sql << " NOT NULL" if effective_null == false
-          sql << " PRIMARY KEY" if for_create_table && options[:primary_key] == true
+        not_null = primary_key || options[:null] == false
+        if options.key?(:default) && !(not_null && options[:default].nil?)
+          default = fast_default_value(type, options[:default], options[:limit])
+          return nil unless default
+
+          sql << " DEFAULT " << default
         end
+        sql << " NOT NULL" if not_null
+        sql << " PRIMARY KEY" if primary_key
         sql
       end
 
       def fast_add_column(args, options)
-        return nil unless args.size == 3
+        return nil unless args.size == 3 && args.all? { |arg| name?(arg) } && only_options?(options, FAST_ADD_COLUMN_OPTS)
 
-        table, col, type = args
-        return nil unless (table.is_a?(Symbol) || table.is_a?(String)) &&
-          (col.is_a?(Symbol) || col.is_a?(String)) &&
-          (type.is_a?(Symbol) || type.is_a?(String))
-        return nil unless options.each_key.all? { |k| FAST_ADD_COLUMN_OPTS.key?(k) }
-
-        col_sql = format_column_def(col, type.to_sym, options, for_create_table: false)
-        return nil unless col_sql
-
-        ["ALTER TABLE #{quote_table_name(table)} ADD #{col_sql}"]
+        table, column, type = args
+        column_sql = fast_column_def(column, type.to_sym, options)
+        column_sql && ["ALTER TABLE #{quote_table_name(table)} ADD #{column_sql}"]
       end
 
       def fast_index_sql(table, columns, options)
-        return nil unless table.is_a?(Symbol) || table.is_a?(String)
-        return nil unless options.each_key.all? { |k| FAST_INDEX_OPTS.key?(k) }
+        return nil unless name?(table) && only_options?(options, FAST_INDEX_OPTS)
 
-        col_list =
-          case columns
-          when Symbol
-            [columns.to_s]
-          when String
-            return nil unless SIMPLE_IDENTIFIER.match?(columns)
+        columns = Array(columns).map do |column|
+          return nil unless column.is_a?(Symbol) || (column.is_a?(String) && SIMPLE_IDENTIFIER.match?(column))
 
-            [columns]
-          when Array
-            return nil if columns.empty?
-
-            list = columns.map do |c|
-              case c
-              when Symbol then c.to_s
-              when String
-                return nil unless SIMPLE_IDENTIFIER.match?(c)
-
-                c
-              else
-                return nil
-              end
-            end
-            return nil if list.uniq.size != list.size
-
-            list
-          else
-            return nil
-          end
-
-        if options.key?(:name) && !(options[:name].nil? || options[:name].is_a?(String) || options[:name].is_a?(Symbol))
-          return nil
+          column.to_s
         end
+        return nil if columns.empty? || columns.uniq.size != columns.size
 
-        idx_name =
-          if (custom = options[:name])
-            custom.to_s
-          else
-            generated = "index_#{table}_on_#{col_list.join('_and_')}"
-            if generated.bytesize <= MAX_INDEX_NAME_BYTES
-              generated
-            else
-              short = "idx_on_#{col_list.join('_')}"
-              return nil unless short.ascii_only?
-
-              "#{short.byteslice(0, MAX_INDEX_NAME_BYTES - 11)}_#{Digest::SHA256.hexdigest(generated)[0, 10]}"
-            end
-          end
-        return nil if idx_name.bytesize > MAX_INDEX_NAME_BYTES
-
+        name = options[:name]
         where = options[:where]
-        return nil unless where.nil? || where.is_a?(String)
+        return nil unless (name.nil? || name?(name)) && (where.nil? || where.is_a?(String))
 
-        sql = options[:unique] ? +"CREATE UNIQUE INDEX " : +"CREATE INDEX "
-        sql << quote_column_name(idx_name) << " ON " << quote_table_name(table) << " ("
-        col_list.each_with_index do |c, i|
-          sql << ", " if i > 0
-          sql << quote_column_name(c)
-        end
-        sql << ")"
+        name = name ? name.to_s : default_index_name(table, columns)
+        return nil if name.nil? || name.bytesize > MAX_INDEX_NAME_BYTES
+
+        column_list = columns.map { |column| quote_column_name(column) }.join(", ")
+        create = options[:unique] ? "CREATE UNIQUE INDEX" : "CREATE INDEX"
+        sql = "#{create} #{quote_column_name(name)} ON #{quote_table_name(table)} (#{column_list})"
         sql << " WHERE " << where if where
         sql
       end
 
+      def default_index_name(table, columns)
+        name = "index_#{table}_on_#{columns.join('_and_')}"
+        return name if name.bytesize <= MAX_INDEX_NAME_BYTES
+
+        short = "idx_on_#{columns.join('_')}"
+        "#{short.byteslice(0, MAX_INDEX_NAME_BYTES - 11)}_#{Digest::SHA256.hexdigest(name)[0, 10]}" if short.ascii_only?
+      end
+
       def fast_create_table(args, options, decls)
-        return nil unless args.size == 1 && (args[0].is_a?(Symbol) || args[0].is_a?(String))
-        return nil unless options.each_key.all? { |k| FAST_CREATE_TABLE_OPTS.key?(k) }
-
         table = args[0]
-        id = options.key?(:id) ? options[:id] : :primary_key
+        return nil unless args.size == 1 && name?(table) && only_options?(options, FAST_CREATE_TABLE_OPTS)
+
         pk = options[:primary_key]
-        return nil unless pk.nil? || pk.is_a?(Symbol) || pk.is_a?(String)
+        return nil unless pk.nil? || name?(pk)
 
-        col_sqls = []
-        seen_cols = {}
-        inline_indexes = []
-
-        if id
+        columns = {}
+        indexes = []
+        if (id = options.fetch(:id, :primary_key))
+          pk_type =
+            case id
+            when :primary_key, :integer, :bigint then PRIMARY_KEY_SQL
+            when :string then "varchar NOT NULL PRIMARY KEY"
+            else return nil
+            end
           pk_name = (pk || "id").to_s
-          case id
-          when :primary_key, :integer, :bigint
-            seen_cols[pk_name] = true
-            col_sqls << "#{quote_column_name(pk_name)} #{PRIMARY_KEY_SQL}"
-          when :string
-            seen_cols[pk_name] = true
-            col_sqls << "#{quote_column_name(pk_name)} varchar NOT NULL PRIMARY KEY"
-          else
-            return nil
-          end
-        elsif id != false && !id.nil?
-          return nil
+          columns[pk_name] = "#{quote_column_name(pk_name)} #{pk_type}"
         end
 
         decls&.each do |method_name, values, keywords|
+          names = values
+          type = method_name
           case method_name
-          when :timestamps
-            return nil unless values.empty? && keywords.each_key.all? { |k| FAST_TIMESTAMPS_OPTS.key?(k) }
-
-            ts_opts =
-              if keywords.empty?
-                DEFAULT_TIMESTAMPS_OPTS
-              elsif keywords[:null].nil?
-                keywords.merge(null: false)
-              else
-                keywords
-              end
-            %w[created_at updated_at].each do |ts_col|
-              return nil if seen_cols[ts_col]
-
-              seen_cols[ts_col] = true
-              csql = format_column_def(ts_col, :datetime, ts_opts, for_create_table: true)
-              return nil unless csql
-
-              col_sqls << csql
-            end
           when :index
             return nil unless values.size == 1
 
-            inline_indexes << [values[0], keywords]
+            indexes << [values[0], keywords]
+            next
+          when :timestamps
+            return nil unless values.empty? && only_options?(keywords, FAST_TIMESTAMPS_OPTS)
+
+            names = %w[created_at updated_at]
+            type = :datetime
+            keywords = keywords.merge(DEFAULT_TIMESTAMPS_OPTS) if keywords[:null].nil?
           when :column
-            return nil unless values.size == 2 && keywords.each_key.all? { |k| FAST_COLUMN_OPTS.key?(k) }
+            return nil unless values.size == 2 && name?(values[1])
 
-            cname, ctype = values
-            return nil unless ctype.is_a?(Symbol) || ctype.is_a?(String)
-            return nil unless append_fast_column(col_sqls, seen_cols, inline_indexes, cname, ctype.to_sym, keywords)
+            names = values.first(1)
+            type = values[1].to_sym
           when :primary_key
-            return nil unless values.size == 1 && keywords.empty? && (values[0].is_a?(Symbol) || values[0].is_a?(String))
-
-            cstr = values[0].to_s
-            return nil if seen_cols[cstr]
-
-            seen_cols[cstr] = true
-            col_sqls << "#{quote_column_name(cstr)} #{PRIMARY_KEY_SQL}"
-          else
-            return nil if values.empty?
-            return nil unless keywords.each_key.all? { |k| FAST_COLUMN_OPTS.key?(k) }
-
-            values.each do |cname|
-              return nil unless append_fast_column(col_sqls, seen_cols, inline_indexes, cname, method_name, keywords)
-            end
+            return nil unless values.size == 1 && keywords.empty?
           end
+
+          return nil if names.empty? || !only_options?(keywords, FAST_COLUMN_OPTS)
+
+          names.each { |name| return nil unless append_fast_column(columns, indexes, name, type, keywords) }
         end
+        return nil if columns.empty?
 
-        return nil if col_sqls.empty?
+        index_sqls = indexes.map { |index_columns, index_options| fast_index_sql(table, index_columns, index_options) }
+        return nil unless index_sqls.all?
 
-        stmts = ["CREATE TABLE #{quote_table_name(table)} (#{col_sqls.join(', ')})"]
-        inline_indexes.each do |icols, iopts|
-          isql = fast_index_sql(table, icols, iopts)
-          return nil unless isql
-
-          stmts << isql
-        end
-        stmts
+        ["CREATE TABLE #{quote_table_name(table)} (#{columns.values.join(', ')})", *index_sqls]
       end
 
-      def append_fast_column(col_sqls, seen_cols, inline_indexes, cname, ctype, keywords)
-        return false unless cname.is_a?(Symbol) || cname.is_a?(String)
+      def append_fast_column(columns, indexes, name, type, options)
+        return nil unless name?(name) && flag?(options[:index])
 
-        cstr = cname.to_s
-        return false if seen_cols[cstr]
+        name = name.to_s
+        return nil if columns.key?(name)
 
-        seen_cols[cstr] = true
-        col_opts =
-          if keywords.key?(:index)
-            idx_val = keywords[:index]
-            return false unless idx_val == true || idx_val == false || idx_val.nil?
-
-            inline_indexes << [cstr, {}] if idx_val
-            keywords.except(:index)
-          else
-            keywords
-          end
-
-        csql = format_column_def(cstr, ctype, col_opts, for_create_table: true)
-        return false unless csql
-
-        col_sqls << csql
-        true
+        indexes << [name, EMPTY_OPTS] if options[:index]
+        columns[name] = fast_column_def(name, type, options)
       end
     end
   end
