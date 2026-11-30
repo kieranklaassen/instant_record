@@ -8,6 +8,8 @@ module InstantRecord
     # SQLite replica reader under a single serial mutex.
     class Runtime
       MissingEndpoint = Class.new(ArgumentError)
+      FORM_CONTENT_TYPE = "application/x-www-form-urlencoded".freeze
+      private_constant :FORM_CONTENT_TYPE
 
       attr_reader :database_path, :endpoint, :screens, :exchange
 
@@ -30,7 +32,6 @@ module InstantRecord
         @database_path = File.expand_path(database_path.to_s)
         @endpoint = normalize_endpoint(endpoint)
         @screens = Array(screens).map(&:to_s).sort.uniq
-        @models = models
         @mutex = Mutex.new
 
         @exchange = exchange || HttpExchange.new(
@@ -47,11 +48,11 @@ module InstantRecord
           exchange: @exchange,
           err: err
         )
-        @replica = Replica.new(database_path: @database_path, models: @models)
+        @replica = Replica.new(database_path: @database_path, models: models)
       end
 
       def offline?
-        @exchange.respond_to?(:offline?) ? @exchange.offline? : false
+        ask_exchange(:offline?, false)
       end
 
       def offline=(value)
@@ -112,11 +113,11 @@ module InstantRecord
         timed_synchronize do
           screen_name = screen.to_s
           str_params = stringify_map(params)
-          result = @host.call("render", JSON.generate("screen" => screen_name, "params" => str_params))
+          tree = call_render(screen_name, str_params)
           {
             "screen" => screen_name,
             "params" => str_params,
-            "tree" => JSON.parse(result.out)
+            "tree" => JSON.parse(tree)
           }
         end
       end
@@ -135,7 +136,7 @@ module InstantRecord
           )
           result = @host.call("action", input)
           errors = {}
-          pending = after_write(errors, "pending") { pending_count }
+          pending = pending_after_write(errors)
           rendered = render ? render_after_action(errors, screen_name, str_params) : nil
 
           {
@@ -157,16 +158,16 @@ module InstantRecord
         payload = timed_synchronize do
           raw_http = prepare_app_request(method, path, params, body, headers, content_type)
           result = @host.call("request", raw_http)
-          parsed = parse_raw_http_response(result.out)
+          status, response_headers, response_body = parse_raw_http_response(result.out)
           errors = {}
-          pending = after_write(errors, "pending") { pending_count }
+          pending = pending_after_write(errors)
 
           {
-            "ok" => parsed[:status] >= 200 && parsed[:status] < 400,
-            "status" => parsed[:status],
-            "headers" => parsed[:headers],
-            "body" => parsed[:body],
-            "json" => decode_response_json(parsed),
+            "ok" => status >= 200 && status < 400,
+            "status" => status,
+            "headers" => response_headers,
+            "body" => response_body,
+            "json" => decode_response_json(response_headers, response_body),
             "pending" => pending,
             "notice" => result.notice,
             **errors
@@ -180,8 +181,8 @@ module InstantRecord
       def fetch_history(key:, query: nil, endpoint: nil)
         timed_synchronize do
           history_key = key.to_s
-          if query.nil? || query.to_s.strip.empty?
-            inspect_history(history_key)
+          if query.to_s.strip.empty?
+            call_history(history_key)
           else
             fetch_remote_history(history_key, query, endpoint)
           end
@@ -233,49 +234,50 @@ module InstantRecord
       end
 
       def perform_sync(target)
-        @exchange.reset_trace! if @exchange.respond_to?(:reset_trace!)
+        ask_exchange(:reset_trace!)
         result = @host.call("sync", target)
         position = replica_position
         @replica.refresh_schema!
 
-        outcome = sync_exchange_outcome
+        went_offline = ask_exchange(:any_offline?, false)
+        error_status = ask_exchange(:last_error_status)
         payload = {
-          "ok" => outcome[:ok],
-          "offline" => outcome[:offline],
+          "ok" => !went_offline && error_status.nil?,
+          "offline" => went_offline,
           "endpoint" => target,
           "changed" => result.out.start_with?("changed"),
           "summary" => result.out,
           "notice" => result.notice,
           **position,
-          "http_status" => outcome[:http_status]
+          "http_status" => ask_exchange(:last_status)
         }
-        payload["error"] = outcome[:error] if outcome[:error]
+        if went_offline
+          payload["error"] = "Sync server unreachable (offline)"
+        elsif error_status
+          payload["error"] = "Sync server returned HTTP #{error_status}"
+        end
         payload
       end
 
-      def sync_exchange_outcome
-        went_offline = @exchange.respond_to?(:any_offline?) && @exchange.any_offline?
-        http_err = @exchange.respond_to?(:last_error_status) ? @exchange.last_error_status : nil
-        last_http = @exchange.respond_to?(:last_status) ? @exchange.last_status : nil
-        error =
-          if went_offline
-            "Sync server unreachable (offline)"
-          elsif http_err
-            "Sync server returned HTTP #{http_err}"
-          end
+      def ask_exchange(name, default = nil)
+        @exchange.respond_to?(name) ? @exchange.public_send(name) : default
+      end
 
-        {
-          ok: !went_offline && http_err.nil?,
-          offline: went_offline,
-          http_status: last_http,
-          error: error
-        }
+      def call_render(screen_name, str_params)
+        @host.call("render", JSON.generate("screen" => screen_name, "params" => str_params)).out
+      end
+
+      def call_history(history_key, input = {})
+        result = @host.call("history", JSON.generate({ "key" => history_key, **input }))
+        JSON.parse(result.out).merge("key" => history_key)
+      end
+
+      def pending_after_write(errors)
+        after_write(errors, "pending") { read_cursor["pending"]&.to_i }
       end
 
       def render_after_action(errors, screen_name, str_params)
-        after_write(errors, "rendered") do
-          parse_writable_json(@host.call("render", JSON.generate("screen" => screen_name, "params" => str_params)).out)
-        end
+        after_write(errors, "rendered") { parse_writable_json(call_render(screen_name, str_params)) }
       end
 
       def prepare_app_request(method, path, params, body, headers, content_type)
@@ -290,23 +292,18 @@ module InstantRecord
       def normalize_request_path(path, verb, params)
         request_path = path.to_s
         request_path = "/#{request_path}" unless request_path.start_with?("/")
-        return request_path unless verb == "GET" && params.is_a?(Hash) && !params.empty?
+        return request_path unless verb == "GET" && form_params?(params)
 
         sep = request_path.include?("?") ? "&" : "?"
         "#{request_path}#{sep}#{encode_form_params(params)}"
       end
 
-      def decode_response_json(parsed)
-        return nil unless parsed[:headers]["content-type"].to_s.include?("json") && !parsed[:body].empty?
+      def decode_response_json(headers, body)
+        return nil unless headers["content-type"].to_s.include?("json") && !body.empty?
 
-        parse_writable_json(parsed[:body])
+        parse_writable_json(body)
       rescue StandardError
         nil
-      end
-
-      def inspect_history(history_key)
-        result = @host.call("history", JSON.generate("key" => history_key))
-        JSON.parse(result.out).merge("key" => history_key)
       end
 
       def fetch_remote_history(history_key, query, endpoint)
@@ -325,8 +322,7 @@ module InstantRecord
           }
         end
 
-        result = @host.call("history", JSON.generate("key" => history_key, "response" => body))
-        JSON.parse(result.out).merge("key" => history_key, "http_status" => status)
+        call_history(history_key, "response" => body).merge("http_status" => status)
       end
 
       def decode_history_response(raw_reply)
@@ -365,7 +361,7 @@ module InstantRecord
       end
 
       def replica_position
-        pos = parse_cursor(@host.call("cursor", "").out)
+        pos = read_cursor
         {
           "cursor" => pos["cursor"].to_i,
           "pending" => pos["pending"].to_i,
@@ -374,18 +370,14 @@ module InstantRecord
         }
       end
 
-      def pending_count
-        parse_cursor(@host.call("cursor", "").out)["pending"]&.to_i
-      end
-
       # Some JSON parses to values JSON cannot write (1e999, or "\udc00" in json
       # 2), or nests too deep to write inside an answer.
       def parse_writable_json(text)
         JSON.parse(text).tap { |value| JSON.generate([value]) }
       end
 
-      def parse_cursor(raw)
-        raw.to_s.split.each_with_object({}) do |pair, acc|
+      def read_cursor
+        @host.call("cursor", "").out.to_s.split.each_with_object({}) do |pair, acc|
           key, value = pair.split("=", 2)
           acc[key] = value.to_s if key
         end
@@ -406,45 +398,38 @@ module InstantRecord
         str.empty? ? nil : str
       end
 
-      def encode_request_body(verb, params, body, content_type)
-        return ["", nil] if verb == "GET" || verb == "HEAD"
-
-        if !body.nil?
-          payload = body.is_a?(String) ? body : JSON.generate(body)
-          ct = content_type || (body.is_a?(String) ? "application/x-www-form-urlencoded" : "application/json")
-          return [payload, ct]
-        end
-
-        if params.is_a?(Hash) && !params.empty?
-          if content_type.to_s.include?("json")
-            [JSON.generate(params), content_type]
-          else
-            [encode_form_params(params), content_type || "application/x-www-form-urlencoded"]
-          end
-        else
-          ["", content_type]
-        end
+      def form_params?(params)
+        params.is_a?(Hash) && !params.empty?
       end
 
-      # Nested Rails-style form encoding: { "issue" => { "title" => "Hi" } } -> "issue[title]=Hi"
-      def encode_form_params(params, prefix = nil)
-        pairs = []
-        params.each do |key, value|
+      def encode_request_body(verb, params, body, content_type)
+        return ["", nil] if verb == "GET" || verb == "HEAD"
+        return [body, content_type || FORM_CONTENT_TYPE] if body.is_a?(String)
+        return [JSON.generate(body), content_type || "application/json"] unless body.nil?
+        return ["", content_type] unless form_params?(params)
+        return [JSON.generate(params), content_type] if content_type.to_s.include?("json")
+
+        [encode_form_params(params), content_type || FORM_CONTENT_TYPE]
+      end
+
+      def encode_form_params(params)
+        URI.encode_www_form(form_pairs(params))
+      end
+
+      # Nested Rails-style form fields: { "issue" => { "title" => "Hi" } } -> [["issue[title]", "Hi"]]
+      def form_pairs(params, prefix = nil)
+        params.flat_map do |key, value|
           full_key = prefix ? "#{prefix}[#{key}]" : key.to_s
           case value
-          when Hash
-            pairs << encode_form_params(value, full_key)
-          when Array
-            value.each { |item| pairs << "#{URI.encode_www_form_component("#{full_key}[]")}=#{URI.encode_www_form_component(item.to_s)}" }
-          else
-            pairs << "#{URI.encode_www_form_component(full_key)}=#{URI.encode_www_form_component(value.to_s)}"
+          when Hash then form_pairs(value, full_key)
+          when Array then value.map { |item| ["#{full_key}[]", item.to_s] }
+          else [[full_key, value.to_s]]
           end
         end
-        pairs.reject(&:empty?).join("&")
       end
 
       def build_raw_http_request(verb, path, body, content_type, headers)
-        bytes = body.to_s.b
+        bytes = body.b
         lines = ["#{verb} #{path} HTTP/1.1", "Host: localhost"]
         custom = headers.is_a?(Hash) ? headers : {}
         custom.each do |key, value|
@@ -454,7 +439,7 @@ module InstantRecord
         end
         if bytes.bytesize > 0
           unless custom.keys.any? { |k| k.to_s.casecmp?("content-type") }
-            lines << "Content-Type: #{content_type || 'application/x-www-form-urlencoded'}"
+            lines << "Content-Type: #{content_type}"
           end
           lines << "Content-Length: #{bytes.bytesize}"
         end
@@ -472,7 +457,7 @@ module InstantRecord
           name, value = line.split(":", 2)
           headers[name.strip.downcase] = value.to_s.strip
         end
-        { status: status, headers: headers, body: body.to_s }
+        [status, headers, body.to_s]
       end
 
       def monotonic_now

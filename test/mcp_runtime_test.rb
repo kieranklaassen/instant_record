@@ -369,7 +369,69 @@ class McpRuntimeTest < ActiveSupport::TestCase
     assert_equal "http://next.test", runtime.endpoint
   end
 
+  test "app_request picks body, content type, and query from body, params, and content_type" do
+    runtime, host = build_runtime(handlers: { "request" => "204\n\n" })
+    form = "application/x-www-form-urlencoded"
+    nested = { issue: { title: "Hi & bye", none: {}, meta: { n: nil } }, tags: ["a b", 2], empty: [] }
+    encoded = "issue%5Btitle%5D=Hi+%26+bye&issue%5Bmeta%5D%5Bn%5D=&tags%5B%5D=a+b&tags%5B%5D=2"
+    {
+      { params: nested } => [form, encoded],
+      { params: nested, content_type: "text/x-form" } => ["text/x-form", encoded],
+      { params: { a: 1 }, content_type: "application/vnd.api+json" } => ["application/vnd.api+json", '{"a":1}'],
+      { body: "raw\u00E9" } => [form, "raw\u00E9".b],
+      { body: "raw", params: { a: 1 }, content_type: "text/plain" } => ["text/plain", "raw"],
+      { body: [1], content_type: "application/problem+json" } => ["application/problem+json", "[1]"],
+      { body: false } => ["application/json", "false"],
+      { body: "" } => [nil, ""],
+      { params: {} } => [nil, ""],
+      { params: { a: {} } } => [nil, ""],
+      { params: "a=1", content_type: "text/plain" } => [nil, ""]
+    }.each do |options, (content_type, body)|
+      runtime.app_request(method: :post, path: "issues", **options)
+      head = ["POST /issues HTTP/1.1", "Host: localhost"]
+      head.push("Content-Type: #{content_type}", "Content-Length: #{body.bytesize}") if content_type
+      assert_equal "#{head.join("\r\n")}\r\n\r\n".b + body.b, last_request(host), options.inspect
+    end
+
+    runtime.app_request(method: "GET", path: "/issues", params: { a: 1 })
+    assert_equal "GET /issues?a=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", last_request(host)
+  end
+
+  test "a write's answer lists its fields in order, with the reads that failed last" do
+    failure = InstantRecord::Mcp::HostError.new("gone")
+    runtime, host = build_runtime(handlers: { "action" => "", "request" => "200\nX-A: b\n\nok", "cursor" => failure, "render" => failure })
+
+    action = runtime.perform_action(screen: "issues", action: "close", params: { page: 2 }, render: true)
+    assert_equal %w[ok screen action pending notice rendered pending_error rendered_error elapsed_ms], action.keys
+    assert_equal ["gone", "gone"], action.values_at("pending_error", "rendered_error")
+    assert_equal %w[action cursor render], host.calls.map(&:first)
+    assert_equal JSON.generate("screen" => "issues", "params" => { "page" => "2" }), host.calls.last.last
+
+    request = runtime.app_request(method: "POST", path: "/issues")
+    assert_equal %w[ok status headers body json pending notice pending_error elapsed_ms], request.keys
+    assert_equal({ "x-a" => "b" }, request["headers"])
+  end
+
+  test "pending is nil in a write's answer, and 0 in a status, when the host does not count it" do
+    runtime, = build_runtime(handlers: { "action" => "", "cursor" => "cursor=4 identity=a=b" })
+
+    assert_nil runtime.perform_action(screen: "issues", action: "close").fetch("pending")
+    status = runtime.status
+    assert_equal %w[database endpoint offline cursor pending bootstrap identity screens models elapsed_ms], status.keys
+    assert_equal [4, 0, "needed", "a=b"], status.values_at("cursor", "pending", "bootstrap", "identity")
+  end
+
+  test "fetch_history hands a fetched page to the host with its key" do
+    runtime, host = build_runtime(exchange: MinimalExchange.new("200\n{}"), handlers: { "history" => JSON.generate("ok" => true, "key" => "host") })
+
+    assert_equal %w[ok key http_status elapsed_ms], runtime.fetch_history(key: :older, query: "q=1").keys
+    assert_equal ["history", JSON.generate("key" => "older", "response" => "{}")], host.calls.last
+    assert_equal "older", runtime.fetch_history(key: :older)["key"]
+  end
+
   private
+
+  def last_request(host) = host.calls.reverse.find { |entry, _| entry == "request" }.last
 
   def build_runtime(endpoint: "http://sync.test", offline: false, exchange: nil, handlers: {})
     default_handlers = {
