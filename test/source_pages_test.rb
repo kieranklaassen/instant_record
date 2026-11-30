@@ -7,6 +7,7 @@ require "fileutils"
 require "pathname"
 require "tmpdir"
 require "instant_record/compiler/source_pages"
+require_relative "../demo/app/helpers/source_helper"
 
 class SourcePagesTest < ActiveSupport::TestCase
   GEM_ROOT = File.expand_path("..", __dir__)
@@ -62,6 +63,10 @@ class SourcePagesTest < ActiveSupport::TestCase
 
       dest.join("#{key}.html").write(parts.join)
     end
+  end
+
+  test "the server's drawer marks the lines the compiled one does" do
+    assert_equal InstantRecord::Compiler::SourcePages::MARKER, SourceHelper::INSTANT_RECORD_LINE
   end
 
   # Scaffold a minimal tree containing every path SourcePages.write reads.

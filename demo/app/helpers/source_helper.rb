@@ -5,7 +5,7 @@
 module SourceHelper
   # `InstantRecord` followed by a `.` or `::`, so the brand name in a page title
   # ("Todo — InstantRecord") isn't counted as code.
-  INSTANT_RECORD_LINE = /InstantRecord[.:]|\b(?:server_only|browser_only|sync_window|sync_state|pending_count|on_discarded_change)\b/
+  INSTANT_RECORD_LINE = /InstantRecord[.:]|\b(?:server_only|browser_only|client_only|sync_window|sync_state|pending_count|on_discarded_change)\b/
 
   def instant_record_line?(line)
     INSTANT_RECORD_LINE.match?(line)
