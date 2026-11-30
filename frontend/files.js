@@ -57,6 +57,17 @@ const safe = (name) => encodeURIComponent(String(name)).replace(/^\./, "%2E")
 const token = () => (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`).replace(/[^\w-]/g, "")
 const full = (error) => error?.name === "QuotaExceededError"
 const missing = (error) => error?.name === "NotFoundError"
+const positive = (value) => Number.isInteger(value) && value > 0
+const same = (a, b) => a.type === b.type && a.id === b.id
+// A piece no larger than what a server said it takes, if it said.
+const within = (piece, taken) => (positive(taken) ? Math.min(piece, taken) : piece)
+
+// Where each piece of a file begins and ends.
+function* pieces({ size, piece }) {
+  for (let index = 0; index * piece < size; index++) {
+    yield { index, from: index * piece, end: Math.min((index + 1) * piece, size) }
+  }
+}
 
 async function entries(folder) {
   const found = []
@@ -84,11 +95,7 @@ export class FileStore {
     this.scope = options.scope ?? page.scope ?? ""
     // Files of different accounts in one browser stay apart under a name.
     this.name = options.name ? safe(options.name) : ""
-    const configuredChunkSize = options.chunkSize ?? options.pieceSize ?? page.chunkSize ?? page.pieceSize ?? DEFAULT_CHUNK_SIZE
-    if (!Number.isInteger(configuredChunkSize) || configuredChunkSize <= 0) {
-      throw new RangeError("chunkSize must be a positive integer")
-    }
-    this.pieceSize = configuredChunkSize
+    this.chunkSize = options.chunkSize ?? options.pieceSize ?? page.chunkSize ?? page.pieceSize ?? DEFAULT_CHUNK_SIZE
     // The most bytes to hold here. Past it, or near the browser's own limit,
     // files the server holds are dropped to make room.
     this.budget = options.budget ?? Infinity
@@ -114,7 +121,7 @@ export class FileStore {
   }
 
   set chunkSize(value) {
-    if (!Number.isInteger(value) || value <= 0) throw new RangeError("chunkSize must be a positive integer")
+    if (!positive(value)) throw new RangeError("chunkSize must be a positive integer")
     this.pieceSize = value
   }
 
@@ -142,12 +149,12 @@ export class FileStore {
         // Whatever an interrupted attach left here is not part of this file.
         await this.#drop(meta)
         const folder = await this.#folder(type, id, true)
-        await this.#write(folder, META, JSON.stringify(meta))
-        for (let index = 0; index * meta.piece < meta.size; index++) {
-          await this.#piece(folder, index, blob.slice(index * meta.piece, (index + 1) * meta.piece), meta)
+        await this.#writeMeta(folder, meta)
+        for (const { index, from, end } of pieces(meta)) {
+          await this.#piece(folder, index, blob.slice(from, end), meta)
         }
         meta.complete = true
-        await this.#write(folder, META, JSON.stringify(meta))
+        await this.#writeMeta(folder, meta)
       } catch (error) {
         await this.#drop(meta)
         throw full(error) ? new NoRoom(blob.size) : error
@@ -167,11 +174,11 @@ export class FileStore {
     try {
       const folder = await this.#folder(type, id)
       const parts = []
-      for (let index = 0; index * meta.piece < meta.size; index++) {
+      for (const { index } of pieces(meta)) {
         parts.push(await (await folder.getFileHandle(String(index))).getFile())
       }
       if (touch && Date.now() - meta.usedAt > TOUCH_MS) {
-        this.#write(folder, META, JSON.stringify({ ...meta, usedAt: Date.now() })).catch(() => {})
+        this.#writeMeta(folder, { ...meta, usedAt: Date.now() }).catch(() => {})
       }
       return new File(parts, meta.name || meta.id, { type: meta.contentType })
     } catch (error) {
@@ -386,12 +393,9 @@ export class FileStore {
       // else that is here is not this file: the server is asked afresh.
       let meta = await this.#meta(type, id)
       if (!meta?.uploaded || meta.complete) {
-        const head = await this.#ask(this.serverUrl(type, id), { method: "HEAD", signal })
-        if (head.status === 404) throw new FileMissing(type, id)
-        if (!head.ok) throw new Error(`The server answered ${head.status} for ${type} ${id}`)
+        const head = await this.#askFile(type, id, { method: "HEAD", signal })
         await this.#drop({ type, id })
-        const advertised = Number(head.headers.get("x-instant-record-chunk-size"))
-        const piece = Number.isInteger(advertised) && advertised > 0 ? Math.min(this.pieceSize, advertised) : this.pieceSize
+        const piece = within(this.pieceSize, Number(head.headers.get("x-instant-record-chunk-size")))
         meta = {
           type, id, name: "", contentType: head.headers.get("content-type") || "",
           size: Number(head.headers.get("content-length")), piece, upload: null,
@@ -403,25 +407,21 @@ export class FileStore {
         const folder = await this.#folder(type, id, true)
         const held = await this.#held(folder, meta)
         await this.#room(meta, meta.size - held.length * meta.piece)
-        await this.#write(folder, META, JSON.stringify(meta))
-        for (let index = 0; index * meta.piece < meta.size; index++) {
-          const from = index * meta.piece
-          const to = Math.min(from + meta.piece, meta.size) - 1
+        await this.#writeMeta(folder, meta)
+        for (const { index, from, end } of pieces(meta)) {
           if (!held.includes(index)) {
-            const reply = await this.#ask(this.serverUrl(type, id), { headers: { Range: `bytes=${from}-${to}` }, signal })
-            if (reply.status === 404) throw new FileMissing(type, id)
-            if (!reply.ok) throw new Error(`The server answered ${reply.status} for ${type} ${id}`)
+            const reply = await this.#askFile(type, id, { headers: { Range: `bytes=${from}-${end - 1}` }, signal })
             let piece = await reply.blob()
             // A server that takes no ranges sends the whole file every time.
-            if (reply.status === 200 && piece.size === meta.size) piece = piece.slice(from, to + 1)
-            if (piece.size !== to - from + 1) throw new Error(`A piece of ${type} ${id} arrived the wrong size`)
+            if (reply.status === 200 && piece.size === meta.size) piece = piece.slice(from, end)
+            if (piece.size !== end - from) throw new Error(`A piece of ${type} ${id} arrived the wrong size`)
             await this.#piece(folder, index, piece, meta)
           }
-          onProgress?.({ received: to + 1, size: meta.size })
-          this.#tell({ event: "progress", type, id, received: to + 1, size: meta.size })
+          onProgress?.({ received: end, size: meta.size })
+          this.#tell({ event: "progress", type, id, received: end, size: meta.size })
         }
         meta.complete = true
-        await this.#write(folder, META, JSON.stringify(meta))
+        await this.#writeMeta(folder, meta)
         return this.get(type, id, { touch: false })
       } catch (error) {
         if (!full(error)) throw error
@@ -438,9 +438,7 @@ export class FileStore {
 
   // The file read straight from the server, into memory, and not kept.
   async #whole(type, id, signal) {
-    const reply = await this.#ask(this.serverUrl(type, id), { signal })
-    if (reply.status === 404) throw new FileMissing(type, id)
-    if (!reply.ok) throw new Error(`The server answered ${reply.status} for ${type} ${id}`)
+    const reply = await this.#askFile(type, id, { signal })
     const blob = await reply.blob()
     return new File([blob], String(id), { type: reply.headers.get("content-type") || blob.type })
   }
@@ -475,7 +473,7 @@ export class FileStore {
     if (standing.status === 404) return false
     if (!standing.ok) throw new Error(`The server answered ${standing.status}`)
     let { complete, offset, chunk_size: serverChunkSize } = await standing.json()
-    let step = Number.isInteger(serverChunkSize) && serverChunkSize > 0 ? Math.min(this.pieceSize, serverChunkSize) : this.pieceSize
+    let step = within(this.pieceSize, serverChunkSize)
 
     for (let turns = 0; !complete; turns++) {
       // Every turn moves the offset forward. One that does not is a server
@@ -489,23 +487,18 @@ export class FileStore {
       if (reply.status === 409) {
         const conflict = await reply.json()
         offset = conflict.offset
-        if (Number.isInteger(conflict.chunk_size) && conflict.chunk_size > 0) step = Math.min(step, conflict.chunk_size)
+        step = within(step, conflict.chunk_size)
         continue
       }
-      if (reply.status === 413) {
+      if ([400, 413, 415, 422].includes(reply.status)) {
         const body = await reply.json().catch(() => ({}))
-        if (Number.isInteger(body.chunk_size) && body.chunk_size > 0 && body.chunk_size < step) {
+        // Too large a piece, and the server says what size it takes.
+        if (reply.status === 413 && within(step, body.chunk_size) < step) {
           step = body.chunk_size
           continue
         }
-        const failed = body.error || "refused (413)"
-        await this.#mark(meta.type, meta.id, { failed })
-        this.#announce("failed", meta, { reason: failed })
-        return false
-      }
-      if ([400, 415, 422].includes(reply.status)) {
         // The server will not take this file however often it is sent.
-        const failed = (await reply.json().catch(() => ({}))).error || `refused (${reply.status})`
+        const failed = body.error || `refused (${reply.status})`
         await this.#mark(meta.type, meta.id, { failed })
         this.#announce("failed", meta, { reason: failed })
         return false
@@ -513,7 +506,7 @@ export class FileStore {
       if (!reply.ok) throw new Error(`The server answered ${reply.status}`)
       const accepted = await reply.json()
       ;({ complete, offset } = accepted)
-      if (Number.isInteger(accepted.chunk_size) && accepted.chunk_size > 0) step = Math.min(step, accepted.chunk_size)
+      step = within(step, accepted.chunk_size)
       this.#tell({ event: "progress", type: meta.type, id: meta.id, sent: offset, size: meta.size })
     }
     await this.#mark(meta.type, meta.id, { uploaded: true })
@@ -538,13 +531,21 @@ export class FileStore {
     return this.fetch(url, { credentials: "same-origin", ...options, signal: both })
   }
 
+  // The server's answer about a file it holds.
+  async #askFile(type, id, options) {
+    const reply = await this.#ask(this.serverUrl(type, id), options)
+    if (reply.status === 404) throw new FileMissing(type, id)
+    if (!reply.ok) throw new Error(`The server answered ${reply.status} for ${type} ${id}`)
+    return reply
+  }
+
   // Room for the file `keep`, which has `bytes` still to write: inside this
   // store's budget, and inside what the browser says the origin may hold.
   async #room(keep, bytes) {
     if (bytes <= 0) return
     const estimate = await this.#estimate()
     const others = (await this.#metas({ torn: true }))
-      .filter((meta) => !(meta.type === keep.type && meta.id === keep.id))
+      .filter((meta) => !same(meta, keep))
       .reduce((sum, meta) => sum + meta.size, 0)
     const over = Math.max(
       others + keep.size - this.budget,
@@ -555,7 +556,7 @@ export class FileStore {
 
   async #evict(bytes, keep) {
     const droppable = (await this.#metas())
-      .filter((meta) => meta.uploaded && !meta.pinned && !(keep && meta.type === keep.type && meta.id === keep.id))
+      .filter((meta) => meta.uploaded && !meta.pinned && !(keep && same(meta, keep)))
       // A file that is half fetched goes before a whole one.
       .sort((a, b) => Number(a.complete) - Number(b.complete) || a.usedAt - b.usedAt)
     let freed = 0
@@ -605,6 +606,10 @@ export class FileStore {
     }
   }
 
+  #writeMeta(folder, meta) {
+    return this.#write(folder, META, JSON.stringify(meta))
+  }
+
   // The indexes of the pieces already here.
   async #held(folder, meta) {
     const held = []
@@ -620,7 +625,7 @@ export class FileStore {
     return this.#locked(lock, async () => {
       const meta = await this.#meta(type, id)
       if (!meta) return false
-      await this.#write(await this.#folder(type, id), META, JSON.stringify({ ...meta, ...change }))
+      await this.#writeMeta(await this.#folder(type, id), { ...meta, ...change })
       return true
     })
   }
