@@ -155,6 +155,15 @@ class SyncPartitionTest < Minitest::Test
     end
   end
 
+  def test_a_session_of_another_partition_may_not_use_a_partitioned_model
+    scope = InstantRecord::SyncScope
+
+    assert_equal true, scope.authorize_models!([@partitioned, @global], nil, "ada")
+    assert_equal true, scope.authorize_models!([@partitioned, @global], "owner:acme", "ada")
+    error = assert_raises(InstantRecord::Forbidden) { scope.authorize_models!([@global, @partitioned], "team:acme", "ada") }
+    assert_equal "partition not permitted", error.message
+  end
+
   def test_sync_shape_bootstrap_keyset_paging_search_lookup_and_fill_descriptor
     shaped = syncable_model("ShapedMail") do
       sync_partition :owner
