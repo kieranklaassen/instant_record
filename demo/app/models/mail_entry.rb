@@ -10,7 +10,19 @@ class MailEntry < ApplicationRecord
   ACTIONS = %w[reply archive read unread].freeze
   # read and unread are one teammate's marks on a message, and the latest one
   # wins. With no mark, mail someone else wrote is unread and mail you sent is not.
-  UNREAD = "COALESCE((SELECT mark.kind FROM mail_entries mark WHERE mark.parent_id = mail_entries.id AND mark.mailbox_id = mail_entries.mailbox_id AND mark.author = :member AND mark.kind IN ('read', 'unread') ORDER BY mark.created_at DESC, mark.server_version DESC LIMIT 1), CASE WHEN mail_entries.author = :member THEN 'read' ELSE 'unread' END) = 'unread'"
+  # UNREAD says it for each database, with the same answer (mail_entry_test.rb).
+  # SQLite is quickest with one indexed lookup of the latest mark per message.
+  client_only do
+    UNREAD = "COALESCE((SELECT mark.kind FROM mail_entries mark WHERE mark.parent_id = mail_entries.id AND mark.mailbox_id = mail_entries.mailbox_id AND mark.author = :member AND mark.kind IN ('read', 'unread') ORDER BY mark.created_at DESC, mark.server_version DESC LIMIT 1), CASE WHEN mail_entries.author = :member THEN 'read' ELSE 'unread' END) = 'unread'"
+  end
+
+  # Postgres answers "is there a mark" for a whole inbox from one hash, so it
+  # looks up the latest mark only for a message that was ever marked unread.
+  # It also guesses the number of unread messages better than from the lookup
+  # alone, and so joins them to the archive marks in a good order.
+  server_only do
+    UNREAD = "CASE WHEN EXISTS (SELECT 1 FROM mail_entries mark WHERE mark.parent_id = mail_entries.id AND mark.mailbox_id = mail_entries.mailbox_id AND mark.author = :member AND mark.kind = 'unread') THEN (SELECT mark.kind FROM mail_entries mark WHERE mark.parent_id = mail_entries.id AND mark.mailbox_id = mail_entries.mailbox_id AND mark.author = :member AND mark.kind IN ('read', 'unread') ORDER BY mark.created_at DESC, mark.server_version DESC LIMIT 1) = 'unread' ELSE mail_entries.author <> :member AND NOT EXISTS (SELECT 1 FROM mail_entries mark WHERE mark.parent_id = mail_entries.id AND mark.mailbox_id = mail_entries.mailbox_id AND mark.author = :member AND mark.kind = 'read') END"
+  end
 
   # A search, said once for both databases: this runs on Postgres for the
   # server's page and on SQLite in the browser, so it is a plain LIKE over
