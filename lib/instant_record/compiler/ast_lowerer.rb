@@ -290,30 +290,17 @@ module InstantRecord
 
         if source.encoding.ascii_compatible?
           has_ir = source.include?("InstantRecord")
-          has_only = source.include?("_only")
-          return source unless has_ir || has_only
+          has_browser = has_ir && source.include?("browser?")
+          has_syncable &&= has_ir && source.include?("Syncable") && source.include?("include")
+          has_scoped = source.include?("_only")
+          return source unless has_browser || has_scoped || has_syncable
 
-          has_browser = false
-          has_scoped = false
-          has_syncable = false
-
-          if has_ir
-            if source.include?("browser?")
-              source_bytes = self.class.binary_view(source)
-              has_browser = source_bytes.include?("=begin") || BROWSER_CALL_RE.match?(source_bytes)
-            end
-
-            if @rewrite_syncable_include && source.include?("Syncable") && source.include?("include")
-              source_bytes ||= self.class.binary_view(source)
-              has_syncable = source_bytes.include?("=begin") ? INCLUDE_CALL_RE.match?(source_bytes) : INCLUDE_IR_RE.match?(source_bytes)
-            end
-          end
-
-          if has_only
-            source_bytes ||= self.class.binary_view(source)
-            has_scoped = source_bytes.include?("=begin") || SCOPED_BLOCK_RE.match?(source_bytes)
-          end
-
+          # A `=begin` comment may stand between any two tokens.
+          source_bytes = self.class.binary_view(source)
+          has_begin = source_bytes.include?("=begin")
+          has_browser &&= has_begin || BROWSER_CALL_RE.match?(source_bytes)
+          has_syncable &&= (has_begin ? INCLUDE_CALL_RE : INCLUDE_IR_RE).match?(source_bytes)
+          has_scoped &&= has_begin || SCOPED_BLOCK_RE.match?(source_bytes)
           return source unless has_browser || has_scoped || has_syncable
         end
 
@@ -326,13 +313,13 @@ module InstantRecord
         # candidate keyword offset.
         candidate_offsets = nil
         if source_bytes && source_bytes.bytesize >= 1024 && !HEREDOC_START_RE.match?(source_bytes)
-          candidate_offsets = collect_candidate_offsets(
-            source_bytes,
-            need_browser: has_browser,
-            need_syncable: has_syncable,
-            need_only: has_scoped
-          )
+          keywords = []
+          keywords << "browser?" if has_browser
+          keywords << "Syncable" if has_syncable
+          keywords << "_only" if has_scoped
+          candidate_offsets = collect_candidate_offsets(source_bytes, keywords)
         end
+        source_bytes ||= self.class.binary_view(source)
 
         edits = []
         collector = Collector.new(
@@ -349,7 +336,7 @@ module InstantRecord
         collector.visit(parsed.value)
         return source if edits.empty?
 
-        result = self.class.apply_edits(source, edits, source_bytes: collector.source_bytes)
+        result = self.class.apply_edits(source, edits, source_bytes: source_bytes)
         unless Prism.parse_success?(result)
           verify = Prism.parse(result)
           raise BuildError, "AST lowering produced invalid Ruby: #{verify.errors.map(&:message).join('; ')}"
@@ -359,40 +346,20 @@ module InstantRecord
 
       private
 
-      def collect_candidate_offsets(bytes, need_browser:, need_syncable:, need_only:)
+      def collect_candidate_offsets(bytes, keywords)
         offsets = []
-        kinds = 0
-        if need_browser
-          kinds += 1
+        keywords.each do |keyword|
           pos = 0
-          while (idx = bytes.index("browser?".b, pos))
+          while (idx = bytes.index(keyword, pos))
             offsets << idx
-            pos = idx + 8
+            pos = idx + keyword.bytesize
           end
         end
-        if need_syncable
-          kinds += 1
-          pos = 0
-          while (idx = bytes.index("Syncable".b, pos))
-            offsets << idx
-            pos = idx + 8
-          end
-        end
-        if need_only
-          kinds += 1
-          pos = 0
-          while (idx = bytes.index("_only".b, pos))
-            offsets << idx
-            pos = idx + 5
-          end
-        end
-        offsets.sort! if kinds > 1 && offsets.length > 1
+        offsets.sort! if keywords.length > 1
         offsets
       end
 
       class Collector < FastVisitor
-        attr_reader :source_bytes
-
         def initialize(lowerer, source, edits, is_client:, has_browser:, has_scoped:, has_syncable:, source_bytes:, candidate_offsets:)
           @lowerer = lowerer
           @source = source
@@ -413,30 +380,13 @@ module InstantRecord
         end
 
         def visit_statements_node(node)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
-          node.body.each do |stmt|
-            case stmt
-            when Prism::CallNode
-              visit_call_node(stmt, true)
-            when Prism::IfNode
-              visit_if_node(stmt, true)
-            when Prism::UnlessNode
-              visit_unless_node(stmt, true)
-            else
-              stmt.accept(self)
-            end
-          end
+          node.body.each { |stmt| visit_removable(stmt) }
         end
 
         def visit_def_node(node)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
           node.receiver&.accept(self)
           node.parameters&.accept(self)
@@ -444,67 +394,46 @@ module InstantRecord
         end
 
         def visit_block_node(node)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
           node.parameters&.accept(self)
           visit_value_returning_body(node.body)
         end
 
         def visit_lambda_node(node)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
           node.parameters&.accept(self)
           visit_value_returning_body(node.body)
         end
 
         def visit_parentheses_node(node)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
           visit_value_returning_body(node.body)
         end
 
         def visit_class_node(node)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
           super
         end
 
         def visit_module_node(node)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
           super
         end
 
         def visit_begin_node(node)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
           super
         end
 
         # Target nodes that may produce edits (the walk does not descend below an edit).
         def visit_call_node(node, removable = false)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
           case node.name
           when :server_only, :browser_only, :client_only
@@ -527,19 +456,11 @@ module InstantRecord
                 end
               end
             end
-          when :browser?
-            if @has_browser && node.arguments.nil? && node.block.nil?
-              recv = AstLowerer.constant_name(node.receiver)
-              if recv == "InstantRecord" || recv == "::InstantRecord"
-                @edits << replace_node_edit(node, @is_client ? "true" : "false")
-                return
-              end
-            end
-          when :!
-            if @has_browser && node.arguments.nil? && node.block.nil?
-              value = browser_predicate_value(node.receiver)
+          when :browser?, :!
+            if @has_browser
+              value = browser_predicate_value(node)
               unless value.nil?
-                @edits << replace_node_edit(node, value ? "false" : "true")
+                @edits << replace_node_edit(node, value.to_s)
                 return
               end
             end
@@ -552,10 +473,7 @@ module InstantRecord
         end
 
         def visit_if_node(node, removable = false)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
           if @has_browser
             value = browser_predicate_value(node.predicate)
@@ -577,10 +495,7 @@ module InstantRecord
         end
 
         def visit_unless_node(node, removable = false)
-          if @candidate_offsets
-            loc = node.location
-            return unless has_candidate_in?(loc.start_offset, loc.end_offset)
-          end
+          return unless candidate_in?(node)
 
           if @has_browser
             value = browser_predicate_value(node.predicate)
@@ -619,7 +534,12 @@ module InstantRecord
 
         private
 
-        def has_candidate_in?(start_off, end_off)
+        def candidate_in?(node)
+          return true unless @candidate_offsets
+
+          loc = node.location
+          start_off = loc.start_offset
+          end_off = loc.end_offset
           return false if end_off <= @cand_min || start_off > @cand_max
           return true if @cand_single
 
@@ -640,50 +560,37 @@ module InstantRecord
           false
         end
 
+        # The last of several statements is the value of the body, so it is not removable.
         def visit_value_returning_body(body)
           return unless body
 
           if body.is_a?(Prism::StatementsNode)
             stmts = body.body
-            len = stmts.length
-            if len > 1
-              last = len - 1
-              i = 0
-              while i < last
-                stmt = stmts[i]
-                case stmt
-                when Prism::CallNode
-                  visit_call_node(stmt, true)
-                when Prism::IfNode
-                  visit_if_node(stmt, true)
-                when Prism::UnlessNode
-                  visit_unless_node(stmt, true)
-                else
-                  stmt.accept(self)
-                end
-                i += 1
-              end
-              stmts[last].accept(self)
-            elsif len == 1
-              stmt = stmts[0]
-              case stmt
-              when Prism::CallNode
-                visit_call_node(stmt, true)
-              when Prism::IfNode
-                visit_if_node(stmt, true)
-              when Prism::UnlessNode
-                visit_unless_node(stmt, true)
-              else
-                stmt.accept(self)
-              end
+            last = stmts.length - 1
+            return visit_removable(stmts[0]) if last == 0
+
+            i = 0
+            while i < last
+              visit_removable(stmts[i])
+              i += 1
             end
+            stmts[last].accept(self)
           else
             body.accept(self)
           end
         end
 
-        def bytes
-          @source_bytes ||= AstLowerer.binary_view(@source)
+        def visit_removable(stmt)
+          case stmt
+          when Prism::CallNode
+            visit_call_node(stmt, true)
+          when Prism::IfNode
+            visit_if_node(stmt, true)
+          when Prism::UnlessNode
+            visit_unless_node(stmt, true)
+          else
+            stmt.accept(self)
+          end
         end
 
         # true or false when the runtime decides `node`, nil when it does not.
@@ -757,9 +664,8 @@ module InstantRecord
             Edit.new(start_offset: start, end_offset: chain_end, replacement: replacement)
           else
             # Drop trailing dead `elsif` cleanly up to the closing `end` line
-            b = bytes
-            start = AstLowerer.line_start_of(b, start) if AstLowerer.only_whitespace_before_on_line?(b, start)
-            Edit.new(start_offset: start, end_offset: AstLowerer.line_start_of(b, chain_end), replacement: "")
+            start = AstLowerer.line_start_of(@source_bytes, start) if AstLowerer.only_whitespace_before_on_line?(@source_bytes, start)
+            Edit.new(start_offset: start, end_offset: AstLowerer.line_start_of(@source_bytes, chain_end), replacement: "")
           end
         end
 
@@ -791,9 +697,8 @@ module InstantRecord
           opening = block.opening_loc
           closing = block.closing_loc
           if opening.start_line != closing.start_line && full_line_node?(call_node)
-            b = bytes
-            body_start = AstLowerer.line_end_after(b, opening.end_offset)
-            body_end = AstLowerer.line_start_of(b, closing.start_offset)
+            body_start = AstLowerer.line_end_after(@source_bytes, opening.end_offset)
+            body_end = AstLowerer.line_start_of(@source_bytes, closing.start_offset)
             keep_lines_edit(call_node, body_start, body_end, removable)
           else
             replace_node_edit(call_node, lower_node(block.body))
@@ -804,9 +709,8 @@ module InstantRecord
           return remove_node_edit(node, removable) if statements.nil?
 
           if full_line_node?(node)
-            b = bytes
-            body_start = AstLowerer.line_end_after(b, open_end)
-            body_end = AstLowerer.line_start_of(b, close_start)
+            body_start = AstLowerer.line_end_after(@source_bytes, open_end)
+            body_end = AstLowerer.line_start_of(@source_bytes, close_start)
             return keep_lines_edit(node, body_start, body_end, removable) if body_end > body_start
           end
 
@@ -814,9 +718,8 @@ module InstantRecord
         end
 
         def keep_lines_edit(node, body_start, body_end, removable)
-          b = bytes
-          line_start = AstLowerer.line_start_of(b, node.location.start_offset)
-          indent = AstLowerer.byteslice(@source, line_start, node.location.start_offset - line_start)[LEADING_INDENT_RE]
+          line_start = AstLowerer.line_start_of(@source_bytes, node.location.start_offset)
+          indent = slice(line_start, node.location.start_offset)[LEADING_INDENT_RE]
           body = AstLowerer.reindent_block(lower_slice(body_start, body_end), target_indent: indent)
           return remove_node_edit(node, removable) if body.empty?
 
@@ -836,18 +739,16 @@ module InstantRecord
         end
 
         def replace_lines_edit(node, replacement)
-          b = bytes
           Edit.new(
-            start_offset: AstLowerer.line_start_of(b, node.location.start_offset),
-            end_offset: AstLowerer.line_end_after(b, node.location.end_offset),
+            start_offset: AstLowerer.line_start_of(@source_bytes, node.location.start_offset),
+            end_offset: AstLowerer.line_end_after(@source_bytes, node.location.end_offset),
             replacement: replacement
           )
         end
 
         def full_line_node?(node)
-          b = bytes
-          AstLowerer.only_whitespace_before_on_line?(b, node.location.start_offset) &&
-            AstLowerer.only_whitespace_or_comment_after_on_line?(b, node.location.end_offset)
+          AstLowerer.only_whitespace_before_on_line?(@source_bytes, node.location.start_offset) &&
+            AstLowerer.only_whitespace_or_comment_after_on_line?(@source_bytes, node.location.end_offset)
         end
 
         def lower_node(node)

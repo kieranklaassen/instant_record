@@ -1039,6 +1039,24 @@ class AstLowererTest < ActiveSupport::TestCase
 
     combined_begin_comment = "InstantRecord.browser?\nserver_only \\\n=begin\nnote\n=end\n do\n  x\nend\n"
     assert_equal "true\n", AstLowerer.lower(combined_begin_comment)
+
+    include_begin_comment = "include(InstantRecord::\n=begin\nnote\n=end\nSyncable)\n"
+    assert_equal "include(Syncable)\n", AstLowerer.lower(include_begin_comment, rewrite_syncable_include: true)
+
+    include_before_begin_comment = "include \\\n=begin\nnote\n=end\n  InstantRecord::Syncable\n"
+    assert_equal "include \\\n=begin\nnote\n=end\n  Syncable\n", AstLowerer.lower(include_before_begin_comment, rewrite_syncable_include: true)
+  end
+
+  test "lowers every kind of construct in a file large enough to skip subtrees" do
+    padding = ("# " + "x" * 80 + "\n") * 20
+    blocks = ["  server_only { a }\n", "  include InstantRecord::Syncable\n", "  def b? = InstantRecord.browser?\n"]
+    lowered = ["", "  include Syncable\n", "  def b? = true\n"]
+
+    [0, 1, 2].permutation do |order|
+      source = padding + order.map { |i| "class C#{i}\n#{blocks[i]}end\n" }.join
+      expected = padding + order.map { |i| "class C#{i}\n#{lowered[i]}end\n" }.join
+      assert_equal expected, AstLowerer.lower(source, rewrite_syncable_include: true)
+    end
   end
 
   test "reindent_block handles fast-path and general-path boundary inputs" do
@@ -1075,5 +1093,10 @@ class AstLowererTest < ActiveSupport::TestCase
 
     utf16 = "InstantRecord.browser?\n".encode(Encoding::UTF_16LE)
     assert_same utf16, AstLowerer.lower(utf16)
+
+    utf7 = "server_only { a }\nx = InstantRecord.browser?\n".dup.force_encoding(Encoding::UTF_7)
+    lowered_utf7 = AstLowerer.lower(utf7)
+    assert_equal Encoding::UTF_7, lowered_utf7.encoding
+    assert_equal "x = true\n".b, lowered_utf7.b
   end
 end
