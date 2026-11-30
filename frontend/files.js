@@ -448,15 +448,17 @@ export class FileStore {
       .filter((meta) => meta.complete && !meta.uploaded && !meta.failed)
       .sort((a, b) => a.addedAt - b.addedAt)
     let sent = 0
+    try {
+      for (const meta of waiting) if (await this.#send(meta)) sent++
+    } catch {
+      // No connection, or a server in trouble: the rest wait with this one.
+    }
+    // A file removed on the way is not waiting. One attached in its place is.
     let left = 0
-    for (const meta of waiting) {
-      try {
-        (await this.#send(meta)) ? sent++ : left++
-      } catch {
-        // No connection, or a server in trouble: the rest wait with this one.
-        left = waiting.length - sent
-        break
-      }
+    for (const { type, id } of waiting) {
+      // One that cannot be read just now may still be here.
+      const meta = await this.#meta(type, id).catch(() => ({}))
+      if (meta && !meta.uploaded) left++
     }
     this.#tell({ event: "synced", sent, waiting: left })
     return { sent, waiting: left }
@@ -739,11 +741,11 @@ export class FileStore {
     }
     const before = this.#chains.get(key)
     if (before && ifAvailable) return Promise.resolve(undefined)
-    const run = (before || Promise.resolve()).catch(() => {}).then(work)
-    const settled = run.catch(() => {}).finally(() => {
-      if (this.#chains.get(key) === settled) this.#chains.delete(key)
+    // Let go of before the caller hears, so the caller may ask for it again.
+    const run = (before || Promise.resolve()).catch(() => {}).then(work).finally(() => {
+      if (this.#chains.get(key) === run) this.#chains.delete(key)
     })
-    this.#chains.set(key, settled)
+    this.#chains.set(key, run)
     return run
   }
 }

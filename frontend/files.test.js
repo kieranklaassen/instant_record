@@ -10,6 +10,13 @@ const open = (disk, server, options = {}) => new FileStore({
 })
 const take = (bytes, type = "audio/wav") => new Blob([bytes], { type })
 const text = async (blob) => blob && (await blob.text())
+// What each pass of a sync came to. `attach` starts one, so a sync called
+// right after it is a second.
+const passes = (files) => {
+  const seen = []
+  files.subscribe(({ event, sent, waiting }) => event === "synced" && seen.push({ sent, waiting }))
+  return seen
+}
 
 test("a file is here as soon as it is attached, and after a reload", async () => {
   const disk = fakeDisk()
@@ -142,9 +149,11 @@ test("a file the server refuses is marked failed and is not sent again", async (
   const files = open(fakeDisk(), server)
   const failures = []
   files.subscribe((detail) => detail.event === "failed" && failures.push(detail.reason))
+  const seen = passes(files)
   await files.attach("Clip", "one", take("more than eight bytes"))
 
-  assert.deepEqual(await files.sync(), { sent: 0, waiting: 1 })
+  assert.deepEqual(await files.sync(), { sent: 0, waiting: 0 })
+  assert.deepEqual(seen, [{ sent: 0, waiting: 1 }, { sent: 0, waiting: 0 }])
   assert.deepEqual(failures, ["larger than this server takes"])
   assert.equal((await files.stat("Clip", "one")).failed, "larger than this server takes")
 
@@ -164,7 +173,12 @@ for (const [what, old, options] of [
     const server = fakeServer({ records: ["Clip/one"], ...options })
     const ask = server.fetch
     let replaced = false
+    const between = []
     const fetch = async (url, options) => {
+      if (replaced && !between.length) {
+        const { uploaded, failed } = await files.stat("Clip", "one")
+        between.push(uploaded, failed, await files.free(1))
+      }
       const reply = await ask(url, options)
       if (options.method === "PUT" && !replaced) {
         replaced = true
@@ -178,18 +192,78 @@ for (const [what, old, options] of [
     const files = open(fakeDisk(), { fetch })
     const seen = []
     files.subscribe((detail) => seen.push(`${detail.event} ${detail.sent ?? ""}`.trim()))
+    const came = passes(files)
     await files.attach("Clip", "one", take(old))
 
-    assert.deepEqual(await files.sync(), { sent: 0, waiting: 1 })
-    const waiting = await files.stat("Clip", "one")
-    assert.deepEqual([waiting.uploaded, waiting.failed], [false, null])
-    assert.equal(await files.free(1), 0)
-
     assert.deepEqual(await files.sync(), { sent: 1, waiting: 0 })
+    assert.deepEqual(came, [{ sent: 0, waiting: 1 }, { sent: 1, waiting: 0 }])
+    assert.deepEqual(between, [false, null, 0])
     assert.equal(await server.files.get("Clip/one").text(), "newer")
     assert.deepEqual(seen, ["added", "removed", "added", "synced 0", "progress 4", "progress 5", "uploaded", "synced 1"])
   })
 }
+
+// The connection holds, or goes with the next file.
+for (const [what, failAfter, left] of [["the rest are sent", Infinity, []], ["the connection goes", 2, ["two"]]]) {
+  test(`a file removed during its upload is not waiting, when ${what}`, async () => {
+    const disk = fakeDisk()
+    const server = fakeServer({ records: ["Clip/one", "Clip/two"] })
+    server.offline = true
+    const writer = open(disk, server)
+    await writer.attach("Clip", "one", take("gone"))
+    await writer.attach("Clip", "two", take("kept"))
+    await writer.sync()
+
+    server.offline = false
+    server.failAfter = failAfter
+    const fetch = async (url, options) => {
+      const reply = await server.fetch(url, options)
+      if (options.method === "PUT" && url.includes("/one")) await writer.remove("Clip", "one")
+      return reply
+    }
+    const result = await open(disk, { fetch }).sync()
+
+    assert.deepEqual(result, { sent: 1 - left.length, waiting: left.length })
+    assert.deepEqual((await writer.list()).filter((file) => !file.uploaded).map((file) => file.id), left)
+  })
+}
+
+test("a file that cannot be read when a pass ends is still waiting", async () => {
+  const disk = fakeDisk()
+  const server = fakeServer()
+  server.offline = true
+  const files = open(disk, server)
+  const seen = []
+  await files.attach("Clip", "one", take("kept"))
+  await files.sync()
+
+  const meta = await (await folderOf(disk, "one")).getFileHandle("meta")
+  const real = meta.getFile
+  let asked = false
+  const later = open(disk, { fetch: async () => {
+    asked = true
+    meta.getFile = () => { throw new DOMException("busy", "NotReadableError") }
+    throw new TypeError("offline")
+  } })
+  later.subscribe((detail) => seen.push(detail.event))
+  const result = await later.sync()
+  meta.getFile = real
+
+  assert.equal(asked, true)
+  assert.deepEqual(result, { sent: 0, waiting: 1 })
+  assert.deepEqual(seen, ["synced"])
+})
+
+test("without locks, a sync called during a pass makes it go round again", async () => {
+  const server = fakeServer({ records: ["Clip/one"] })
+  const files = open(fakeDisk(), server)
+  const seen = passes(files)
+
+  const first = files.sync()
+  assert.equal(files.sync(), first)
+  await first
+  assert.equal(seen.length, 2)
+})
 
 test("a file made on another device is fetched in pieces when it is opened, and kept", async () => {
   const disk = fakeDisk()
@@ -506,9 +580,11 @@ for (const status of [400, 413, 415, 422]) {
     const server = fakeServer({ records: ["Clip/one"] })
     answerOnce(server, put, () => new Response("not json", { status }))
     const files = open(fakeDisk(), server)
+    const seen = passes(files)
     await files.attach("Clip", "one", take("0123456789"))
 
-    assert.deepEqual(await files.sync(), { sent: 0, waiting: 1 })
+    assert.deepEqual(await files.sync(), { sent: 0, waiting: 0 })
+    assert.deepEqual(seen, [{ sent: 0, waiting: 1 }, { sent: 0, waiting: 0 }])
     assert.equal((await files.stat("Clip", "one")).failed, `refused (${status})`)
     assert.equal(server.asked("PUT").length, 1)
   })
@@ -530,11 +606,12 @@ test("a server in trouble keeps the file waiting, and does not mark it failed", 
   const server = fakeServer({ records: ["Clip/one"] })
   answerOnce(server, put, () => Response.json({ complete: true, offset: 10 }, { status: 503 }))
   const files = open(fakeDisk(), server)
+  const seen = passes(files)
   await files.attach("Clip", "one", take("0123456789"))
 
-  assert.deepEqual(await files.sync(), { sent: 0, waiting: 1 })
-  assert.equal((await files.stat("Clip", "one")).failed, null)
   assert.deepEqual(await files.sync(), { sent: 1, waiting: 0 })
+  assert.deepEqual(seen, [{ sent: 0, waiting: 1 }, { sent: 1, waiting: 0 }])
+  assert.equal((await files.stat("Clip", "one")).failed, null)
 })
 
 for (const [said, sizes] of [[2, [2, 2, 2, 2]], [0, [4, 4]], [1.5, [4, 4]], ["2", [4, 4]], [9, [4, 4]]]) {
