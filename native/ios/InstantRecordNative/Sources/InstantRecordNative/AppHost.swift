@@ -184,8 +184,7 @@ public final class AppHost: ObservableObject {
                 return Transport.offline
             }
             if self.engine.boot(database: store.database) { self.open = store } else { self.report() }
-            let pos = self.engine.syncs ? self.position() : [:]
-            let first = self.engine.syncs && self.syncsWithServer && pos["bootstrap"] == "needed"
+            let (pos, first) = self.opened()
             DispatchQueue.main.async { self.fetchingFirst = first }
             self.loadNoticesIfNeeded(from: pos)
             self.draw()
@@ -252,6 +251,12 @@ public final class AppHost: ObservableObject {
         schedule.request()
     }
 
+    // What `work` answers, run on the engine's thread. Not for a caller on the
+    // main actor: it would leave the main thread before it joins the line.
+    private func onThread<T>(_ work: @escaping () -> T) async -> T {
+        await withCheckedContinuation { done in thread.run { done.resume(returning: work()) } }
+    }
+
     /// On the main thread, once Ruby has done and drawn what was asked so far.
     func afterwards(_ then: @escaping () -> Void) { thread.run { DispatchQueue.main.async(execute: then) } }
 
@@ -284,12 +289,10 @@ public final class AppHost: ObservableObject {
     /// records are kept in it, are the library's own.
     func shares(_ list: Releases.List) async -> Bool {
         guard let wanted = list.database, engine.syncs else { return false }
-        return await withCheckedContinuation { done in
-            thread.run {
-                guard self.lender.able(), let plan = self.engine.call("sync_plan", "").flatMap(Self.object),
-                      let schema = plan["fingerprint"] as? String, !schema.isEmpty else { return done.resume(returning: false) }
-                done.resume(returning: wanted == "\(Releases.database)-\(schema)")
-            }
+        return await onThread {
+            guard self.lender.able(), let plan = self.engine.call("sync_plan", "").flatMap(Self.object),
+                  let schema = plan["fingerprint"] as? String, !schema.isEmpty else { return false }
+            return wanted == "\(Releases.database)-\(schema)"
         }
     }
 
@@ -332,7 +335,7 @@ public final class AppHost: ObservableObject {
     /// The pages the library draws, "VERB /path/:param" a line.
     /// Nil when the app could not say.
     func routes() async -> String? {
-        await withCheckedContinuation { done in thread.run { done.resume(returning: self.engine.call("routes", "")) } }
+        await onThread { self.engine.call("routes", "") }
     }
 
     /// One request through the app's own router, controllers and views.
@@ -340,23 +343,21 @@ public final class AppHost: ObservableObject {
     /// known: another account's is not written to.
     func page(_ request: String, of database: String? = nil) async -> HTTPText.Reply? {
         let reading = request.hasPrefix("GET ") || request.hasPrefix("HEAD ")
-        let text: String? = await withCheckedContinuation { done in
-            thread.run {
-                if let database, let open = self.open, open.database != database { return done.resume(returning: nil) }
-                let text = self.engine.call("request", request)
-                if text == nil { self.report() } else if !reading { self.draw() }
-                #if DEBUG
-                if self.developing {
-                    let trouble = text == nil ? self.engine.error() : nil
-                    DispatchQueue.main.async { self.pageTrouble = trouble }
-                }
-                #endif
-                if reading, let text {
-                    let page = String(request.prefix { !$0.isNewline })
-                    if WriteForm.shown(in: text) { self.pagesUnsettled[page] = 5 } else { self.pagesUnsettled[page] = nil }
-                }
-                done.resume(returning: text)
+        let text: String? = await onThread {
+            if self.left(database) { return nil }
+            let text = self.engine.call("request", request)
+            if text == nil { self.report() } else if !reading { self.draw() }
+            #if DEBUG
+            if self.developing {
+                let trouble = text == nil ? self.engine.error() : nil
+                DispatchQueue.main.async { self.pageTrouble = trouble }
             }
+            #endif
+            if reading, let text {
+                let page = String(request.prefix { !$0.isNewline })
+                if WriteForm.shown(in: text) { self.pagesUnsettled[page] = 5 } else { self.pagesUnsettled[page] = nil }
+            }
+            return text
         }
         // What a form wrote goes to the server soon after, as a tap's does.
         if !reading { await MainActor.run { schedule.request() } }
@@ -498,7 +499,7 @@ public final class AppHost: ObservableObject {
                 let reply = Reply(self.exchange(Self.withHeaders("GET \(store.endpoint)/records?\(query)\n", store.headers)))
                 self.thread.run {
                     guard reply.ok, self.open == store else { return self.paged(key, failed: true) }
-                    let input = (try? JSONSerialization.data(withJSONObject: ["key": key, "response": reply.body])).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+                    let input = Self.json(["key": key, "response": reply.body])
                     let kept = self.engine.call("history", input) != nil
                     if !kept { self.report() }
                     self.draw()
@@ -543,11 +544,9 @@ public final class AppHost: ObservableObject {
 
     /// The same from a page's form. Answers what was wrong, or nil.
     func take(_ form: WriteForm, of database: String? = nil) async -> String? {
-        let problem: String? = await withCheckedContinuation { done in
-            thread.run {
-                if let database, let open = self.open, open.database != database { return done.resume(returning: "Another account was opened.") }
-                done.resume(returning: self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides))
-            }
+        let problem: String? = await onThread {
+            if self.left(database) { return "Another account was opened." }
+            return self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides)
         }
         if form.action.sends { await MainActor.run { schedule.request() } }
         return problem
@@ -557,19 +556,16 @@ public final class AppHost: ObservableObject {
     @discardableResult
     private func change(_ action: WriteAction, type: String, id: String, mutation: String, overrides: [String: String]) -> String? {
         let payload: [String: Any] = ["action": "write_" + action.rawValue, "type": type, "id": id, "mutation_id": mutation, "overrides": overrides]
-        let input = (try? JSONSerialization.data(withJSONObject: payload)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        let input = Self.json(payload)
         guard let raw = engine.call("notices", input) else {
             report()
             return engine.error()
         }
-        let response = try? JSONDecoder().decode(SyncNoticesResponse.self, from: Data(raw.utf8))
+        let response = Self.notices(raw)
         let problem = response?.ok == false ? response?.error ?? "The write could not be changed." : nil
         DispatchQueue.main.async {
             if let list = response?.notices { self.notices = list }
-            if let problem {
-                self.status.error = problem
-                self.undrawn = false
-            }
+            if let problem { self.say(problem) }
         }
         draw()
         return problem
@@ -604,7 +600,7 @@ public final class AppHost: ObservableObject {
     #if DEBUG
     /// Once the engine has booted: whether that is the Mac's.
     func develops() async -> Bool {
-        await withCheckedContinuation { done in thread.run { done.resume(returning: self.developing) } }
+        await onThread { self.developing }
     }
 
     private var heardOffline = Development.offline
@@ -624,9 +620,7 @@ public final class AppHost: ObservableObject {
                 self.screenTrouble = DevelopmentEngine.gone
             case .redraw(let number):
                 // What a tap or a pass met with may be what was just put right.
-                self.status.error = ""
-                self.status.syncError = ""
-                self.undrawn = false
+                self.dismissError()
                 self.pageTrouble = nil
                 self.thread.run {
                     self.draw()
@@ -696,10 +690,10 @@ public final class AppHost: ObservableObject {
             guard let store = self.open, self.engine.syncs, self.syncsWithServer else {
                 // Nothing can sync. Say the pass ended, or the schedule
                 // would wait for it and never start another.
-                return self.ended(ok: self.engine.syncs == false || !self.syncsWithServer, pending: 0, offline: false, error: nil, nextRelease: nil)
+                return self.ended(Outcome(ok: !self.engine.syncs || !self.syncsWithServer))
             }
             self.run(store) { outcome in
-                self.ended(ok: outcome.ok, pending: outcome.pending, offline: outcome.offline, error: outcome.error, nextRelease: outcome.nextRelease)
+                self.ended(outcome)
                 // A tap between the fetch and the hand-over changed what the
                 // app wanted to send. It goes out with a pass of its own.
                 if outcome.outdated { DispatchQueue.main.async { self.schedule.request() } }
@@ -710,13 +704,10 @@ public final class AppHost: ObservableObject {
     // Where the stream client should ask, from the app's present cursor, and
     // the database that address belongs to.
     private func streamAddress() async -> (address: String, store: Store)? {
-        await withCheckedContinuation { answer in
-            thread.run {
-                let position = self.position()
-                guard let store = self.open, let cursor = position["cursor"], position["bootstrap"] == "ready" else { return answer.resume(returning: nil) }
-                let who = (position["identity"] ?? "").isEmpty ? "" : "&identity=" + position["identity"]!
-                answer.resume(returning: ("\(store.endpoint)/events?after=\(cursor)\(who)", store))
-            }
+        await onThread {
+            let position = self.position()
+            guard let store = self.open, let cursor = position["cursor"], position["bootstrap"] == "ready" else { return nil }
+            return ("\(store.endpoint)/events?after=\(cursor)\(Self.who(position))", store)
         }
     }
 
@@ -724,19 +715,20 @@ public final class AppHost: ObservableObject {
     // again when it says records changed. An event read for a database that
     // has since been left is not this one's and is dropped.
     func feed(_ event: String, from store: Store) async {
-        await withCheckedContinuation { done in
-            thread.run {
-                guard self.open == store else { return done.resume() }
-                if self.engine.call("stream", event) == nil { self.report() }
-                let signal = NoticeSignal.parse(self.engine.notice())
-                if !signal.syncNotices.isEmpty { self.mergeNotices(signal.syncNotices) }
-                if signal.recordsChanged { self.draw() }
-                done.resume()
-            }
+        await onThread {
+            guard self.open == store else { return }
+            if self.engine.call("stream", event) == nil { self.report() }
+            if self.recordsChanged() { self.draw() }
         }
     }
 
     // Everything below runs on the engine's thread, unless it says otherwise.
+
+    // Whether `database`, when it is given, is not the one now open.
+    private func left(_ database: String?) -> Bool {
+        guard let database, let open else { return false }
+        return open.database != database
+    }
 
     private struct Outcome {
         var ok = false
@@ -777,8 +769,7 @@ public final class AppHost: ObservableObject {
         if needsBootstrap {
             wanted.append("GET \(store.endpoint)/bootstrap\n")
         } else {
-            let who = (position["identity"] ?? "").isEmpty ? "" : "&identity=" + position["identity"]!
-            wanted.append("GET \(store.endpoint)/events?after=\(position["cursor"] ?? "0")&window=0\(who)\n")
+            wanted.append("GET \(store.endpoint)/events?after=\(position["cursor"] ?? "0")&window=0\(Self.who(position))\n")
         }
         network.async {
             var replies: [String: String] = [:]
@@ -804,9 +795,7 @@ public final class AppHost: ObservableObject {
                 let synced = self.engine.call("sync", store.endpoint)
                 self.prepared = nil
                 if synced == nil { outcome.error = self.engine.error() }
-                let signal = NoticeSignal.parse(self.engine.notice())
-                if !signal.syncNotices.isEmpty { self.mergeNotices(signal.syncNotices) }
-                if signal.recordsChanged { self.draw() } else if !push.isEmpty { self.followWrites() }
+                if self.recordsChanged() { self.draw() } else if !push.isEmpty { self.followWrites() }
                 let state = self.position()
                 outcome.pending = Int(state["pending"] ?? "") ?? 0
                 outcome.nextRelease = Self.releaseDelay(from: state)
@@ -819,6 +808,11 @@ public final class AppHost: ObservableObject {
 
     private func hydrateFromShell(_ store: Store, fingerprint: String, then: @escaping (Outcome) -> Void) {
         let grantRequest = "GET \(store.endpoint)/shell?fingerprint=\(fingerprint)\n"
+        // On the engine's thread: no shell, so the rows are asked for.
+        let bootstrap = {
+            guard self.open == store else { return then(Outcome()) }
+            self.run(store, allowShell: false, then: then)
+        }
         network.async {
             // Whose shell it is follows from the account's headers.
             let grantReply = Reply(self.exchange(Self.withHeaders(grantRequest, store.headers)))
@@ -836,10 +830,7 @@ public final class AppHost: ObservableObject {
                   fetched.data.count >= Self.sqliteHeader.count,
                   fetched.data.prefix(Self.sqliteHeader.count) == Self.sqliteHeader
             else {
-                return self.thread.run {
-                    guard self.open == store else { return then(Outcome()) }
-                    self.run(store, allowShell: false, then: then)
-                }
+                return self.thread.run(bootstrap)
             }
             let expectedIdentity = grant["identity"] as? String ?? ""
             let staged = store.database + ".shell.\(UUID().uuidString).tmp"
@@ -849,45 +840,29 @@ public final class AppHost: ObservableObject {
                 try fetched.data.write(to: stagedURL, options: .atomic)
             } catch {
                 Self.removeSQLiteFiles(atPath: staged)
-                return self.thread.run {
-                    guard self.open == store else { return then(Outcome()) }
-                    self.run(store, allowShell: false, then: then)
-                }
+                return self.thread.run(bootstrap)
             }
             self.thread.run {
-                guard self.open == store else {
+                let giveUp = {
                     Self.removeSQLiteFiles(atPath: staged)
-                    return then(Outcome())
+                    bootstrap()
                 }
-                let current = self.position()
-                guard current["bootstrap"] == "needed", self.pending() == 0 else {
-                    Self.removeSQLiteFiles(atPath: staged)
-                    return self.run(store, allowShell: false, then: then)
-                }
+                guard self.open == store, self.position()["bootstrap"] == "needed", self.pending() == 0 else { return giveUp() }
                 // The file is about to be another.
                 self.lender.letGo()
-                guard self.engine.open(database: staged) else {
-                    Self.removeSQLiteFiles(atPath: staged)
-                    return self.run(store, allowShell: false, then: then)
-                }
+                guard self.engine.open(database: staged) else { return giveUp() }
                 let state = self.position()
                 let validCursor = state["bootstrap"] == "ready" && Int(state["cursor"] ?? "") == cursor
                 let validIdentity = expectedIdentity.isEmpty || state["identity"] == expectedIdentity
-                guard validCursor && validIdentity else {
+                guard validCursor && validIdentity, self.promoteShell(staged: staged, to: store.database) else {
                     _ = self.engine.open(database: store.database)
-                    Self.removeSQLiteFiles(atPath: staged)
-                    return self.run(store, allowShell: false, then: then)
-                }
-                guard self.promoteShell(staged: staged, to: store.database) else {
-                    _ = self.engine.open(database: store.database)
-                    Self.removeSQLiteFiles(atPath: staged)
-                    return self.run(store, allowShell: false, then: then)
+                    return giveUp()
                 }
                 self.draw()
                 self.widgetsChanged()
                 DispatchQueue.main.async { self.replaced?() }
                 // Hydrated and drawn; schedule an immediate catch-up pass from the shell's cursor.
-                then(Outcome(ok: true, pending: self.pending(), offline: false, outdated: true, error: nil, nextRelease: self.nextRelease()))
+                then(Outcome(ok: true, pending: self.pending(), outdated: true, nextRelease: self.nextRelease()))
             }
         }
     }
@@ -899,7 +874,7 @@ public final class AppHost: ObservableObject {
         do {
             if hadTarget {
                 try fm.moveItem(atPath: target, toPath: backup)
-                for suffix in ["-wal", "-shm", "-journal"] {
+                for suffix in Self.companions {
                     try? fm.removeItem(atPath: target + suffix)
                 }
             }
@@ -923,21 +898,24 @@ public final class AppHost: ObservableObject {
         }
     }
 
+    // What SQLite keeps beside a database file.
+    private static let companions = ["-wal", "-shm", "-journal"]
+
     private static func removeSQLiteFiles(atPath path: String) {
         let fm = FileManager.default
-        for suffix in ["", "-wal", "-shm", "-journal"] {
+        for suffix in [""] + companions {
             try? fm.removeItem(atPath: path + suffix)
         }
     }
 
-    private func ended(ok: Bool, pending: Int, offline: Bool, error: String?, nextRelease: TimeInterval?) {
+    private func ended(_ outcome: Outcome) {
         draw()
         DispatchQueue.main.async {
             self.fetchingFirst = false
-            self.status.pending = pending
-            self.status.offline = offline
-            if let error { self.status.syncError = error } else if ok { self.status.syncError = "" }
-            self.schedule.finished(ok: ok, pending: pending, nextRelease: nextRelease)
+            self.status.pending = outcome.pending
+            self.status.offline = outcome.offline
+            if let error = outcome.error { self.status.syncError = error } else if outcome.ok { self.status.syncError = "" }
+            self.schedule.finished(ok: outcome.ok, pending: outcome.pending, nextRelease: outcome.nextRelease)
             let waiting = self.refreshing
             self.refreshing = []
             waiting.forEach { $0() }
@@ -950,8 +928,7 @@ public final class AppHost: ObservableObject {
     // that has never synced has nothing to show yet.
     private func arrive(at route: Route, another: Bool) {
         let drawn = engine.call("render", route.input()).flatMap { try? Node(json: $0) }
-        let pos = engine.syncs ? position() : [:]
-        let first = engine.syncs && syncsWithServer && pos["bootstrap"] == "needed"
+        let (pos, first) = opened()
         loadNoticesIfNeeded(from: pos)
         if another {
             pagesUnsettled = [:]
@@ -1004,12 +981,24 @@ public final class AppHost: ObservableObject {
         return fields
     }
 
+    /// Where a database just opened is, and whether its first sync is to come.
+    private func opened() -> (position: [String: String], first: Bool) {
+        let position = engine.syncs ? position() : [:]
+        return (position, syncsWithServer && position["bootstrap"] == "needed")
+    }
+
     private func pending() -> Int {
         Int(position()["pending"] ?? "") ?? 0
     }
 
     private func nextRelease() -> TimeInterval? {
         Self.releaseDelay(from: position())
+    }
+
+    // Whose events are asked for, when the app knows.
+    private static func who(_ position: [String: String]) -> String {
+        let identity = position["identity"] ?? ""
+        return identity.isEmpty ? "" : "&identity=" + identity
     }
 
     private static func releaseDelay(from state: [String: String]) -> TimeInterval? {
@@ -1058,27 +1047,27 @@ public final class AppHost: ObservableObject {
 
     private func report() {
         let message = engine.error()
-        DispatchQueue.main.async {
-            self.status.error = message
-            self.undrawn = false
-        }
+        DispatchQueue.main.async { self.say(message) }
+    }
+
+    // On the main thread. It stays until it is dismissed.
+    private func say(_ error: String) {
+        status.error = error
+        undrawn = false
     }
 
     private func resolveNotice(_ action: String, id: String, overrides: [String: String]) {
         let payload: [String: Any] = ["action": action, "id": id, "overrides": overrides]
-        let input = (try? JSONSerialization.data(withJSONObject: payload)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+        let input = Self.json(payload)
         thread.run {
             guard let raw = self.engine.call("notices", input) else {
                 self.report()
                 return
             }
-            if let response = try? JSONDecoder().decode(SyncNoticesResponse.self, from: Data(raw.utf8)) {
+            if let response = Self.notices(raw) {
                 DispatchQueue.main.async {
                     if let list = response.notices { self.notices = list }
-                    if !response.ok, let message = response.error {
-                        self.status.error = message
-                        self.undrawn = false
-                    }
+                    if !response.ok, let message = response.error { self.say(message) }
                 }
             }
             self.draw()
@@ -1095,9 +1084,17 @@ public final class AppHost: ObservableObject {
             return
         }
         guard let raw = engine.call("notices", "{\"action\":\"list\"}"),
-              let response = try? JSONDecoder().decode(SyncNoticesResponse.self, from: Data(raw.utf8)),
+              let response = Self.notices(raw),
               let list = response.notices else { return }
         DispatchQueue.main.async { self.notices = list }
+    }
+
+    // Whether the last call says records changed. The notices that came
+    // with it are taken in.
+    private func recordsChanged() -> Bool {
+        let signal = NoticeSignal.parse(engine.notice())
+        if !signal.syncNotices.isEmpty { mergeNotices(signal.syncNotices) }
+        return signal.recordsChanged
     }
 
     private func mergeNotices(_ incoming: [SyncNotice]) {
@@ -1109,6 +1106,14 @@ public final class AppHost: ObservableObject {
             }
             self.notices = merged
         }
+    }
+
+    private static func notices(_ raw: String) -> SyncNoticesResponse? {
+        try? JSONDecoder().decode(SyncNoticesResponse.self, from: Data(raw.utf8))
+    }
+
+    private static func json(_ object: [String: Any]) -> String {
+        (try? JSONSerialization.data(withJSONObject: object)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
     }
 
     private static func object(_ json: String) -> [String: Any]? {
