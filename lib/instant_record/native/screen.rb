@@ -124,9 +124,7 @@ module InstantRecord
       end
 
       def section(title = "")
-        node = add("section")
-        node.text = title
-        inside(node) { yield }
+        inside(add("section", title)) { yield }
       end
 
       # One line of a list. `id` is the record it shows, which is how the list
@@ -159,8 +157,7 @@ module InstantRecord
       # text. `lines` is the most lines it may take, or 0 for as many as it
       # needs.
       def text(value, style: "", tone: "", lines: 0)
-        node = add("text")
-        node.text = value
+        node = add("text", value)
         node.set("style", style)
         node.set("tone", tone)
         node.set("lines", lines.to_s) if lines > 0
@@ -170,8 +167,7 @@ module InstantRecord
       # A moment, as ISO 8601. The phone writes it out in its own language and
       # time zone. `style` and `tone` are as for text.
       def date(iso8601, style: "", tone: "")
-        node = add("date")
-        node.text = iso8601
+        node = add("date", iso8601)
         node.set("style", style)
         node.set("tone", tone)
         node
@@ -182,8 +178,7 @@ module InstantRecord
       # symbol for it and says its name aloud. A name it does not know is
       # used as the platform's own, such as "envelope.badge".
       def image(name, tone: "")
-        node = add("image")
-        node.text = name
+        node = add("image", name)
         node.set("tone", tone)
         node
       end
@@ -234,8 +229,7 @@ module InstantRecord
       # A view written in SwiftUI (or Compose), by the name the app registered
       # it under. The block hands it typed props.
       def swift(name)
-        node = add("swift")
-        node.text = name
+        node = add("swift", name)
         inside(node) { yield } if block_given?
         node
       end
@@ -245,16 +239,13 @@ module InstantRecord
       # left, so it stands beside a list and not in one. Needs the network, and
       # an app that was given its server (HybridHost, or AppHost's `site`).
       def web(path)
-        node = add("web")
-        node.text = path
-        node
+        add("web", path)
       end
 
       # Platform-neutral alias for `swift`: hands typed props to a registered
       # native component.
       def component(name)
-        node = add("swift")
-        node.text = name
+        node = add("swift", name)
         inside(node) { yield } if block_given?
         node
       end
@@ -322,8 +313,7 @@ module InstantRecord
       # box is emptied once that action has been performed. A button beside a
       # field cannot be pressed while every field of the screen is blank.
       def field(name, label: "", value: "", multiline: false)
-        node = add("field")
-        node.text = value
+        node = add("field", value)
         node.set("name", name)
         node.set("label", label)
         node.set("multiline", "true") if multiline
@@ -354,13 +344,11 @@ module InstantRecord
 
       # A slider says where the finger left it.
       def slider(name, label: "", value: "", min: "0", max: "1", step: "0.01", action: "", args: Node.strings)
-        node = control("slider", name, label, value, action, args)
-        bounds(node, min, max, step)
+        bounds(control("slider", name, label, value, action, args), min, max, step)
       end
 
       def stepper(name, label: "", value: "0", min: "0", max: "100", step: "1", action: "", args: Node.strings)
-        node = control("stepper", name, label, value, action, args)
-        bounds(node, min, max, step)
+        bounds(control("stepper", name, label, value, action, args), min, max, step)
       end
 
       # One of several `option`s. `style` is "menu", "segmented" or "inline".
@@ -371,8 +359,7 @@ module InstantRecord
       end
 
       def option(label, value)
-        node = add("option")
-        node.text = label
+        node = add("option", label)
         node.set("value", value)
         node
       end
@@ -393,16 +380,14 @@ module InstantRecord
 
       # Without a `value` it turns, for work with no known end.
       def progress(label = "", value: "", total: "1")
-        node = add("progress")
-        node.text = label
+        node = add("progress", label)
         node.set("value", value)
         node.set("total", total)
         node
       end
 
       def gauge(label, value:, total: "1")
-        node = add("gauge")
-        node.text = label
+        node = add("gauge", label)
         node.set("value", value)
         node.set("total", total)
         node
@@ -414,8 +399,7 @@ module InstantRecord
 
       # Words beside an icon.
       def labeled(text, image:)
-        node = add("label")
-        node.text = text
+        node = add("label", text)
         node.set("image", image)
         node
       end
@@ -423,27 +407,23 @@ module InstantRecord
       # A picture from the web, or from the app's server by its path. `label`
       # is what it is called aloud.
       def picture(url, label: "", height: "")
-        node = add("picture")
-        media(node, url, label, height)
+        media(add("picture"), url, label, height)
       end
 
       # A button that opens the share sheet.
       def share_link(text, url:)
-        node = add("share")
-        node.text = text
+        node = add("share", text)
         node.set("url", url)
         node
       end
 
       def video(url, height: "")
-        node = add("video")
-        media(node, url, "", height)
+        media(add("video"), url, "", height)
       end
 
       # A 3D model, a USDZ, that a finger turns.
       def model_3d(url, label: "", height: "")
-        node = add("model")
-        media(node, url, label, height)
+        media(add("model"), url, label, height)
       end
 
       # `style` is "bar", "line", "area", "point" or "pie". The block holds
@@ -456,8 +436,7 @@ module InstantRecord
       end
 
       def point(label, value, series: "")
-        node = add("point")
-        node.text = label
+        node = add("point", label)
         node.set("value", value)
         node.set("series", series)
         node
@@ -471,8 +450,7 @@ module InstantRecord
       end
 
       def pin(label, latitude:, longitude:)
-        node = add("pin")
-        node.text = label
+        node = add("pin", label)
         node.set("latitude", latitude)
         node.set("longitude", longitude)
         node
@@ -496,8 +474,7 @@ module InstantRecord
 
       # With a `name` that is a local's, it is open while that is "true".
       def disclosure(label, name: "")
-        node = add("disclosure")
-        node.text = label
+        node = add("disclosure", label)
         node.set("name", name)
         inside(node) { yield }
       end
@@ -554,16 +531,14 @@ module InstantRecord
       end
 
       def popover(label, image: "")
-        node = add("popover")
-        node.text = label
+        node = add("popover", label)
         node.set("image", image)
         inside(node) { yield }
       end
 
       # What stands where there is nothing yet.
       def empty_state(title, image:, note: "")
-        node = add("empty")
-        node.text = title
+        node = add("empty", title)
         node.set("image", image)
         node.set("note", note)
         inside(node) { yield } if block_given?
@@ -571,21 +546,17 @@ module InstantRecord
       end
 
       def group_box(title = "")
-        node = add("group")
-        node.text = title
-        inside(node) { yield }
+        inside(add("group", title)) { yield }
       end
 
       def labeled_value(label, value)
-        node = add("labeled")
-        node.text = label
+        node = add("labeled", label)
         node.set("value", value)
         node
       end
 
       def web_link(label, url:)
-        node = add("web-link")
-        node.text = label
+        node = add("web-link", label)
         node.set("url", url)
         node
       end
@@ -691,15 +662,13 @@ module InstantRecord
       end
 
       def qr_code(text, width: "160")
-        node = add("code")
-        node.text = text
+        node = add("code", text)
         node.set("width", width)
         node
       end
 
       def audio_player(label, url:)
-        node = add("audio")
-        node.text = label
+        node = add("audio", label)
         node.set("url", url)
         node
       end
@@ -711,8 +680,7 @@ module InstantRecord
 
       # A round picture, or the initials of `name`.
       def avatar_image(name, url: "", width: "40")
-        node = add("avatar")
-        node.text = name
+        node = add("avatar", name)
         node.set("url", url)
         node.set("width", width)
         node
@@ -726,8 +694,7 @@ module InstantRecord
       end
 
       def notice_banner(text, image: "info.circle", color: "tint")
-        node = add("banner")
-        node.text = text
+        node = add("banner", text)
         node.set("image", image)
         node.set("color", color)
         node
@@ -764,8 +731,7 @@ module InstantRecord
       end
 
       def copy_button(label, value)
-        node = add("copy")
-        node.text = label
+        node = add("copy", label)
         node.set("value", value)
         node
       end
@@ -838,8 +804,7 @@ module InstantRecord
 
       # A dot for each page. A tap or a VoiceOver swipe goes to it.
       def carousel_dots(name, count, label: "Page")
-        node = add("dots")
-        node.text = label
+        node = add("dots", label)
         node.set("name", name)
         node.set("count", count)
         node
@@ -859,8 +824,7 @@ module InstantRecord
       private
 
       def control(kind, name, label, value, action, args)
-        node = add(kind)
-        node.text = label
+        node = add(kind, label)
         node.action = action
         node.args = args
         node.set("name", name)
@@ -882,8 +846,9 @@ module InstantRecord
         node
       end
 
-      def add(kind)
+      def add(kind, text = "")
         node = Node.new(kind)
+        node.text = text
         @open.last.children << node
         node
       end
@@ -903,10 +868,9 @@ module InstantRecord
       end
 
       def typed(name, type, value)
-        node = add("prop")
+        node = add("prop", value)
         node.set("name", name)
         node.set("type", type)
-        node.text = value
         node
       end
     end
