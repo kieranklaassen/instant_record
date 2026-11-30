@@ -1,4 +1,5 @@
 require "prism"
+require_relative "fast_visitor"
 require_relative "runner"
 
 module InstantRecord
@@ -389,7 +390,7 @@ module InstantRecord
         offsets
       end
 
-      class Collector < Prism::Visitor
+      class Collector < FastVisitor
         attr_reader :source_bytes
 
         def initialize(lowerer, source, edits, is_client:, has_browser:, has_scoped:, has_syncable:, source_bytes:, candidate_offsets:)
@@ -409,36 +410,6 @@ module InstantRecord
           else
             @candidate_offsets = nil
           end
-        end
-
-        # Leaf nodes with zero children: skip Prism::Visitor's each_child_node call.
-        def visit_local_variable_read_node(_); end
-        def visit_symbol_node(_); end
-        def visit_string_node(_); end
-        def visit_integer_node(_); end
-        def visit_constant_read_node(_); end
-        def visit_instance_variable_read_node(_); end
-        def visit_self_node(_); end
-        def visit_nil_node(_); end
-        def visit_true_node(_); end
-        def visit_false_node(_); end
-        def visit_required_parameter_node(_); end
-        def visit_local_variable_target_node(_); end
-        def visit_instance_variable_target_node(_); end
-        def visit_constant_target_node(_); end
-        def visit_float_node(_); end
-        def visit_regular_expression_node(_); end
-        def visit_global_variable_read_node(_); end
-        def visit_class_variable_read_node(_); end
-        def visit_required_keyword_parameter_node(_); end
-        def visit_rest_parameter_node(_); end
-        def visit_keyword_rest_parameter_node(_); end
-        def visit_block_parameter_node(_); end
-        def visit_block_local_variable_node(_); end
-
-        # Hot container nodes: traverse fields directly and prune ranges with no candidates.
-        def visit_program_node(node)
-          node.statements.accept(self)
         end
 
         def visit_statements_node(node)
@@ -501,56 +472,13 @@ module InstantRecord
           visit_value_returning_body(node.body)
         end
 
-        def visit_arguments_node(node)
-          node.arguments.each { |a| a.accept(self) }
-        end
-
-        def visit_assoc_node(node)
-          node.key.accept(self)
-          node.value.accept(self)
-        end
-
-        def visit_keyword_hash_node(node)
-          node.elements.each { |e| e.accept(self) }
-        end
-
-        def visit_hash_node(node)
-          node.elements.each { |e| e.accept(self) }
-        end
-
-        def visit_array_node(node)
-          node.elements.each { |e| e.accept(self) }
-        end
-
-        def visit_local_variable_write_node(node)
-          node.value.accept(self)
-        end
-
-        def visit_instance_variable_write_node(node)
-          node.value.accept(self)
-        end
-
-        def visit_constant_path_node(node)
-          node.parent&.accept(self)
-        end
-
-        def visit_interpolated_string_node(node)
-          node.parts.each { |p| p.accept(self) }
-        end
-
-        def visit_embedded_statements_node(node)
-          node.statements&.accept(self)
-        end
-
         def visit_class_node(node)
           if @candidate_offsets
             loc = node.location
             return unless has_candidate_in?(loc.start_offset, loc.end_offset)
           end
 
-          node.constant_path.accept(self)
-          node.superclass&.accept(self)
-          node.body&.accept(self)
+          super
         end
 
         def visit_module_node(node)
@@ -559,8 +487,7 @@ module InstantRecord
             return unless has_candidate_in?(loc.start_offset, loc.end_offset)
           end
 
-          node.constant_path.accept(self)
-          node.body&.accept(self)
+          super
         end
 
         def visit_begin_node(node)
@@ -569,46 +496,7 @@ module InstantRecord
             return unless has_candidate_in?(loc.start_offset, loc.end_offset)
           end
 
-          node.statements&.accept(self)
-          node.rescue_clause&.accept(self)
-          node.else_clause&.accept(self)
-          node.ensure_clause&.accept(self)
-        end
-
-        def visit_rescue_node(node)
-          node.exceptions.each { |e| e.accept(self) }
-          node.reference&.accept(self)
-          node.statements&.accept(self)
-          node.subsequent&.accept(self)
-        end
-
-        def visit_else_node(node)
-          node.statements&.accept(self)
-        end
-
-        def visit_ensure_node(node)
-          node.statements&.accept(self)
-        end
-
-        def visit_return_node(node)
-          node.arguments&.accept(self)
-        end
-
-        def visit_parameters_node(node)
-          node.optionals.each { |o| o.accept(self) }
-          node.keywords.each { |k| k.accept(self) }
-        end
-
-        def visit_optional_parameter_node(node)
-          node.value.accept(self)
-        end
-
-        def visit_optional_keyword_parameter_node(node)
-          node.value.accept(self)
-        end
-
-        def visit_block_parameters_node(node)
-          node.parameters&.accept(self)
+          super
         end
 
         # Target nodes that may produce edits (the walk does not descend below an edit).
@@ -657,6 +545,7 @@ module InstantRecord
             end
           end
 
+          # Not `super`: calls are most of the walk, and the extra dispatch shows.
           node.receiver&.accept(self)
           node.arguments&.accept(self)
           node.block&.accept(self)
@@ -684,9 +573,7 @@ module InstantRecord
             end
           end
 
-          node.predicate.accept(self)
-          node.statements&.accept(self)
-          node.subsequent&.accept(self)
+          super(node)
         end
 
         def visit_unless_node(node, removable = false)
@@ -703,9 +590,7 @@ module InstantRecord
             end
           end
 
-          node.predicate.accept(self)
-          node.statements&.accept(self)
-          node.else_clause&.accept(self)
+          super(node)
         end
 
         def visit_and_node(node)
@@ -717,8 +602,7 @@ module InstantRecord
             end
           end
 
-          node.left.accept(self)
-          node.right.accept(self)
+          super
         end
 
         def visit_or_node(node)
@@ -730,8 +614,7 @@ module InstantRecord
             end
           end
 
-          node.left.accept(self)
-          node.right.accept(self)
+          super
         end
 
         private
