@@ -185,6 +185,13 @@ public actor FileStore {
         var addedAt: TimeInterval
         var usedAt: TimeInterval
 
+        /// An `attach` that never finished.
+        var torn: Bool { !complete && !uploaded }
+
+        func isSameRecord(as other: StoredMeta) -> Bool {
+            type == other.type && id == other.id
+        }
+
         func shown() -> FileMetadata {
             FileMetadata(
                 type: type,
@@ -353,15 +360,11 @@ public actor FileStore {
             try ensureRoom(for: meta, bytesToWrite: size)
             do {
                 dropRecord(type: type, id: id)
-                let folder = try recordFolder(type: type, id: id, create: true)
+                let folder = try createRecordFolder(type: type, id: id)
                 try writeMeta(meta, in: folder)
                 let partialURL = folder.appendingPathComponent(Self.partialFileName)
-                let contentURL = folder.appendingPathComponent(Self.contentFileName)
                 try writePartial(partialURL)
-                if fileManager.fileExists(atPath: contentURL.path) {
-                    try fileManager.removeItem(at: contentURL)
-                }
-                try fileManager.moveItem(at: partialURL, to: contentURL)
+                let contentURL = try keepPartial(partialURL, in: folder)
                 meta.received = size
                 meta.complete = true
                 try writeMeta(meta, in: folder)
@@ -496,16 +499,16 @@ public actor FileStore {
 
     @discardableResult
     public func prune(type: String, keepingIds: Set<String>) async -> Int {
-        let gone = allMetas().filter { $0.type == type && !keepingIds.contains($0.id) }
-        for meta in gone {
-            await remove(type: meta.type, id: meta.id)
-        }
-        return gone.count
+        await removeAll { $0.type == type && !keepingIds.contains($0.id) }
     }
 
     @discardableResult
     public func clear(type: String? = nil) async -> Int {
-        let gone = allMetas().filter { type == nil || $0.type == type }
+        await removeAll { type == nil || $0.type == type }
+    }
+
+    private func removeAll(where isGone: (StoredMeta) -> Bool) async -> Int {
+        let gone = allMetas().filter(isGone)
         for meta in gone {
             await remove(type: meta.type, id: meta.id)
         }
@@ -522,14 +525,14 @@ public actor FileStore {
     /// Remove torn partials left behind by an interrupted `attach`.
     @discardableResult
     public func tidy() -> Int {
-        let dead = allMetas(includeTorn: true).filter { !$0.complete && !$0.uploaded }
+        let dead = allMetas(includeTorn: true).filter(\.torn)
         var removed = 0
         for meta in dead {
             let key = Self.recordKey(meta.type, meta.id)
             guard tryLockRecord(key) else { continue }
             defer { unlockRecord(key) }
             if let current = readMeta(type: meta.type, id: meta.id, includeTorn: true),
-               !current.complete && !current.uploaded {
+               current.torn {
                 dropRecord(type: meta.type, id: meta.id)
                 removed += 1
             }
@@ -581,7 +584,7 @@ public actor FileStore {
         let base = "\(endpoint)/files/\(Self.urlSegment(type))/\(Self.urlSegment(id))\(suffix)"
         guard var components = URLComponents(string: base) else { return nil }
         var items: [URLQueryItem] = []
-        if let scope, !scope.isEmpty {
+        if let scope {
             items.append(URLQueryItem(name: "scope", value: scope))
         }
         for (name, value) in query {
@@ -610,23 +613,15 @@ public actor FileStore {
             if let existing = readMeta(type: type, id: id), existing.uploaded && !existing.complete {
                 meta = existing
             } else {
-                guard let headURL = serverURL(type: type, id: id) else { throw FileStoreError.invalidURL }
-                var headRequest = URLRequest(url: headURL)
-                headRequest.httpMethod = "HEAD"
+                let headRequest = try request("HEAD", type: type, id: id)
                 let (_, headResponse) = try await client.send(headRequest)
-                if headResponse.statusCode == 404 {
-                    throw FileStoreError.fileMissing(type: type, id: id)
-                }
-                guard (200..<300).contains(headResponse.statusCode) else {
-                    throw FileStoreError.httpError(status: headResponse.statusCode, message: nil)
-                }
+                try requireFile(headResponse, type: type, id: id)
                 let size = headResponse.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) ?? 0
                 guard size > 0 else {
                     throw FileStoreError.httpError(status: headResponse.statusCode, message: "The server gave no size for \(type) \(id)")
                 }
                 let contentType = headResponse.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
                 let advertised = headResponse.value(forHTTPHeaderField: "X-Instant-Record-Chunk-Size").flatMap(Int.init)
-                let piece = advertised.flatMap { $0 > 0 ? min(chunkSize, $0) : nil } ?? chunkSize
                 let timestamp = now().timeIntervalSince1970
                 dropRecord(type: type, id: id)
                 meta = StoredMeta(
@@ -635,7 +630,7 @@ public actor FileStore {
                     name: "",
                     contentType: contentType,
                     size: size,
-                    piece: piece,
+                    piece: Self.narrowed(chunkSize, to: advertised),
                     received: 0,
                     upload: nil,
                     complete: false,
@@ -647,9 +642,8 @@ public actor FileStore {
                 )
             }
 
-            let folder = try recordFolder(type: type, id: id, create: true)
+            let folder = try createRecordFolder(type: type, id: id)
             let partialURL = folder.appendingPathComponent(Self.partialFileName)
-            let contentURL = folder.appendingPathComponent(Self.contentFileName)
 
             let diskSize = fileSize(at: partialURL)
             let committed = min(meta.received, diskSize)
@@ -677,18 +671,13 @@ public actor FileStore {
                 let to = min(from + Int64(meta.piece), meta.size) - 1
                 let expected = Int(to - from + 1)
 
-                guard let getURL = serverURL(type: type, id: id) else { throw FileStoreError.invalidURL }
-                var request = URLRequest(url: getURL)
-                request.httpMethod = "GET"
-                request.setValue("bytes=\(from)-\(to)", forHTTPHeaderField: "Range")
-                let (body, response) = try await client.send(request)
+                var getRequest = try request("GET", type: type, id: id)
+                getRequest.setValue("bytes=\(from)-\(to)", forHTTPHeaderField: "Range")
+                let (body, response) = try await client.send(getRequest)
                 if response.statusCode == 404 {
                     dropRecord(type: type, id: id)
-                    throw FileStoreError.fileMissing(type: type, id: id)
                 }
-                guard (200..<300).contains(response.statusCode) else {
-                    throw FileStoreError.httpError(status: response.statusCode, message: nil)
-                }
+                try requireFile(response, type: type, id: id)
                 var pieceData = body
                 if response.statusCode == 200 && Int64(body.count) == meta.size {
                     pieceData = body.subdata(in: Int(from)..<Int(to + 1))
@@ -706,15 +695,11 @@ public actor FileStore {
                 meta.received = to + 1
                 try writeMeta(meta, in: folder)
 
-                let progress = TransferProgress(transferred: meta.received, size: meta.size)
-                onProgress?(progress)
+                onProgress?(TransferProgress(transferred: meta.received, size: meta.size))
                 emit(.progress(type: type, id: id, transferred: meta.received, size: meta.size))
             }
 
-            if fileManager.fileExists(atPath: contentURL.path) {
-                try fileManager.removeItem(at: contentURL)
-            }
-            try fileManager.moveItem(at: partialURL, to: contentURL)
+            let contentURL = try keepPartial(partialURL, in: folder)
             meta.complete = true
             meta.usedAt = now().timeIntervalSince1970
             try writeMeta(meta, in: folder)
@@ -726,17 +711,43 @@ public actor FileStore {
     }
 
     private func fetchWholeUncached(type: String, id: String) async throws -> Data {
-        guard let url = serverURL(type: type, id: id) else { throw FileStoreError.invalidURL }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        let (data, response) = try await client.send(request)
-        if response.statusCode == 404 {
-            throw FileStoreError.fileMissing(type: type, id: id)
+        let (data, response) = try await client.send(request("GET", type: type, id: id))
+        try requireFile(response, type: type, id: id)
+        return data
+    }
+
+    private func request(
+        _ method: String,
+        type: String,
+        id: String,
+        query: [(String, String)] = [],
+        suffix: String = ""
+    ) throws -> URLRequest {
+        guard let url = serverURL(type: type, id: id, query: query, suffix: suffix) else {
+            throw FileStoreError.invalidURL
         }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        return request
+    }
+
+    private func requireSuccess(_ response: HTTPURLResponse) throws {
         guard (200..<300).contains(response.statusCode) else {
             throw FileStoreError.httpError(status: response.statusCode, message: nil)
         }
-        return data
+    }
+
+    private func requireFile(_ response: HTTPURLResponse, type: String, id: String) throws {
+        if response.statusCode == 404 {
+            throw FileStoreError.fileMissing(type: type, id: id)
+        }
+        try requireSuccess(response)
+    }
+
+    /// The server may ask for smaller pieces, never larger ones.
+    private static func narrowed(_ step: Int, to advertised: Int?) -> Int {
+        guard let advertised, advertised > 0 else { return step }
+        return min(step, advertised)
     }
 
     private func drain() async -> FileSyncResult {
@@ -767,27 +778,22 @@ public actor FileStore {
               let uploadToken = meta.upload else {
             return false
         }
-        guard let standingURL = serverURL(
+        let standingRequest = try request(
+            "GET",
             type: meta.type,
             id: meta.id,
             query: [("upload", uploadToken)],
             suffix: "/upload"
-        ) else {
-            throw FileStoreError.invalidURL
-        }
-        var standingRequest = URLRequest(url: standingURL)
-        standingRequest.httpMethod = "GET"
+        )
         let (standingData, standingResponse) = try await client.send(standingRequest)
         if standingResponse.statusCode == 404 {
             return false
         }
-        guard (200..<300).contains(standingResponse.statusCode) else {
-            throw FileStoreError.httpError(status: standingResponse.statusCode, message: nil)
-        }
+        try requireSuccess(standingResponse)
         let initial = try JSONDecoder().decode(UploadStanding.self, from: standingData)
         var complete = initial.complete
         var offset = initial.offset
-        var step = initial.chunkSize.flatMap { $0 > 0 ? min(chunkSize, $0) : nil } ?? chunkSize
+        var step = Self.narrowed(chunkSize, to: initial.chunkSize)
 
         var turns = 0
         while !complete {
@@ -797,15 +803,12 @@ public actor FileStore {
 
             let length = Int(min(Int64(step), meta.size - offset))
             let pieceData = try readSlice(from: contentURL, offset: offset, length: length)
-            guard let putURL = serverURL(
+            var putRequest = try request(
+                "PUT",
                 type: meta.type,
                 id: meta.id,
                 query: [("upload", uploadToken), ("offset", String(offset)), ("size", String(meta.size))]
-            ) else {
-                throw FileStoreError.invalidURL
-            }
-            var putRequest = URLRequest(url: putURL)
-            putRequest.httpMethod = "PUT"
+            )
             putRequest.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             putRequest.httpBody = pieceData
 
@@ -813,36 +816,25 @@ public actor FileStore {
             switch replyResponse.statusCode {
             case 404:
                 return false
-            case 409:
-                let conflict = try JSONDecoder().decode(UploadStanding.self, from: replyData)
-                offset = conflict.offset
-                if let serverChunk = conflict.chunkSize, serverChunk > 0 {
-                    step = min(step, serverChunk)
-                }
-                continue
-            case 413:
+            case 400, 413, 415, 422:
                 let payload = try? JSONDecoder().decode(ErrorPayload.self, from: replyData)
-                if let serverChunk = payload?.chunkSize, serverChunk > 0, serverChunk < step {
-                    step = serverChunk
-                    continue
+                if replyResponse.statusCode == 413 {
+                    let smaller = Self.narrowed(step, to: payload?.chunkSize)
+                    if smaller < step {
+                        step = smaller
+                        continue
+                    }
                 }
-                let reason = payload?.error ?? "refused (413)"
-                _ = try await mark(type: meta.type, id: meta.id) { $0.failed = reason }
-                emit(.failed(type: meta.type, id: meta.id, reason: reason))
-                return false
-            case 400, 415, 422:
-                let payload = try? JSONDecoder().decode(ErrorPayload.self, from: replyData)
                 let reason = payload?.error ?? "refused (\(replyResponse.statusCode))"
                 _ = try await mark(type: meta.type, id: meta.id) { $0.failed = reason }
                 emit(.failed(type: meta.type, id: meta.id, reason: reason))
                 return false
-            case 200..<300:
-                let accepted = try JSONDecoder().decode(UploadStanding.self, from: replyData)
-                complete = accepted.complete
-                offset = accepted.offset
-                if let serverChunk = accepted.chunkSize, serverChunk > 0 {
-                    step = min(step, serverChunk)
-                }
+            case 409, 200..<300:
+                let standing = try JSONDecoder().decode(UploadStanding.self, from: replyData)
+                offset = standing.offset
+                step = Self.narrowed(step, to: standing.chunkSize)
+                if replyResponse.statusCode == 409 { continue }
+                complete = standing.complete
                 emit(.progress(type: meta.type, id: meta.id, transferred: offset, size: meta.size))
             default:
                 throw FileStoreError.httpError(status: replyResponse.statusCode, message: nil)
@@ -859,7 +851,7 @@ public actor FileStore {
     private func ensureRoom(for keep: StoredMeta, bytesToWrite: Int64) throws {
         guard bytesToWrite > 0, let budget else { return }
         let others = allMetas(includeTorn: true)
-            .filter { !($0.type == keep.type && $0.id == keep.id) }
+            .filter { !$0.isSameRecord(as: keep) }
             .reduce(Int64(0)) { $0 + $1.size }
         let over = others + keep.size - budget
         guard over > 0 else { return }
@@ -873,9 +865,7 @@ public actor FileStore {
         guard bytes > 0 else { return 0 }
         let droppable = allMetas()
             .filter { meta in
-                meta.uploaded
-                    && !meta.pinned
-                    && !(keep != nil && meta.type == keep!.type && meta.id == keep!.id)
+                meta.uploaded && !meta.pinned && keep.map(meta.isSameRecord) != true
             }
             .sorted { lhs, rhs in
                 if lhs.complete != rhs.complete {
@@ -916,12 +906,20 @@ public actor FileStore {
             .appendingPathComponent(Self.safe(id), isDirectory: true)
     }
 
-    private func recordFolder(type: String, id: String, create: Bool) throws -> URL {
+    private func createRecordFolder(type: String, id: String) throws -> URL {
         let folder = recordFolderURL(type: type, id: id)
-        if create {
-            try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-        }
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder
+    }
+
+    /// Makes the finished partial the record's content.
+    private func keepPartial(_ partialURL: URL, in folder: URL) throws -> URL {
+        let contentURL = folder.appendingPathComponent(Self.contentFileName)
+        if fileManager.fileExists(atPath: contentURL.path) {
+            try fileManager.removeItem(at: contentURL)
+        }
+        try fileManager.moveItem(at: partialURL, to: contentURL)
+        return contentURL
     }
 
     private func writeMeta(_ meta: StoredMeta, in folder: URL) throws {
@@ -939,33 +937,23 @@ public actor FileStore {
               let meta = try? JSONDecoder().decode(StoredMeta.self, from: data) else {
             return nil
         }
-        return (includeTorn || meta.complete || meta.uploaded) ? meta : nil
+        return (includeTorn || !meta.torn) ? meta : nil
     }
 
     private func allMetas(includeTorn: Bool = false) -> [StoredMeta] {
-        guard let typeFolders = try? fileManager.contentsOfDirectory(
-            at: root,
+        visibleContents(of: root)
+            .filter { $0.lastPathComponent.hasPrefix("type-") }
+            .flatMap(visibleContents)
+            .compactMap { readMeta(in: $0, includeTorn: includeTorn) }
+    }
+
+    private func visibleContents(of folder: URL) -> [URL] {
+        let contents = try? fileManager.contentsOfDirectory(
+            at: folder,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-        var found: [StoredMeta] = []
-        for typeFolder in typeFolders where typeFolder.lastPathComponent.hasPrefix("type-") {
-            guard let recordFolders = try? fileManager.contentsOfDirectory(
-                at: typeFolder,
-                includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ) else {
-                continue
-            }
-            for folder in recordFolders {
-                if let meta = readMeta(in: folder, includeTorn: includeTorn) {
-                    found.append(meta)
-                }
-            }
-        }
-        return found
+        )
+        return contents ?? []
     }
 
     private func dropRecord(type: String, id: String) {
