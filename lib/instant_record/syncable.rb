@@ -107,6 +107,8 @@ module InstantRecord
       end
 
       server_only do
+        require "instant_record/change_clocks"
+
         after_find do
           InstantRecord::SyncActions.server_note_read(self) if instant_record_server_mutator_write?
         end
@@ -475,6 +477,9 @@ module InstantRecord
         scope: InstantRecord.scope_of(self),
         partition: InstantRecord.partition_of(self)
       )
+      unless InstantRecord.browser?
+        return if operation != "destroy" && InstantRecord::ChangeClocks.store(change, self, hlc)
+      end
       InstantRecord::HLC.set_change_hlc(change.id, hlc)
       if operation == "destroy"
         InstantRecord::HLC.delete_record_hlc(self.class.name, id)

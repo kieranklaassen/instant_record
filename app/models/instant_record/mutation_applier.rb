@@ -1,4 +1,5 @@
 require "instant_record/action_replay"
+require "instant_record/change_clocks"
 require "instant_record/column_merge"
 require "instant_record/outbox_upcaster"
 
@@ -36,9 +37,6 @@ module InstantRecord
     # A date and a time of day that name no zone.
     ZONELESS_TIME = /\A\d{4}-\d\d-\d\d[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?\z/
     TIME_COLUMN_TYPES = %i[datetime timestamp timestamptz].freeze
-
-    # The callbacks every model has. Neither does anything for a new text value.
-    RAILS_HOOKS = %i[cant_modify_encrypted_attributes_when_frozen normalize_changed_in_place_attributes].freeze
 
     # `identity` is the sender (SyncScope.identity). `partition` is the active
     # multi-tenant partition (SyncScope.partition), required by models that
@@ -376,32 +374,9 @@ module InstantRecord
       HLC.set_record_hlc(record.class.name, record.id, hlc)
     end
 
-    # Both clocks in one statement on PostgreSQL, change first, as the two calls
-    # write them; nil leaves them to those. It takes no savepoint of its own: what
-    # it raises must leave `apply`'s transaction, so the clocks have to live in
-    # that transaction's database. Callbacks and validations need the two saves.
+    # Both clocks in one statement, inside `apply`'s transaction, which undoes what it raises.
     def upsert_clocks(change, record, hlc)
-      pool = SyncMetadata.connection_pool
-      return unless pool.db_config.adapter == "postgresql"
-      return unless pool == ActiveRecord::Base.connection_pool && HLC.valid?(hlc)
-      return unless SyncMetadata.__callbacks.each_value.all? { |chain| chain.all? { |hook| RAILS_HOOKS.include?(hook.filter) } }
-
-      binds = {
-        "key" => ["#{HLC::CHANGE_PREFIX}#{change.id}", "#{HLC::RECORD_PREFIX}#{record.class.name}:#{record.id}"],
-        "value" => [hlc], "updated_at" => [Time.now.utc]
-      }.flat_map do |column, values|
-        type = SyncMetadata.type_for_attribute(column)
-        values.map { |value| ActiveRecord::Relation::QueryAttribute.new(column, value, type) }
-      end
-      table = SyncMetadata.quoted_table_name
-      pool.with_connection do |db|
-        db.update(
-          "INSERT INTO #{table} (\"key\", \"value\", \"created_at\", \"updated_at\") VALUES ($1, $3, $4, $4), ($2, $3, $4, $4) " \
-          "ON CONFLICT (\"key\") DO UPDATE SET \"value\" = excluded.\"value\", \"updated_at\" = excluded.\"updated_at\" " \
-          "WHERE #{table}.\"value\" IS DISTINCT FROM excluded.\"value\"", "#{SyncMetadata.name} Upsert", binds
-        )
-      end
-      true
+      ChangeClocks.upsert(change, record, hlc)
     end
 
     def log_destroy(model, record, hlc:)

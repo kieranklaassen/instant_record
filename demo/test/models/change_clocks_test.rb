@@ -62,8 +62,8 @@ class ChangeClocksTest < ActiveSupport::TestCase
     create("ticked", hlc: "not a clock")
 
     assert InstantRecord::HLC.valid?(InstantRecord::HLC.record_hlc("Note", "ticked"))
-    assert_nil Applier.new({}).send(:upsert_clocks, InstantRecord::Change.new(id: 1), Note.new(id: "x"), nil)
-    assert_not Meta.exists?(key: ["hlc_chg:1", "hlc_rec:Note:x"])
+    assert_nil Applier.new({}).send(:upsert_clocks, InstantRecord::Change.new(id: 0), Note.new(id: "x"), nil)
+    assert_not Meta.exists?(key: ["hlc_chg:0", "hlc_rec:Note:x"])
   end
 
   test "integer and uuid ids, and a row that loads as a subclass, are keyed as two writes key them" do
