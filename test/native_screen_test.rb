@@ -118,6 +118,145 @@ class NativeScreenTest < ActiveSupport::TestCase
     end
   end
 
+  # One of each element with words, an action or a part of its own.
+  class ElementsScreen < InstantRecord::Native::Screen
+    attr_reader :made
+
+    def body
+      args = { "id" => "a1" }
+      @made = [
+        section("Open") { text "in" },
+        text("T", style: "s", tone: "t", lines: 2),
+        date("D", style: "s", tone: "t"),
+        image("I", tone: "t"),
+        button("B", action: "a", args: args, role: "r", image: "i", position: "p") { text "in" },
+        item("M", action: "a", args: args, link: "l", params: args, image: "i", role: "r", selected: true),
+        item("M", replace: "l"),
+        item("M", sheet: "l"),
+        swipe("S", action: "a", args: args, role: "r", edge: "e", image: "i"),
+        swift("V") { prop "in", "x" },
+        swift("V"),
+        component("C") { prop "in", "x" },
+        component("C"),
+        web("/w"),
+        prop("p", "x"),
+        flag("p", true),
+        number("p", 3),
+        decimal("p", 1.5),
+        time("p", "x"),
+        field("f", label: "l", value: "v", multiline: true),
+        toggle("f", label: "l", on: true, action: "a", args: args),
+        toggle("f"),
+        slider("f", label: "l", value: "v", action: "a", args: args),
+        stepper("f", label: "l", action: "a", args: args),
+        picker("f", label: "l", value: "v", action: "a", args: args) { option "in", "v" },
+        option("O", "v"),
+        date_picker("f", label: "l", value: "v", time: true, action: "a", args: args),
+        color_picker("f", label: "l", value: "v", action: "a", args: args),
+        progress("P", value: "v"),
+        gauge("G", value: "v"),
+        labeled("L", image: "i"),
+        picture("/u", label: "l", height: "h"),
+        share_link("S", url: "/u"),
+        video("/u", height: "h"),
+        model_3d("/u", label: "l", height: "h"),
+        point("P", "v", series: "s"),
+        pin("P", latitude: "1", longitude: "2"),
+        disclosure("D", name: "n") { text "in" },
+        secure_field("f", label: "l"),
+        text_editor("f", label: "l", value: "v", height: "h"),
+        search_field("f", value: "v", action: "a", args: args),
+        confirm("C", title: "t", yes: "y", action: "a", args: args, note: "n", role: "r"),
+        popover("P", image: "i") { text "in" },
+        empty_state("E", image: "i", note: "n") { text "in" },
+        empty_state("E", image: "i"),
+        group_box("G") { text "in" },
+        labeled_value("L", "v"),
+        web_link("W", url: "/u"),
+        days_picker("f", label: "l", value: "v", action: "a", args: args),
+        paste_button("f", action: "a", args: args),
+        photo_picker("f", action: "a", args: args),
+        qr_code("Q"),
+        audio_player("A", url: "/u"),
+        star_rating("f", label: "l", action: "a", args: args),
+        avatar_image("A", url: "/u"),
+        chip("C", action: "a", args: args, selected: true),
+        notice_banner("N"),
+        signature_pad("f", action: "a", args: args),
+        copy_button("C", "v"),
+        carousel_dots("f", "3"),
+        reorderable(action: "a", args: args) { text "in" },
+        drag_order(action: "a", args: args) { text "in" }
+      ]
+    end
+  end
+
+  # Each of them as kind, text, action, params, args, props and what it holds.
+  ELEMENTS = <<~'LINES'
+    ["section","Open","",{},{},{},[["text","in"]]]
+    ["text","T","",{},{},{"style":"s","tone":"t","lines":"2"},[]]
+    ["date","D","",{},{},{"style":"s","tone":"t"},[]]
+    ["image","I","",{},{},{"tone":"t"},[]]
+    ["button","B","a",{},{"id":"a1"},{"role":"r","image":"i","position":"p"},[["text","in"]]]
+    ["item","M","a",{"id":"a1"},{"id":"a1"},{"role":"r","link":"l","image":"i","selected":"true"},[]]
+    ["item","M","",{},{},{"replace":"l"},[]]
+    ["item","M","",{},{},{"sheet":"l"},[]]
+    ["swipe","S","a",{},{"id":"a1"},{"role":"r","edge":"e","image":"i"},[]]
+    ["swift","V","",{},{},{},[["prop","x"]]]
+    ["swift","V","",{},{},{},[]]
+    ["swift","C","",{},{},{},[["prop","x"]]]
+    ["swift","C","",{},{},{},[]]
+    ["web","/w","",{},{},{},[]]
+    ["prop","x","",{},{},{"name":"p","type":"string"},[]]
+    ["prop","true","",{},{},{"name":"p","type":"bool"},[]]
+    ["prop","3","",{},{},{"name":"p","type":"int"},[]]
+    ["prop","1.5","",{},{},{"name":"p","type":"float"},[]]
+    ["prop","x","",{},{},{"name":"p","type":"date"},[]]
+    ["field","v","",{},{},{"name":"f","label":"l","multiline":"true"},[]]
+    ["toggle","l","a",{},{"id":"a1"},{"name":"f","value":"true"},[]]
+    ["toggle","","",{},{},{"name":"f","value":"false"},[]]
+    ["slider","l","a",{},{"id":"a1"},{"name":"f","value":"v","min":"0","max":"1","step":"0.01"},[]]
+    ["stepper","l","a",{},{"id":"a1"},{"name":"f","value":"0","min":"0","max":"100","step":"1"},[]]
+    ["picker","l","a",{},{"id":"a1"},{"name":"f","value":"v","style":"menu"},[["option","in"]]]
+    ["option","O","",{},{},{"value":"v"},[]]
+    ["dates","l","a",{},{"id":"a1"},{"name":"f","value":"v","time":"true"},[]]
+    ["colors","l","a",{},{"id":"a1"},{"name":"f","value":"v"},[]]
+    ["progress","P","",{},{},{"value":"v","total":"1"},[]]
+    ["gauge","G","",{},{},{"value":"v","total":"1"},[]]
+    ["label","L","",{},{},{"image":"i"},[]]
+    ["picture","","",{},{},{"url":"/u","label":"l","height":"h"},[]]
+    ["share","S","",{},{},{"url":"/u"},[]]
+    ["video","","",{},{},{"url":"/u","height":"h"},[]]
+    ["model","","",{},{},{"url":"/u","label":"l","height":"h"},[]]
+    ["point","P","",{},{},{"value":"v","series":"s"},[]]
+    ["pin","P","",{},{},{"latitude":"1","longitude":"2"},[]]
+    ["disclosure","D","",{},{},{"name":"n"},[["text","in"]]]
+    ["secure","l","",{},{},{"name":"f"},[]]
+    ["editor","l","",{},{},{"name":"f","value":"v","height":"h"},[]]
+    ["search","Search","a",{},{"id":"a1"},{"name":"f","value":"v"},[]]
+    ["confirm","C","a",{},{"id":"a1"},{"role":"r","title":"t","yes":"y","note":"n"},[]]
+    ["popover","P","",{},{},{"image":"i"},[["text","in"]]]
+    ["empty","E","",{},{},{"image":"i","note":"n"},[["text","in"]]]
+    ["empty","E","",{},{},{"image":"i"},[]]
+    ["group","G","",{},{},{},[["text","in"]]]
+    ["labeled","L","",{},{},{"value":"v"},[]]
+    ["web-link","W","",{},{},{"url":"/u"},[]]
+    ["days","l","a",{},{"id":"a1"},{"name":"f","value":"v"},[]]
+    ["paste","","a",{},{"id":"a1"},{"name":"f"},[]]
+    ["photo","Choose a photo","a",{},{"id":"a1"},{"name":"f"},[]]
+    ["code","Q","",{},{},{"width":"160"},[]]
+    ["audio","A","",{},{},{"url":"/u"},[]]
+    ["rating","l","a",{},{"id":"a1"},{"name":"f","value":"0"},[]]
+    ["avatar","A","",{},{},{"url":"/u","width":"40"},[]]
+    ["chip","C","a",{},{"id":"a1"},{"selected":"true"},[]]
+    ["banner","N","",{},{},{"image":"info.circle","color":"tint"},[]]
+    ["signature","","a",{},{"id":"a1"},{"name":"f","height":"160"},[]]
+    ["copy","C","",{},{},{"value":"v"},[]]
+    ["dots","Page","",{},{},{"name":"f","count":"3"},[]]
+    ["reorder","","a",{},{"id":"a1"},{},[["text","in"]]]
+    ["drag-order","","a",{},{"id":"a1"},{"axis":"vertical"},[["text","in"]]]
+  LINES
+
   setup { LettersScreen.archived.clear }
 
   test "a screen returns its nodes nested in the order the body wrote them" do
@@ -403,6 +542,18 @@ class NativeScreenTest < ActiveSupport::TestCase
     kinds = ruby.scan(/(?:add|control)\("([a-z-]+)"/).flatten.uniq
     assert_operator kinds.size, :>, 70
     assert_empty kinds.reject { |kind| swift.include?(%("#{kind}")) }
+  end
+
+  test "each element holds what it was given, in the order it is written, and is what its method returns" do
+    screen = ElementsScreen.new
+    elements = screen.render.children
+
+    assert_equal elements.size, screen.made.size
+    elements.zip(screen.made) { |element, made| assert_same element, made }
+    lines = elements.map do |node|
+      [node.kind, node.text, node.action, node.link_params, node.args, node.props, node.children.map { |child| [child.kind, child.text] }].to_json
+    end
+    assert_equal ELEMENTS.lines(chomp: true), lines
   end
 
   test "a gesture is one line of the styles, with an action and args of its own" do

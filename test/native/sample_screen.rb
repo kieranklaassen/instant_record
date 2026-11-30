@@ -173,6 +173,8 @@ class LettersScreen < InstantRecord::Native::Screen
             end
           end
         end
+        component("LetterMeter") { decimal "full", 0.5 }
+        component "LetterFooter"
       end
       bottom do
         field "body", label: "Reply", value: param("box"), multiline: true

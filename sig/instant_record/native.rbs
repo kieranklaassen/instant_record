@@ -99,6 +99,7 @@ module InstantRecord
       def carousel: (String name, ?height: String, ?peek: String) -> InstantRecord::Native::Node
       def carousel_dots: (String name, String count, ?label: String) -> InstantRecord::Native::Node
       def drag_order: (action: String, ?args: Hash[String, String], ?axis: String) -> InstantRecord::Native::Node
+      def add: (String kind, ?String text) -> InstantRecord::Native::Node
       def control: (String kind, String name, String label, String value, String action, Hash[String, String] args) -> InstantRecord::Native::Node
       def bounds: (InstantRecord::Native::Node node, String min, String max, String step) -> InstantRecord::Native::Node
       def media: (InstantRecord::Native::Node node, String url, String label, String height) -> InstantRecord::Native::Node
