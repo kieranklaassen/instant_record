@@ -448,4 +448,43 @@ class TestingDriverLifecycleTest < Minitest::Test
     assert_raises(Errno::ESRCH) { Process.kill(0, pid) }
     refute Dir.exist?(dir)
   end
+
+  def test_a_chaos_run_hands_its_bridge_to_the_cruby_runtime
+    bridge = Object.new
+    given = nil
+
+    with_stubs([
+      [InstantRecord::Testing::AuthoritativeServer, :build, ->(**) { StubServer.new }],
+      [InstantRecord::Testing::Runtimes::CRubyRuntime, :new, ->(bridge: nil, **) {
+        given = bridge
+        raise "no further"
+      }]
+    ]) do
+      assert_raises(RuntimeError) do
+        InstantRecord::Testing::ChaosSimulator.new(
+          seed: 7, runtimes: %i[cruby], artifacts: fake_artifacts, out: StringIO.new, cruby_bridge: bridge
+        ).run
+      end
+    end
+
+    assert_same bridge, given
+  end
+
+  def test_closing_a_standby_bridge_leaves_alone_what_a_runtime_took_over
+    runtime = InstantRecord::Testing::Runtimes::CRubyRuntime
+    with_stubs([[runtime, :bridge_command, ->(_tmpdir) { ["cat"] }]]) do
+      standby = runtime::StandbyBridge.new
+      *pipes, wait_thr, dir = standby.take_over
+
+      standby.close
+
+      assert Dir.exist?(dir), "the directory must stay"
+      assert pipes.none?(&:closed?), "the pipes must stay open"
+      assert wait_thr.alive?, "the process must keep running"
+    ensure
+      pipes&.each(&:close)
+      wait_thr&.join
+      FileUtils.remove_entry(dir) if dir && Dir.exist?(dir)
+    end
+  end
 end
