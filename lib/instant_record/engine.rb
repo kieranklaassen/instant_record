@@ -1,3 +1,5 @@
+# ShellBuildJob needs it, and an app may not load it.
+require "active_job/railtie"
 require "instant_record/routing"
 require "instant_record/sync_scope"
 require "instant_record/sync_endpoint"
