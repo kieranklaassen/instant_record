@@ -152,8 +152,8 @@ private enum JSONValue: Decodable {
     }
 }
 
-/// Parses `ir_notice()` output: `"records_changed"`, optional `"Type:id"` lines,
-/// and optional `"sync_notice:<json>"` lines.
+/// Parses `ir_notice()` output: `"records_changed"`, optional lines naming
+/// each change as JSON, and optional `"sync_notice:<json>"` lines.
 enum NoticeSignal {
     struct Parsed: Equatable {
         let recordsChanged: Bool

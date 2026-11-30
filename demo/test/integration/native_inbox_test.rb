@@ -251,7 +251,9 @@ class NativeInboxTest < ActionDispatch::IntegrationTest
 
     _out, notice = @phone.call("stream", response.body)
 
-    assert_equal "records_changed\nMailEntry:#{arrived.id}", notice
+    heading, *changes = notice.split("\n")
+    assert_equal "records_changed", heading
+    assert_equal [["MailEntry", arrived.id, "create"]], changes.map { |line| JSON.parse(line).values_at("type", "id", "op") }
     assert_equal [arrived.id, @newer.id, @older.id], rows.map { |row| row["id"] }
   end
 
@@ -311,9 +313,12 @@ class NativeInboxTest < ActionDispatch::IntegrationTest
 
     @phone.prepared_sync { @phone.tap("thread", SUPPORT.merge("thread" => @newer.id), "open") }
 
-    assert_equal ["POST #{ENDPOINT}/mutations"], @phone.unanswered
-    assert_equal 2, @phone.pending
+    # The pass sends exactly what it planned; the tap waits its turn.
+    assert_empty @phone.unanswered
+    assert_equal 1, @phone.pending
     assert_equal [@newer.id], rows.map { |row| row["id"] }
+    assert_equal 1, MailEntry.where(kind: "archive", parent_id: @older.id).count
+    assert_equal 0, MailEntry.where(kind: "read", parent_id: @newer.id, author: "maya").count
 
     @phone.prepared_sync
 
