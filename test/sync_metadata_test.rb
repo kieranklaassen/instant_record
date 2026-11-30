@@ -254,6 +254,26 @@ class SyncMetadataTest < Minitest::Test
     InstantRecord.sync
   end
 
+  def test_sqlite_stores_the_clocks_of_a_servers_own_write_one_by_one
+    model = syncable_model("OwnClockItem")
+    InstantRecord.sync(model)
+    statements = on_server { sql_statements { model.create!(title: "t") } }
+    logged = statements.index { |sql| sql.start_with?("INSERT INTO \"instant_record_changes\"") }
+
+    statements[(logged + 1), 2].each { |sql| assert_match(/VALUES \(\?, \?, \?, \?\) ON CONFLICT/, sql) }
+    assert_match(/\ACOMMIT/, statements[logged + 3])
+    assert_equal 2, Meta.where("key LIKE 'hlc_rec:OwnClockItem:%' OR key LIKE 'hlc_chg:%'").count
+  ensure
+    InstantRecord.sync
+  end
+
+  def test_the_compiled_syncable_stores_no_clocks_of_changes_in_one_statement
+    path = File.expand_path("../lib/instant_record/syncable.rb", __dir__)
+    lowered = InstantRecord::Compiler::AstLowerer.lower(File.read(path))
+
+    refute_match(/ChangeClocks|change_clocks/, lowered)
+  end
+
   def test_the_compiled_source_holds_only_the_browser_branch
     path = File.expand_path("../lib/instant_record/sync_metadata.rb", __dir__)
     lowered = InstantRecord::Compiler::AstLowerer.lower(File.read(path))
