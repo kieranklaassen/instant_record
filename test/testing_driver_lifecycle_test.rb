@@ -16,6 +16,82 @@ class TestingDriverLifecycleTest < Minitest::Test
     end
   end
 
+  STUB_RUNTIMES = { cruby: :CRubyRuntime, wasm: :WasmRuntime, native: :NativeRuntime }.freeze
+  SERVER_TITLE = "the server's title".freeze
+
+  def self.stub_tables(title)
+    { "Issue" => [{ "id" => "row", "title" => title, "state" => "open" }], "AuthNote" => [{ "id" => "note", "title" => title }] }
+  end
+
+  class StubServer < FakeServer
+    def backend_label = "stub"
+    def reset_data! = nil
+    def server_write(**) = nil
+    def seed_boundary_record(**) = nil
+    def exchange(*, **) = { status: 200, body: "id: 1\n\n" }
+    def visible_state(**) = TestingDriverLifecycleTest.stub_tables(SERVER_TITLE)
+  end
+
+  class StubClient
+    attr_reader :id, :runtime_name
+
+    def initialize(id:, runtime_name:, title: SERVER_TITLE, pending: 0, cursor: 0, failed_syncs: 0)
+      @id = id
+      @runtime_name = runtime_name
+      @title = title
+      @pending = pending
+      @cursor = cursor
+      @failed_syncs = failed_syncs
+      @syncs = 0
+      @writes = 0
+    end
+
+    def sync(_endpoint)
+      @syncs += 1
+      { exit: 0, pending: 0, cursor: 0, changed: false, fault_fired: false }
+    end
+
+    def sync_state = { bootstrapped: @syncs > @failed_syncs, pending: @pending, cursor: @cursor, identity: "" }
+    def sync_plan = { "bootstrap" => true, "push" => "" }
+    def consume_stream(_piece) = { applied: 1 }
+    def local_write(**) = "#{id}-write-#{@writes += 1}"
+    def snapshot_state(**) = { bootstrapped: true, pending: 0, sync_states: {}, tables: TestingDriverLifecycleTest.stub_tables(@title) }
+  end
+
+  def with_stub_runtimes(client_options, stubs: [])
+    drivers = STUB_RUNTIMES.map do |name, constant|
+      driver = FakeDriver.new(name: name)
+      driver.define_singleton_method(:create_client) do |id|
+        StubClient.new(id: id, runtime_name: name, **client_options.call(id))
+      end
+      [InstantRecord::Testing::Runtimes.const_get(constant), :new, ->(**) { driver }]
+    end
+    with_stubs([[InstantRecord::Testing::AuthoritativeServer, :build, ->(**) { StubServer.new }], *drivers, *stubs]) { yield }
+  end
+
+  def run_stub_chaos(steps:, seed: 7)
+    InstantRecord::Testing::ChaosSimulator.new(
+      seed: seed, steps: steps, client_count: 3, runtimes: STUB_RUNTIMES.keys, artifacts: fake_artifacts, out: StringIO.new
+    ).run
+  end
+
+  # A random source that records what it draws from the seed.
+  def random_source(draws)
+    random = Random.method(:new)
+    [Random, :new, ->(*seed) {
+      source = random.call(*seed)
+      source.define_singleton_method(:rand) { |limit| super(limit).tap { |number| draws << number } }
+      source
+    }]
+  end
+
+  def chaos_draws_and_trace(seed)
+    draws = []
+    with_stub_runtimes(->(_id) { { failed_syncs: 1 } }, stubs: [random_source(draws)]) do
+      [draws, run_stub_chaos(seed: seed, steps: 200).trace]
+    end
+  end
+
   def fake_artifacts(native_lib_path: nil)
     InstantRecord::Testing::Artifacts.new(
       wasm_path: "/tmp/fake.wasm",
@@ -35,7 +111,11 @@ class TestingDriverLifecycleTest < Minitest::Test
     yield
   ensure
     originals&.reverse_each do |singleton, method_name, original|
-      singleton.define_method(method_name, original)
+      if original.owner == singleton
+        singleton.define_method(method_name, original)
+      else
+        singleton.remove_method(method_name)
+      end
     end
   end
 
@@ -245,5 +325,47 @@ class TestingDriverLifecycleTest < Minitest::Test
       assert second.closed, "#{label}: remaining driver must still close after first driver close error"
       assert server.closed, "#{label}: server must still close after driver close error"
     end
+  end
+
+  # Each in turn is the one that differs, so the first cannot stand in for the server.
+  def test_parity_suite_compares_each_runtime_with_the_server
+    STUB_RUNTIMES.each_key do |differing|
+      titles = ->(id) { id.end_with?("_#{differing}") ? { title: "another" } : {} }
+
+      with_stub_runtimes(titles) do
+        error = assert_raises(InstantRecord::Testing::ConvergenceError, differing.to_s) do
+          InstantRecord::Testing::ParitySuite.new(runtimes: STUB_RUNTIMES.keys, artifacts: fake_artifacts, out: StringIO.new).run
+        end
+        assert_includes error.message, "[#{differing}] diverged from authoritative server"
+      end
+    end
+  end
+
+  def test_chaos_simulator_compares_each_client_with_the_server
+    STUB_RUNTIMES.keys.each_with_index do |runtime, index|
+      differing = "c#{index}_#{runtime}"
+      titles = ->(id) { id == differing ? { failed_syncs: 1, title: "another" } : { failed_syncs: 1 } }
+
+      with_stub_runtimes(titles) do
+        error = assert_raises(InstantRecord::Testing::ConvergenceError, differing) { run_stub_chaos(steps: 1) }
+        assert_match(/\b#{differing} \(#{runtime}, identity=.*\) diverged from server/, error.message)
+      end
+    end
+  end
+
+  def test_chaos_simulator_stops_at_a_negative_pending_count_or_cursor
+    %i[pending cursor].each do |count|
+      with_stub_runtimes(->(_id) { { failed_syncs: 1, count => -1 } }) do
+        error = assert_raises(InstantRecord::Testing::ConvergenceError, count.to_s) { run_stub_chaos(steps: 2) }
+        assert_match(/\Astep=0 c\d_\w+ reported negative #{count}=-1$/, error.message)
+      end
+    end
+  end
+
+  def test_chaos_simulator_draws_the_same_numbers_and_trace_for_one_seed
+    first, again, other = [11, 11, 12].map { |seed| chaos_draws_and_trace(seed) }
+
+    assert_equal first, again
+    refute_equal first.first, other.first
   end
 end
