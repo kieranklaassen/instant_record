@@ -30,17 +30,28 @@ const POLL_MS = 4000
 
 const isLocal = () => typeof window !== "undefined" && !!window.__spinel
 
+const listOf = (value) => (Array.isArray(value) ? value : [])
+const has = (object, key) => Object.prototype.hasOwnProperty.call(object, key)
+
+// The name `reads` tracks this delta by: its model's, else its table's.
+// An empty read set tracks nothing.
+function readKey({ type, table }, { models, tables }) {
+  if (type && listOf(models).includes(type)) return type
+  if (table && listOf(tables).includes(table)) return table
+  return null
+}
+
 function matchesPartitions(delta, constraints) {
   if (!constraints || typeof constraints !== "object") return true
   const attrs = delta?.attrs
   if (!attrs || typeof attrs !== "object") return true
-  const changedCols = Array.isArray(delta.changed_columns) ? delta.changed_columns : []
+  const changedCols = listOf(delta.changed_columns)
 
   for (const [col, allowed] of Object.entries(constraints)) {
     // On an update where the partition column itself changed, the row may have
     // entered or left this partition — conservatively treat it as affecting the read.
     if (delta.op === "update" && changedCols.includes(col)) continue
-    if (!Object.prototype.hasOwnProperty.call(attrs, col)) continue
+    if (!has(attrs, col)) continue
     const val = attrs[col]
     if (val === null || val === undefined) continue
     const list = Array.isArray(allowed) ? allowed.map(String) : [String(allowed)]
@@ -56,23 +67,15 @@ export function affectsReads(changes, reads) {
   if (!changes || !reads) return true
   if (changes.length === 0) return false
 
-  const models = Array.isArray(reads.models) ? reads.models : []
-  const tables = Array.isArray(reads.tables) ? reads.tables : []
-  if (models.length === 0 && tables.length === 0) return false
+  if (listOf(reads.models).length === 0 && listOf(reads.tables).length === 0) return false
 
   const partitions = reads.partitions && typeof reads.partitions === "object" ? reads.partitions : {}
 
   return changes.some((delta) => {
     if (!delta || typeof delta !== "object") return true
-    const type = delta.type || ""
-    const table = delta.table || ""
-    let matchedKey = null
-    if (type && models.includes(type)) matchedKey = type
-    else if (table && tables.includes(table)) matchedKey = table
-    if (!matchedKey) return false
-
-    const constraints = partitions[matchedKey] || (table ? partitions[table] : null)
-    return matchesPartitions(delta, constraints)
+    const key = readKey(delta, reads)
+    if (!key) return false
+    return matchesPartitions(delta, partitions[key] || (delta.table ? partitions[delta.table] : null))
   })
 }
 
@@ -96,18 +99,7 @@ export function filterChanges(changes, { model, reads = null, partitions = null 
   return modelDeltas.filter((delta) => {
     if (partitions && !matchesPartitions(delta, partitions)) return false
     if (reads) {
-      const models = Array.isArray(reads.models) ? reads.models : []
-      const tables = Array.isArray(reads.tables) ? reads.tables : []
-      const hasAnyScope = models.length > 0 || tables.length > 0
-      if (hasAnyScope) {
-        const table = delta.table || ""
-        const inModels = delta.type && models.includes(delta.type)
-        const inTables = table && tables.includes(table)
-        if (!inModels && !inTables) return false
-      } else {
-        // Explicit empty read set: nothing was read from the database.
-        return false
-      }
+      if (!readKey(delta, reads)) return false
       const readPartitions = reads.partitions?.[delta.type] || (delta.table ? reads.partitions?.[delta.table] : null)
       if (readPartitions && !matchesPartitions(delta, readPartitions)) return false
     }
@@ -149,7 +141,8 @@ export function applyRowDeltas(rows, deltas, options = {}) {
     const id = String(delta.id)
     const idx = next.findIndex((row) => getId(row) === id)
     const attrs = delta.attrs && typeof delta.attrs === "object" ? delta.attrs : {}
-    const changedCols = Array.isArray(delta.changed_columns) ? delta.changed_columns : []
+    // A column that changed but was left out of attrs (e.g. byte cap) needs a reload.
+    const incomplete = () => listOf(delta.changed_columns).some((col) => !has(attrs, col))
 
     if (delta.op === "destroy") {
       if (!allowDestroy) return { patched: false, reason: "destroy_disallowed" }
@@ -162,10 +155,7 @@ export function applyRowDeltas(rows, deltas, options = {}) {
 
     if (delta.op === "create") {
       if (!allowCreate) return { patched: false, reason: "create_disallowed" }
-      // If a column changed but was omitted from attrs (e.g. byte cap), reload.
-      if (changedCols.some((col) => !Object.prototype.hasOwnProperty.call(attrs, col))) {
-        return { patched: false, reason: "incomplete_attrs" }
-      }
+      if (incomplete()) return { patched: false, reason: "incomplete_attrs" }
       if (matches && !matches(attrs, delta)) continue
       const built = create ? create(delta) : (Object.keys(attrs).length ? { id, ...attrs } : null)
       if (!built) return { patched: false, reason: "cannot_build_row" }
@@ -185,9 +175,7 @@ export function applyRowDeltas(rows, deltas, options = {}) {
 
     if (delta.op === "update") {
       if (!allowUpdate) return { patched: false, reason: "update_disallowed" }
-      if (changedCols.some((col) => !Object.prototype.hasOwnProperty.call(attrs, col))) {
-        return { patched: false, reason: "incomplete_attrs" }
-      }
+      if (incomplete()) return { patched: false, reason: "incomplete_attrs" }
       if (idx === -1) {
         if (missingUpdate === "reload") return { patched: false, reason: "missing_row" }
         continue
