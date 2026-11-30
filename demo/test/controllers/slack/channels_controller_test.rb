@@ -35,11 +35,12 @@ module Slack
     end
 
     def create_history(count, channel: "channel-general", base: 500.minutes.ago)
-      count.times do |i|
+      # In one statement, as the seeds write their deep history.
+      Message.insert_all!(count.times.map do |i|
         at = base + i.minutes
-        Message.create!(id: "hist-#{format('%03d', i)}", channel_id: channel,
-          chat_user_id: "bot-max", body: "history #{i}", created_at: at, updated_at: at)
-      end
+        { id: "hist-#{format('%03d', i)}", channel_id: channel, chat_user_id: "bot-max", body: "history #{i}",
+          server_version: 1, sync_state: "synced", created_at: at, updated_at: at }
+      end)
     end
 
     def rendered_message_ids
