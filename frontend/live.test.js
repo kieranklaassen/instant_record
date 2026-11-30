@@ -209,3 +209,134 @@ test("createLiveTransport skips unaffected reloads, applies surgical patchers, a
     unsub()
   })
 })
+
+const mail = (attrs, more = {}) => ({ type: "MailEntry", table: "mail_entries", id: "1", op: "update", changed_columns: ["subject"], attrs, ...more })
+
+test("filterChanges and affectsReads find a delta by its model, else by its table", () => {
+  const delta = mail({ subject: "x" })
+  for (const [reads, expected] of [
+    [{ models: ["MailEntry"] }, true],
+    [{ tables: ["mail_entries"] }, true],
+    [{ models: ["Issue"], tables: ["mail_entries"] }, true],
+    [{ models: ["Issue"], tables: ["issues"] }, false],
+    [{ models: [], tables: [] }, false],
+    [{ models: "MailEntry", tables: null }, false],
+    [{}, false],
+  ]) {
+    assert.equal(affectsReads([delta], reads), expected, JSON.stringify(reads))
+    assert.deepEqual(filterChanges([delta], { model: "MailEntry", reads }), expected ? [delta] : [], JSON.stringify(reads))
+  }
+  // A delta without a type or a table is found by neither.
+  assert.equal(affectsReads([{ id: "1", op: "update" }], { models: [""], tables: [""] }), false)
+  assert.equal(affectsReads([{ ...delta, type: "" }], { models: [""], tables: ["mail_entries"] }), true)
+  // A subscription may name the table.
+  assert.deepEqual(filterChanges([delta], { model: "mail_entries" }), [delta])
+})
+
+test("filterChanges and affectsReads take a partition by either name", () => {
+  const delta = mail({ mailbox_id: "support" })
+  const theirs = { mailbox_id: ["billing"] }
+  const ours = { mailbox_id: "support" }
+  for (const [reads, affected, filtered] of [
+    [{ models: ["MailEntry"], partitions: { mail_entries: theirs } }, false, false],
+    [{ models: ["MailEntry"], partitions: { MailEntry: ours, mail_entries: theirs } }, true, true],
+    [{ tables: ["mail_entries"], partitions: { mail_entries: theirs } }, false, false],
+    // Read by table, the model's partition binds filterChanges alone.
+    [{ tables: ["mail_entries"], partitions: { MailEntry: theirs } }, true, false],
+    [{ models: ["MailEntry"], partitions: "none" }, true, true],
+  ]) {
+    assert.equal(affectsReads([delta], reads), affected, JSON.stringify(reads))
+    assert.equal(filterChanges([delta], { model: "MailEntry", reads }).length === 1, filtered, JSON.stringify(reads))
+  }
+  assert.deepEqual(filterChanges([delta], { model: "MailEntry", partitions: theirs }), [])
+})
+
+test("a partition holds only over a value the delta carries and did not move", () => {
+  const partitions = { mailbox_id: [1, 2] }
+  const kept = (delta) => filterChanges([delta], { model: "MailEntry", partitions }).length === 1
+  assert.equal(kept(mail({ mailbox_id: "2" })), true)
+  assert.equal(kept(mail({ mailbox_id: 3 })), false)
+  assert.equal(kept(mail({ mailbox_id: null })), true)
+  assert.equal(kept(mail({})), true)
+  assert.equal(kept(mail(Object.create({ mailbox_id: 3 }))), true)
+  assert.equal(kept(mail(null)), true)
+  assert.equal(kept(mail({ mailbox_id: 3 }, { changed_columns: ["mailbox_id"] })), true)
+  assert.equal(kept(mail({ mailbox_id: 3 }, { changed_columns: ["mailbox_id"], op: "create" })), false)
+  assert.equal(kept(mail({ mailbox_id: 3 }, { changed_columns: "mailbox_id" })), false)
+})
+
+test("a malformed delta affects what was read, and is no subscription's", () => {
+  for (const delta of [null, undefined, "x"]) {
+    assert.equal(affectsReads([delta], { models: ["MailEntry"] }), true)
+    assert.equal(affectsReads([delta], { models: [], tables: [] }), false)
+    assert.deepEqual(filterChanges([delta], { model: "MailEntry" }), [])
+  }
+  assert.equal(affectsReads([], { models: ["MailEntry"] }), false)
+  assert.deepEqual(filterChanges("x", { model: "MailEntry" }), [])
+})
+
+test("applyRowDeltas says why it refuses, what is disallowed before what is missing", () => {
+  const rows = [{ id: "1", title: "One" }]
+  const short = { id: "1", changed_columns: ["title"], attrs: {} }
+  const whole = { id: "1", changed_columns: ["title"], attrs: { title: "Two" } }
+  const refused = (delta, options) => {
+    const result = applyRowDeltas(rows, [delta], options)
+    assert.equal(result.patched, false)
+    assert.deepEqual(rows, [{ id: "1", title: "One" }])
+    return result.reason
+  }
+  for (const op of ["create", "update"]) {
+    const disallow = { [op === "create" ? "allowCreate" : "allowUpdate"]: false }
+    assert.equal(refused({ ...short, op }, disallow), `${op}_disallowed`)
+    assert.equal(refused({ ...short, op }), "incomplete_attrs")
+    assert.equal(refused({ ...short, op, attrs: null }), "incomplete_attrs")
+    assert.equal(refused({ ...short, op, attrs: Object.create({ title: "Two" }) }), "incomplete_attrs")
+    // Asked before the caller's own say.
+    assert.equal(refused({ ...short, op }, { matches: () => assert.fail("matches was asked") }), "incomplete_attrs")
+  }
+  assert.equal(refused({ ...short, op: "update", id: "9" }, { missingUpdate: "reload" }), "incomplete_attrs")
+  assert.equal(refused({ ...whole, op: "update", id: "9" }, { missingUpdate: "reload" }), "missing_row")
+  assert.equal(refused({ ...whole, op: "update" }, { update: () => null }), "cannot_update_row")
+  assert.equal(refused({ ...whole, op: "create" }, { create: () => null }), "cannot_build_row")
+  assert.equal(refused({ id: "2", op: "create" }), "cannot_build_row")
+  assert.equal(refused({ ...short, op: "destroy" }, { allowDestroy: false }), "destroy_disallowed")
+  assert.equal(refused({ ...short, op: "merge" }), "unknown_op")
+  // Columns are read by a create or an update alone, and only once it is allowed.
+  const unreadable = { ...short, changed_columns: [{ toString: 1, valueOf: 1 }] }
+  assert.equal(refused({ ...unreadable, op: "merge" }), "unknown_op")
+  assert.equal(refused({ ...unreadable, op: "create" }, { allowCreate: false }), "create_disallowed")
+  assert.equal(refused({ ...unreadable, op: "update" }, { allowUpdate: false }), "update_disallowed")
+  assert.deepEqual(applyRowDeltas(rows, [{ ...unreadable, op: "destroy" }]).rows, [])
+  for (const delta of [null, "x", { id: "1" }]) assert.equal(refused(delta), "untyped_delta")
+  assert.deepEqual(applyRowDeltas(null, []), { patched: false, reason: "rows_not_array" })
+  assert.deepEqual(applyRowDeltas(rows, null), { patched: false, reason: "wildcard" })
+})
+
+test("applyRowDeltas puts, changes and drops rows as its options say", () => {
+  const rows = [{ id: "1", title: "One" }, { id: "2", title: "Two" }]
+  const apply = (delta, options) => applyRowDeltas(rows, [delta], options)
+  const ids = (result) => result.rows.map((row) => row.id)
+  const create = { op: "create", id: "3", changed_columns: ["title"], attrs: { title: "Three" } }
+  const update = { op: "update", id: "1", changed_columns: ["title"], attrs: { title: "New" } }
+
+  assert.deepEqual(ids(apply(create)), ["3", "1", "2"])
+  assert.deepEqual(ids(apply(create, { insertAt: "end" })), ["1", "2", "3"])
+  assert.deepEqual(ids(apply(create, { insertAt: (list, row) => [list[0], row, list[1]] })), ["1", "3", "2"])
+  assert.deepEqual(apply({ ...create, id: 2 }).rows, [rows[0], { id: "2", title: "Three" }])
+  assert.deepEqual(apply(create, { create: () => ({ id: "c" }) }).rows[0], { id: "c" })
+  assert.deepEqual(apply({ ...create, changed_columns: null }).rows[0], { id: "3", title: "Three" })
+  assert.deepEqual(apply(update, { update: (row, delta) => ({ ...row, was: row.title, title: delta.attrs.title }) }).rows[0], { id: "1", title: "New", was: "One" })
+  assert.deepEqual(ids(apply(update, { matches: (row) => row.title !== "New" })), ["2"])
+
+  // Nothing to change hands the rows back as they came.
+  for (const [delta, options] of [
+    [create, { matches: () => false }],
+    [{ ...update, id: "9" }, {}],
+    [{ op: "destroy", id: "9", changed_columns: ["title"] }, {}],
+  ]) {
+    const result = apply(delta, options)
+    assert.equal(result.changed, false)
+    assert.equal(result.rows, rows)
+  }
+  assert.deepEqual(ids(apply({ op: "destroy", id: "1", changed_columns: ["title"] })), ["2"])
+})
