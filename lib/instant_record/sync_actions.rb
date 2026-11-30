@@ -171,9 +171,7 @@ module InstantRecord
         @partition = partition
         @enforcing = enforcing
         @seq = 0
-        @touched_refs = []
-        @touched_seen = {}
-        @applied_order = []
+        @touched = {}
         @applied = {}
         @made = {}
         @writing = []
@@ -202,11 +200,7 @@ module InstantRecord
       def note_ref(type, id)
         return if id.nil? || id.to_s.empty?
 
-        key = "#{type}:#{id}"
-        return if @touched_seen[key]
-
-        @touched_seen[key] = true
-        @touched_refs << [type, id]
+        @touched["#{type}:#{id}"] ||= [type, id]
       end
 
       def note_read(record)
@@ -214,140 +208,111 @@ module InstantRecord
       end
 
       def touched_refs
-        @touched_refs
+        @touched.values
       end
 
       def applied_records
-        @applied_order.map { |key| @applied[key] }
+        @applied.values
       end
 
       def authorize_create!(record)
         model = record.class
-        note_ref(model.name, record.id)
+        note_read(record)
         permit_operation!(record, "create")
 
         if (part = model.instant_record_sync_partition)
-          part_value = part.extract(@partition)
-          raise MutationApplier::NotPermitted, "a partition is required" unless part_value
+          value = required_partition(part)
+          given = record[part.column].presence
+          raise MutationApplier::NotPermitted, "record not in active partition" if given && given.to_s != value
 
-          col = part.column
-          given = record[col].presence
-          raise MutationApplier::NotPermitted, "record not in active partition" if given && given.to_s != part_value
-
-          record[col] = part_value
+          record[part.column] = value
         end
 
         if (column = model.instant_record_sync_scope)
-          raise MutationApplier::NotPermitted, "a scope is required" unless @scope
-
+          scope = required_scope
           given = record[column].presence
-          raise MutationApplier::NotPermitted if given && given != @scope
+          raise MutationApplier::NotPermitted if given && given != scope
 
-          record[column] = @scope
+          record[column] = scope
         end
 
-        if hidden?(model, record.id)
-          raise MutationApplier::NotPermitted
-        end
+        raise MutationApplier::NotPermitted if hidden?(record)
       end
 
       def finalize_create!(record)
-        model = record.class
-        @made["#{model.name}:#{record.id}"] = true
-        permit_writable!(model, record.id)
-        log_change(record, "create")
-        record_applied(model.name, record.id, {
-          type: model.name,
-          id: record.id,
-          operation: "create",
-          version: record[:server_version],
-          attributes: InstantRecord.wire_attributes(record.attributes)
-        })
+        @made["#{record.class.name}:#{record.id}"] = true
+        permit_writable!(record)
+        log_applied(record, "create")
       end
 
       def authorize_update_before!(record)
         model = record.class
-        note_ref(model.name, record.id)
+        note_read(record)
         permit_operation!(record, "update")
 
         if (part = model.instant_record_sync_partition)
-          part_value = part.extract(@partition)
-          raise MutationApplier::NotPermitted, "a partition is required" unless part_value
-
-          col = part.column
-          existing_part = record.attribute_in_database(col)
-          raise MutationApplier::NotPermitted, "record not in active partition" if existing_part.to_s != part_value || record[col].to_s != part_value
+          value = required_partition(part)
+          existing = record.attribute_in_database(part.column)
+          raise MutationApplier::NotPermitted, "record not in active partition" if existing.to_s != value || record[part.column].to_s != value
         end
 
         if (column = model.instant_record_sync_scope)
-          raise MutationApplier::NotPermitted, "a scope is required" unless @scope
-
-          existing_scope = record.attribute_in_database(column)
-          raise MutationApplier::NotPermitted if existing_scope != @scope || record[column] != @scope
+          scope = required_scope
+          existing = record.attribute_in_database(column)
+          raise MutationApplier::NotPermitted if existing != scope || record[column] != scope
         end
 
-        raise MutationApplier::NotPermitted if hidden?(model, record.id)
-        permit_writable!(model, record.id)
+        permit_existing!(record)
       end
 
       def finalize_update!(record)
-        model = record.class
-        permit_writable!(model, record.id)
-        log_change(record, "update")
-        record_applied(model.name, record.id, {
-          type: model.name,
-          id: record.id,
-          operation: "update",
-          version: record[:server_version],
-          attributes: InstantRecord.wire_attributes(record.attributes)
-        })
+        permit_writable!(record)
+        log_applied(record, "update")
       end
 
       def authorize_destroy!(record)
         model = record.class
-        note_ref(model.name, record.id)
+        note_read(record)
         permit_operation!(record, "destroy")
 
         if (part = model.instant_record_sync_partition)
-          part_value = part.extract(@partition)
-          raise MutationApplier::NotPermitted, "a partition is required" unless part_value
-          raise MutationApplier::NotPermitted, "record not in active partition" if record[part.column].to_s != part_value
+          value = required_partition(part)
+          raise MutationApplier::NotPermitted, "record not in active partition" if record[part.column].to_s != value
         end
 
         if (column = model.instant_record_sync_scope)
-          raise MutationApplier::NotPermitted, "a scope is required" unless @scope
-          raise MutationApplier::NotPermitted if record[column] != @scope
+          scope = required_scope
+          raise MutationApplier::NotPermitted if record[column] != scope
         end
 
-        raise MutationApplier::NotPermitted if hidden?(model, record.id)
-        permit_writable!(model, record.id)
+        permit_existing!(record)
       end
 
       def finalize_destroy!(record)
-        model = record.class
-        InstantRecord::Change.create!(
-          record_type: model.name,
-          record_id: record.id,
-          operation: "destroy",
-          version: 0,
-          attributes_payload: {},
-          scope: InstantRecord.scope_of(record),
-          partition: InstantRecord.partition_of(record)
-        )
-        record_applied(model.name, record.id, {
-          type: model.name,
-          id: record.id,
-          operation: "destroy",
-          version: 0,
-          attributes: {}
-        })
+        log_applied(record, "destroy", version: 0, attributes: {})
       end
 
       private
 
-      def hidden?(model, id)
-        model.instant_record_visibility && model.exists?(id: id) &&
-          !SyncScope.visible(model, @identity, partition: @partition).exists?(id: id)
+      def required_partition(part)
+        part.extract(@partition) || raise(MutationApplier::NotPermitted, "a partition is required")
+      end
+
+      def required_scope
+        @scope || raise(MutationApplier::NotPermitted, "a scope is required")
+      end
+
+      # A record there already may be changed by those who see it and may write it.
+      def permit_existing!(record)
+        raise MutationApplier::NotPermitted if hidden?(record)
+
+        permit_writable!(record)
+      end
+
+      def hidden?(record)
+        model = record.class
+        model.instant_record_visibility && model.exists?(id: record.id) &&
+          !SyncScope.visible(model, @identity, partition: @partition).exists?(id: record.id)
       end
 
       # What no client may do to a model, none may have an action do. What the
@@ -366,28 +331,27 @@ module InstantRecord
         @writing.any? { |outer| !outer.equal?(record) } || @writing.count { |outer| outer.equal?(record) } > 1
       end
 
-      def permit_writable!(model, id)
+      def permit_writable!(record)
+        model = record.class
         return unless model.instant_record_writability
 
-        raise MutationApplier::NotPermitted unless SyncScope.writable(model, @identity, partition: @partition).exists?(id: id)
+        raise MutationApplier::NotPermitted unless SyncScope.writable(model, @identity, partition: @partition).exists?(id: record.id)
       end
 
-      def log_change(record, operation)
+      # A write that was made, in the change log and in the action's answer. A
+      # record written twice is answered as it is last, in its first place.
+      def log_applied(record, operation, version: record[:server_version], attributes: InstantRecord.wire_attributes(record.attributes))
+        type = record.class.name
         InstantRecord::Change.create!(
-          record_type: record.class.name,
+          record_type: type,
           record_id: record.id,
           operation: operation,
-          version: record[:server_version],
-          attributes_payload: InstantRecord.wire_attributes(record.attributes),
+          version: version,
+          attributes_payload: attributes,
           scope: InstantRecord.scope_of(record),
           partition: InstantRecord.partition_of(record)
         )
-      end
-
-      def record_applied(type, id, payload)
-        key = "#{type}:#{id}"
-        @applied_order << key unless @applied.key?(key)
-        @applied[key] = payload
+        @applied["#{type}:#{record.id}"] = { type: type, id: record.id, operation: operation, version: version, attributes: attributes }
       end
     end
     # --- cruby-server-frame:end ---
@@ -604,33 +568,28 @@ module InstantRecord
         private
 
         def raw_enqueue
-          frame = InstantRecord::SyncActions.server_frame
-          if frame && InstantRecord::SyncActions.defer_active_job?(self)
-            tx = ActiveRecord::Base.connection.current_transaction
-            if tx.respond_to?(:after_commit) && ActiveRecord::Base.connection.open_transactions > 0
-              deferred_scheduled_at = scheduled_at
-              deferred_queue_name = queue_name
-              deferred_priority = priority
-              tx.after_commit do
-                prev_at, prev_queue, prev_priority = scheduled_at, queue_name, priority
-                self.scheduled_at = deferred_scheduled_at
-                self.queue_name = deferred_queue_name
-                self.priority = deferred_priority
-                self.successfully_enqueued = false
-                super()
-              ensure
-                self.scheduled_at = prev_at
-                self.queue_name = prev_queue
-                self.priority = prev_priority
-              end
-              self.successfully_enqueued = true
-              self
-            else
-              super
-            end
-          else
-            super
+          return super unless InstantRecord::SyncActions.server_frame && InstantRecord::SyncActions.defer_active_job?(self)
+
+          tx = ActiveRecord::Base.connection.current_transaction
+          return super unless tx.respond_to?(:after_commit) && ActiveRecord::Base.connection.open_transactions > 0
+
+          deferred_scheduled_at = scheduled_at
+          deferred_queue_name = queue_name
+          deferred_priority = priority
+          tx.after_commit do
+            prev_at, prev_queue, prev_priority = scheduled_at, queue_name, priority
+            self.scheduled_at = deferred_scheduled_at
+            self.queue_name = deferred_queue_name
+            self.priority = deferred_priority
+            self.successfully_enqueued = false
+            super()
+          ensure
+            self.scheduled_at = prev_at
+            self.queue_name = prev_queue
+            self.priority = prev_priority
           end
+          self.successfully_enqueued = true
+          self
         end
       end
 
