@@ -42,11 +42,9 @@ end
 InstantRecord.sync(Issue, AuthNote)
 
 $stdout.sync = true
-$stdin.sync = true
 
 def write_msg(obj)
   $stdout.puts(JSON.generate(obj))
-  $stdout.flush
 end
 
 def read_msg
@@ -153,26 +151,28 @@ end
 
 # Runs the block as the given client and sends the fields it returns as the
 # reply, with whatever the block wrote to stderr.
-def reply_as(client, transport: nil, notifier: nil, endpoint: nil)
-  InstantRecord::Client.transport = transport if transport
-  InstantRecord::Client.notifier = notifier if notifier
-  InstantRecord.config.endpoint = endpoint if endpoint && !endpoint.to_s.empty?
+def reply_as(client, &block)
   InstantRecord::Client.streaming = false
   CARRIED_STATE.each { |name| InstantRecord::Client.instance_variable_set(:"@#{name}", client[name]) }
   InstantRecord::Client.instance_variable_set(:@changed_records, [])
   InstantRecord::Client.instance_variable_set(:@unlisted_changes, false)
 
-  captured = StringIO.new
-  prev_stderr = $stderr
-  $stderr = captured
-
-  fields = ActiveRecord::Base.connected_to(role: :writing, shard: client.shard) { yield }
+  fields, errors = capture_stderr do
+    ActiveRecord::Base.connected_to(role: :writing, shard: client.shard, &block)
+  end
 
   CARRIED_STATE.each { |name| client[name] = InstantRecord::Client.instance_variable_get(:"@#{name}") }
-  $stderr = prev_stderr
-  write_msg({ type: "result", **fields, errors: captured.string.lines(chomp: true) })
+  write_msg({ type: "result", **fields, errors: errors })
+end
+
+# The block's value and the lines it wrote to stderr.
+def capture_stderr
+  process_stderr = $stderr
+  $stderr = StringIO.new
+  value = yield
+  [value, $stderr.string.lines(chomp: true)]
 ensure
-  $stderr = prev_stderr if prev_stderr
+  $stderr = process_stderr
 end
 
 def model_class(name)
@@ -238,9 +238,10 @@ def handle_request(client, cmd)
 end
 
 def handle_sync(client, cmd)
-  transport = PipeTransport.new(client.id)
-  notifier = RecordingNotifier.new
-  reply_as(client, transport: transport, notifier: notifier, endpoint: cmd["endpoint"]) do
+  transport = InstantRecord::Client.transport = PipeTransport.new(client.id)
+  notifier = InstantRecord::Client.notifier = RecordingNotifier.new
+  InstantRecord.config.endpoint = cmd["endpoint"] unless cmd["endpoint"].to_s.empty?
+  reply_as(client) do
     {
       changed: InstantRecord::Client.sync_pass,
       pending: InstantRecord::Client.pending_count,
@@ -261,8 +262,8 @@ def handle_sync_plan(client)
 end
 
 def handle_consume_stream(client, cmd)
-  notifier = RecordingNotifier.new
-  reply_as(client, notifier: notifier) do
+  notifier = InstantRecord::Client.notifier = RecordingNotifier.new
+  reply_as(client) do
     {
       applied: InstantRecord::Client.consume_stream(cmd["chunk"].to_s),
       cursor: InstantRecord::Client.cursor,
@@ -305,7 +306,8 @@ def handle_history(client, cmd)
 end
 
 def handle_notices(client, cmd)
-  reply_as(client, notifier: RecordingNotifier.new) do
+  InstantRecord::Client.notifier = RecordingNotifier.new
+  reply_as(client) do
     { notices: InstantRecord::WriteStatus.answer(cmd["input"]) }
   rescue ArgumentError, ActiveRecord::RecordInvalid => e
     { notices: { "ok" => false, "error" => e.message } }
