@@ -140,12 +140,7 @@ module InstantRecord
 
       def allowed(model)
         @allowed[model] ||= begin
-          value = SyncScope.partition_value(model, @partition)
-          if SyncScope.partitioned?(model)
-            raise InstantRecord::Forbidden if value.nil?
-
-            SyncScope.authorize_partition!(model, value, @identity, @request)
-          end
+          SyncScope.authorize_model!(model, @partition, @identity, @request)
           SyncScope.visible(model, @identity, partition: @partition)
         rescue InstantRecord::Forbidden, InstantRecord::Unauthorized
           model.none
@@ -212,20 +207,17 @@ module InstantRecord
       end
 
       def scoped?(model)
-        !model.instant_record_sync_scope.nil? || !model.instant_record_visibility.nil? || partitioned?(model)
+        column_rule?(model) || !model.instant_record_visibility.nil?
       end
 
       # Models participating in a sync pass for `partition_spec`:
       # - Unpartitioned session (nil): all models without `sync_partition`.
       # - Partitioned session: only `sync_partition` models matching `partition_spec`.
       def models_for(partition_spec)
-        if partition_spec.nil?
-          InstantRecord.syncable_models.reject { |model| partitioned?(model) }
-        else
-          InstantRecord.syncable_models.select do |model|
-            partitioned?(model) && !partition_value(model, partition_spec).nil?
-          end
-        end
+        models = InstantRecord.syncable_models
+        return models.reject { |model| partitioned?(model) } if partition_spec.nil?
+
+        models.reject { |model| partition_value(model, partition_spec).nil? }
       end
 
       # Authorize a client's access to `partition_value` on `model`.
@@ -250,15 +242,18 @@ module InstantRecord
       def authorize_models!(models, partition_spec, identity, request = nil)
         return true if partition_spec.nil?
 
-        models.each do |model|
-          next unless partitioned?(model)
-
-          value = partition_value(model, partition_spec)
-          raise InstantRecord::Forbidden, "partition not permitted" if value.nil?
-
-          authorize_partition!(model, value, identity, request)
-        end
+        models.each { |model| authorize_model!(model, partition_spec, identity, request) }
         true
+      end
+
+      # The same for one model: when partitioned, not permitted without a value.
+      def authorize_model!(model, partition_spec, identity, request)
+        return unless partitioned?(model)
+
+        value = partition_value(model, partition_spec)
+        raise InstantRecord::Forbidden, "partition not permitted" if value.nil?
+
+        authorize_partition!(model, value, identity, request)
       end
 
       # Change-log partition keys for `models` under `partition_spec`.
@@ -276,21 +271,17 @@ module InstantRecord
       end
 
       def visible(model, identity, partition: nil)
-        if model.instant_record_sync_scope.nil? && model.instant_record_sync_partition.nil? &&
-           (visibility = model.instant_record_visibility)
-          return model.instance_exec(identity, &visibility)
-        end
+        visibility = model.instant_record_visibility
+        return model.instance_exec(identity, &visibility) if visibility && !column_rule?(model)
 
         rows = model.instant_record_visible_to(token(identity))
-        rows = apply_partition(model, rows, partition)
-        both(model, rows, model.instant_record_visibility, identity)
+        both(model, apply_partition(model, rows, partition), visibility, identity)
       end
 
       def writable(model, identity, partition: nil)
         column = model.instant_record_sync_scope
         rows = column ? model.where(column => token(identity)) : model.all
-        rows = apply_partition(model, rows, partition)
-        both(model, rows, model.instant_record_writability, identity)
+        both(model, apply_partition(model, rows, partition), model.instant_record_writability, identity)
       end
 
       def scoped_types
@@ -324,149 +315,43 @@ module InstantRecord
       # revocation to one that did. Each event is a hash of its own, the
       # caller's to add to.
       def events_for(changes, identity, partition: nil)
-        rows = changes.is_a?(Array) ? changes : changes.to_a
-        len = rows.size
-        return [] if len == 0
-
         # Each logged type is looked up once per batch, and never kept past it:
         # a reload, a new rule or InstantRecord.sync shows in the next one.
         models = {}
-        last_type = nil
-        last_model = false
+        ruled_ids = {}
+        logged_ids = []
+        unfilled = [] # ruled events, made once their payloads are read
 
-        ids = Array.new(len)
-        ops = Array.new(len)
-        types = Array.new(len)
-        record_ids = nil
-        logged_ids = nil
-        all_logged = true
-        ruled_ids = nil
-
-        i = 0
-        while i < len
-          change = rows[i]
-          id = change.id
-          op = change.operation
+        # Each attribute of a change is read once: those reads are most of the cost.
+        events = changes.to_a.map do |change|
+          pair = [change.id]
           type = change.record_type
-          ids[i] = id
-          ops[i] = op
-          types[i] = type
-
-          if op == "destroy"
-            (logged_ids ||= []) << id unless all_logged
+          operation = change.operation
+          record_id = change.record_id
+          if operation != "destroy" && models.fetch(type) { models[type] = ruled_model(type) }
+            (ruled_ids[type] ||= []) << record_id
+            unfilled << [pair, type, record_id, operation]
           else
-            if type == last_type
-              model = last_model
-            else
-              model = models[type]
-              if model.nil?
-                model = ruled_model(type) || false
-                models[type] = model
-              end
-              last_type = type
-              last_model = model
-            end
-
-            if model
-              if all_logged
-                all_logged = false
-                logged_ids = ids[0, i] if i > 0
-                record_ids = Array.new(len)
-                ruled_ids = {}
-              end
-              rid = change.record_id
-              record_ids[i] = rid
-              (ruled_ids[type] ||= []) << rid
-            elsif !all_logged
-              (logged_ids ||= []) << id
-            end
+            logged_ids << pair[0]
+            pair << { type: type, id: record_id, operation: operation, version: change.version, attributes: change.attributes_payload }
           end
-
-          i += 1
+          pair
         end
 
-        if all_logged
-          stamps = PayloadBatch.change_stamps_for_ids(ids)
-          has_stamps = !stamps.empty?
-          out = Array.new(len)
-          i = 0
-          while i < len
-            change = rows[i]
-            id = ids[i]
-            event = {
-              type: types[i],
-              id: change.record_id,
-              operation: ops[i],
-              version: change.version,
-              attributes: change.attributes_payload
-            }
-            if has_stamps && (stamp = stamps[id])
-              event[:hlc] = stamp
-            end
-            out[i] = [id, event]
-            i += 1
-          end
-          return out
+        payloads = visible_payloads(ruled_ids, models, identity, partition: partition)
+        stamps = PayloadBatch.change_stamps_for_ids(logged_ids)
+        events.each { |id, event| event[:hlc] = stamps[id] if stamps[id] } unless stamps.empty?
+        unfilled.each do |pair, type, id, operation|
+          pair << ruled_event(payloads.dig(type, id), type, id, operation)
         end
-
-        payloads_by_type = visible_payloads(ruled_ids, models, identity, partition: partition)
-        stamps = logged_ids ? PayloadBatch.change_stamps_for_ids(logged_ids) : nil
-        has_stamps = stamps && !stamps.empty?
-
-        out = Array.new(len)
-        last_payload_type = nil
-        last_payload_map = nil
-        i = 0
-        while i < len
-          id = ids[i]
-          op = ops[i]
-          type = types[i]
-
-          if op == "destroy" || !models[type]
-            change = rows[i]
-            event = {
-              type: type,
-              id: change.record_id,
-              operation: op,
-              version: change.version,
-              attributes: change.attributes_payload
-            }
-            if has_stamps && (stamp = stamps[id])
-              event[:hlc] = stamp
-            end
-          else
-            if type == last_payload_type
-              by_id = last_payload_map
-            else
-              by_id = payloads_by_type[type]
-              last_payload_type = type
-              last_payload_map = by_id
-            end
-
-            rid = record_ids[i]
-            payload = by_id && by_id[rid]
-            event =
-              if payload
-                if payload.frozen? || payload.key?(:operation)
-                  copy = payload.dup
-                  copy[:operation] = op
-                  copy
-                else
-                  payload[:operation] = op
-                  payload
-                end
-              else
-                { type: type, id: rid, operation: "destroy", version: 0, attributes: {} }
-              end
-          end
-
-          out[i] = [id, event]
-          i += 1
-        end
-        out
+        events
       end
 
       private
+
+      def column_rule?(model)
+        !model.instant_record_sync_scope.nil? || partitioned?(model)
+      end
 
       def apply_partition(model, rows, partition_spec)
         part = model.instant_record_sync_partition
@@ -484,11 +369,9 @@ module InstantRecord
         return rows unless block
 
         ruled = model.instance_exec(identity, &block)
-        if model.instant_record_sync_scope || model.instant_record_sync_partition
-          rows.where(model.primary_key => ruled.select(model.arel_table[model.primary_key]))
-        else
-          ruled
-        end
+        return ruled unless column_rule?(model)
+
+        rows.where(model.primary_key => ruled.select(model.arel_table[model.primary_key]))
       end
 
       # The model behind a logged type, when it has a `syncable_to` rule. Asked
@@ -503,30 +386,25 @@ module InstantRecord
       # `InstantRecord.record_payloads(relation)` so plain relations use the
       # direct result-row path without instantiating Active Record objects.
       def visible_payloads(ruled_ids, models, identity, partition: nil)
-        found = {}
-        ruled_ids.each do |type, rids|
+        ruled_ids.to_h do |type, ids|
           model = models[type]
-          rids.uniq!
-          list = nil
-          model.connection_pool.with_connection do
+          payloads = model.connection_pool.with_connection do
             model.uncached do
-              relation = visible(model, identity, partition: partition).where(model.primary_key => rids)
-              list = InstantRecord.record_payloads(relation)
+              InstantRecord.record_payloads(visible(model, identity, partition: partition).where(model.primary_key => ids.uniq))
             end
           end
-          next if list.empty?
-
-          by_id = {}
-          j = 0
-          llen = list.size
-          while j < llen
-            payload = list[j]
-            by_id[payload[:id]] = payload
-            j += 1
-          end
-          found[type] = by_id
+          [type, payloads.index_by { |payload| payload[:id] }]
         end
-        found
+      end
+
+      # What a ruled record is sent as: its payload, copied when it already made
+      # an event, or an empty destroy when there is none to send.
+      def ruled_event(payload, type, id, operation)
+        return { type: type, id: id, operation: "destroy", version: 0, attributes: {} } unless payload
+
+        payload = payload.dup if payload.frozen? || payload.key?(:operation)
+        payload[:operation] = operation
+        payload
       end
     end
   end

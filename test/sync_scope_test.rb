@@ -248,4 +248,44 @@ class SyncScopeTest < Minitest::Test
     assert_equal "destroy", no_part["c-ok"][:operation]
     assert_equal "create", no_part["x-vis"][:operation]
   end
+
+  def test_events_for_asks_for_a_changed_record_once_and_leaves_a_frozen_payload_as_it_was
+    ruled = scoped_model("FrozenItem")
+    InstantRecord.sync(ruled)
+    on_server { ruled.create!(id: "f-1", title: "v1", state: "ada").update!(title: "v2") }
+    changes = InstantRecord::Change.order(:id).to_a
+    frozen = { type: "FrozenItem", id: "f-1", version: 2, attributes: {} }.freeze
+    asked = []
+    answer = ->(relation) { asked << relation.to_sql; [frozen] }
+    original = InstantRecord.method(:record_payloads)
+    InstantRecord.define_singleton_method(:record_payloads, answer)
+
+    events = InstantRecord::SyncScope.events_for(changes, Person.new("ada")).map(&:last)
+
+    assert_equal [frozen.merge(operation: "create"), frozen.merge(operation: "update")], events
+    refute frozen.key?(:operation)
+    assert_equal [ruled.where(state: %w[public ada]).where(id: ["f-1"]).to_sql], asked
+  ensure
+    InstantRecord.define_singleton_method(:record_payloads, original) if original
+  end
+
+  def test_a_block_is_the_whole_rule_of_a_model_without_a_column_rule_and_one_more_rule_of_another
+    block = ->(_who) { where(state: "public") }
+    alone = syncable_model("Alone") { writable_by(&block) }
+    owned = syncable_model("OwnedToo") { sync_scope :owner; writable_by(&block) }
+    scope = InstantRecord::SyncScope
+
+    assert_equal alone.where(state: "public").to_sql, scope.writable(alone, "ada").to_sql
+    assert_equal owned.where(owner: "ada").where(id: owned.where(state: "public").select(owned.arel_table[:id])).to_sql,
+      scope.writable(owned, "ada").to_sql
+  end
+
+  def test_a_block_keeps_to_the_partition_of_a_model_with_no_owner_column
+    block = ->(_who) { where(state: "public") }
+    tenant = syncable_model("TenantRuled") { sync_partition :owner; syncable_to(&block); writable_by(&block) }
+    ruled = tenant.where(owner: "acme").where(id: tenant.where(state: "public").select(tenant.arel_table[:id])).to_sql
+
+    assert_equal ruled, InstantRecord::SyncScope.visible(tenant, "ada", partition: "owner:acme").to_sql
+    assert_equal ruled, InstantRecord::SyncScope.writable(tenant, "ada", partition: "owner:acme").to_sql
+  end
 end
