@@ -4,6 +4,39 @@
 # controller prop into a polymorphic Hash.
 module InstantRecord
   module Inertia
+    class JsonObject
+      @out: String
+      @empty: bool
+
+      def initialize: () -> void
+      def string: (String name, String value) -> nil
+      def int: (String name, Integer value) -> nil
+      def bool: (String name, bool value) -> nil
+      def null: (String name) -> nil
+      def strings: (String name, Array[String] values) -> nil
+      def raw: (String name, String encoded) -> nil
+      def object: (String name) { (InstantRecord::Inertia::JsonObject) -> untyped } -> nil
+      def array: (String name) { (InstantRecord::Inertia::JsonArray) -> untyped } -> nil
+      def json: () -> String
+      def put_raw: (String name, String encoded) -> nil
+    end
+
+    class JsonArray
+      @out: String
+      @empty: bool
+
+      def initialize: () -> void
+      def string: (String value) -> nil
+      def int: (Integer value) -> nil
+      def bool: (bool value) -> nil
+      def null: () -> nil
+      def raw: (String encoded) -> nil
+      def object: () { (InstantRecord::Inertia::JsonObject) -> untyped } -> nil
+      def array: () { (InstantRecord::Inertia::JsonArray) -> untyped } -> nil
+      def json: () -> String
+      def push_raw: (String encoded) -> nil
+    end
+
     class Page
       @component: String
       @url: String
@@ -35,6 +68,8 @@ module InstantRecord
       def int: (String name, Integer value) -> nil
       def bool: (String name, bool value) -> nil
       def strings: (String name, Array[String] values) -> nil
+      def object: (String name) { (InstantRecord::Inertia::JsonObject) -> untyped } -> nil
+      def array: (String name) { (InstantRecord::Inertia::JsonArray) -> untyped } -> nil
       def raw: (String name, String encoded) -> nil
       def always_raw: (String name, String encoded) -> nil
       def lazy: (String name) { () -> String } -> nil
