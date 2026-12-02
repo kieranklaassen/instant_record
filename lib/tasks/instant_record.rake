@@ -191,7 +191,9 @@ namespace :instant_record do
       web_dir: Rails.root.join("tmp/instant_record/compiled/web"),
       **schema_options.call,
       app_root: Rails.root,
-      models: InstantRecord.syncable_models
+      models: InstantRecord.syncable_models,
+      island: app_island.call,
+      overrides: settings.call.include
     )
     puts report
     abort "Doctor check failed." unless report.ok?
@@ -203,7 +205,7 @@ namespace :instant_record do
     desc "Generate or update db/instant_record_lock.json from db/schema.rb and db/migrate"
     task lock: :environment do
       require "instant_record/compiler"
-      lock = InstantRecord::Compiler.lock_schema(**schema_options.call)
+      lock = InstantRecord::Compiler.lock_schema(**schema_options.call, island: app_island.call, overrides: settings.call.include)
       puts "Wrote #{InstantRecord::Compiler::SchemaLock.path(Rails.root)} (schema version #{lock['schema_version']}, #{lock['versions'].size} versions)"
     end
 
@@ -211,7 +213,7 @@ namespace :instant_record do
     task verify: :environment do
       require "instant_record/compiler"
       Rails.application.eager_load!
-      report = InstantRecord::Compiler.verify_schema(**schema_options.call, models: InstantRecord.syncable_models)
+      report = InstantRecord::Compiler.verify_schema(**schema_options.call, models: InstantRecord.syncable_models, island: app_island.call, overrides: settings.call.include)
       puts report
       abort "Schema lockfile verification failed." unless report.ok?
     end

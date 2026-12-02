@@ -310,10 +310,18 @@ module InstantRecord
       def ensure_schema_lock
         return if @demo || File.file?(SchemaLock.path(@app_source))
 
+        analysis = AppStage.analyze(
+          source: @source_root,
+          island: @island,
+          overrides: @overrides,
+          models: @models,
+          migration_paths: @migration_paths
+        )
         SchemaLock.write!(
           root: @app_source,
           baseline: @baseline,
-          migration_paths: @migration_paths
+          migration_paths: @migration_paths,
+          only_files: analysis.manifest.island? ? analysis.trace.migrations : nil
         )
       end
 
@@ -350,25 +358,27 @@ module InstantRecord
       def resolve_migration_plan(stage)
         return DEMO_MIGRATION_PLAN if @demo
 
-        verify_schema_lock!
+        only_files = stage.manifest.island? ? stage.trace.migrations : nil
+        verify_schema_lock!(only_files: only_files)
         plan = BrowserMigrations.plan(
           root: @app_source,
           baseline: @baseline,
           migration_paths: @migration_paths,
-          only_files: stage.manifest.island? ? stage.trace.migrations : nil
+          only_files: only_files
         )
         File.write(File.join(@build_dir, "browser-migrations.json"), JSON.generate(plan))
         plan
       end
 
-      def verify_schema_lock!
+      def verify_schema_lock!(only_files: nil)
         return unless File.file?(SchemaLock.path(@app_source))
 
         lock_report = SchemaLock.verify(
           root: @app_source,
           baseline: @baseline,
           migration_paths: @migration_paths,
-          models: @models
+          models: @models,
+          only_files: only_files
         )
         raise BuildError, "Schema lockfile verification failed:\n#{lock_report}" unless lock_report.ok?
       end

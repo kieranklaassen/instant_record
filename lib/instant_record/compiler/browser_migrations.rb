@@ -14,7 +14,7 @@ module InstantRecord
       NATIVE_DATABASE_TYPES = ActiveRecord::ConnectionAdapters::SQLite3Adapter::NATIVE_DATABASE_TYPES
       PRIMARY_KEY_SQL = NATIVE_DATABASE_TYPES.fetch(:primary_key).freeze
       SQLITE_TYPE_NAMES = NATIVE_DATABASE_TYPES.transform_values { |spec| (spec.is_a?(Hash) ? spec[:name] : spec).freeze }.freeze
-      ALLOWED_TABLE_DECLARATIONS = (NATIVE_DATABASE_TYPES.keys + %i[column timestamps index]).to_h { |name| [name, true] }.freeze
+      ALLOWED_TABLE_DECLARATIONS = (NATIVE_DATABASE_TYPES.keys + %i[column timestamps index references belongs_to]).to_h { |name| [name, true] }.freeze
       FAST_CREATE_TABLE_OPTS = { id: true, primary_key: true }.freeze
       FAST_COLUMN_OPTS = { null: true, default: true, primary_key: true, precision: true, scale: true, limit: true, index: true }.freeze
       FAST_ADD_COLUMN_OPTS = { null: true, default: true, precision: true, scale: true, limit: true }.freeze
@@ -179,7 +179,8 @@ module InstantRecord
 
       def allowed_table_declaration?(name)
         if @explicit_connection
-          @connection.native_database_types.key?(name) || name == :column || name == :timestamps || name == :index
+          @connection.native_database_types.key?(name) ||
+            name == :column || name == :timestamps || name == :index || name == :references || name == :belongs_to
         else
           ALLOWED_TABLE_DECLARATIONS.key?(name)
         end
@@ -194,6 +195,12 @@ module InstantRecord
         when Prism::FalseNode then false
         when Prism::NilNode then nil
         when Prism::ArrayNode then node.elements.map { |item| literal(item) }
+        when Prism::HashNode, Prism::KeywordHashNode
+          node.elements.each_with_object({}) do |pair, map|
+            raise "dynamic migration argument at line #{pair.location.start_line}" unless pair.is_a?(Prism::AssocNode)
+
+            map[literal(pair.key)] = literal(pair.value)
+          end
         else raise "dynamic migration argument at line #{node.location.start_line}"
         end
       end
@@ -250,6 +257,7 @@ module InstantRecord
 
           definition = fallback_connection.build_create_table_definition(*args, **options)
           decls&.each do |method_name, values, keywords|
+            keywords = keywords.except(:foreign_key) if method_name == :references || method_name == :belongs_to
             definition.public_send(method_name, *values, **keywords)
           end
           [fallback_visitor.accept(definition), *definition.indexes.map { |columns, opts| index_sql(args.first, columns, **opts) }]
@@ -433,6 +441,8 @@ module InstantRecord
           names = values
           type = method_name
           case method_name
+          when :references, :belongs_to
+            return nil
           when :index
             return nil unless values.size == 1
 

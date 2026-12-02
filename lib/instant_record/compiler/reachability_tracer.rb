@@ -18,6 +18,7 @@ module InstantRecord
       FRAMEWORK_TABLES = %w[
         instant_record_outbox
         instant_record_sync_metadata
+        instant_record_sync_notices
         instant_record_changes
         instant_record_applied_mutations
       ].freeze
@@ -525,6 +526,7 @@ module InstantRecord
         @visited = Set.new
         @queue = []
         @model_metadata = {}
+        @controller_superclasses = {}
         @concern_syncable = Set.new
         @diagnostics = []
         @errors = []
@@ -536,10 +538,13 @@ module InstantRecord
         index_app_files!
         if @island_mode
           seed_island!
+          process_queue!
+          seed_island_defaults!
+          process_queue!
         else
           seed_full_app!
+          process_queue!
         end
-        process_queue!
         resolve_model_inheritance!
         check_sti_subclasses!
         migrations, manifest_migrations = filter_migrations
@@ -686,10 +691,7 @@ module InstantRecord
       end
 
       def seed_island!
-        enqueue_if_exists("app/controllers/application_controller.rb")
         enqueue_if_exists("app/models/application_record.rb")
-        enqueue_if_exists("app/helpers/application_helper.rb")
-        glob_rel("app/views/layouts/application.*").each { |rel| enqueue(rel) }
 
         @route_analysis.local_routes.each do |route|
           controller = route["controller"]
@@ -713,6 +715,22 @@ module InstantRecord
         @screen_files.each { |rel| enqueue(rel) } if @native
 
         apply_explicit_includes!
+      end
+
+      # Stage monolith-wide Application* files only when the island actually depends on them.
+      # Controllers inheriting directly from ActionController::Base/API without views keep
+      # ApplicationController, ApplicationHelper, and layouts/application.* out of the island.
+      def seed_island_defaults!
+        staged_controllers = @staged[:controllers].reject { |rel| rel.start_with?("app/controllers/concerns/") }
+        if staged_controllers.empty? || staged_controllers.any? { |rel| @controller_superclasses[rel].nil? }
+          enqueue_if_exists("app/controllers/application_controller.rb")
+        end
+
+        app_ctrl = "app/controllers/application_controller.rb"
+        if @staged[:views].any? || @staged[:controllers].include?(app_ctrl) || @queue.include?(app_ctrl)
+          enqueue_if_exists("app/helpers/application_helper.rb")
+          glob_rel("app/views/layouts/application.*").each { |rel| enqueue(rel) }
+        end
       end
 
       def seed_full_app!
@@ -795,6 +813,8 @@ module InstantRecord
         elsif is_concern && visitor.syncable
           @concern_syncable << const_from_rel(rel, "app/models/concerns/")
           @concern_syncable << const_from_rel(rel, "app/models/")
+        elsif rel.start_with?("app/controllers/") && !rel.start_with?("app/controllers/concerns/")
+          @controller_superclasses[rel] = visitor.superclass
         end
       end
 

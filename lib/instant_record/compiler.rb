@@ -167,11 +167,13 @@ module InstantRecord
       end
       schema_root = root || app_root
       if schema_root && File.file?(File.join(schema_root.to_s, "db/schema.rb"))
+        only_files = island_migration_files(schema_root, island: island, overrides: overrides, migration_paths: migration_paths)
         schema_report = SchemaLock.verify(
           root: schema_root,
           baseline: baseline,
           migration_paths: migration_paths,
-          models: models
+          models: models,
+          only_files: only_files
         )
         schema_report.checks.each do |check|
           report.checks << Toolchain::Check.new(
@@ -184,18 +186,31 @@ module InstantRecord
       report
     end
 
-    def self.lock_schema(root:, baseline: nil, migration_paths: nil, force: false)
-      SchemaLock.write!(root: root, baseline: baseline, migration_paths: migration_paths, force: force)
+    def self.lock_schema(root:, baseline: nil, migration_paths: nil, force: false, island: nil, overrides: nil)
+      only_files = island_migration_files(root, island: island, overrides: overrides, migration_paths: migration_paths)
+      SchemaLock.write!(root: root, baseline: baseline, migration_paths: migration_paths, force: force, only_files: only_files)
     end
 
-    def self.verify_schema(root:, baseline: nil, migration_paths: nil, models: nil)
-      SchemaLock.verify(root: root, baseline: baseline, migration_paths: migration_paths, models: models)
+    def self.verify_schema(root:, baseline: nil, migration_paths: nil, models: nil, island: nil, overrides: nil)
+      only_files = island_migration_files(root, island: island, overrides: overrides, migration_paths: migration_paths)
+      SchemaLock.verify(root: root, baseline: baseline, migration_paths: migration_paths, models: models, only_files: only_files)
     end
+
+    def self.island_migration_files(root, island: nil, overrides: nil, migration_paths: nil)
+      resolved = Pathname(root)
+      return nil unless resolved.join("config/routes.rb").file? || resolved.join(Manifest::CONFIG_FILE).file?
+
+      analysis = AppStage.analyze(source: resolved, island: island, overrides: overrides, migration_paths: migration_paths)
+      analysis.manifest.island? ? analysis.trace.migrations : nil
+    rescue BuildError
+      nil
+    end
+    private_class_method :island_migration_files
 
     def self.lint(root, staged: false, exclude: nil, island: nil, overrides: nil)
       resolved = Pathname(root)
       only_files = nil
-      if !staged && exclude.nil? && resolved.join("config/routes.rb").file?
+      if !staged && exclude.nil? && (resolved.join("config/routes.rb").file? || resolved.join(Manifest::CONFIG_FILE).file?)
         analysis = AppStage.analyze(source: resolved, native: true, island: island, overrides: overrides)
         if analysis.manifest.island?
           staged_map = analysis.manifest.staged
@@ -205,7 +220,7 @@ module InstantRecord
             Array(staged_map["helpers"]) +
             Array(staged_map["screens"]) +
             Array(staged_map["files"]) +
-            %w[config/application.rb config/importmap.rb]
+            %w[config/importmap.rb]
           ).select { |rel| rel.end_with?(".rb") }.uniq
         end
       end

@@ -70,17 +70,18 @@ module InstantRecord
         end
       end
 
-      def self.analyze(source_root:, island: nil)
-        new(source_root: source_root, island: island).analyze
+      def self.analyze(source_root:, island: nil, config_routes: nil, config_islands: nil)
+        new(source_root: source_root, island: island, config_routes: config_routes, config_islands: config_islands).analyze
       end
 
-      def initialize(source_root:, island: nil)
+      def initialize(source_root:, island: nil, config_routes: nil, config_islands: nil)
         @source_root = File.expand_path(source_root.to_s)
         @routes_dir = File.expand_path(File.join(@source_root, "config/routes"))
         @routes_dir_prefix = "#{@routes_dir}#{File::SEPARATOR}"
         @island = island.nil? || island.to_s.empty? ? nil : island.to_s
-        @has_local_first = false
-        @declared_islands = []
+        @config_routes = Array(config_routes).map(&:to_s).reject(&:empty?)
+        @has_local_first = !@config_routes.empty?
+        @declared_islands = Array(config_islands).map(&:to_s).reject(&:empty?)
         @local_routes = []
         @server_routes = []
         @overrides = Manifest.normalize_overrides(nil)
@@ -94,6 +95,8 @@ module InstantRecord
 
       def analyze
         body, root_source = routes_body
+        config_source = @config_routes.empty? ? nil : "#{@config_routes.join("\n")}\n"
+        config_body = config_source ? parse_ruby!(config_source, Manifest::CONFIG_FILE) : nil
 
         @path_prefix = ""
         @nested_base = nil
@@ -109,6 +112,18 @@ module InstantRecord
         @active_draws = {}
 
         walk_statements(body)
+        if config_body
+          prev_in_local_first = @in_local_first
+          prev_island_name = @island_name
+          @in_local_first = true
+          @island_name = @island
+          begin
+            walk_statements(config_body)
+          ensure
+            @in_local_first = prev_in_local_first
+            @island_name = prev_island_name
+          end
+        end
         check_island_declared!
 
         if @has_local_first
@@ -117,6 +132,7 @@ module InstantRecord
           server = override_server_routes.empty? ? @server_routes : (@server_routes + override_server_routes)
           out = +"Rails.application.routes.draw do\n"
           emit_statements(body, root_source, false, out, 1)
+          emit_statements(config_body, config_source, true, out, 1) if config_body
           out << "end\n"
           local_source = out
         else
@@ -141,7 +157,7 @@ module InstantRecord
       def routes_body
         routes_path = File.join(@source_root, "config/routes.rb")
         unless File.file?(routes_path)
-          raise BuildError, "Missing config/routes.rb in #{@source_root}" if @island
+          raise BuildError, "Missing config/routes.rb in #{@source_root}" if @island && @config_routes.empty?
 
           return [[], ""]
         end
@@ -188,6 +204,25 @@ module InstantRecord
       end
 
       def walk_node(node)
+        case node
+        when Prism::IfNode
+          return unless ast_has_local_first?(node)
+
+          walk_statements(statements_of(node.statements))
+          walk_node(node.subsequent) if node.subsequent
+          return
+        when Prism::UnlessNode
+          return unless ast_has_local_first?(node)
+
+          walk_statements(statements_of(node.statements))
+          walk_node(node.else_clause) if node.else_clause
+          return
+        when Prism::ElseNode
+          return unless ast_has_local_first?(node)
+
+          walk_statements(statements_of(node.statements))
+          return
+        end
         return unless node.is_a?(Prism::CallNode) && node.receiver.nil?
 
         # mount is left out: a server-side engine (e.g. InstantRecord::Engine) is not a local controller.
@@ -635,6 +670,23 @@ module InstantRecord
       end
 
       def emit_node(node, source, local, out, depth)
+        case node
+        when Prism::IfNode
+          return emit_call(node, source, local, out, depth) if local && !subtree_has_special_calls?(node, source)
+
+          emit_statements(statements_of(node.statements), source, local, out, depth)
+          emit_node(node.subsequent, source, local, out, depth) if node.subsequent
+          return
+        when Prism::UnlessNode
+          return emit_call(node, source, local, out, depth) if local && !subtree_has_special_calls?(node, source)
+
+          emit_statements(statements_of(node.statements), source, local, out, depth)
+          emit_node(node.else_clause, source, local, out, depth) if node.else_clause
+          return
+        when Prism::ElseNode
+          emit_statements(statements_of(node.statements), source, local, out, depth)
+          return
+        end
         return unless node.is_a?(Prism::CallNode) && node.receiver.nil?
 
         case node.name
@@ -709,6 +761,13 @@ module InstantRecord
           offsets.sort! if offsets.length > 1
           offsets
         end
+      end
+
+      def ast_has_local_first?(node)
+        return false unless node
+        return true if node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == :local_first
+
+        node.child_nodes.any? { |child| ast_has_local_first?(child) }
       end
 
       def ast_has_special_calls?(node, source)

@@ -122,8 +122,8 @@ module InstantRecord
           File.join(root.to_s, FILENAME)
         end
 
-        def generate(root:, baseline: nil, migration_paths: nil, existing: nil)
-          plan = BrowserMigrations.plan(root: root, baseline: baseline, migration_paths: migration_paths)
+        def generate(root:, baseline: nil, migration_paths: nil, existing: nil, only_files: nil)
+          plan = BrowserMigrations.plan(root: root, baseline: baseline, migration_paths: migration_paths, only_files: only_files)
           validate_immutability!(plan, existing) if existing
 
           baseline_int = plan["baseline"]
@@ -131,6 +131,7 @@ module InstantRecord
             root: root,
             baseline: baseline_int,
             migration_paths: migration_paths,
+            only_files: only_files,
             existing: existing
           )
 
@@ -160,26 +161,26 @@ module InstantRecord
           lock
         end
 
-        def write!(root:, baseline: nil, migration_paths: nil, lock_path: nil, force: false)
+        def write!(root:, baseline: nil, migration_paths: nil, lock_path: nil, force: false, only_files: nil)
           target = lock_path || path(root)
           existing = !force && File.file?(target) ? JSON.parse(File.read(target)) : nil
-          lock = generate(root: root, baseline: baseline, migration_paths: migration_paths, existing: existing)
+          lock = generate(root: root, baseline: baseline, migration_paths: migration_paths, existing: existing, only_files: only_files)
           FileUtils.mkdir_p(File.dirname(target))
           File.write(target, JSON.pretty_generate(lock) + "\n")
           lock
         end
 
-        def verify(root:, baseline: nil, migration_paths: nil, models: nil, lock_path: nil)
+        def verify(root:, baseline: nil, migration_paths: nil, models: nil, lock_path: nil, only_files: nil)
           report = Report.new(lock_path: lock_path || path(root), checks: [], replayed_versions: [])
 
           lock = check_lockfile(report)
           return report unless lock
 
-          plan = check_plan(report, root: root, baseline: baseline, migration_paths: migration_paths)
+          plan = check_plan(report, root: root, baseline: baseline, migration_paths: migration_paths, only_files: only_files)
           return report unless plan
 
           # A wrong schema version or baseline is reported, but does not stop the replay.
-          check_schema_version(report, lock, plan)
+          check_schema_version(report, lock, plan, scoped: !only_files.nil?)
           return report unless check_migration_history(report, lock, plan)
 
           replay_upgrade_ladder!(report, lock, index_models(models))
@@ -216,8 +217,9 @@ module InstantRecord
           nil
         end
 
-        def check_schema_version(report, lock, plan)
-          if lock["schema_version"] != plan["version"]
+        def check_schema_version(report, lock, plan, scoped: false)
+          version_ok = scoped ? (plan["version"].to_i >= lock["schema_version"].to_i) : (lock["schema_version"] == plan["version"])
+          if !version_ok
             add_check(report, "schema version", :error,
               "lockfile is at #{lock['schema_version']}, db/schema.rb is at #{plan['version']} (run `bin/rails instant_record:schema:lock`)")
           elsif lock["baseline"] != plan["baseline"]
@@ -294,7 +296,7 @@ module InstantRecord
           errors
         end
 
-        def build_baseline_schema_sql(root:, baseline:, migration_paths:, existing:)
+        def build_baseline_schema_sql(root:, baseline:, migration_paths:, existing:, only_files: nil)
           return [] if baseline.nil?
 
           if existing && existing["baseline"] == baseline && existing["baseline_schema_sql"].is_a?(Array) && !existing["baseline_schema_sql"].empty?
@@ -303,7 +305,7 @@ module InstantRecord
 
           # Compile migrations <= baseline from migration_paths if available so
           # post-baseline upgrades can replay against a real baseline schema.
-          full_plan = BrowserMigrations.plan(root: root, baseline: nil, migration_paths: migration_paths)
+          full_plan = BrowserMigrations.plan(root: root, baseline: nil, migration_paths: migration_paths, only_files: only_files)
           pre = full_plan.fetch("migrations", {}).select { |v, _| v.to_i <= baseline }
           return [] if pre.empty?
 

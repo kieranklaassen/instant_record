@@ -1,6 +1,9 @@
 require "fileutils"
 require "pathname"
+require "prism"
 require "set"
+require "stringio"
+require_relative "browser_migrations"
 require_relative "manifest"
 require_relative "reachability_tracer"
 require_relative "route_analyzer"
@@ -133,8 +136,14 @@ module InstantRecord
 
       def analyze(source:, native: false, island: nil, overrides: nil, models: nil, migration_paths: nil, overlay_dir: nil)
         source_path = File.expand_path(source.to_s)
-        route_analysis = RouteAnalyzer.analyze(source_root: source_path, island: island)
         file_config = Manifest.load_config(source_path, island: island)
+        routes_config = Manifest.load_routes_config(source_path, island: island)
+        route_analysis = RouteAnalyzer.analyze(
+          source_root: source_path,
+          island: island,
+          config_routes: routes_config[:routes],
+          config_islands: routes_config[:declared_islands]
+        )
         merged_overrides = Manifest.merge_overrides(file_config, route_analysis.overrides, overrides)
 
         trace = ReachabilityTracer.trace(
@@ -208,7 +217,7 @@ module InstantRecord
 
         has_local_first = analysis.route_analysis.has_local_first
         FILES.each do |rel|
-          next if has_local_first && rel == "config/routes.rb"
+          next if has_local_first && (rel == "config/routes.rb" || rel == "config/application.rb")
 
           stage_file_if_present(src_root, dst_root, src_prefix, dst_prefix, rel, created_dirs)
         end
@@ -217,6 +226,7 @@ module InstantRecord
           routes_dest = "#{dst_root}/config/routes.rb"
           ensure_dir("#{dst_root}/config", created_dirs)
           File.write(routes_dest, analysis.route_analysis.local_routes_source)
+          stage_island_application_rb(src_root, dst_root, src_prefix, dst_prefix, created_dirs)
         else
           routes_dir = "#{src_root}/config/routes"
           if File.directory?(routes_dir)
@@ -252,7 +262,11 @@ module InstantRecord
         unless File.file?(schema_path)
           raise BuildError, "The compiled app needs db/schema.rb. Run bin/rails db:migrate and db:schema:dump first."
         end
-        drop_foreign_keys_to_unsynced_tables(schema_path, analysis.manifest)
+        if has_local_first
+          stage_island_schema(schema_path, analysis)
+        else
+          drop_foreign_keys_to_unsynced_tables(schema_path, analysis.manifest)
+        end
 
         if manifest_path
           manifest_dir = File.dirname(manifest_path.to_s)
@@ -262,6 +276,255 @@ module InstantRecord
 
         analysis
       end
+
+      # Emit a minimal config/application.rb for island builds so host monolith
+      # middleware, ActiveStorage config, and server-only requires never break
+      # Roundhouse while preserving the application module name and defaults.
+      def stage_island_application_rb(src_root, dst_root, src_prefix, dst_prefix, created_dirs)
+        src_path = "#{src_root}/config/application.rb"
+        return unless File.file?(src_path)
+
+        source = File.read(src_path)
+        synthesized = synthesize_island_application_rb(source)
+        if synthesized
+          ensure_dir("#{dst_root}/config", created_dirs)
+          File.write("#{dst_root}/config/application.rb", synthesized)
+        else
+          stage_file_if_present(src_root, dst_root, src_prefix, dst_prefix, "config/application.rb", created_dirs)
+        end
+      end
+      private_class_method :stage_island_application_rb
+
+      def synthesize_island_application_rb(source)
+        parsed = Prism.parse(source)
+        return nil unless parsed.success?
+
+        app_module, app_class = find_rails_application_class(parsed.value.statements)
+        return nil unless app_class
+
+        settings = []
+        extract_safe_app_settings(app_class.body, settings)
+
+        lines = [%(require "rails"), ""]
+        indent = ""
+        if app_module
+          lines << "module #{app_module}"
+          indent = "  "
+        end
+        lines << "#{indent}class Application < Rails::Application"
+        settings.each { |line| lines << "#{indent}  #{line}" }
+        lines << "#{indent}end"
+        lines << "end" if app_module
+        "#{lines.join("\n")}\n"
+      end
+      private_class_method :synthesize_island_application_rb
+
+      def find_rails_application_class(node, namespace = [])
+        return nil unless node
+
+        body = node.is_a?(Prism::StatementsNode) ? node.body : [node]
+        body.each do |stmt|
+          case stmt
+          when Prism::ModuleNode
+            mod_name = stmt.constant_path.slice
+            found = find_rails_application_class(stmt.body, namespace + [mod_name])
+            return found if found
+          when Prism::ClassNode
+            sup = stmt.superclass&.slice
+            if sup == "Rails::Application" || sup == "::Rails::Application"
+              return [namespace.empty? ? nil : namespace.join("::"), stmt]
+            end
+          end
+        end
+        nil
+      end
+      private_class_method :find_rails_application_class
+
+      def extract_safe_app_settings(node, out)
+        return unless node
+
+        body = node.is_a?(Prism::StatementsNode) ? node.body : [node]
+        body.each do |stmt|
+          next unless stmt.is_a?(Prism::CallNode)
+          next unless stmt.receiver.is_a?(Prism::CallNode) && stmt.receiver.receiver.nil? && stmt.receiver.name == :config
+
+          if stmt.name == :load_defaults || stmt.name == :time_zone=
+            out << stmt.slice.strip
+          end
+        end
+      end
+      private_class_method :extract_safe_app_settings
+
+      # In island mode, filter db/schema.rb to only tables reachable by the island's
+      # staged models plus InstantRecord's framework tables, dropping Postgres
+      # extensions, unrelated host tables, and foreign keys to unsynced or dropped
+      # tables, and injecting any missing framework tables from the gem's migrations.
+      def stage_island_schema(schema_path, analysis)
+        source = File.read(schema_path)
+        parsed = Prism.parse(source)
+        unless parsed.success?
+          return drop_foreign_keys_to_unsynced_tables(schema_path, analysis.manifest)
+        end
+
+        define_call = find_schema_define_call(parsed.value.statements)
+        unless define_call && define_call.block.is_a?(Prism::BlockNode)
+          return drop_foreign_keys_to_unsynced_tables(schema_path, analysis.manifest)
+        end
+
+        stmts = define_call.block.body.is_a?(Prism::StatementsNode) ? define_call.block.body.body : []
+        create_calls = stmts.select { |s| schema_call_name?(s, :create_table) }
+        if create_calls.empty?
+          return drop_foreign_keys_to_unsynced_tables(schema_path, analysis.manifest)
+        end
+
+        reachable = ReachabilityTracer::FRAMEWORK_TABLES.to_set
+        analysis.trace.model_metadata.each_value do |meta|
+          reachable << meta["table"] if meta["table"]
+        end
+        analysis.manifest.models.each do |entry|
+          reachable << entry["table"] if entry["table"]
+        end
+        synced = analysis.manifest.models.to_h { |entry| [entry["table"], true] }
+
+        present_tables = Set.new
+        dropped_tables = Set.new
+        create_calls.each do |call|
+          name = schema_first_string_arg(call)
+          next unless name
+
+          if reachable.include?(name)
+            present_tables << name
+          else
+            dropped_tables << name
+          end
+        end
+
+        kept_blocks = []
+        stmts.each do |stmt|
+          next unless stmt.is_a?(Prism::CallNode) && stmt.receiver.nil?
+
+          case stmt.name
+          when :enable_extension
+            next
+          when :create_table
+            name = schema_first_string_arg(stmt)
+            kept_blocks << indent_schema_block(stmt.slice) if name && reachable.include?(name)
+          when :add_foreign_key
+            args = stmt.arguments&.arguments
+            from = schema_string_literal(args&.dig(0))
+            to = schema_string_literal(args&.dig(1))
+            next if from && to && ((synced[from] && !synced[to]) || dropped_tables.include?(from) || dropped_tables.include?(to))
+
+            kept_blocks << indent_schema_block(stmt.slice)
+          when :add_index
+            table = schema_first_string_arg(stmt)
+            next if table && dropped_tables.include?(table)
+
+            kept_blocks << indent_schema_block(stmt.slice)
+          else
+            table = schema_first_string_arg(stmt)
+            next if table && dropped_tables.include?(table)
+
+            kept_blocks << indent_schema_block(stmt.slice)
+          end
+        end
+
+        missing_framework = ReachabilityTracer::FRAMEWORK_TABLES.reject { |t| present_tables.include?(t) }
+        unless missing_framework.empty?
+          blocks = framework_table_blocks
+          missing_framework.each do |table|
+            kept_blocks << blocks[table] if blocks[table]
+          end
+        end
+
+        header_end = define_call.block.opening_loc.end_offset
+        header = source.byteslice(define_call.location.start_offset, header_end - define_call.location.start_offset)
+        rebuilt = +"#{header}\n"
+        rebuilt << kept_blocks.join("\n\n") << "\n" unless kept_blocks.empty?
+        rebuilt << "end\n"
+        File.write(schema_path, rebuilt)
+      end
+      private_class_method :stage_island_schema
+
+      def find_schema_define_call(statements)
+        return nil unless statements.is_a?(Prism::StatementsNode)
+
+        statements.body.find { |stmt| stmt.is_a?(Prism::CallNode) && stmt.name == :define && stmt.block.is_a?(Prism::BlockNode) }
+      end
+      private_class_method :find_schema_define_call
+
+      def schema_call_name?(node, name)
+        node.is_a?(Prism::CallNode) && node.receiver.nil? && node.name == name
+      end
+      private_class_method :schema_call_name?
+
+      def schema_first_string_arg(call)
+        schema_string_literal(call.arguments&.arguments&.first)
+      end
+      private_class_method :schema_first_string_arg
+
+      def schema_string_literal(node)
+        case node
+        when Prism::StringNode, Prism::SymbolNode then node.unescaped
+        end
+      end
+      private_class_method :schema_string_literal
+
+      def indent_schema_block(slice)
+        lines = slice.lines(chomp: true)
+        return "" if lines.empty?
+
+        first = "  #{lines.first.lstrip}"
+        return first if lines.length == 1
+
+        rest = lines[1..].map { |line| line.strip.empty? ? "" : line }
+        ([first] + rest).join("\n")
+      end
+      private_class_method :indent_schema_block
+
+      # Derive canonical create_table blocks for InstantRecord's framework tables
+      # directly from the gem's own db/migrate/ using an isolated in-memory SQLite pool.
+      def framework_table_blocks
+        @framework_table_blocks ||= begin
+          require "active_record"
+          require "active_record/database_configurations"
+
+          gem_migrate = File.expand_path("../../../db/migrate", __dir__)
+          db_config = ActiveRecord::DatabaseConfigurations::HashConfig.new(
+            "instant_record_framework",
+            "primary",
+            { adapter: "sqlite3", database: ":memory:" }
+          )
+          pool_config = ActiveRecord::ConnectionAdapters::PoolConfig.new(ActiveRecord::Base, db_config, :writing, :default)
+          pool = ActiveRecord::ConnectionAdapters::ConnectionPool.new(pool_config)
+          begin
+            pool.with_connection do |conn|
+              compiler = BrowserMigrations.new(conn)
+              Dir.glob(File.join(gem_migrate, "[0-9]*_*.rb")).sort.each do |file|
+                compiler.compile(file).each { |sql| conn.execute(sql) }
+              end
+            end
+            io = StringIO.new
+            ActiveRecord::SchemaDumper.dump(pool, io)
+            dumped = io.string
+          ensure
+            pool.disconnect!
+          end
+
+          blocks = {}
+          parsed = Prism.parse(dumped)
+          define_call = find_schema_define_call(parsed.value.statements) if parsed.success?
+          stmts = define_call&.block&.body.is_a?(Prism::StatementsNode) ? define_call.block.body.body : []
+          stmts.each do |stmt|
+            next unless schema_call_name?(stmt, :create_table)
+
+            name = schema_first_string_arg(stmt)
+            blocks[name] = indent_schema_block(stmt.slice) if name
+          end
+          blocks.freeze
+        end
+      end
+      private_class_method :framework_table_blocks
 
       # SQLite on the device enforces foreign keys, but only synced tables are filled
       # there: a synced row that names a row of another table would be refused. The

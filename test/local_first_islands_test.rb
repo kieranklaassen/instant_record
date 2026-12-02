@@ -406,6 +406,191 @@ class LocalFirstIslandsTest < ActiveSupport::TestCase
     end
   end
 
+  test "compiles a monolith island via config/instant_record.yml routes with minimal application.rb, scoped schema.rb, references migrations, and isolated ActionController::Base" do
+    Dir.mktmpdir do |dir|
+      app_root = File.join(dir, "monolith")
+      build_monolith_fixture(app_root)
+
+      # Host config/application.rb has server-only middleware and ActiveStorage config.
+      File.write(File.join(app_root, "config/application.rb"), <<~RUBY)
+        require_relative "boot"
+        require "rails/all"
+
+        module BigMonolith
+          class Application < Rails::Application
+            config.load_defaults 8.1
+            config.time_zone = "UTC"
+            require_relative "../lib/custom_middleware"
+            config.middleware.use CustomMiddleware
+            config.active_storage.resolve_model_to_route = :rails_storage_proxy
+          end
+        end
+      RUBY
+
+      # Host ApplicationController and layout reference server-only monolith constants.
+      File.write(File.join(app_root, "app/controllers/application_controller.rb"), <<~RUBY)
+        class ApplicationController < ActionController::Base
+          before_action { StripeClient.ping }
+        end
+      RUBY
+      File.write(File.join(app_root, "app/views/layouts/application.html.erb"), "<%= StripeClient.ping %>\n")
+
+      # Host config/routes.rb has NO local_first block at all.
+      File.write(File.join(app_root, "config/routes.rb"), <<~RUBY)
+        Rails.application.routes.draw do
+          get "/billing", to: "billing/invoices#index"
+        end
+      RUBY
+
+      # Island controller inherits directly from ActionController::Base and renders plain JSON (no views).
+      File.write(File.join(app_root, "app/controllers/local_pages_controller.rb"), <<~RUBY)
+        class LocalPagesController < ActionController::Base
+          def index
+            render plain: PageProjection.all.to_json
+          end
+
+          def show
+            render plain: PageProjection.find_by(key: params[:key]).to_json
+          end
+        end
+      RUBY
+      File.write(File.join(app_root, "app/models/page_projection.rb"), <<~RUBY)
+        class PageProjection < ApplicationRecord
+          include InstantRecord::Syncable
+        end
+      RUBY
+
+      # Declarative routes in config/instant_record.yml activate island mode.
+      File.write(File.join(app_root, "config/instant_record.yml"), <<~YAML)
+        routes:
+          - GET /local_pages => local_pages#index
+          - path: /local_pages/:key
+            to: local_pages#show
+      YAML
+
+      # Postgres db/schema.rb has unrelated tables, pg extension, and NO instant_record_* tables.
+      File.write(File.join(app_root, "db/schema.rb"), <<~RUBY)
+        ActiveRecord::Schema[8.1].define(version: 2026_12_01_190000) do
+          enable_extension "pg_catalog.plpgsql"
+
+          create_table "invoices", force: :cascade do |t|
+            t.jsonb "metadata", default: {}, null: false
+          end
+
+          create_table "page_projections", id: :string, force: :cascade do |t|
+            t.bigint "user_id", null: false
+            t.string "key", null: false
+            t.integer "server_version", default: 0, null: false
+            t.string "sync_state", default: "synced", null: false
+            t.datetime "created_at", null: false
+            t.datetime "updated_at", null: false
+          end
+
+          add_foreign_key "invoices", "stripe_customers"
+          add_foreign_key "page_projections", "users", on_delete: :cascade
+        end
+      RUBY
+
+      # Island migration uses t.references with foreign_key: { on_delete: :cascade }.
+      File.write(File.join(app_root, "db/migrate/20261201190000_create_page_projections.rb"), <<~RUBY)
+        class CreatePageProjections < ActiveRecord::Migration[8.1]
+          def change
+            create_table :page_projections, id: :string do |t|
+              t.references :user, null: false, foreign_key: { on_delete: :cascade }, index: false
+              t.string :key, null: false
+              t.integer :server_version, default: 0, null: false
+              t.string :sync_state, default: "synced", null: false
+              t.timestamps
+              t.index %i[user_id key], unique: true
+            end
+          end
+        end
+      RUBY
+
+      staged_dir = File.join(dir, "staged")
+      result = InstantRecord::Compiler::AppStage.stage(source: app_root, target: staged_dir)
+
+      assert_equal "island", result.manifest.mode
+      assert_equal %w[PageProjection], result.manifest.synced_model_names
+      assert_equal %w[app/controllers/local_pages_controller.rb], result.trace.controllers
+      assert_equal %w[app/models/application_record.rb app/models/page_projection.rb], result.trace.models
+      assert_empty result.trace.views
+      assert_empty result.trace.helpers
+      refute File.exist?(File.join(staged_dir, "app/controllers/application_controller.rb"))
+      refute File.exist?(File.join(staged_dir, "app/views/layouts/application.html.erb"))
+
+      # Minimal config/application.rb preserves module name and safe settings while dropping middleware.
+      staged_app = File.read(File.join(staged_dir, "config/application.rb"))
+      assert_includes staged_app, "module BigMonolith"
+      assert_includes staged_app, "config.load_defaults 8.1"
+      assert_includes staged_app, 'config.time_zone = "UTC"'
+      refute_includes staged_app, "middleware"
+      refute_includes staged_app, "active_storage"
+      assert Prism.parse(staged_app).success?
+
+      # Scoped db/schema.rb keeps page_projections, injects all 5 framework tables, drops invoices/pg_extension/FKs.
+      staged_schema = File.read(File.join(staged_dir, "db/schema.rb"))
+      assert_includes staged_schema, 'create_table "page_projections"'
+      %w[
+        instant_record_outbox
+        instant_record_sync_metadata
+        instant_record_sync_notices
+        instant_record_changes
+        instant_record_applied_mutations
+      ].each do |table|
+        assert_includes staged_schema, %(create_table "#{table}")
+      end
+      refute_includes staged_schema, "enable_extension"
+      refute_includes staged_schema, 'create_table "invoices"'
+      refute_includes staged_schema, "add_foreign_key"
+      assert Prism.parse(staged_schema).success?
+
+      # BrowserMigrations compiles t.references with foreign_key hash cleanly.
+      assert_equal ["db/migrate/20261201190000_create_page_projections.rb"], result.manifest.staged["migrations"]
+      plan = InstantRecord::Compiler::BrowserMigrations.plan(root: app_root, only_files: result.trace.migrations)
+      assert_equal %w[20261201190000], plan["migrations"].keys
+      assert_includes plan["migrations"]["20261201190000"].first, '"user_id" integer NOT NULL'
+
+      # Scoped SchemaLock writes & verifies only island migrations, and survives unrelated host schema bumps.
+      InstantRecord::Compiler.lock_schema(root: app_root)
+      verify_ok = InstantRecord::Compiler.verify_schema(root: app_root)
+      assert verify_ok.ok?, verify_ok.to_s
+
+      # Bump db/schema.rb version for an unrelated host migration.
+      File.write(File.join(app_root, "db/schema.rb"), File.read(File.join(app_root, "db/schema.rb")).sub("2026_12_01_190000", "2026_12_05_000000"))
+      verify_after_host_bump = InstantRecord::Compiler.verify_schema(root: app_root)
+      assert verify_after_host_bump.ok?, verify_after_host_bump.to_s
+    end
+  end
+
+  test "RouteAnalyzer unwraps local_first nested inside conditional if/unless blocks" do
+    Dir.mktmpdir do |dir|
+      app_root = File.join(dir, "monolith")
+      build_monolith_fixture(app_root)
+      File.write(File.join(app_root, "config/routes.rb"), <<~RUBY)
+        Rails.application.routes.draw do
+          if Rails.configuration.x.instant_record
+            local_first do
+              resources :tasks, only: [:index]
+            end
+          end
+
+          if Rails.env.development?
+            get "/dev_only", to: "billing/invoices#index"
+          end
+        end
+      RUBY
+
+      analysis = InstantRecord::Compiler::RouteAnalyzer.analyze(source_root: app_root)
+      assert analysis.has_local_first
+      assert_equal [["GET", "/tasks"]], analysis.local_routes.map { |r| [r["method"], r["path"]] }
+      assert_includes analysis.local_routes_source, "resources :tasks, only: [:index]"
+      refute_includes analysis.local_routes_source, "if Rails.configuration"
+      refute_includes analysis.local_routes_source, "dev_only"
+      assert Prism.parse(analysis.local_routes_source).success?
+    end
+  end
+
   private
 
   def assert_any_diagnostic(diagnostics, kind:, match:)
