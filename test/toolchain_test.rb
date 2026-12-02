@@ -246,6 +246,34 @@ class ToolchainTest < ActiveSupport::TestCase
     end
   end
 
+  test "doctor treats unset RAILS_GEMS without Hotwire gems as optional, and missing explicit RAILS_GEMS as missing" do
+    Dir.mktmpdir do |dir|
+      env_values = build_complete_toolchain_layout(dir)
+      bin_dir = env_values.delete("_BIN_DIR")
+      env_values.delete("RAILS_GEMS")
+      tc = Toolchain.new(path: File.join(dir, "toolchain.env"), values: env_values)
+
+      with_env("PATH" => bin_dir) do
+        stub_singleton(Toolchain, :installed_gem, ->(*) { nil }) do
+          stub_singleton(Gem, :loaded_specs, -> { {} }) do
+            report = tc.doctor(target: :wasm)
+            assert report.ok?, report.to_s
+            check = report.checks.find { |c| c.name == "RAILS_GEMS" }
+            assert_equal :optional, check.status
+          end
+        end
+      end
+
+      missing_tc = Toolchain.new(path: File.join(dir, "toolchain.env"), values: env_values.merge("RAILS_GEMS" => File.join(dir, "no_such_dir")))
+      with_env("PATH" => bin_dir) do
+        report = missing_tc.doctor(target: :wasm)
+        refute report.ok?
+        check = report.checks.find { |c| c.name == "RAILS_GEMS" }
+        assert_equal :missing, check.status
+      end
+    end
+  end
+
   test "check_xcode_sdk handles non-zero exit, empty output, and missing xcrun" do
     Dir.mktmpdir do |dir|
       env_values = build_complete_toolchain_layout(dir)

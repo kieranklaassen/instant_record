@@ -77,6 +77,91 @@ module InstantRecord
         raise BuildError, "Invalid YAML in #{CONFIG_FILE}: #{e.message}"
       end
 
+      # Load optional declarative local routes (`routes:` or `local_routes:`) and
+      # declared island names from config/instant_record.yml.
+      def self.load_routes_config(source_root, island: nil)
+        path = File.join(source_root.to_s, CONFIG_FILE)
+        return { routes: [], declared_islands: [] } unless File.file?(path)
+
+        raw = YAML.safe_load_file(path, permitted_classes: [Symbol])
+        raw = {} if raw.nil?
+        raise BuildError, "#{CONFIG_FILE} must be a YAML mapping" unless raw.is_a?(Hash)
+
+        routes = extract_local_routes(raw)
+        declared_islands = []
+
+        islands =
+          if raw.key?("islands") && !raw["islands"].nil?
+            raw["islands"]
+          elsif raw.key?(:islands)
+            raw[:islands]
+          end
+
+        unless islands.nil?
+          raise BuildError, "#{CONFIG_FILE} islands must be a YAML mapping" unless islands.is_a?(Hash)
+
+          islands.each do |key, section|
+            next if section.nil?
+            raise BuildError, "#{CONFIG_FILE} islands.#{key} must be a YAML mapping" unless section.is_a?(Hash)
+
+            island_routes = extract_local_routes(section)
+            declared_islands << key.to_s unless island_routes.empty?
+            if island.nil? || island.to_s == key.to_s
+              routes.concat(island_routes)
+            end
+          end
+        end
+
+        { routes: routes, declared_islands: declared_islands.uniq.sort }
+      rescue Psych::Exception => e
+        raise BuildError, "Invalid YAML in #{CONFIG_FILE}: #{e.message}"
+      end
+
+      def self.extract_local_routes(mapping)
+        raw_routes =
+          if mapping.key?("routes") && !mapping["routes"].nil?
+            mapping["routes"]
+          elsif mapping.key?(:routes) && !mapping[:routes].nil?
+            mapping[:routes]
+          elsif mapping.key?("local_routes") && !mapping["local_routes"].nil?
+            mapping["local_routes"]
+          elsif mapping.key?(:local_routes)
+            mapping[:local_routes]
+          end
+        return [] if raw_routes.nil?
+
+        Array(raw_routes).map { |spec| format_local_route_dsl(spec) }
+      end
+      private_class_method :extract_local_routes
+
+      def self.format_local_route_dsl(spec)
+        case spec
+        when String
+          trimmed = spec.strip
+          raise BuildError, "#{CONFIG_FILE} routes entry must not be blank" if trimmed.empty?
+
+          if (match = trimmed.match(/\A(GET|POST|PUT|PATCH|DELETE)\s+(\S+)\s*(?:=>|->)\s*([^\s#]+#[^\s#]+)\z/i))
+            %(#{match[1].downcase} #{match[2].inspect}, to: #{match[3].inspect})
+          else
+            trimmed
+          end
+        when Hash
+          verb = (spec["method"] || spec[:method] || "get").to_s.strip.downcase
+          path = (spec["path"] || spec[:path]).to_s.strip
+          controller = (spec["controller"] || spec[:controller]).to_s.strip
+          action = (spec["action"] || spec[:action]).to_s.strip
+          to = (spec["to"] || spec[:to]).to_s.strip
+          to = "#{controller}##{action}" if to.empty? && !controller.empty? && !action.empty?
+          raise BuildError, "#{CONFIG_FILE} routes entry must include a path: #{spec.inspect}" if path.empty?
+          raise BuildError, "#{CONFIG_FILE} routes entry must include `to` or `controller`/`action`: #{spec.inspect}" if to.empty?
+
+          %(#{verb} #{path.inspect}, to: #{to.inspect})
+        else
+          raise BuildError, "Unsupported #{CONFIG_FILE} routes entry: #{spec.inspect}"
+        end
+      end
+      private_class_method :format_local_route_dsl
+
       def self.normalize_overrides(raw)
         result = { include: empty_includes, server_routes: [] }
         return result unless raw.is_a?(Hash)
