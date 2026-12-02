@@ -125,4 +125,68 @@ class InertiaTest < ActiveSupport::TestCase
     assert_equal "a\"b\\c\nd\re\tf\u0001", parsed["props"]["text"]
     refute parsed.key?("liveProps")
   end
+
+  test "Page builds nested JSON objects and arrays with escaping and respects partial reload filters" do
+    req = FakeRequest.new(
+      fullpath: "/local_pages",
+      headers: {
+        "X-Inertia" => "true",
+        "X-Inertia-Partial-Component" => "local_pages/index",
+        "X-Inertia-Partial-Data" => "rows, meta"
+      }
+    )
+    page = InstantRecord::Inertia::Page.for_request("local_pages/index", req)
+    skipped_called = false
+
+    page.object("skipped") do |obj|
+      skipped_called = true
+      obj.string("never", "evaluated")
+    end
+
+    page.object("meta") do |meta|
+      meta.string("identity", "user:\"1\"\\a\nb")
+      meta.int("count", 2)
+      meta.bool("ready", true)
+      meta.null("error")
+      meta.strings("tags", %w[a b])
+      meta.array("nested") do |arr|
+        arr.string("x")
+        arr.int(42)
+        arr.bool(false)
+        arr.null
+        arr.raw('{"raw":true}')
+      end
+    end
+
+    page.array("rows") do |rows|
+      rows.object do |row|
+        row.string("key", "page:\"quoted\"")
+        row.raw("payload", '{"ok":1}')
+        row.object("extra") { |e| e.string("note", "hi\\there") }
+      end
+      rows.array { |inner| inner.int(1); inner.int(2) }
+    end
+
+    refute skipped_called
+    parsed = JSON.parse(page.json)
+    assert_equal %w[errors meta rows], parsed["props"].keys.sort
+    assert_equal(
+      {
+        "identity" => "user:\"1\"\\a\nb",
+        "count" => 2,
+        "ready" => true,
+        "error" => nil,
+        "tags" => %w[a b],
+        "nested" => ["x", 42, false, nil, { "raw" => true }]
+      },
+      parsed["props"]["meta"]
+    )
+    assert_equal(
+      [
+        { "key" => "page:\"quoted\"", "payload" => { "ok" => 1 }, "extra" => { "note" => "hi\\there" } },
+        [1, 2]
+      ],
+      parsed["props"]["rows"]
+    )
+  end
 end

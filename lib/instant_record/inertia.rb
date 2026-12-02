@@ -17,6 +17,114 @@ module InstantRecord
     # A burst of changes becomes one reload. Reads are local, so this is short.
     THROTTLE_MS = 150
 
+    class JsonObject
+      def initialize
+        @out = +"{"
+        @empty = true
+      end
+
+      def string(name, value)
+        put_raw(name, Page.quote(value))
+      end
+
+      def int(name, value)
+        put_raw(name, value.to_s)
+      end
+
+      def bool(name, value)
+        put_raw(name, value ? "true" : "false")
+      end
+
+      def null(name)
+        put_raw(name, "null")
+      end
+
+      def strings(name, values)
+        put_raw(name, Page.json_strings(values))
+      end
+
+      def raw(name, encoded)
+        put_raw(name, encoded)
+      end
+
+      def object(name)
+        child = JsonObject.new
+        yield child
+        put_raw(name, child.json)
+      end
+
+      def array(name)
+        child = JsonArray.new
+        yield child
+        put_raw(name, child.json)
+      end
+
+      def json
+        @out + "}"
+      end
+
+      private
+
+      def put_raw(name, encoded)
+        @out << "," unless @empty
+        @out << Page.quote(name) << ":" << encoded
+        @empty = false
+        nil
+      end
+    end
+
+    class JsonArray
+      def initialize
+        @out = +"["
+        @empty = true
+      end
+
+      def string(value)
+        push_raw(Page.quote(value))
+      end
+
+      def int(value)
+        push_raw(value.to_s)
+      end
+
+      def bool(value)
+        push_raw(value ? "true" : "false")
+      end
+
+      def null
+        push_raw("null")
+      end
+
+      def raw(encoded)
+        push_raw(encoded)
+      end
+
+      def object
+        child = JsonObject.new
+        yield child
+        push_raw(child.json)
+      end
+
+      def array
+        child = JsonArray.new
+        yield child
+        push_raw(child.json)
+      end
+
+      def json
+        @out + "]"
+      end
+
+      private
+
+      def push_raw(encoded)
+        @out << "," unless @empty
+        @out << encoded
+        @empty = false
+        nil
+      end
+    end
+
     class Page
       HEX = "0123456789abcdef".freeze
 
@@ -134,6 +242,24 @@ module InstantRecord
 
       def strings(name, values)
         put_json(name, Page.json_strings(values)) if want?(name)
+        nil
+      end
+
+      def object(name)
+        if want?(name)
+          builder = JsonObject.new
+          yield builder
+          put_json(name, builder.json)
+        end
+        nil
+      end
+
+      def array(name)
+        if want?(name)
+          builder = JsonArray.new
+          yield builder
+          put_json(name, builder.json)
+        end
         nil
       end
 
