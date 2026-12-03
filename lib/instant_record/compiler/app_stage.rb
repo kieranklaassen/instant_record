@@ -248,22 +248,9 @@ module InstantRecord
           end
         end
 
-        staged = {}
         trace = analysis.trace
-        [
-          trace.controllers,
-          trace.models,
-          trace.views,
-          trace.helpers,
-          trace.screens,
-          trace.extra_files
-        ].each do |group|
-          group.each do |rel|
-            next if staged.key?(rel)
-
-            staged[rel] = true
-            stage_file_if_present(src_root, dst_root, src_prefix, dst_prefix, rel, created_dirs)
-          end
+        trace.controllers.union(trace.models, trace.views, trace.helpers, trace.screens, trace.extra_files).each do |rel|
+          stage_file_if_present(src_root, dst_root, src_prefix, dst_prefix, rel, created_dirs)
         end
 
         if overlay_dir && File.directory?(overlay_dir)
