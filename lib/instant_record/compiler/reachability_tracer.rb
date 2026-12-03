@@ -567,12 +567,7 @@ module InstantRecord
         @controller_files = glob_dir_rb("app/controllers")
         @model_files = glob_dir_rb("app/models")
         @helper_files = glob_dir_rb("app/helpers")
-        @view_files =
-          if File.directory?("#{@source_root_prefix}app/views")
-            glob_rel("app/views/**/*").select { |rel| File.file?("#{@source_root_prefix}#{rel}") }
-          else
-            []
-          end
+        @view_files = glob_rel("app/views/**/*").select { |rel| File.file?("#{@source_root_prefix}#{rel}") }
         @screen_files = glob_dir_rb("app/screens")
         @non_ascii_view = @view_files.find { |rel| !rel.ascii_only? }
 
@@ -585,7 +580,7 @@ module InstantRecord
       end
 
       def glob_dir_rb(rel_dir)
-        File.directory?("#{@source_root_prefix}#{rel_dir}") ? glob_rel("#{rel_dir}/**/*.rb") : []
+        glob_rel("#{rel_dir}/**/*.rb")
       end
 
       # Map constant names -> relative file paths for stageable categories.
