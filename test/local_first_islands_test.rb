@@ -591,6 +591,47 @@ class LocalFirstIslandsTest < ActiveSupport::TestCase
     end
   end
 
+  test "large island dumps keep the full parser's schema after pruning unreachable columns" do
+    columns = (1..1_200).map { |n| "    t.string \"field_#{n}\", null: false\n" }.join
+    schema = <<~RUBY.sub("COLUMNS\n", columns)
+      ActiveRecord::Schema[8.1].define(version: 1) do
+        create_table "invoices" do |t|
+      COLUMNS
+        end
+        create_table "tasks" do |t|
+          t.string "title"
+        end
+        add_index "tasks", "title", name: "by_title"
+      end
+    RUBY
+
+    stage = InstantRecord::Compiler::AppStage
+    reachable = Set["tasks"]
+    assert_equal schema.sub(columns, ""), stage.send(:compact_schema_dump, schema, reachable)
+    malformed = schema.delete_suffix("end\n")
+    assert_same malformed, stage.send(:compact_schema_dump, malformed, reachable)
+    assert_same schema, stage.send(:compact_schema_dump, schema, Set["invoices", "tasks"])
+
+    Dir.mktmpdir do |dir|
+      app = File.join(dir, "app")
+      build_monolith_fixture(app)
+      schema_path = File.join(app, "db/schema.rb")
+      target = File.join(dir, "staged")
+      staged_path = File.join(target, "db/schema.rb")
+      File.write(schema_path, schema)
+      stage.stage(source: app, target: target)
+      pruned_result = File.binread(staged_path)
+      assert_includes pruned_result, 't.string "title"'
+      assert_includes pruned_result, 'add_index "tasks", "title"'
+      refute_includes pruned_result, '"invoices"'
+
+      # Leading whitespace makes the dump header ineligible but leaves the Ruby equivalent.
+      File.write(schema_path, " " + schema)
+      stage.stage(source: app, target: target)
+      assert_equal File.binread(staged_path), pruned_result
+    end
+  end
+
   private
 
   def assert_any_diagnostic(diagnostics, kind:, match:)

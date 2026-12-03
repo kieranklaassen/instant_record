@@ -3,6 +3,7 @@ require "pathname"
 require "prism"
 require "set"
 require "stringio"
+require "strscan"
 require_relative "browser_migrations"
 require_relative "manifest"
 require_relative "reachability_tracer"
@@ -129,6 +130,17 @@ module InstantRecord
       ].freeze
 
       FOREIGN_KEY = /^[ \t]*add_foreign_key\s+["'](\w+)["'],\s*["'](\w+)["'].*\n?/
+
+      DUMP_HEADER = /
+        \A(?:\#[^\n]*\n|\n)*
+        ActiveRecord::Schema\[\d+\.\d+\]\.define\(version:\ [\d_]+\)\ do\n
+        (?:\n|[ ]{2}\#[^\n]*\n|[ ]{2}enable_extension\ "[\w.]+"\n)*
+      /x
+      DUMP_STRING = /"[^"\\#\r\n]*"/
+      DUMP_OPTIONS = /(?:, \w+: (?:#{DUMP_STRING}|:\w+|-?\d+(?:\.\d+)?|true|false|nil|\{\}))*/
+      DUMP_COLUMN = /    t\.\w+ (?:#{DUMP_STRING}|\[#{DUMP_STRING}(?:, #{DUMP_STRING})*\])#{DUMP_OPTIONS}\n/
+      DUMP_TABLE = /(\n*  create_table "(\w+)"#{DUMP_OPTIONS} do \|t\|\n)(?:#{DUMP_COLUMN})+  end\n/
+      private_constant :DUMP_HEADER, :DUMP_STRING, :DUMP_OPTIONS, :DUMP_COLUMN, :DUMP_TABLE
 
       StageResult = Struct.new(:manifest, :route_analysis, :trace, :overrides, keyword_init: true)
 
@@ -361,6 +373,15 @@ module InstantRecord
       # tables, and injecting any missing framework tables from the gem's migrations.
       def stage_island_schema(schema_path, analysis)
         source = File.read(schema_path)
+        reachable = ReachabilityTracer::FRAMEWORK_TABLES.to_set
+        analysis.trace.model_metadata.each_value do |meta|
+          reachable << meta["table"] if meta["table"]
+        end
+        analysis.manifest.models.each do |entry|
+          reachable << entry["table"] if entry["table"]
+        end
+
+        source = compact_schema_dump(source, reachable)
         parsed = Prism.parse(source)
         unless parsed.success?
           return drop_foreign_keys_to_unsynced_tables(schema_path, analysis.manifest)
@@ -377,13 +398,6 @@ module InstantRecord
           return drop_foreign_keys_to_unsynced_tables(schema_path, analysis.manifest)
         end
 
-        reachable = ReachabilityTracer::FRAMEWORK_TABLES.to_set
-        analysis.trace.model_metadata.each_value do |meta|
-          reachable << meta["table"] if meta["table"]
-        end
-        analysis.manifest.models.each do |entry|
-          reachable << entry["table"] if entry["table"]
-        end
         synced = analysis.manifest.models.to_h { |entry| [entry["table"], true] }
 
         present_tables = Set.new
@@ -445,6 +459,31 @@ module InstantRecord
         File.write(schema_path, rebuilt)
       end
       private_class_method :stage_island_schema
+
+      # In ordinary Rails dumps most AST nodes describe columns of tables the
+      # island drops. Keep their declarations for index and foreign-key lookup.
+      # Stop at the first unfamiliar construct and let Prism handle the suffix.
+      def compact_schema_dump(source, reachable)
+        return source if source.bytesize < 32 * 1024 || !source.ascii_only?
+
+        scanner = StringScanner.new(source)
+        return source unless scanner.skip(DUMP_HEADER)
+
+        compact = source.byteslice(0, scanner.pos)
+        while scanner.skip(DUMP_TABLE)
+          if reachable.include?(scanner[2])
+            compact << scanner.matched
+          else
+            compact << scanner[1] << "  end\n"
+          end
+        end
+        # Checking syntax separately pays off only if enough of the AST goes away.
+        return source if scanner.pos - compact.bytesize <= source.bytesize / 3
+        return source unless Prism.parse_success?(source)
+
+        compact << scanner.rest
+      end
+      private_class_method :compact_schema_dump
 
       def find_schema_define_call(statements)
         return nil unless statements.is_a?(Prism::StatementsNode)
