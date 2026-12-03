@@ -22,10 +22,8 @@ module InstantRecord
       module_function
 
       def copy_tree(source, target, ignore: EMPTY_ARRAY, visited: EMPTY_SET)
-        source_str = File.path(source)
-        source_str = source_str.chomp(File::SEPARATOR) while source_str.length > 1 && source_str.end_with?(File::SEPARATOR)
-        target_str = File.path(target)
-        target_str = target_str.chomp(File::SEPARATOR) while target_str.length > 1 && target_str.end_with?(File::SEPARATOR)
+        source_str = normalize_tree_path(source)
+        target_str = normalize_tree_path(target)
 
         root_stat = File.stat(source_str)
         seen = {}
@@ -48,6 +46,15 @@ module InstantRecord
 
         copy_tree_dir(source_str, target_str, root_stat, ignored, seen, top: true)
       end
+
+      def normalize_tree_path(path)
+        path = File.path(path)
+        while path.length > 1 && path.end_with?(File::SEPARATOR)
+          path = path.chomp(File::SEPARATOR)
+        end
+        path
+      end
+      private_class_method :normalize_tree_path
 
       def copy_tree_dir(source_str, target_str, dir_stat, ignored, seen, top:)
         dev_seen = (seen[dir_stat.dev] ||= {})
