@@ -26,9 +26,12 @@ module Proof
       row
     end
 
-    # A check that was renamed or taken away leaves no row behind.
+    # Keep rows for unlisted scenarios. For listed scenarios, keep only current checks.
     def save(scenarios = SCENARIOS)
-      @rows.select! { |row| scenarios.find { |one| one.key == row["scenario"] }.then { |one| one.nil? || one.checks.include?(row["check"]) } }
+      @rows.select! do |row|
+        scenario = scenarios.find { |one| one.key == row["scenario"] }
+        scenario.nil? || scenario.checks.include?(row["check"])
+      end
       @rows.sort_by! { |row| row.values_at("scenario", "device", "check").map(&:to_s) }
       File.write(@file, JSON.pretty_generate(@rows) + "\n")
     end
