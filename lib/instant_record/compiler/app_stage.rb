@@ -382,7 +382,7 @@ module InstantRecord
         end
 
         define_call = find_schema_define_call(parsed.value.statements)
-        unless define_call && define_call.block.is_a?(Prism::BlockNode)
+        unless define_call
           return drop_foreign_keys_to_unsynced_tables(schema_path, analysis.manifest)
         end
 
@@ -422,11 +422,6 @@ module InstantRecord
             from = schema_string_literal(args&.dig(0))
             to = schema_string_literal(args&.dig(1))
             next if from && to && ((synced[from] && !synced[to]) || dropped_tables.include?(from) || dropped_tables.include?(to))
-
-            kept_blocks << indent_schema_block(stmt.slice)
-          when :add_index
-            table = schema_first_string_arg(stmt)
-            next if table && dropped_tables.include?(table)
 
             kept_blocks << indent_schema_block(stmt.slice)
           else
