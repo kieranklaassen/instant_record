@@ -536,13 +536,13 @@ module InstantRecord
 
       def trace
         index_app_files!
+        @island_mode ? seed_island! : seed_full_app!
+        @screen_files.each { |rel| enqueue(rel) } if @native
+        apply_explicit_includes!
+        process_queue!
+
         if @island_mode
-          seed_island!
-          process_queue!
           seed_island_defaults!
-          process_queue!
-        else
-          seed_full_app!
           process_queue!
         end
         resolve_model_inheritance!
@@ -706,10 +706,6 @@ module InstantRecord
           enqueue_if_exists("app/helpers/#{controller}_helper.rb")
           enqueue_if_exists("app/helpers/#{controller.split("/").first}_helper.rb") if controller.include?("/")
         end
-
-        @screen_files.each { |rel| enqueue(rel) } if @native
-
-        apply_explicit_includes!
       end
 
       # Stage monolith-wide Application* files only when the island actually depends on them.
@@ -730,8 +726,6 @@ module InstantRecord
 
       def seed_full_app!
         [@controller_files, @model_files, @helper_files, @view_files].each { |files| files.each { |rel| enqueue(rel) } }
-        @screen_files.each { |rel| enqueue(rel) } if @native
-        apply_explicit_includes!
       end
 
       def apply_explicit_includes!
