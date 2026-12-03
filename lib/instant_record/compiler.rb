@@ -167,13 +167,13 @@ module InstantRecord
       end
       schema_root = root || app_root
       if schema_root && File.file?(File.join(schema_root.to_s, "db/schema.rb"))
-        only_files = island_migration_files(schema_root, island: island, overrides: overrides, migration_paths: migration_paths)
-        schema_report = SchemaLock.verify(
+        schema_report = verify_schema(
           root: schema_root,
           baseline: baseline,
           migration_paths: migration_paths,
           models: models,
-          only_files: only_files
+          island: island,
+          overrides: overrides
         )
         schema_report.checks.each do |check|
           report.checks << Toolchain::Check.new(
