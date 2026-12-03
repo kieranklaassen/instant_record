@@ -35,87 +35,71 @@ module InstantRecord
 
       # Load optional declarative overrides from config/instant_record.yml.
       def self.load_config(source_root, island: nil)
-        path = File.join(source_root.to_s, CONFIG_FILE)
-        return { include: empty_includes, server_routes: [] } unless File.file?(path)
-
-        raw = YAML.safe_load_file(path, permitted_classes: [Symbol])
-        raw = {} if raw.nil?
-        raise BuildError, "#{CONFIG_FILE} must be a YAML mapping" unless raw.is_a?(Hash)
-
+        raw = read_config(source_root)
         base = normalize_overrides(raw)
-        if island
-          islands =
-            if raw.key?("islands") && !raw["islands"].nil?
-              raw["islands"]
-            elsif raw.key?(:islands)
-              raw[:islands]
-            end
+        return base unless island
 
-          unless islands.nil?
-            raise BuildError, "#{CONFIG_FILE} islands must be a YAML mapping" unless islands.is_a?(Hash)
+        islands = config_islands(raw)
+        return base unless islands
 
-            island_key = island.to_s
-            island_sym = island.to_sym
-            island_section =
-              if islands.key?(island_key) && !islands[island_key].nil?
-                islands[island_key]
-              elsif islands.key?(island_sym)
-                islands[island_sym]
-              end
+        section = config_value(islands, island)
+        return base if section.nil?
 
-            unless island_section.nil?
-              unless island_section.is_a?(Hash)
-                raise BuildError, "#{CONFIG_FILE} islands.#{island_key} must be a YAML mapping"
-              end
-
-              base = merge_overrides(base, normalize_overrides(island_section))
-            end
-          end
-        end
-        base
-      rescue Psych::Exception => e
-        raise BuildError, "Invalid YAML in #{CONFIG_FILE}: #{e.message}"
+        config_mapping(section, "#{CONFIG_FILE} islands.#{island}")
+        merge_overrides(base, normalize_overrides(section))
       end
 
       # Load optional declarative local routes (`routes:` or `local_routes:`) and
       # declared island names from config/instant_record.yml.
       def self.load_routes_config(source_root, island: nil)
-        path = File.join(source_root.to_s, CONFIG_FILE)
-        return { routes: [], declared_islands: [] } unless File.file?(path)
-
-        raw = YAML.safe_load_file(path, permitted_classes: [Symbol])
-        raw = {} if raw.nil?
-        raise BuildError, "#{CONFIG_FILE} must be a YAML mapping" unless raw.is_a?(Hash)
-
+        raw = read_config(source_root)
         routes = extract_local_routes(raw)
         declared_islands = []
 
-        islands =
-          if raw.key?("islands") && !raw["islands"].nil?
-            raw["islands"]
-          elsif raw.key?(:islands)
-            raw[:islands]
-          end
+        config_islands(raw)&.each do |key, section|
+          next if section.nil?
+          config_mapping(section, "#{CONFIG_FILE} islands.#{key}")
 
-        unless islands.nil?
-          raise BuildError, "#{CONFIG_FILE} islands must be a YAML mapping" unless islands.is_a?(Hash)
-
-          islands.each do |key, section|
-            next if section.nil?
-            raise BuildError, "#{CONFIG_FILE} islands.#{key} must be a YAML mapping" unless section.is_a?(Hash)
-
-            island_routes = extract_local_routes(section)
-            declared_islands << key.to_s unless island_routes.empty?
-            if island.nil? || island.to_s == key.to_s
-              routes.concat(island_routes)
-            end
+          island_routes = extract_local_routes(section)
+          declared_islands << key.to_s unless island_routes.empty?
+          if island.nil? || island.to_s == key.to_s
+            routes.concat(island_routes)
           end
         end
 
         { routes: routes, declared_islands: declared_islands.uniq.sort }
+      end
+
+      def self.read_config(source_root)
+        path = File.join(source_root.to_s, CONFIG_FILE)
+        return {} unless File.file?(path)
+
+        raw = YAML.safe_load_file(path, permitted_classes: [Symbol])
+        config_mapping(raw, CONFIG_FILE) || {}
       rescue Psych::Exception => e
         raise BuildError, "Invalid YAML in #{CONFIG_FILE}: #{e.message}"
       end
+      private_class_method :read_config
+
+      def self.config_islands(raw)
+        config_mapping(config_value(raw, :islands), "#{CONFIG_FILE} islands")
+      end
+      private_class_method :config_islands
+
+      def self.config_value(mapping, key)
+        string_key = key.to_s
+        symbol_key = key.to_sym
+        value = mapping[string_key]
+        value.nil? ? mapping[symbol_key] : value
+      end
+      private_class_method :config_value
+
+      def self.config_mapping(value, location)
+        return value if value.nil? || value.is_a?(Hash)
+
+        raise BuildError, "#{location} must be a YAML mapping"
+      end
+      private_class_method :config_mapping
 
       def self.extract_local_routes(mapping)
         raw_routes =
