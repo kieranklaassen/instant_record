@@ -39,6 +39,7 @@ end
 | `text`, `date`, `image` | words, a moment, an icon |
 | `button`, `item`, `swipe` | a button, a menu's line, a row's swipe action |
 | `toolbar`, `bottom`, `field` | bar buttons, a pinned bar, a text box |
+| `tab_view` with `tab` | the system's tab bar under the whole app, each tab a navigation stack of its own (the first screen's body) |
 | `more` | the next page of a long list |
 | `toggle`, `slider`, `stepper`, `picker`, `date_picker`, `color_picker` | controls |
 | `progress`, `gauge`, `labeled`, `divider` | how far, how full, words with an icon, a line |

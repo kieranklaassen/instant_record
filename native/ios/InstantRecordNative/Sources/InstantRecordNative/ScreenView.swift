@@ -35,13 +35,17 @@ public struct AppView: View {
         // inset of the stack it was drawn across the bar's buttons.
         VStack(spacing: 0) {
             AppBanners(host: host, theme: theme)
-            NavigationStack(path: $host.path) {
-                // A first screen put in another's place starts afresh.
-                ScreenView(route: host.root, host: host, first: true, waiting: waiting)
-                    .id(host.root)
-                    .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views).modifier(ZoomArrival(route: $0)) }
+            if let tabs = RootTabs.of(host.screens[host.root]) {
+                RootTabs(host: host, tabs: tabs).id(host.root)
+            } else {
+                NavigationStack(path: $host.path) {
+                    // A first screen put in another's place starts afresh.
+                    ScreenView(route: host.root, host: host, first: true, waiting: waiting)
+                        .id(host.root)
+                        .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views).modifier(ZoomArrival(route: $0)) }
+                }
+                .modifier(ZoomStack())
             }
-            .modifier(ZoomStack())
         }
         .background { theme.page?.ignoresSafeArea() }
         #if DEBUG

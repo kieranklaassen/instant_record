@@ -72,7 +72,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `Slider` | `slider` |
 | `Spacer` | `spacer` |
 | `Stepper` | `stepper` |
-| `TabView` | `pages` |
+| `TabView` | `pages`, `tab_view` |
 | `Text` | `text` |
 | `TextEditor` | `text_editor` |
 | `TextField` | `field` |

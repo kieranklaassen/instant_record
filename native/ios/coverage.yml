@@ -59,7 +59,7 @@ views:
     Slider: slider
     Spacer: spacer
     Stepper: stepper
-    TabView: pages
+    TabView: pages, tab_view
     Text: text
     TextEditor: text_editor
     TextField: field
