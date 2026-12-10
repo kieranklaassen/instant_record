@@ -307,6 +307,27 @@ module InstantRecord
         inside(add("bottom")) { yield }
       end
 
+      # The system's tab bar, under the whole app. Each `tab` is drawn in a
+      # navigation stack of its own, so what a row opens is pushed in that tab
+      # and stays there when another is chosen. `name` is the local value that
+      # says which tab is on show (`local_value name, first`): the bar writes
+      # it, and a `local_set` elsewhere switches tabs. On the first screen,
+      # as the whole of its body.
+      def tab_view(name)
+        node = add("tabs")
+        node.set("name", name)
+        inside(node) { yield }
+      end
+
+      # One tab: its title and SF Symbol on the bar, and the `value` it writes
+      # to the tab view's local value.
+      def tab(title, value:, image: "")
+        node = add("tab", title)
+        node.set("value", value)
+        node.set("image", image)
+        inside(node) { yield }
+      end
+
       # A box to type in. `label` is what it shows while empty and what it is
       # called aloud. What is typed stays on the phone until the next action
       # from this screen, reaches `perform` in `values` under `name`, and the

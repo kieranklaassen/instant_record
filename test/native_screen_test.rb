@@ -106,6 +106,16 @@ class NativeScreenTest < ActiveSupport::TestCase
     end
   end
 
+  class TabsScreen < InstantRecord::Native::Screen
+    def body
+      local_value "tab", "inbox"
+      tab_view "tab" do
+        tab("Inbox", value: "inbox", image: "tray") { navigation(title: "Inbox") { list { row { text "One" } } } }
+        tab("Sent", value: "sent") { navigation(title: "Sent") { text "None" } }
+      end
+    end
+  end
+
   class EmptyScreen < InstantRecord::Native::Screen
     def body
       list
@@ -417,6 +427,15 @@ class NativeScreenTest < ActiveSupport::TestCase
     assert_equal({ "name" => "body", "label" => "Reply", "multiline" => "true" }, field.props)
     assert_equal ["", "reply"], [field.text, send.action]
     assert_equal "kept", ReplyScreen.new("draft" => "kept").render.children.sole.children.first.text
+  end
+
+  test "a tab view is the system's tab bar over the local value that says which tab is on show" do
+    root = TabsScreen.new.render
+    tabs = root.children.sole
+
+    assert_equal ["tabs", "tab", "tab inbox"], [tabs.kind, tabs.props["name"], root.props["local"]]
+    assert_equal [["Inbox", "inbox", "tray"], ["Sent", "sent", nil]], tabs.children.map { |tab| [tab.text, *tab.props.values_at("value", "image")] }
+    assert_equal [["navigation", "Inbox"], ["navigation", "Sent"]], tabs.children.map { |tab| [tab.children.sole.kind, tab.children.sole.props["title"]] }
   end
 
   test "a list that goes on at the server says what to ask for and the key the answer is kept under" do
