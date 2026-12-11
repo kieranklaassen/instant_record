@@ -246,6 +246,85 @@ final class TypedContractsTests: XCTestCase {
         XCTAssertEqual("true", NativeWire.encode(true))
         XCTAssertEqual("false", NativeWire.encode(false))
         let moment = Moment.date("2026-11-19T06:21:00.000Z")!
+        XCTAssertEqual("2026-11-19T06:21:00.000Z", NativeWire.encode(moment))
         XCTAssertEqual(moment, Moment.date(NativeWire.encode(moment)))
+        let fractional = Moment.date("2026-11-19T06:21:00.456Z")!
+        XCTAssertEqual("2026-11-19T06:21:00.456Z", NativeWire.encode(fractional))
+        XCTAssertEqual("1970-01-01T00:00:00.000Z", NativeWire.encode(Date(timeIntervalSince1970: 0)))
+    }
+
+    private final class StringCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [String] = []
+        func append(_ item: String) { lock.withLock { items.append(item) } }
+        var all: [String] { lock.withLock { items } }
+    }
+
+    func testNativeWireDateEncodingIsThreadSafeAcrossConcurrentCalls() {
+        let base = Date(timeIntervalSince1970: 1_795_069_260) // 2026-11-19T06:21:00.000Z
+        let mismatches = StringCollector()
+
+        DispatchQueue.concurrentPerform(iterations: 64) { index in
+            let offsetSeconds = Double(index)
+            let millis = Double(index % 1000) / 1000.0
+            let date = base.addingTimeInterval(offsetSeconds + millis)
+            let encoded = NativeWire.encode(date)
+            guard let roundTripped = Moment.date(encoded),
+                  abs(roundTripped.timeIntervalSince(date)) < 0.001,
+                  encoded.hasSuffix("Z") else {
+                mismatches.append("\(index): \(encoded)")
+                return
+            }
+        }
+
+        XCTAssertEqual([], mismatches.all)
+    }
+
+    func testPropsDecodePreservesDateErrorsAndSupportsRepeatedConcurrentDecoding() throws {
+        // Verify malformed date surfaces a clear DecodingError.dataCorrupted message.
+        let badDateNode = try Node(json: Self.node("swift", text: "SampleView", [
+            Self.node("prop", text: "Support", props: ["name": "title", "type": "string"]),
+            Self.node("prop", text: "1", props: ["name": "unread_count", "type": "int"]),
+            Self.node("prop", text: "0.5", props: ["name": "ratio", "type": "float"]),
+            Self.node("prop", text: "false", props: ["name": "archived", "type": "bool"]),
+            Self.node("record", props: ["name": "sender"], [
+                Self.node("prop", text: "Rae", props: ["name": "display_name", "type": "string"]),
+                Self.node("prop", text: "true", props: ["name": "verified", "type": "bool"]),
+            ]),
+            Self.node("props", props: ["name": "items"], [
+                Self.node("record", [
+                    Self.node("prop", text: "Night shift", props: ["name": "title", "type": "string"]),
+                    Self.node("prop", text: "9.5", props: ["name": "score", "type": "float"]),
+                    Self.node("prop", text: "not-a-date", props: ["name": "sent_at", "type": "date"]),
+                ]),
+            ]),
+            Self.node("props", props: ["name": "tags"], []),
+        ]))
+        XCTAssertThrowsError(try Props(badDateNode).decode(SampleProps.self)) { error in
+            guard case let DecodingError.dataCorrupted(context) = error else {
+                return XCTFail("Expected DecodingError.dataCorrupted, got \(error)")
+            }
+            XCTAssertTrue(context.debugDescription.contains("Invalid ISO 8601 date: not-a-date"), context.debugDescription)
+        }
+
+        // Verify repeated and concurrent decoding via the shared decoder produces exact results.
+        let fixtures: [(Int, Node)] = try (0..<32).map { index in
+            (index, try sampleNode(unread: "\(index)", subtitle: "Inbox \(index)"))
+        }
+        let failures = StringCollector()
+
+        DispatchQueue.concurrentPerform(iterations: fixtures.count) { index in
+            let (expectedUnread, node) = fixtures[index]
+            do {
+                let decoded = try Props(node).decode(SampleProps.self)
+                if decoded.unreadCount != expectedUnread || decoded.subtitle != "Inbox \(expectedUnread)" {
+                    failures.append("mismatch at \(expectedUnread): \(decoded.unreadCount)")
+                }
+            } catch {
+                failures.append("error at \(expectedUnread): \(error)")
+            }
+        }
+
+        XCTAssertEqual([], failures.all)
     }
 }

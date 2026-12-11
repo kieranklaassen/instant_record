@@ -48,10 +48,35 @@ final class WidgetTests: XCTestCase {
         let snapshots = WidgetSnapshots(folder: folder)
         snapshots.write(screen, widget: "stock", size: .small)
         let file = folder.appending(path: "InstantRecordWidgets/stock.small.json")
-        for bad in [Data("{".utf8), Data(), Data(repeating: 0x20, count: WidgetSnapshots.limit) + Data(screen.utf8)] {
+        let invalidUTF8 = Data(#"{"kind":"screen","id":"","text":""#.utf8) + Data([0xFF, 0xFE]) + Data(#"","action":"","params":{},"args":{},"props":{},"children":[]}"#.utf8)
+        for bad in [Data("{".utf8), Data(), invalidUTF8, Data(repeating: 0x20, count: WidgetSnapshots.limit) + Data(screen.utf8)] {
             try bad.write(to: file)
             XCTAssertNil(snapshots.read(widget: "stock", size: .small))
         }
+    }
+
+    func testSnapshotEnforcesExactDepthAndByteLimitBoundaries() throws {
+        let snapshots = WidgetSnapshots(folder: folder)
+
+        // Exact depth limit (40 levels: root + 39 nested nodes) is accepted; 41 is refused.
+        let depth39 = (0..<(WidgetSnapshots.depth - 2)).reduce(node("text")) { inner, _ in node("stack", children: [inner]) }
+        let maxDepthScreen = node("screen", children: [depth39])
+        let overDepthScreen = node("screen", children: [node("stack", children: [depth39])])
+
+        XCTAssertEqual(snapshots.write(maxDepthScreen, widget: "depth", size: .small), .changed)
+        XCTAssertNotNil(snapshots.read(widget: "depth", size: .small))
+        XCTAssertEqual(snapshots.write(overDepthScreen, widget: "depth", size: .small), .refused)
+
+        // Exact byte limit is accepted; 1 byte over limit is refused.
+        let base = node("screen", text: "")
+        let paddingNeeded = WidgetSnapshots.limit - base.utf8.count
+        let exactLimitScreen = node("screen", text: String(repeating: "a", count: paddingNeeded))
+        let overLimitScreen = node("screen", text: String(repeating: "a", count: paddingNeeded + 1))
+
+        XCTAssertEqual(exactLimitScreen.utf8.count, WidgetSnapshots.limit)
+        XCTAssertEqual(snapshots.write(exactLimitScreen, widget: "bytes", size: .small), .changed)
+        XCTAssertEqual(snapshots.read(widget: "bytes", size: .small)?.text.count, paddingNeeded)
+        XCTAssertEqual(snapshots.write(overLimitScreen, widget: "bytes", size: .small), .refused)
     }
 
     func testWithNoGroupNothingIsWrittenReadOrDrawn() {
@@ -311,7 +336,7 @@ final class WidgetTests: XCTestCase {
 
     // Drawing
 
-    func testATapLeadsWhereTheWidgetSays() throws {
+    @MainActor func testATapLeadsWhereTheWidgetSays() throws {
         let opens = node("opens", props: #"{"link":"product"}"#, params: #"{"id":"7"}"#)
         let widget = try Node(json: node("screen", children: [opens, node("text", text: "Tea")]))
         XCTAssertEqual(SnapshotView.tap(widget, scheme: "s")?.absoluteString, "s://open?to=product&p.id=7")

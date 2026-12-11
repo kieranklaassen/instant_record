@@ -24,16 +24,37 @@ public protocol Reachability {
 
 /// The system's network path. It calls back on the main queue each time the
 /// path becomes usable.
-public final class NetworkPath: Reachability {
+public final class NetworkPath: Reachability, @unchecked Sendable {
+    private let lock = NSLock()
     private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "instant-record-path")
+    private var started = false
+    private var onReachable: (() -> Void)?
 
     public init() {}
 
+    deinit {
+        monitor.pathUpdateHandler = nil
+        if started { monitor.cancel() }
+    }
+
     public func watch(_ reachable: @escaping () -> Void) {
-        monitor.pathUpdateHandler = { path in
-            if path.status == .satisfied { DispatchQueue.main.async(execute: reachable) }
+        let shouldStart: Bool = lock.withLock {
+            onReachable = reachable
+            if started { return false }
+            started = true
+            return true
         }
-        monitor.start(queue: DispatchQueue(label: "instant-record-path"))
+        guard shouldStart else { return }
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let callback = self.lock.withLock { self.onReachable }
+                callback?()
+            }
+        }
+        monitor.start(queue: queue)
     }
 }
 
@@ -49,17 +70,25 @@ public final class NetworkPath: Reachability {
 /// It is used from the main thread only. `run` starts a pass, and the pass
 /// reports back through `finished`.
 public final class SyncSchedule {
-    public struct Pace {
+    public struct Pace: Equatable, Sendable {
         public var delay: TimeInterval
         public var retry: TimeInterval
         public var ceiling: TimeInterval
         public var poll: TimeInterval
 
         public init(delay: TimeInterval = 0.3, retry: TimeInterval = 5, ceiling: TimeInterval = 60, poll: TimeInterval = 0) {
-            self.delay = delay
-            self.retry = retry
-            self.ceiling = ceiling
-            self.poll = poll
+            let safeDelay = delay.isFinite ? max(0, delay) : 0.3
+            let safeRetry = retry.isFinite && retry > 0 ? retry : 5
+            let safeCeiling = max(ceiling.isFinite && ceiling > 0 ? ceiling : 60, safeRetry)
+            let safePoll = poll.isFinite && poll > 0 ? poll : 0
+            self.delay = safeDelay
+            self.retry = safeRetry
+            self.ceiling = safeCeiling
+            self.poll = safePoll
+        }
+
+        func sanitized() -> Pace {
+            Pace(delay: delay, retry: retry, ceiling: ceiling, poll: poll)
         }
     }
 
@@ -74,10 +103,15 @@ public final class SyncSchedule {
     private var wait: TimeInterval
 
     public init(pace: Pace = Pace(), clock: Timekeeper = MainClock(), run: @escaping () -> Void) {
-        self.pace = pace
+        let sanitized = pace.sanitized()
+        self.pace = sanitized
         self.clock = clock
         self.run = run
-        wait = pace.retry
+        wait = sanitized.retry
+    }
+
+    deinit {
+        cancel?()
     }
 
     /// Something was written, or someone asked: sync soon.
@@ -122,7 +156,7 @@ public final class SyncSchedule {
             plan(wait)
             wait = min(wait * 2, pace.ceiling)
         } else {
-            var next = nextRelease.map { max(0, $0) }
+            var next = nextRelease.flatMap { $0.isFinite ? max(0, $0) : nil }
             if inFront, pace.poll > 0 {
                 next = next.map { min($0, pace.poll) } ?? pace.poll
             }
@@ -134,14 +168,16 @@ public final class SyncSchedule {
 
     // One pass is planned at a time, and a sooner one replaces a later one.
     private func plan(_ seconds: TimeInterval) {
+        guard seconds.isFinite else { return }
+        let clamped = max(0, seconds)
         if running {
             wanted = true
             return
         }
-        if let due, due <= seconds { return }
+        if let due, due <= clamped { return }
         cancel?()
-        due = seconds
-        cancel = clock.after(seconds) { [weak self] in self?.start() }
+        due = clamped
+        cancel = clock.after(clamped) { [weak self] in self?.start() }
     }
 
     private func start() {

@@ -170,4 +170,55 @@ final class HybridConfigTests: XCTestCase {
         await host.refresh()
         XCTAssertFalse(host.shown[0].page === bare)
     }
+
+    @MainActor func testConvenienceInitForwardsPrepareToConfigFetch() async {
+        final class RecordedRequests: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [URLRequest] = []
+            func append(_ request: URLRequest) { lock.withLock { items.append(request) } }
+            var all: [URLRequest] { lock.withLock { items } }
+        }
+
+        let recorded = RecordedRequests()
+        let host = HybridHost(
+            server: URL(string: "http://127.0.0.1:9")!,
+            mount: "/custom_mount",
+            prepare: { request in
+                request.setValue("Bearer config-token", forHTTPHeaderField: "Authorization")
+                recorded.append(request)
+            }
+        )
+
+        await host.refresh()
+
+        let requests = recorded.all
+        XCTAssertEqual(1, requests.count)
+        XCTAssertEqual("/custom_mount/native/config", requests.first?.url?.path)
+        XCTAssertEqual("GET", requests.first?.httpMethod)
+        XCTAssertEqual("Bearer config-token", requests.first?.value(forHTTPHeaderField: "Authorization"))
+    }
+
+    @MainActor func testSelectionFollowsEntryPathAndFallsBackSafelyWhenTabsChange() async {
+        var answer = #"200\#n{"start":"/b","tabs":[{"title":"A","path":"/a"},{"title":"B","path":"/b"},{"title":"C","path":"/c"}]}"#
+        let host = HybridHost(site: HybridSite(server: server, data: .nonPersistent(), outside: { _ in }), app: nil, screens: [], views: Screens(), defaults: defaults(), exchange: { _ in answer })
+
+        await host.refresh()
+        XCTAssertEqual(host.selected, host.shown[1].id)
+
+        // Keeping a user-selected tab preserves selection across refresh.
+        host.selected = host.shown[2].id
+        answer = #"200\#n{"start":"/b","tabs":[{"title":"A","path":"/a"},{"title":"B","path":"/b"},{"title":"C2","path":"/c"}]}"#
+        await host.refresh()
+        XCTAssertEqual(host.selected, host.shown[2].id)
+
+        // Removing the selected tab falls back to entryPath when present.
+        answer = #"200\#n{"start":"/b","tabs":[{"title":"A","path":"/a"},{"title":"B","path":"/b"}]}"#
+        await host.refresh()
+        XCTAssertEqual(host.selected, host.shown[1].id)
+
+        // When selected tab is removed and entryPath matches no tab, fall back to the first tab.
+        answer = #"200\#n{"start":"/welcome","tabs":[{"title":"D","path":"/d"},{"title":"E","path":"/e"}]}"#
+        await host.refresh()
+        XCTAssertEqual(host.selected, host.shown[0].id)
+    }
 }

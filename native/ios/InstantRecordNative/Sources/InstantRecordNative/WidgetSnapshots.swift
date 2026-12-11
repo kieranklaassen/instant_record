@@ -172,7 +172,7 @@ public struct WidgetSnapshots {
     }
 
     private static func screen(_ data: Data) -> Node? {
-        guard data.count <= limit, let node = try? JSONDecoder().decode(Node.self, from: data),
+        guard data.count <= limit, let node = try? Node(jsonData: data),
               node.kind == "screen", shallow(node, depth) else { return nil }
         return node
     }

@@ -52,15 +52,30 @@ public struct TypedActions<Action: NativeAction> {
 /// Canonical string encoding for non-string action parameters crossing into
 /// the monomorphic `Hash[String, String]` Ruby bridge.
 public enum NativeWire {
+    private final class DateEncoder: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter: ISO8601DateFormatter = {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return formatter
+        }()
+
+        func string(from date: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return formatter.string(from: date)
+        }
+    }
+
+    private static let dateEncoder = DateEncoder()
+
     public static func encode(_ value: String) -> String { value }
     public static func encode(_ value: Int) -> String { String(value) }
     public static func encode(_ value: Double) -> String { String(value) }
     public static func encode(_ value: Bool) -> String { value ? "true" : "false" }
 
     public static func encode(_ value: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: value)
+        dateEncoder.string(from: value)
     }
 }
 
@@ -101,23 +116,38 @@ public extension Props {
         return object
     }
 
+    private final class SharedDecoder: @unchecked Sendable {
+        private let lock = NSLock()
+        private let decoder: JSONDecoder = {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .custom { decoder in
+                let container = try decoder.singleValueContainer()
+                let raw = try container.decode(String.self)
+                guard let parsed = Moment.date(raw) else {
+                    throw DecodingError.dataCorruptedError(
+                        in: container,
+                        debugDescription: "Invalid ISO 8601 date: \(raw)"
+                    )
+                }
+                return parsed
+            }
+            return decoder
+        }()
+
+        func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return try decoder.decode(type, from: data)
+        }
+    }
+
+    private static let sharedDecoder = SharedDecoder()
+
     /// Decode this `Props` tree into a strongly typed `Decodable` struct.
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
         let object = try jsonObject()
         let data = try JSONSerialization.data(withJSONObject: object, options: [])
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom { decoder in
-            let container = try decoder.singleValueContainer()
-            let raw = try container.decode(String.self)
-            guard let parsed = Moment.date(raw) else {
-                throw DecodingError.dataCorruptedError(
-                    in: container,
-                    debugDescription: "Invalid ISO 8601 date: \(raw)"
-                )
-            }
-            return parsed
-        }
-        return try decoder.decode(T.self, from: data)
+        return try Self.sharedDecoder.decode(T.self, from: data)
     }
 
     private static func wireValue(_ value: Value, name: String) throws -> Any {
@@ -152,7 +182,7 @@ public extension Screens {
         @ViewBuilder _ view: @escaping (P, TypedActions<P.Action>) -> Content
     ) {
         register(P.componentName) { props, actions in
-            TypedPropsView(props: props, actions: actions, propsType: propsType, content: view)
+            TypedPropsView<P, Content>(props: props, actions: actions, content: view)
         }
     }
 
@@ -163,42 +193,52 @@ public extension Screens {
         @ViewBuilder _ view: @escaping (S) -> Content
     ) {
         register(S.Props.componentName) { props, actions in
-            TypedStateView(props: props, actions: actions, stateType: stateType, content: view)
+            TypedStateView<S, Content>(props: props, actions: actions, content: view)
         }
     }
 }
 
 private struct TypedPropsView<P: NativeProps, Content: View>: View {
-    let props: Props
-    let actions: Actions
-    let propsType: P.Type
-    let content: (P, TypedActions<P.Action>) -> Content
+    private struct Payload: @unchecked Sendable {
+        let props: Props
+        let actions: Actions
+        let content: (P, TypedActions<P.Action>) -> Content
+    }
+
+    nonisolated private let payload: Payload
+
+    nonisolated init(props: Props, actions: Actions, content: @escaping (P, TypedActions<P.Action>) -> Content) {
+        payload = Payload(props: props, actions: actions, content: content)
+    }
 
     var body: some View {
-        switch decode() {
+        switch Result(catching: { try payload.props.decode(P.self) }) {
         case let .success(decoded):
-            content(decoded, TypedActions(actions))
+            payload.content(decoded, TypedActions(payload.actions))
         case let .failure(error):
             ContractDecodeFailureView(component: P.componentName, error: error)
         }
     }
-
-    private func decode() -> Result<P, Error> {
-        Result { try props.decode(P.self) }
-    }
 }
 
 private struct TypedStateView<S: NativePropsState, Content: View>: View {
-    let props: Props
-    let actions: Actions
-    let stateType: S.Type
-    let content: (S) -> Content
+    private struct Payload: @unchecked Sendable {
+        let props: Props
+        let actions: Actions
+        let content: (S) -> Content
+    }
+
+    nonisolated private let payload: Payload
+
+    nonisolated init(props: Props, actions: Actions, content: @escaping (S) -> Content) {
+        payload = Payload(props: props, actions: actions, content: content)
+    }
 
     var body: some View {
-        switch Result(catching: { try props.decode(S.Props.self) }) {
+        switch Result(catching: { try payload.props.decode(S.Props.self) }) {
         case let .success(decoded):
-            NativeStateHost(decoded: decoded, actions: TypedActions(actions), content: content)
-                .id(actions.route)
+            NativeStateHost(decoded: decoded, actions: TypedActions(payload.actions), content: payload.content)
+                .id(payload.actions.route)
         case let .failure(error):
             ContractDecodeFailureView(component: S.Props.componentName, error: error)
         }

@@ -53,7 +53,7 @@ public final class HybridHost: ObservableObject {
         let capabilities = capabilities ?? Capabilities()
         site.capabilities = capabilities
         if app?.capabilities == nil { app?.capabilities = capabilities }
-        self.init(site: site, releases: releases, prepare: prepare, app: app, screens: screens, views: views, mount: mount, defaults: .standard, exchange: Transport().exchange)
+        self.init(site: site, releases: releases, prepare: prepare, app: app, screens: screens, views: views, mount: mount, defaults: .standard, exchange: Transport(prepare: prepare).exchange)
     }
 
     init(site: HybridSite, releases: Releases? = nil, prepare: @escaping (inout URLRequest) -> Void = { _ in }, app: AppHost?, screens: Set<String>, views: Screens, mount: String = "/instant_record", defaults: UserDefaults, exchange: @escaping (String) -> String) {
@@ -75,10 +75,13 @@ public final class HybridHost: ObservableObject {
         }
         // A release in use is there before the first page is asked for.
         if let releases {
-            site.hold(until: Task { [weak site, weak app] in
+            #if DEBUG
+            let appBox = WeakBox(app)
+            #endif
+            site.hold(until: Task { [weak site] in
                 #if DEBUG
                 // The pages are the Mac's while it draws the app.
-                if await app?.develops() == true { return }
+                if await Self.isDeveloping(appBox) { return }
                 #endif
                 await site?.start(with: releases)
             })
@@ -97,23 +100,27 @@ public final class HybridHost: ObservableObject {
 
     /// The app came to the front: read the config again.
     public func front() {
-        Task {
-            await refresh()
+        Task { [weak self] in
+            await self?.refresh()
         }
         // Not after the config: a server that never ends it would end this.
-        Task {
-            guard let releases, !releasing else { return }
-            releasing = true
-            defer { releasing = false }
-            #if DEBUG
-            // And what waits to be sent is counted in the Mac's database.
-            if await app?.develops() == true { return }
-            #endif
-            await site.heed(releases, mount: mount, prepare: prepare)
-            await site.retire(releases, mount: mount, prepare: prepare)
-            update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app = self.app] in app?.status.pending ?? 0 })
-            await releases.tell()
+        Task { [weak self] in
+            await self?.updateReleases()
         }
+    }
+
+    private func updateReleases() async {
+        guard let releases, !releasing else { return }
+        releasing = true
+        defer { releasing = false }
+        #if DEBUG
+        // And what waits to be sent is counted in the Mac's database.
+        if await Self.isDeveloping(WeakBox(app)) { return }
+        #endif
+        await site.heed(releases, mount: mount, prepare: prepare)
+        await site.retire(releases, mount: mount, prepare: prepare)
+        update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app = self.app] in app?.status.pending ?? 0 })
+        await releases.tell()
     }
 
     /// Open the place a widget's tap names (DeepLink): in the tab Ruby draws
@@ -156,10 +163,16 @@ public final class HybridHost: ObservableObject {
         guard !reading else { return }
         reading = true
         defer { reading = false }
-        let store = store
-        let fresh = await Task.detached { store.fetch() }.value
+        let storeBox = UncheckedTransfer(value: store)
+        let fresh = await Task.detached { UncheckedTransfer(value: storeBox.value.fetch()) }.value.value
         if let fresh, fresh != config { show(fresh) }
     }
+
+    #if DEBUG
+    private nonisolated static func isDeveloping(_ app: WeakBox<AppHost>) async -> Bool {
+        await app.value?.develops() == true
+    }
+    #endif
 
     // A tab that is still listed keeps its web view, and where it was.
     private func show(_ config: HybridConfig) {
@@ -187,9 +200,25 @@ public final class HybridHost: ObservableObject {
         // What a tab that is gone had opened is no longer on show.
         let kept = Set(shown.compactMap(\.page).map(ObjectIdentifier.init))
         for page in dropped where !kept.contains(ObjectIdentifier(page)) { app?.visited([], in: ObjectIdentifier(page)) }
-        if !shown.contains(where: { $0.id == selected }) { selected = shown[entry ?? 0].id }
+        if !shown.contains(where: { $0.id == selected }) {
+            selected = (entry.flatMap { shown.indices.contains($0) ? shown[$0] : nil } ?? shown.first)?.id ?? ""
+        }
         // The one on show now, so that it is drawn by the time it is seen, and
         // those that ask for it.
         for tab in shown where tab.tab.eager || tab.id == selected { tab.page?.load() }
     }
 }
+
+private struct UncheckedTransfer<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+#if DEBUG
+private final class WeakBox<Value: AnyObject>: @unchecked Sendable {
+    weak var value: Value?
+
+    init(_ value: Value?) {
+        self.value = value
+    }
+}
+#endif

@@ -142,4 +142,104 @@ final class SyncScheduleTests: XCTestCase {
 
         XCTAssertEqual([0, 5], clock.planned)
     }
+
+    func testDeinitCancelsPendingScheduledWork() {
+        let localClock = ManualClock()
+        var runs = 0
+        var localSchedule: SyncSchedule? = SyncSchedule(clock: localClock) { runs += 1 }
+
+        localSchedule?.request()
+        XCTAssertTrue(localClock.waiting)
+
+        localSchedule = nil
+        XCTAssertFalse(localClock.waiting)
+        localClock.fire()
+        XCTAssertEqual(0, runs)
+    }
+
+    func testPaceSanitizesNegativeZeroAndNonFiniteValues() {
+        let valid = SyncSchedule.Pace(delay: 0, retry: 0.25, ceiling: 4, poll: 15)
+        XCTAssertEqual(SyncSchedule.Pace(delay: 0, retry: 0.25, ceiling: 4, poll: 15), valid)
+
+        let negative = SyncSchedule.Pace(delay: -2, retry: 0, ceiling: -10, poll: -3)
+        XCTAssertEqual(0, negative.delay)
+        XCTAssertEqual(5, negative.retry)
+        XCTAssertEqual(60, negative.ceiling)
+        XCTAssertEqual(0, negative.poll)
+
+        let nonFinite = SyncSchedule.Pace(delay: .nan, retry: .infinity, ceiling: -.infinity, poll: .infinity)
+        XCTAssertEqual(0.3, nonFinite.delay)
+        XCTAssertEqual(5, nonFinite.retry)
+        XCTAssertEqual(60, nonFinite.ceiling)
+        XCTAssertEqual(0, nonFinite.poll)
+
+        let inverted = SyncSchedule.Pace(delay: 1, retry: 20, ceiling: 5, poll: .nan)
+        XCTAssertEqual(1, inverted.delay)
+        XCTAssertEqual(20, inverted.retry)
+        XCTAssertEqual(20, inverted.ceiling)
+        XCTAssertEqual(0, inverted.poll)
+    }
+
+    func testPostInitMutatedPaceIsSanitizedWhenScheduleRuns() {
+        var pace = SyncSchedule.Pace()
+        pace.delay = -1
+        pace.retry = 0
+        pace.ceiling = -5
+        pace.poll = .infinity
+
+        let localClock = ManualClock()
+        var runs = 0
+        let localSchedule = SyncSchedule(pace: pace, clock: localClock) { runs += 1 }
+
+        localSchedule.front(true)
+        localClock.fire()
+        localSchedule.finished(ok: true, pending: 0)
+        XCTAssertFalse(localClock.waiting, "non-finite poll must be disabled")
+
+        localSchedule.request()
+        for _ in 0..<5 {
+            localClock.fire()
+            localSchedule.finished(ok: false, pending: 1)
+        }
+
+        XCTAssertEqual(6, runs)
+        XCTAssertEqual([0, 0, 5, 10, 20, 40, 60], localClock.planned)
+    }
+
+    func testNonFiniteNextReleaseIsIgnoredAndNegativeClampsToZero() {
+        for bad in [TimeInterval.nan, .infinity, -.infinity] {
+            let localClock = ManualClock()
+            let localSchedule = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 0), clock: localClock) {}
+            localSchedule.request()
+            localClock.fire()
+            localSchedule.finished(ok: true, pending: 0, nextRelease: bad)
+            XCTAssertFalse(localClock.waiting, "non-finite nextRelease should not schedule a pass")
+        }
+
+        let localClock = ManualClock()
+        let localSchedule = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 0), clock: localClock) {}
+        localSchedule.request()
+        localClock.fire()
+        localSchedule.finished(ok: true, pending: 0, nextRelease: -2)
+        XCTAssertEqual([0.3, 0], localClock.planned)
+    }
+
+    func testNetworkPathGuardsDoubleStartAndReleasesCleanly() {
+        final class WeakRef {
+            weak var object: AnyObject?
+            init(_ object: AnyObject) { self.object = object }
+        }
+
+        var path: NetworkPath? = NetworkPath()
+        let ref = WeakRef(path!)
+        path?.watch {}
+        path?.watch {}
+        path = nil
+        XCTAssertNil(ref.object, "pathUpdateHandler must not retain NetworkPath")
+
+        var unwatched: NetworkPath? = NetworkPath()
+        let unwatchedRef = WeakRef(unwatched!)
+        unwatched = nil
+        XCTAssertNil(unwatchedRef.object)
+    }
 }

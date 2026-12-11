@@ -58,4 +58,76 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual("", engine.call("sync", "http://example.test"))
         XCTAssertFalse(engine.syncs)
     }
+
+    func testParsesCRLFLineAndHeaderEndingsAndPreservesBodyAndCustomContentType() {
+        let transport = Transport(prepare: { $0.setValue("Bearer tok", forHTTPHeaderField: "Authorization") })
+
+        let post = transport.request(
+            "POST http://example.test/instant_record/mutations\r\n" +
+            "X-Instant-Record-Partition: mailbox_id:support\r\n" +
+            "Content-Type: text/plain\r\n" +
+            "\r\n" +
+            "line1\r\nline2"
+        )
+        XCTAssertEqual("POST", post?.httpMethod)
+        XCTAssertEqual("http://example.test/instant_record/mutations", post?.url?.absoluteString)
+        XCTAssertEqual("mailbox_id:support", post?.value(forHTTPHeaderField: "X-Instant-Record-Partition"))
+        XCTAssertEqual("text/plain", post?.value(forHTTPHeaderField: "Content-Type"))
+        XCTAssertEqual("Bearer tok", post?.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertEqual("line1\r\nline2", post?.httpBody.map { String(decoding: $0, as: UTF8.self) })
+
+        let get = transport.request("GET http://example.test/instant_record/events\r\nX-Scope: anna\r\n\r\n")
+        XCTAssertEqual("GET", get?.httpMethod)
+        XCTAssertEqual("http://example.test/instant_record/events", get?.url?.absoluteString)
+        XCTAssertEqual("anna", get?.value(forHTTPHeaderField: "X-Scope"))
+        XCTAssertNil(get?.httpBody)
+        XCTAssertNil(get?.value(forHTTPHeaderField: "Content-Type"))
+    }
+
+    func testGetAndHeadSkipBodyCaseInsensitively() {
+        let transport = Transport()
+
+        for (raw, expectedMethod) in [
+            ("GET http://example.test/events\n", "GET"),
+            ("get http://example.test/events\r\n", "GET"),
+            ("HEAD http://example.test/ping\n", "HEAD"),
+            ("head http://example.test/ping\r\nX-Check: 1\r\n\r\n", "HEAD"),
+        ] {
+            let req = transport.request(raw)
+            XCTAssertNotNil(req, raw)
+            XCTAssertEqual(expectedMethod, req?.httpMethod, raw)
+            XCTAssertNil(req?.httpBody, raw)
+            XCTAssertNil(req?.value(forHTTPHeaderField: "Content-Type"), raw)
+        }
+    }
+
+    func testCustomContentTypeIsPreservedAndJsonBodyWithBlankLinesIsNotParsedAsHeaders() {
+        let transport = Transport()
+
+        let form = transport.request("POST http://example.test/submit\nContent-Type: application/x-www-form-urlencoded\n\na=1&b=2")
+        XCTAssertEqual("application/x-www-form-urlencoded", form?.value(forHTTPHeaderField: "Content-Type"))
+        XCTAssertEqual("a=1&b=2", form?.httpBody.map { String(decoding: $0, as: UTF8.self) })
+
+        let jsonWithBlankLine = transport.request("POST http://example.test/m\n{\"key\": \"val\"}\n\ntrailing")
+        XCTAssertEqual("application/json", jsonWithBlankLine?.value(forHTTPHeaderField: "Content-Type"))
+        XCTAssertEqual("{\"key\": \"val\"}\n\ntrailing", jsonWithBlankLine?.httpBody.map { String(decoding: $0, as: UTF8.self) })
+    }
+
+    func testMalformedRequestsReturnNil() {
+        let transport = Transport()
+        for bad in [
+            "",
+            "\n",
+            "\r\n",
+            "GET",
+            "GET ",
+            " http://example.test/events",
+            "GET /relative/path",
+            "GET not-a-url",
+            "GET http://example.test/events extra",
+            "BAD@METHOD http://example.test/events",
+        ] {
+            XCTAssertNil(transport.request(bad), "should reject: \(bad.debugDescription)")
+        }
+    }
 }
