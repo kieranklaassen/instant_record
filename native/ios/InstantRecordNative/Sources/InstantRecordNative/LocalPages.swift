@@ -297,7 +297,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
                 headers["content-length"] = String(said.body.count)
                 return Answer(url: at, status: said.status, headers: headers, body: said.body)
             }
-            let ours = (to.scheme == Self.scheme && to.host == "app") || Origin(to) == Origin(server) || (Origin(to) != nil && to.host == "app")
+            let ours = (to.scheme == Self.scheme && to.host == "app") || Origin.matches(to, server) || (Origin(to) != nil && to.host == "app")
             guard ours, has(Self.local(to)) || said.status >= 307 else {
                 return away(to: ours ? Self.remote(to, server: server) : to, at: at)
             }
@@ -425,7 +425,7 @@ final class SameOriginRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sen
     init(server: URL) { self.server = server }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let expected = Origin(server), request.url.flatMap(Origin.init) == expected else { return completionHandler(nil) }
+        guard let url = request.url, Origin.matches(url, server) else { return completionHandler(nil) }
         completionHandler(request)
     }
 }
@@ -503,7 +503,7 @@ final class ServerStream: NSObject, URLSessionDataDelegate, @unchecked Sendable 
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard !isCancelled, let expected = Origin(server), request.url.flatMap(Origin.init) == expected else { return completionHandler(nil) }
+        guard !isCancelled, let url = request.url, Origin.matches(url, server) else { return completionHandler(nil) }
         completionHandler(request)
     }
 

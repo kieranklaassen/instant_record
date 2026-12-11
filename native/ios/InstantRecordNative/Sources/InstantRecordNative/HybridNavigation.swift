@@ -1,7 +1,7 @@
 import Foundation
 
 /// A server, as far as trust goes: its scheme, host and port.
-struct Origin: Equatable {
+struct Origin: Equatable, Sendable {
     let scheme: String
     let host: String
     let port: Int
@@ -18,6 +18,15 @@ struct Origin: Equatable {
         self.host = host.lowercased()
         self.port = port > 0 ? port : scheme == "https" ? 443 : 80
     }
+
+    static func matches(_ a: Origin?, _ b: Origin?) -> Bool {
+        guard let a, let b else { return false }
+        return a == b
+    }
+
+    static func matches(_ url: URL, _ server: URL) -> Bool {
+        matches(Origin(url), Origin(server))
+    }
 }
 
 enum HybridNavigation: Equatable {
@@ -31,7 +40,7 @@ enum HybridNavigation: Equatable {
         guard mainFrame else { return .stay }
         if url.absoluteString == "about:blank" { return .stay }
         if let origin = Origin(url) {
-            if origin == Origin(server) { return .stay }
+            if Origin.matches(origin, Origin(server)) { return .stay }
             return method == "GET" ? .outside : .refuse
         }
         return ["mailto", "tel", "sms", "facetime"].contains(url.scheme?.lowercased() ?? "") ? .outside : .refuse

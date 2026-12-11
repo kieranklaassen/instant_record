@@ -65,7 +65,7 @@ enum DeepLink {
     private static func owns(_ path: String, _ server: URL?) -> Bool {
         guard let server, path.hasPrefix("/"), !path.hasPrefix("//"), !path.contains("\\"),
               !path.unicodeScalars.contains(where: { $0.value < 33 || $0.value == 127 }),
-              let url = URL(string: path, relativeTo: server)?.absoluteURL, let origin = Origin(url) else { return false }
-        return origin == Origin(server) && url.user == nil && !url.path.hasPrefix("//")
+              let url = URL(string: path, relativeTo: server)?.absoluteURL else { return false }
+        return Origin.matches(url, server) && url.user == nil && !url.path.hasPrefix("//")
     }
 }

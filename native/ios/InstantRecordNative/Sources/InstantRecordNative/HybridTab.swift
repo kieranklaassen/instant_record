@@ -29,6 +29,7 @@ public final class HybridTab: NSObject, ObservableObject {
     private var started = false
     private var asked: URL?
     private var watching: [NSKeyValueObservation] = []
+    private let watchID = UUID()
     private let forms = NSHashTable<WKBackForwardListItem>.weakObjects()
 
     init(site: HybridSite, path: String) {
@@ -52,18 +53,18 @@ public final class HybridTab: NSObject, ObservableObject {
         // The edge swipe would stop at forms, which Back passes over.
         web.allowsBackForwardNavigationGestures = false
         watching = [
-            web.observe(\.url) { [weak self] _, _ in DispatchQueue.main.async { self?.moved() } },
-            web.observe(\.canGoBack) { [weak self] _, _ in DispatchQueue.main.async { self?.moved() } },
+            web.observe(\.url) { [weak self] _, _ in Task { @MainActor [weak self] in self?.moved() } },
+            web.observe(\.canGoBack) { [weak self] _, _ in Task { @MainActor [weak self] in self?.moved() } },
         ]
         site.hold(self)
-        site.watch(self) { [weak self] in self?.tellRoutes() }
+        site.watch(watchID) { [weak self] in self?.tellRoutes() }
         #if DEBUG
         web.isInspectable = true
         #endif
     }
 
     deinit {
-        let site = site, id = ObjectIdentifier(self)
+        let site = site, id = watchID
         Task { @MainActor in site.unwatch(id) }
     }
 
@@ -254,7 +255,7 @@ public final class HybridTab: NSObject, ObservableObject {
     private func trusts(_ message: WKScriptMessage) -> Bool {
         let from = message.frameInfo.securityOrigin
         if from.protocol == LocalPages.scheme { return message.frameInfo.isMainFrame && site.local != nil && from.host == "app" }
-        return message.frameInfo.isMainFrame && Origin(scheme: from.protocol, host: from.host, port: from.port) == Origin(server)
+        return message.frameInfo.isMainFrame && Origin.matches(Origin(scheme: from.protocol, host: from.host, port: from.port), Origin(server))
     }
 
     fileprivate func answer(_ message: WKScriptMessage) async -> (Any?, String?) {

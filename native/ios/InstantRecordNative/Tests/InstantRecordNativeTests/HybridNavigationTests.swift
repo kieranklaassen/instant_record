@@ -35,4 +35,29 @@ final class HybridNavigationTests: XCTestCase {
         XCTAssertFalse(tabBarShows(tabs: 2, screen: false, signals: nil))
         XCTAssertFalse(tabBarShows(tabs: 1, screen: true, signals: nil))
     }
+
+    func testOriginMatchesRejectsNilAndNonHTTPOrigins() {
+        XCTAssertFalse(Origin.matches(nil as Origin?, nil as Origin?))
+        XCTAssertFalse(Origin.matches(Origin(server), nil))
+        XCTAssertFalse(Origin.matches(nil, Origin(server)))
+        XCTAssertTrue(Origin.matches(URL(string: "https://APP.test:443/a")!, server))
+        XCTAssertFalse(Origin.matches(URL(string: "http://app.test/a")!, server))
+
+        let nonHTTPServer = URL(string: "file:///tmp")!
+        for candidate in ["file:///tmp", "file:///etc/hosts", "javascript:alert(1)", "about:blank", "data:text/html,x", "https://app.test/"] {
+            XCTAssertFalse(Origin.matches(URL(string: candidate)!, nonHTTPServer), candidate)
+        }
+        XCTAssertFalse(Origin.matches(Origin(scheme: "file", host: "", port: 0), Origin(nonHTTPServer)))
+        XCTAssertFalse(Origin.matches(Origin(scheme: "", host: "", port: 0), Origin(nonHTTPServer)))
+        XCTAssertNil(DeepLink.route(URL(string: "com.example.shop://open?to=page:/orders")!, scheme: "com.example.shop", opens: ["page:/orders"], views: Screens(), server: nonHTTPServer))
+    }
+
+    @MainActor
+    func testHybridSiteOwnsRejectsNilOriginsWhenServerIsNonHTTP() {
+        let nonHTTP = URL(string: "file:///tmp")!
+        let site = HybridSite(server: nonHTTP, data: .nonPersistent(), outside: { _ in })
+        for candidate in ["file:///etc/hosts", "file:///tmp", "javascript:alert(1)", "about:blank", "data:text/html,hi"] {
+            XCTAssertFalse(site.owns(URL(string: candidate)!), "HybridSite.owns must reject \(candidate) against non-HTTP server")
+        }
+    }
 }

@@ -186,4 +186,34 @@ final class LocalStateTests: XCTestCase {
             XCTAssertNotNil(ImageRenderer(content: NodeView(node: one, route: route, host: host).frame(width: 300, height: 100)).cgImage, kind)
         }
     }
+
+    func testDeclarationAndStepFormattingMatchModifiedParseAndElementViewWritten() throws {
+        let raw = "tab 0\nlabel hello world\nempty\n\ntab 2\nflag true"
+        let parsed = Modified.parse(raw)
+        XCTAssertEqual(parsed.map(\.name), ["tab", "label", "empty", "tab", "flag"])
+        XCTAssertEqual(parsed.map(\.value), ["0", "hello world", "", "2", "true"])
+
+        declare(raw)
+        XCTAssertEqual(host.local("tab", on: route), "2")
+        XCTAssertEqual(host.local("label", on: route), "hello world")
+        XCTAssertEqual(host.local("empty", on: route), "")
+        XCTAssertEqual(host.local("flag", on: route), "true")
+        XCTAssertTrue(host.locals.declares("empty", on: route))
+
+        let stepInt = try XCTUnwrap(LocalWrite("local:step count 1 -10 10"))
+        XCTAssertEqual(stepInt.after("-1"), "0")
+        XCTAssertEqual(stepInt.after("-1"), ElementView.written(0))
+        XCTAssertEqual(stepInt.after("2"), "3")
+        XCTAssertEqual(stepInt.after("2"), ElementView.written(3))
+
+        let stepFrac = try XCTUnwrap(LocalWrite("local:step count 0.25 0 2"))
+        XCTAssertEqual(stepFrac.after("1"), "1.25")
+        XCTAssertEqual(stepFrac.after("1"), ElementView.written(1.25))
+        XCTAssertEqual(stepFrac.after("1.75"), "2")
+        XCTAssertEqual(stepFrac.after("1.75"), ElementView.written(2))
+
+        let stepLarge = try XCTUnwrap(LocalWrite("local:step big 1 0 1e16"))
+        XCTAssertEqual(stepLarge.after("1e15"), "1000000000000001.0")
+        XCTAssertEqual(stepLarge.after("1e15"), ElementView.written(1e15 + 1))
+    }
 }
