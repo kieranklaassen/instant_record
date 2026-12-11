@@ -28,9 +28,19 @@ public final class HybridTab: NSObject, ObservableObject {
     private var server: URL { site.server }
     private var started = false
     private var asked: URL?
+    private var committedURL: URL?
+    private var provisionalNavigation: WKNavigation?
+    private var navigationGeneration: UInt64 = 0
+    private var pendingNavigation: Task<Void, Never>?
     private var watching: [NSKeyValueObservation] = []
     private let watchID = UUID()
     private let forms = NSHashTable<WKBackForwardListItem>.weakObjects()
+    private var isCommitted: Bool { committedURL != nil && provisionalNavigation == nil }
+
+    private func hasCommittedScheme(_ scheme: String?) -> Bool {
+        guard let scheme, isCommitted, let committed = committedURL, let current = web.url else { return false }
+        return committed.scheme == scheme && current.scheme == scheme
+    }
 
     init(site: HybridSite, path: String) {
         self.site = site
@@ -88,12 +98,24 @@ public final class HybridTab: NSObject, ObservableObject {
     }
 
     public func retry() {
+        beginNavigation(stopLoading: true)
         failure = nil
         if let asked { web.load(URLRequest(url: asked)) } else { go(start) }
     }
 
     public func reload() {
-        if failure == nil, web.url != nil { web.reload() } else { retry() }
+        beginNavigation()
+        if failure == nil, isCommitted, web.url != nil, web.reload() != nil { return }
+        retry()
+    }
+
+    @discardableResult
+    private func beginNavigation(stopLoading: Bool = false) -> UInt64 {
+        navigationGeneration &+= 1
+        pendingNavigation?.cancel()
+        pendingNavigation = nil
+        if stopLoading, web.isLoading { web.stopLoading() }
+        return navigationGeneration
     }
 
     /// Go to an address, written as a page would write it: a native place
@@ -113,11 +135,17 @@ public final class HybridTab: NSObject, ObservableObject {
         case .outside: site.outside(url)
         case .refuse: break
         case .stay:
+            let generation = beginNavigation(stopLoading: true)
             if let local = site.local {
+                let site = self.site
+                let server = self.server
                 let here = LocalPages.local(url)
-                Task {
-                    await self.site.settled()
+                pendingNavigation = Task { [weak self] in
+                    await site.settled()
+                    guard !Task.isCancelled, self?.navigationGeneration == generation else { return }
                     if local.routes.isEmpty { await local.learn() }
+                    guard !Task.isCancelled, let self, self.navigationGeneration == generation else { return }
+                    self.pendingNavigation = nil
                     self.move(to: local.has(here) ? here : LocalPages.remote(url, server: server), replace: replace)
                 }
                 return
@@ -153,11 +181,13 @@ public final class HybridTab: NSObject, ObservableObject {
     /// now is left as it is, with what is typed, which is put back in one
     /// that can.
     func redrawn() {
-        guard let url = web.url, url.scheme == LocalPages.scheme, let local = site.local, local.release == nil else { return }
+        guard hasCommittedScheme(LocalPages.scheme), let url = web.url, let local = site.local, local.release == nil else { return }
+        let generation = navigationGeneration
         tellRoutes()
-        Task {
-            guard await local.answer(URLRequest(url: url)).status < 500, web.url == url else { return }
-            run("""
+        Task { [weak self] in
+            guard await local.answer(URLRequest(url: url)).status < 500,
+                  let self, self.isCommitted, self.navigationGeneration == generation, self.web.url == url else { return }
+            self.run("""
             const at = location.href
             const fields = () => [...document.querySelectorAll("input, textarea, select")].filter(field => !["hidden", "file", "password"].includes(field.type))
             const name = (field, n) => field.id ? "#" + field.id : (field.name || "") + ":" + n
@@ -191,22 +221,48 @@ public final class HybridTab: NSObject, ObservableObject {
 
     /// The database under a page that shares it is another file.
     func databaseReplaced() {
-        if site.local?.shares == true, web.url?.scheme == LocalPages.scheme { web.reload() }
+        guard site.local?.shares == true else { return }
+        reloadLocal(fenceAll: false)
     }
 
     /// What is on show is another account's.
     func accountChanged() {
         path = []
         sheet = nil
-        if web.url?.scheme == LocalPages.scheme { web.reload() }
+        reloadLocal(fenceAll: true)
+    }
+
+    private func reloadLocal(fenceAll: Bool) {
+        let hadPending = pendingNavigation != nil
+        if hasCommittedScheme(LocalPages.scheme), failure == nil {
+            beginNavigation()
+            if web.reload() != nil { return }
+        }
+        let localTarget = asked?.scheme == LocalPages.scheme ? asked : (web.url?.scheme == LocalPages.scheme ? web.url : nil)
+        let pendingStart = !isCommitted && started && site.local != nil && (hadPending || asked == nil)
+        guard localTarget != nil || pendingStart else {
+            if fenceAll { beginNavigation() }
+            return
+        }
+        beginNavigation(stopLoading: true)
+        failure = nil
+        if let localTarget {
+            asked = localTarget
+            web.load(URLRequest(url: localTarget))
+        } else {
+            go(start)
+        }
     }
 
     private func move(to url: URL, replace: Bool) {
-            asked = url
-            // A page that is there moves itself, so that Turbo and history
-            // are its own. Without one the web view loads.
-            guard let at = web.url, at.scheme == url.scheme, failure == nil else { web.load(URLRequest(url: url)); return }
-            run("window.instantRecordHybrid.visit(url, replace)", ["url": url.absoluteString, "replace": replace])
+        asked = url
+        // A page that is committed moves itself, so that Turbo and history
+        // are its own. Without one the web view loads.
+        guard hasCommittedScheme(url.scheme), failure == nil else {
+            web.load(URLRequest(url: url))
+            return
+        }
+        run("window.instantRecordHybrid.visit(url, replace)", ["url": url.absoluteString, "replace": replace])
     }
 
     /// A tap on a native element.
@@ -220,6 +276,7 @@ public final class HybridTab: NSObject, ObservableObject {
 
     public func back() {
         guard let earlier = target() else { return }
+        beginNavigation(stopLoading: true)
         web.go(to: earlier)
     }
 
@@ -323,10 +380,25 @@ private final class Answers: NSObject, WKScriptMessageHandlerWithReply {
 }
 
 extension HybridTab: WKNavigationDelegate, WKUIDelegate {
+    private static func isUserInitiated(_ type: WKNavigationType) -> Bool {
+        switch type {
+        case .linkActivated, .formSubmitted, .formResubmitted:
+            return true
+        case .backForward, .reload, .other:
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
     public func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { return decisionHandler(.cancel) }
         // No target frame is a new window, which this app has none of.
         let mainFrame = action.targetFrame?.isMainFrame ?? true
+        let userInitiated = Self.isUserInitiated(action.navigationType)
+        if mainFrame, pendingNavigation != nil, !userInitiated {
+            return decisionHandler(.cancel)
+        }
         let method = action.request.httpMethod ?? "GET"
         switch decide(url, mainFrame: mainFrame, method: method) {
         case .stay:
@@ -336,7 +408,10 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
                 let own = source.protocol == LocalPages.scheme && source.host == "app" && action.sourceFrame.isMainFrame
                 guard mainFrame, method == "GET" || own else { return decisionHandler(.cancel) }
             }
-            if mainFrame { asked = url }
+            if mainFrame {
+                if userInitiated { beginNavigation() }
+                asked = url
+            }
             decisionHandler(.allow)
         case .outside:
             site.outside(url)
@@ -347,27 +422,50 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
 
     public func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         // decidePolicyFor has sent an address of another server outside.
-        if let url = action.request.url, decide(url) == .stay { webView.load(action.request) }
+        guard let url = action.request.url, decide(url) == .stay else { return nil }
+        let userInitiated = Self.isUserInitiated(action.navigationType)
+        guard pendingNavigation == nil || userInitiated else { return nil }
+        if userInitiated { beginNavigation() }
+        webView.load(action.request)
         return nil
+    }
+
+    public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        provisionalNavigation = navigation
     }
 
     // Before the page's images have come: it is already there to be tapped.
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        committedURL = webView.url
+        provisionalNavigation = nil
         site.local?.committed(webView)
         moved()
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if provisionalNavigation === navigation { provisionalNavigation = nil }
         failure = nil
         ended()
         moved()
     }
 
-    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
-    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if provisionalNavigation === navigation { provisionalNavigation = nil }
+        failed(error)
+    }
+
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if provisionalNavigation === navigation { provisionalNavigation = nil }
+        failed(error)
+    }
+
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let currentURL = isCommitted ? webView.url : nil
+        committedURL = nil
+        provisionalNavigation = nil
         // It may have had the database on loan.
         site.local?.lender?.revoke(from: webView)
+        if let currentURL { asked = currentURL }
         reload()
     }
 
