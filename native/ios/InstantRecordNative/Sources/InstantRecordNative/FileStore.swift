@@ -105,12 +105,20 @@ public final class TransportFileHTTPClient: FileHTTPClient, @unchecked Sendable 
     private let session: URLSession
     private let transport: Transport
 
-    public init(transport: Transport = Transport(), timeout: TimeInterval = 120) {
-        self.transport = transport
+    public convenience init(transport: Transport = Transport(), timeout: TimeInterval = 120) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
         configuration.waitsForConnectivity = false
-        self.session = URLSession(configuration: configuration)
+        self.init(transport: transport, session: URLSession(configuration: configuration))
+    }
+
+    init(transport: Transport = Transport(), session: URLSession) {
+        self.transport = transport
+        self.session = session
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
     }
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {

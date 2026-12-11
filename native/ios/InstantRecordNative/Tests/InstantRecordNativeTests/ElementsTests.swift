@@ -1,0 +1,343 @@
+import Foundation
+import SceneKit
+import SwiftUI
+import XCTest
+@testable import InstantRecordNative
+
+final class ElementsTests: XCTestCase {
+    // MARK: - Day
+
+    func testDayParsesAndFormatsAcrossTimeZones() {
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let tokyo = TimeZone(identifier: "Asia/Tokyo")!
+        let newYork = TimeZone(identifier: "America/New_York")!
+
+        let parsedUTC = Day.date("2026-07-04", zone: utc)
+        XCTAssertNotNil(parsedUTC)
+        XCTAssertEqual(Day.written(parsedUTC!, zone: utc), "2026-07-04")
+        XCTAssertEqual(Day.written(parsedUTC!, zone: newYork), "2026-07-03")
+        XCTAssertEqual(Day.written(parsedUTC!, zone: tokyo), "2026-07-04")
+
+        let parsedTokyo = Day.date("2026-07-04", zone: tokyo)
+        XCTAssertNotNil(parsedTokyo)
+        XCTAssertEqual(Day.written(parsedTokyo!, zone: tokyo), "2026-07-04")
+        XCTAssertEqual(Day.written(parsedTokyo!, zone: utc), "2026-07-03")
+
+        XCTAssertEqual(Day.written(parsedUTC!, zone: utc), "2026-07-04")
+        XCTAssertEqual(Day.date("2024-02-29", zone: utc).map { Day.written($0, zone: utc) }, "2024-02-29")
+
+        // DST spring-forward days that skip local midnight must still parse and round-trip.
+        for (identifier, day) in [
+            ("America/Havana", "2026-03-08"),
+            ("America/Santiago", "2026-09-06"),
+            ("Asia/Beirut", "2026-03-29"),
+        ] {
+            let zone = TimeZone(identifier: identifier)!
+            let parsed = Day.date(day, zone: zone)
+            XCTAssertNotNil(parsed, "Expected valid DST midnight-transition date for \(identifier) \(day)")
+            if let parsed {
+                XCTAssertEqual(Day.written(parsed, zone: zone), day)
+            }
+        }
+    }
+
+    func testDayRejectsInvalidDateStrings() {
+        let utc = TimeZone(secondsFromGMT: 0)!
+        for bad in ["", "not-a-date", "2026-13-01", "2026-02-30", "2025-02-29", "07/04/2026", "2026-07-04T12:00:00Z"] {
+            XCTAssertNil(Day.date(bad, zone: utc), "Expected nil for \(bad)")
+        }
+    }
+
+    func testDayIsThreadSafeUnderConcurrentTimeZoneSwitches() async {
+        let zones = [
+            TimeZone(secondsFromGMT: 0)!,
+            TimeZone(secondsFromGMT: -5 * 3600)!,
+            TimeZone(secondsFromGMT: 9 * 3600)!,
+        ]
+        await withTaskGroup(of: Bool.self) { group in
+            for idx in 0..<60 {
+                let zone = zones[idx % zones.count]
+                group.addTask {
+                    guard let date = Day.date("2026-03-15", zone: zone) else { return false }
+                    return Day.written(date, zone: zone) == "2026-03-15"
+                }
+            }
+            for await ok in group {
+                XCTAssertTrue(ok)
+            }
+        }
+    }
+
+    // MARK: - Color(hex:) & Color.hex
+
+    func testColorHexRoundtripsAndRejectsInvalidInputs() {
+        for hex in ["#000000", "#FFFFFF", "#FF0000", "#00FF00", "#0000FF", "#123456", "#ABCDEF"] {
+            let color = Color(hex: hex)
+            XCTAssertNotNil(color, "Expected valid color for \(hex)")
+            XCTAssertEqual(color?.hex, hex)
+        }
+
+        XCTAssertEqual(Color(hex: "#abcdef")?.hex, "#ABCDEF")
+
+        for bad in ["", "123456", "#fff", "#12345", "#1234567", "#12345678", "#GGGGGG", "red"] {
+            XCTAssertNil(Color(hex: bad), "Expected nil for \(bad)")
+        }
+    }
+
+    // MARK: - URL.web
+
+    func testURLWebAcceptsHTTPAndHTTPSAndRejectsUnsafeSchemes() {
+        XCTAssertEqual(URL(string: "http://example.com")?.web?.absoluteString, "http://example.com")
+        XCTAssertEqual(URL(string: "https://example.com/path?q=1")?.web?.absoluteString, "https://example.com/path?q=1")
+        XCTAssertEqual(URL(string: "HTTPS://example.com/upper")?.web?.absoluteString, "HTTPS://example.com/upper")
+        XCTAssertEqual(URL(string: "HTTP://example.com/upper")?.web?.absoluteString, "HTTP://example.com/upper")
+
+        for rejected in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://example.com/file",
+            "mailto:test@example.com",
+            "tel:12345",
+            "instant-record://app/orders",
+            "/relative/path",
+        ] {
+            XCTAssertNil(URL(string: rejected)?.web, "Expected nil for \(rejected)")
+        }
+        XCTAssertNil(URL(string: "")?.web)
+    }
+
+    // MARK: - ElementView.written
+
+    func testElementViewWrittenFormatsIntegersFloatsAndLargeNumbers() {
+        XCTAssertEqual(ElementView.written(0), "0")
+        XCTAssertEqual(ElementView.written(-0.0), "0")
+        XCTAssertEqual(ElementView.written(42), "42")
+        XCTAssertEqual(ElementView.written(-7), "-7")
+        XCTAssertEqual(ElementView.written(3.5), "3.5")
+        XCTAssertEqual(ElementView.written(-0.25), "-0.25")
+        XCTAssertEqual(ElementView.written(1e15), String(1e15))
+        XCTAssertEqual(ElementView.written(-1e15), String(-1e15))
+        XCTAssertEqual(ElementView.written(1e18), String(1e18))
+        XCTAssertEqual(ElementView.written(.nan), String(Double.nan))
+        XCTAssertEqual(ElementView.written(.infinity), String(Double.infinity))
+        XCTAssertEqual(ElementView.written(-.infinity), String(-Double.infinity))
+    }
+
+    // MARK: - Model.load
+
+    func testModelLoadRejectsNon2xxAndNonHTTPResponsesAndCleansUpTempFiles() async throws {
+        let host = "model-test-\(UUID().uuidString.lowercased()).invalid"
+        defer { ModelStubURLProtocol.unregister(host: host) }
+
+        let sampleURL = FileManager.default.temporaryDirectory.appendingPathComponent("sample-\(UUID().uuidString).usdz")
+        defer { try? FileManager.default.removeItem(at: sampleURL) }
+        let sampleScene = SCNScene()
+        let boxNode = SCNNode(geometry: SCNBox(width: 1, height: 1, length: 1, chamferRadius: 0))
+        boxNode.name = "unitbox"
+        sampleScene.rootNode.addChildNode(boxNode)
+        XCTAssertTrue(sampleScene.write(to: sampleURL, options: nil, delegate: nil, progressHandler: nil))
+        let validUSDZ = try Data(contentsOf: sampleURL)
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ModelStubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        ModelStubURLProtocol.register(host: host) { request in
+            switch request.url?.path {
+            case "/not-found.usdz":
+                let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (response, Data("Not Found".utf8))
+            case "/server-error.usdz":
+                let response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (response, Data("Error".utf8))
+            case "/non-http.usdz":
+                let response = URLResponse(url: request.url!, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)
+                return (response, Data("nope".utf8))
+            default:
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (response, validUSDZ)
+            }
+        }
+
+        let usdzFilesBefore = Set(
+            (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path))?
+                .filter { $0.hasSuffix(".usdz") } ?? []
+        )
+
+        for path in ["/not-found.usdz", "/server-error.usdz", "/non-http.usdz"] {
+            let url = URL(string: "https://\(host)\(path)")!
+            do {
+                _ = try await Model.load(from: url, session: session)
+                XCTFail("Expected URLError.badServerResponse for \(path)")
+            } catch let error as URLError {
+                XCTAssertEqual(error.code, .badServerResponse, "Wrong URLError code for \(path)")
+            } catch {
+                XCTFail("Expected URLError.badServerResponse for \(path), got \(error)")
+            }
+        }
+
+        let okURL = URL(string: "https://\(host)/box.usdz")!
+        for _ in 0..<2 {
+            let loaded = try await Model.load(from: okURL, session: session)
+            XCTAssertNotNil(loaded.rootNode.childNode(withName: "unitbox", recursively: true))
+        }
+
+        let usdzFilesAfter = Set(
+            (try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path))?
+                .filter { $0.hasSuffix(".usdz") } ?? []
+        )
+        XCTAssertEqual(usdzFilesAfter.subtracting(usdzFilesBefore), [])
+    }
+
+    // MARK: - ElementView rendering edge cases
+
+    @MainActor
+    func testElementViewRendersControlsChartsAndEdgeCasesSafely() {
+        let host = makeHost()
+        let route = Route("elements")
+
+        let nodes: [Node] = [
+            node("slider", text: "Volume", props: ["name": "vol", "min": "10", "max": "2", "step": "-1", "value": "nan"]),
+            node("slider", text: "Bounded", props: ["name": "b", "min": "0", "max": "10", "step": "0", "value": "inf"]),
+            node("slider", text: "EqualBounds", props: ["name": "eq", "min": "5", "max": "5", "value": "-inf"]),
+            node("stepper", text: "Qty", props: ["name": "qty", "min": "10", "max": "3", "step": "nan", "value": "nan"]),
+            node("stepper", text: "QtyInf", props: ["name": "qty2", "min": "0", "max": "5", "step": "1", "value": "inf"]),
+            node("progress", text: "Indeterminate"),
+            node("progress", text: "Clamped", props: ["value": "nan", "total": "-5"]),
+            node("progress", text: "Over", props: ["value": "99", "total": "10"]),
+            node("gauge", text: "Speed", props: ["value": "inf", "total": "0"]),
+            node("picker", text: "Empty"),
+            node("picker", text: "Seg", props: ["style": "segmented", "value": "a"], children: [
+                node("option", text: "A", props: ["value": "a"]),
+                node("option", text: "B", props: ["value": "b"]),
+            ]),
+            node("picker", text: "Inline", props: ["style": "inline"]),
+            node("toggle", text: "Flag", props: ["name": "flag", "value": "true"]),
+            node("dates", text: "Day", props: ["name": "day", "value": "invalid-date"]),
+            node("dates", text: "Moment", props: ["name": "moment", "time": "true", "value": "bad"]),
+            node("colors", text: "Tint", props: ["name": "tint", "value": "not-hex"]),
+            node("divider"),
+            node("disclosure", text: "More", children: [node("text", text: "Inside")]),
+            node("disclosure", text: "Named", props: ["name": "open"], children: [node("text", text: "Inside")]),
+            node("label", text: "Star", props: ["image": "star"]),
+            node("card", children: [node("text", text: "Card body")]),
+            node("scroll", props: ["axis": "horizontal"], children: [node("text", text: "H")]),
+            node("scroll", children: [node("text", text: "V")]),
+            node("grid", props: ["width": "-20"], children: [node("text", text: "Cell")]),
+            node("pages", props: ["height": "nan"], children: [node("text", text: "Page 1")]),
+            node("picture", props: ["url": "file:///etc/passwd", "height": "-10", "label": "Ignored"]),
+            node("share", text: "Share", props: ["url": "javascript:alert(1)"]),
+            node("share", text: "Web", props: ["url": "https://example.com"]),
+            node("chart", children: []),
+            node("chart", props: ["style": "bar"], children: [
+                node("point", text: "Jan", props: ["value": "10"]),
+                node("point", text: "Feb", props: ["value": "nan"]),
+                node("point", text: "Mar", props: ["value": "inf"]),
+            ]),
+            node("chart", props: ["style": "line"], children: [
+                node("point", text: "A", props: ["value": "1", "series": "S1"]),
+                node("point", text: "B", props: ["value": "2", "series": "S2"]),
+            ]),
+            node("chart", props: ["style": "area"], children: [node("point", text: "A", props: ["value": "3"])]),
+            node("chart", props: ["style": "point"], children: [node("point", text: "A", props: ["value": "-2"])]),
+            node("chart", props: ["style": "pie"], children: [
+                node("point", text: "Good", props: ["value": "5"]),
+                node("point", text: "Negative", props: ["value": "-4"]),
+            ]),
+            node("unknown-element"),
+        ]
+
+        for item in nodes {
+            let view = ElementView(node: item, route: route, host: host).frame(width: 240, height: 120)
+            let renderer = ImageRenderer(content: view)
+            XCTAssertNotNil(renderer.cgImage, "Failed to render element kind '\(item.kind)' (\(item.text))")
+        }
+    }
+
+    @MainActor
+    func testMapElementHandlesValidInvalidAndEmptyPinsWithoutCrashing() {
+        let host = makeHost()
+        let route = Route("map")
+
+        let mapNode = node("map", props: ["height": "200"], children: [
+            node("pin", text: "Valid", props: ["latitude": "37.7749", "longitude": "-122.4194"]),
+            node("pin", text: "OutOfRange", props: ["latitude": "95", "longitude": "200"]),
+            node("pin", text: "NaN", props: ["latitude": "nan", "longitude": "0"]),
+            node("pin", text: "Missing", props: [:]),
+        ])
+        let emptyMap = node("map", children: [])
+
+        _ = ElementView(node: mapNode, route: route, host: host).body
+        _ = ElementView(node: emptyMap, route: route, host: host).body
+        XCTAssertTrue(ElementView.kinds.contains("map"))
+    }
+
+    // MARK: - Helpers
+
+    private func makeHost() -> AppHost {
+        let engine = FakeEngine()
+        let host = AppHost(
+            engine: engine,
+            root: Route("elements"),
+            views: Screens(),
+            store: { _ in AppHost.Store(database: "/tmp/elements.sqlite3", endpoint: "http://example.test") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        return host
+    }
+
+    private func node(
+        _ kind: String,
+        id: String = "",
+        text: String = "",
+        action: String = "",
+        params: [String: String] = [:],
+        args: [String: String] = [:],
+        props: [String: String] = [:],
+        children: [Node] = []
+    ) -> Node {
+        Node(kind: kind, id: id, text: text, action: action, params: params, args: args, props: props, children: children)
+    }
+}
+
+private final class ModelStubURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) -> (URLResponse, Data)
+
+    private static let lock = NSLock()
+    private static var handlers: [String: Handler] = [:]
+
+    static func register(host: String, handler: @escaping Handler) {
+        lock.withLock { handlers[host] = handler }
+    }
+
+    static func unregister(host: String) {
+        _ = lock.withLock { handlers.removeValue(forKey: host) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host else { return false }
+        return lock.withLock { handlers[host] != nil }
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let host = request.url?.host,
+              let handler = Self.lock.withLock({ Self.handlers[host] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+        let (response, data) = handler(request)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !data.isEmpty {
+            client?.urlProtocol(self, didLoad: data)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
