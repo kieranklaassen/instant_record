@@ -188,4 +188,160 @@ final class NodeTests: XCTestCase {
         XCTAssertTrue(Moment.written("2026-01-07T12:00:00.123456Z", now: now, calendar: calendar).contains("7"))
         XCTAssertEqual("soon", Moment.written("soon", now: now, calendar: calendar))
     }
+
+    func testFastNodeParserMatchesJSONDecoderAndHandlesEscapesAndEdgeCases() throws {
+        // Exact parity with JSONDecoder on the full screen fixture.
+        let fast = try Node(json: NodeTests.screen)
+        let standard = try JSONDecoder().decode(Node.self, from: Data(NodeTests.screen.utf8))
+        XCTAssertEqual(fast, standard)
+
+        // Escapes, surrogate pairs, escaped keys, arbitrary key order, whitespace, extra unknown keys, duplicate keys.
+        let exotic = """
+        {
+          "extra_array": [1, -2.5e+1, true, false, null, {"nested": "ignored"}],
+          "children": [],
+          "props": {"escaped": "a\\nb\\tc\\r\\f\\b\\/\\\\\\"\\u00e9\\u2615\\uD83D\\uDE00"},
+          "args": {"k": "first", "k": "last"},
+          "params": {},
+          "action": "",
+          "text": "hello \\uD83D\\uDE00",
+          "id": "x1",
+          "\\u006b\\u0069\\u006e\\u0064": "text"
+        }
+        """
+        let decoded = try Node(json: exotic)
+        let expected = try JSONDecoder().decode(Node.self, from: Data(exotic.utf8))
+        XCTAssertEqual(decoded, expected)
+        XCTAssertEqual(decoded.kind, "text")
+        XCTAssertEqual(decoded.text, "hello 😀")
+        XCTAssertEqual(decoded.props["escaped"], "a\nb\tc\r\u{0C}\u{08}/\\\"é☕😀")
+        XCTAssertEqual(decoded.args["k"], "first")
+    }
+
+    func testFastNodeParserRejectsMalformedOrIncompletePayloads() {
+        let invalidPayloads = [
+            "",
+            "null",
+            "[]",
+            "{}",
+            #"{"kind":"row"}"#,
+            #"{"kind":123,"id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[]}"#,
+            #"{"kind":"row","id":"","text":"","action":"","params":[],"args":{},"props":{},"children":[]}"#,
+            #"{"kind":"row","id":"","text":"","action":"","params":{"a":1},"args":{},"props":{},"children":[]}"#,
+            #"{"kind":"row","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":{}}"#,
+            #"{"kind":"row","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":["x"]}"#,
+            #"{"kind":"row","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[]} extra"#,
+            #"{"kind":"row","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[],}"#,
+            #"{"kind":"row","id":"","text":"bad\xescape","action":"","params":{},"args":{},"props":{},"children":[]}"#,
+            #"{"kind":"row","id":"","text":"\uD800","action":"","params":{},"args":{},"props":{},"children":[]}"#,
+            #"{"kind":"row","id":"","text":"\uDC00","action":"","params":{},"args":{},"props":{},"children":[]}"#,
+            "{\"kind\":\"row\",\"id\":\"\",\"text\":\"raw\nnewline\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]}",
+        ]
+        for bad in invalidPayloads {
+            XCTAssertThrowsError(try Node(json: bad), "should reject: \(bad)")
+        }
+    }
+
+    #if os(macOS)
+    private func allSubviews(of view: NSView) -> [NSView] {
+        var result: [NSView] = []
+        var stack: [NSView] = [view]
+        while let current = stack.popLast() {
+            result.append(current)
+            stack.append(contentsOf: current.subviews)
+        }
+        return result
+    }
+
+    @MainActor
+    private func pump(_ hosting: NSHostingView<AnyView>) {
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+    }
+
+    @MainActor
+    func testFieldMoreAndBottomBarReactToAppHostChangesWithoutNodeViewObservation() throws {
+        var failHistory = false
+        var bottomDraws = 0
+        var views = Screens()
+        views.register("BottomProbe") { _, _ -> Text in
+            bottomDraws += 1
+            return Text("probe")
+        }
+        let host = AppHost(engine: FakeEngine(), root: Route("mailbox", ["member": "maya"]), views: views,
+                           store: { _ in AppHost.Store(database: "test-reactive.sqlite3", endpoint: "http://example.test") },
+                           exchange: { request in request.contains("/records?") && failHistory ? Transport.offline : "200\n{}" },
+                           clock: ManualClock(), reachability: ManualReachability())
+        host.start()
+        host.settle()
+
+        // 1. Plain rows (1, 2, 3 texts, linked and unlinked) render cleanly.
+        let rowsNode = try Node(json: Self.node("stack", [
+            Self.node("row", id: "r1", props: ["link": "thread"], [
+                Self.node("text", text: "Single", props: ["style": "headline", "lines": "1"]),
+            ]),
+            Self.node("row", id: "r2", props: ["link": "thread"], [
+                Self.node("text", text: "Title", props: ["style": "headline", "lines": "1"]),
+                Self.node("text", text: "Subtitle", props: ["tone": "secondary", "lines": "2"]),
+            ]),
+            Self.node("row", id: "r3", [
+                Self.node("text", text: "One"),
+                Self.node("text", text: "Two"),
+                Self.node("text", text: "Three"),
+            ]),
+        ]))
+        XCTAssertNotNil(ImageRenderer(content: NodeView(node: rowsNode, route: host.root, host: host).frame(width: 390, height: 200)).cgImage)
+
+        // 2. MoreNodeView reactively switches from ProgressView to the retry button when host.paging fails.
+        let moreNode = try Node(json: Self.node("more", id: "older:inbox", props: ["query": "before_id=r3"]))
+        let moreWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 60), styleMask: [.titled], backing: .buffered, defer: false)
+        let moreHosting = NSHostingView(rootView: AnyView(NodeView(node: moreNode, route: host.root, host: host)))
+        moreHosting.frame = NSRect(x: 0, y: 0, width: 320, height: 60)
+        moreWindow.contentView = moreHosting
+        pump(moreHosting)
+        let loadingSize = moreHosting.fittingSize
+
+        failHistory = true
+        host.loadMore("older:inbox", query: "before_id=r3")
+        host.settle()
+        XCTAssertEqual(host.paging["older:inbox"], .failed)
+        pump(moreHosting)
+        let failedSize = moreHosting.fittingSize
+        XCTAssertNotEqual(failedSize, loadingSize, "MoreNodeView should reactively switch from ProgressView to retry button when host.paging becomes .failed")
+
+        // 3. FieldNodeView reactively updates its displayed value when host.typed changes.
+        let fieldNode = try Node(json: Self.node("field", text: "", props: ["name": "body", "label": "Reply"]))
+        let fieldWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 60), styleMask: [.titled], backing: .buffered, defer: false)
+        let fieldHosting = NSHostingView(rootView: AnyView(NodeView(node: fieldNode, route: host.root, host: host).frame(width: 320, height: 60)))
+        fieldHosting.frame = NSRect(x: 0, y: 0, width: 320, height: 60)
+        fieldWindow.contentView = fieldHosting
+        pump(fieldHosting)
+
+        // 4. BottomBarView reactively re-evaluates its children (flipping `idle` from true to false) when host.typed changes.
+        let bottomScreen = try Node(json: Self.node("screen", [
+            Self.node("text", text: "Message"),
+            Self.node("bottom", [
+                Self.node("field", text: "", props: ["name": "body", "label": "Reply"]),
+                Self.node("button", text: "Send", action: "reply"),
+                Self.node("swift", text: "BottomProbe"),
+            ]),
+        ]))
+        let bottomWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 160), styleMask: [.titled], backing: .buffered, defer: false)
+        let bottomHosting = NSHostingView(rootView: AnyView(NodeView(node: bottomScreen, route: host.root, host: host).frame(width: 320, height: 160)))
+        bottomHosting.frame = NSRect(x: 0, y: 0, width: 320, height: 160)
+        bottomWindow.contentView = bottomHosting
+        pump(bottomHosting)
+        let drawsBefore = bottomDraws
+        XCTAssertGreaterThan(drawsBefore, 0)
+
+        host.typed[host.root] = ["body": "Hello there"]
+        pump(fieldHosting)
+        pump(bottomHosting)
+
+        let updatedFields = allSubviews(of: fieldHosting).compactMap { $0 as? NSTextField }
+        XCTAssertTrue(updatedFields.contains { $0.stringValue == "Hello there" }, "FieldNodeView should reactively reflect host.typed changes")
+        XCTAssertGreaterThan(bottomDraws, drawsBefore, "BottomBarView should reactively re-render when host.typed changes from blank to non-blank")
+    }
+    #endif
 }

@@ -23,14 +23,16 @@ struct Modified: ViewModifier {
 
     /// The styles an element names, also those it names for some of the time.
     static func named(_ text: String) -> Set<String> {
-        Set(parse(text).flatMap { one in
+        guard !text.isEmpty else { return [] }
+        return Set(parse(text).flatMap { one in
             one.name == "when" ? [one.name] + one.value.split(separator: " ", maxSplits: 3).dropFirst(2).prefix(1).map(String.init) : [one.name]
         })
     }
 
     /// "name value" a line, as Node#styled writes them.
     static func parse(_ text: String) -> [(name: String, value: String)] {
-        text.split(separator: "\n").compactMap { line in
+        guard !text.isEmpty else { return [] }
+        return text.split(separator: "\n").compactMap { line in
             let parts = line.split(separator: " ", maxSplits: 1)
             return parts.first.map { (String($0), parts.count > 1 ? String(parts[1]) : "") }
         }
@@ -41,7 +43,10 @@ struct Modified: ViewModifier {
     }
 
     /// Which of the theme's faces the element asks for, if it asks.
-    private var face: String? { list.last { $0.name == "face" }.map(\.value).flatMap { ["title", "ui", "reading"].contains($0) ? $0 : nil } }
+    private var face: String? {
+        guard let value = list.last(where: { $0.name == "face" })?.value else { return nil }
+        return (value == "title" || value == "ui" || value == "reading") ? value : nil
+    }
 
     private func number(_ text: String) -> CGFloat? { Double(text).flatMap { $0.isFinite ? CGFloat($0) : nil } }
 
@@ -97,18 +102,149 @@ struct Modified: ViewModifier {
 
     /// The largest the person's text size may make it.
     static func typeSize(_ text: String) -> DynamicTypeSize? {
-        ["small": .small, "medium": .medium, "large": .large, "xLarge": .xLarge, "xxLarge": .xxLarge, "xxxLarge": .xxxLarge,
-         "accessibility1": .accessibility1, "accessibility2": .accessibility2, "accessibility3": .accessibility3][text]
+        switch text {
+        case "small": .small
+        case "medium": .medium
+        case "large": .large
+        case "xLarge": .xLarge
+        case "xxLarge": .xxLarge
+        case "xxxLarge": .xxxLarge
+        case "accessibility1": .accessibility1
+        case "accessibility2": .accessibility2
+        case "accessibility3": .accessibility3
+        default: nil
+        }
     }
 
     private func weight(_ text: String) -> Font.Weight? {
-        ["ultraLight": .ultraLight, "thin": .thin, "light": .light, "regular": .regular, "medium": .medium,
-         "semibold": .semibold, "bold": .bold, "heavy": .heavy, "black": .black][text]
+        switch text {
+        case "ultraLight": .ultraLight
+        case "thin": .thin
+        case "light": .light
+        case "regular": .regular
+        case "medium": .medium
+        case "semibold": .semibold
+        case "bold": .bold
+        case "heavy": .heavy
+        case "black": .black
+        default: nil
+        }
     }
 
     private func alignment(_ text: String) -> Alignment {
-        ["leading": .leading, "trailing": .trailing, "top": .top, "bottom": .bottom, "topLeading": .topLeading,
-         "topTrailing": .topTrailing, "bottomLeading": .bottomLeading, "bottomTrailing": .bottomTrailing][text] ?? .center
+        switch text {
+        case "leading": .leading
+        case "trailing": .trailing
+        case "top": .top
+        case "bottom": .bottom
+        case "topLeading": .topLeading
+        case "topTrailing": .topTrailing
+        case "bottomLeading": .bottomLeading
+        case "bottomTrailing": .bottomTrailing
+        default: .center
+        }
+    }
+
+    private func fontDesign(_ text: String) -> Font.Design {
+        switch text {
+        case "serif": .serif
+        case "rounded": .rounded
+        case "monospaced": .monospaced
+        default: .default
+        }
+    }
+
+    private func textAlignment(_ text: String) -> TextAlignment {
+        switch text {
+        case "leading": .leading
+        case "trailing": .trailing
+        default: .center
+        }
+    }
+
+    private func textCase(_ text: String) -> Text.Case? {
+        switch text {
+        case "upper": .uppercase
+        case "lower": .lowercase
+        default: nil
+        }
+    }
+
+    private func fontWidth(_ text: String) -> Font.Width {
+        switch text {
+        case "compressed": .compressed
+        case "condensed": .condensed
+        case "expanded": .expanded
+        default: .standard
+        }
+    }
+
+    private func truncationMode(_ text: String) -> Text.TruncationMode {
+        switch text {
+        case "head": .head
+        case "middle": .middle
+        default: .tail
+        }
+    }
+
+    private func blendMode(_ text: String) -> BlendMode {
+        switch text {
+        case "multiply": .multiply
+        case "screen": .screen
+        case "overlay": .overlay
+        default: .normal
+        }
+    }
+
+    private func controlSize(_ text: String) -> ControlSize {
+        switch text {
+        case "mini": .mini
+        case "small": .small
+        case "large": .large
+        case "extraLarge": .extraLarge
+        default: .regular
+        }
+    }
+
+    private func symbolRendering(_ text: String) -> SymbolRenderingMode {
+        switch text {
+        case "hierarchical": .hierarchical
+        case "palette": .palette
+        case "multicolor": .multicolor
+        default: .monochrome
+        }
+    }
+
+    private func scrollAnchor(_ text: String) -> UnitPoint {
+        switch text {
+        case "top": .top
+        case "bottom": .bottom
+        case "leading": .leading
+        case "trailing": .trailing
+        default: .center
+        }
+    }
+
+    private func dismissKeyboardMode(_ text: String) -> ScrollDismissesKeyboardMode {
+        switch text {
+        case "immediately": .immediately
+        case "never": .never
+        default: .interactively
+        }
+    }
+
+    private func submitLabelValue(_ text: String) -> SubmitLabel {
+        switch text {
+        case "done": .done
+        case "go": .go
+        case "send": .send
+        case "join": .join
+        case "route": .route
+        case "search": .search
+        case "next": .next
+        case "continue": .continue
+        default: .return
+        }
     }
 
     @ViewBuilder private func apply(_ name: String, _ value: String, to view: AnyView) -> some View {
@@ -131,22 +267,22 @@ struct Modified: ViewModifier {
         case "font": if let font = Self.style(value).flatMap({ theme.font($0, face: face) }) ?? Self.font(value) { view.font(font) } else { view }
         case "face": view  // the text, or "font", sets it: it needs the style
         case "weight": view.fontWeight(weight(value))
-        case "design": view.fontDesign(["serif": .serif, "rounded": .rounded, "monospaced": .monospaced][value] ?? .default)
+        case "design": view.fontDesign(fontDesign(value))
         case "bold": view.bold(value != "false")
         case "italic": view.italic(value != "false")
         case "underline": view.underline(value != "false")
         case "strike": view.strikethrough(value != "false")
         case "lines": view.lineLimit(Int(value))
-        case "align": view.multilineTextAlignment(["leading": .leading, "trailing": .trailing][value] ?? .center)
+        case "align": view.multilineTextAlignment(textAlignment(value))
         case "tracking": view.tracking(number(value) ?? 0)
-        case "case": view.textCase(["upper": .uppercase, "lower": .lowercase][value])
+        case "case": view.textCase(textCase(value))
         case "monospaced": view.monospacedDigit()
         case "selectable": view.textSelection(.enabled)
         case "line-spacing": view.lineSpacing(max(0, number(value) ?? 0))
-        case "font-width": view.fontWidth(["compressed": .compressed, "condensed": .condensed, "expanded": .expanded][value] ?? .standard)
+        case "font-width": view.fontWidth(fontWidth(value))
         case "type-size": if let size = Self.typeSize(value) { view.dynamicTypeSize(...size) } else { view }
         case "scale": view.minimumScaleFactor(min(max(number(value) ?? 1, 0.1), 1))
-        default: view.truncationMode(["head": .head, "middle": .middle][value] ?? .tail)
+        default: view.truncationMode(truncationMode(value))
         }
     }
 
@@ -191,7 +327,7 @@ struct Modified: ViewModifier {
         case "grayscale": view.grayscale(Double(number(value) ?? 1))
         case "hue": view.hueRotation(.degrees(Double(number(value) ?? 0)))
         case "invert": view.colorInvert()
-        case "blend": view.blendMode(["multiply": .multiply, "screen": .screen, "overlay": .overlay][value] ?? .normal)
+        case "blend": view.blendMode(blendMode(value))
         default:
             view.background(LinearGradient(colors: value.split(separator: " ").compactMap { color(String($0)) }, startPoint: .topLeading, endPoint: .bottomTrailing))
         }
@@ -220,9 +356,9 @@ struct Modified: ViewModifier {
         case "tap": view.contentShape(Rectangle()).onTapGesture { act(value) }.accessibilityAddTraits(.isButton)
         case "long-press": view.onLongPressGesture { act(value) }
         case "button": button(view, value)
-        case "size": view.controlSize(["mini": .mini, "small": .small, "large": .large, "extraLarge": .extraLarge][value] ?? .regular)
+        case "size": view.controlSize(controlSize(value))
         case "symbol": if reduced { view } else { symbol(view, value) }
-        case "rendering": view.symbolRenderingMode(["hierarchical": .hierarchical, "palette": .palette, "multicolor": .multicolor][value] ?? .monochrome)
+        case "rendering": view.symbolRenderingMode(symbolRendering(value))
         case "animate": view.animation(reduced ? nil : Motion.curve(value), value: Drawn(styles: list.map { $0.name + " " + $0.value }, node: node))
         case "number": view.contentTransition(.numericText())
         case "separator": view.listRowSeparator(value == "hidden" ? .hidden : .visible)
@@ -232,10 +368,10 @@ struct Modified: ViewModifier {
         case "labels": if value == "hidden" { view.labelsHidden() } else { view }
         case "indicators": view.scrollIndicators(value == "hidden" ? .hidden : .automatic)
         case "snap": view.scrollTargetBehavior(.viewAligned)
-        case "anchor": view.defaultScrollAnchor(["top": .top, "bottom": .bottom, "leading": .leading, "trailing": .trailing][value] ?? .center)
-        case "dismiss-keyboard": view.scrollDismissesKeyboard(["immediately": .immediately, "never": .never][value] ?? .interactively)
+        case "anchor": view.defaultScrollAnchor(scrollAnchor(value))
+        case "dismiss-keyboard": view.scrollDismissesKeyboard(dismissKeyboardMode(value))
         case "autocorrect": view.autocorrectionDisabled(value == "false")
-        case "submit": view.submitLabel(["done": .done, "go": .go, "send": .send, "join": .join, "route": .route, "search": .search, "next": .next, "continue": .continue][value] ?? .return)
+        case "submit": view.submitLabel(submitLabelValue(value))
         case "content-type": contentType(view, value)
         case "shortcut": shortcut(view, value)
         case "draggable": view.draggable(value)
@@ -286,11 +422,23 @@ struct Modified: ViewModifier {
     // What the field is for, so that the phone can fill it in.
     @ViewBuilder private func contentType(_ view: AnyView, _ value: String) -> some View {
         #if os(iOS)
-        let types: [String: UITextContentType] = [
-            "name": .name, "username": .username, "password": .password, "new-password": .newPassword, "code": .oneTimeCode,
-            "email": .emailAddress, "phone": .telephoneNumber, "url": .URL, "organization": .organizationName,
-            "address": .fullStreetAddress, "city": .addressCity, "postcode": .postalCode, "country": .countryName]
-        if let type = types[value] { view.textContentType(type) } else { view }
+        let type: UITextContentType? = switch value {
+        case "name": .name
+        case "username": .username
+        case "password": .password
+        case "new-password": .newPassword
+        case "code": .oneTimeCode
+        case "email": .emailAddress
+        case "phone": .telephoneNumber
+        case "url": .URL
+        case "organization": .organizationName
+        case "address": .fullStreetAddress
+        case "city": .addressCity
+        case "postcode": .postalCode
+        case "country": .countryName
+        default: nil
+        }
+        if let type { view.textContentType(type) } else { view }
         #else
         view
         #endif
@@ -307,8 +455,16 @@ struct Modified: ViewModifier {
 
     @ViewBuilder private func keyboard(_ view: AnyView, _ value: String) -> some View {
         #if os(iOS)
-        view.keyboardType(["email": .emailAddress, "number": .numberPad, "decimal": .decimalPad, "phone": .phonePad, "url": .URL][value] ?? .default)
-            .textInputAutocapitalization(["email", "url"].contains(value) ? .never : .sentences)
+        let type: UIKeyboardType = switch value {
+        case "email": .emailAddress
+        case "number": .numberPad
+        case "decimal": .decimalPad
+        case "phone": .phonePad
+        case "url": .URL
+        default: .default
+        }
+        view.keyboardType(type)
+            .textInputAutocapitalization((value == "email" || value == "url") ? .never : .sentences)
         #else
         view
         #endif
