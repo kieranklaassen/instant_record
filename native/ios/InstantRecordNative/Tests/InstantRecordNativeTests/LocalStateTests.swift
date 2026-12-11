@@ -49,15 +49,51 @@ final class LocalStateTests: XCTestCase {
         }
     }
 
+    func testStepFallsBackToLowerBoundForNonFiniteValues() throws {
+        let step = try XCTUnwrap(LocalWrite("local:step page 1 0 4"))
+        for bad in ["nan", "inf", "-inf", "+infinity", "abc", ""] {
+            XCTAssertEqual("1", step.after(bad), bad)
+        }
+        let down = try XCTUnwrap(LocalWrite("local:step page -1 2 5"))
+        for bad in ["nan", "inf", "-inf"] {
+            XCTAssertEqual("2", down.after(bad), bad)
+        }
+    }
+
     func testWhatIsNoWriteChangesNothing() {
         declare("page 1")
-        for action in ["local:", "local:set", "local:step page 1", "local:step page x 0 2", "local:step page 1 2 0", "local:spin page"] {
+        for action in ["local:", "local:set", "local:step page 1", "local:step page x 0 2", "local:step page 1 2 0", "local:step page 1 0 2 extra", "local:step page inf 0 2", "local:spin page"] {
             XCTAssertNil(LocalWrite(action))
             host.perform(action, on: route)
         }
         host.settle()
         XCTAssertEqual("1", host.local("page", on: route))
         XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action") })
+    }
+
+    func testCarouselPeekAndHeightRejectNonFiniteAndNegativeValues() {
+        XCTAssertEqual(16, Carousel.peek("16"))
+        XCTAssertEqual(12.5, Carousel.peek("12.5"))
+        XCTAssertEqual(0, Carousel.peek("0"))
+        for bad in ["-10", "inf", "+inf", "-inf", "+infinity", "nan", "", "abc"] {
+            XCTAssertEqual(0, Carousel.peek(bad), bad)
+        }
+
+        XCTAssertEqual(100, Carousel.height("100"))
+        for bad in ["0", "-5", "inf", "-inf", "nan", "", "abc"] {
+            XCTAssertNil(Carousel.height(bad), bad)
+        }
+    }
+
+    func testDotsAccessibilityValueHandlesEmptyAndClampedPages() {
+        XCTAssertEqual("0 of 0", LocalElementView.dotsValue(page: 0, count: 0))
+        XCTAssertEqual("0 of 0", LocalElementView.dotsValue(page: 2, count: 0))
+        XCTAssertEqual("0 of 0", LocalElementView.dotsValue(page: 0, count: -3))
+        XCTAssertEqual("1 of 3", LocalElementView.dotsValue(page: 0, count: 3))
+        XCTAssertEqual("3 of 3", LocalElementView.dotsValue(page: 2, count: 3))
+        XCTAssertEqual("3 of 3", LocalElementView.dotsValue(page: 10, count: 3))
+        XCTAssertEqual("1 of 3", LocalElementView.dotsValue(page: -1, count: 3))
+        XCTAssertEqual("50 of 50", LocalElementView.dotsValue(page: 60, count: 100))
     }
 
     func testRubysNewWordWinsAndItsOldOneDoesNot() {
@@ -128,19 +164,26 @@ final class LocalStateTests: XCTestCase {
     }
 
     func testAScreenThatIsGoneIsForgotten() {
-        let other = Route("thread")
+        let other = Route("thread"), kept = Route("settings")
         declare("tab 1")
         host.locals.of(other).declare("tab 5")
-        host.locals.forget(except: [route])
-        XCTAssertEqual(["1", ""], [host.local("tab", on: route), host.local("tab", on: other)])
+        host.locals.of(kept).declare("tab 9")
+        host.locals.forget(except: [route, kept, route])
+        XCTAssertEqual(["1", "", "9"], [host.local("tab", on: route), host.local("tab", on: other), host.local("tab", on: kept)])
     }
 
     @MainActor
     func testEveryLocalElementDraws() throws {
         declare("page 0")
-        for (kind, props) in [("local-text", ["name": "page"]), ("dots", ["name": "page", "count": "3"]), ("carousel", ["name": "page", "height": "100"])] {
+        for (kind, props) in [
+            ("local-text", ["name": "page"]),
+            ("dots", ["name": "page", "count": "3"]),
+            ("dots", ["name": "page", "count": "0"]),
+            ("carousel", ["name": "page", "height": "100"]),
+            ("carousel", ["name": "page", "peek": "inf", "height": "inf"]),
+        ] {
             let one = Node(kind: kind, id: "", text: "", action: "", params: [:], args: [:], props: props, children: [node("text", text: "One")])
-            XCTAssertNotNil(ImageRenderer(content: NodeView(node: one, route: route, host: host).frame(width: 300)).cgImage, kind)
+            XCTAssertNotNil(ImageRenderer(content: NodeView(node: one, route: route, host: host).frame(width: 300, height: 100)).cgImage, kind)
         }
     }
 }

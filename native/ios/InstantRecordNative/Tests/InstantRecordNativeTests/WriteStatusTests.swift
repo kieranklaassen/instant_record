@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import InstantRecordNative
 
@@ -23,15 +24,24 @@ final class WriteStatusTests: XCTestCase {
         XCTAssertFalse(status.unsettled)
         XCTAssertEqual(.none, WriteStatus([:]).state)
         XCTAssertEqual(.none, WriteStatus(["state": "of a later version"]).state)
+        XCTAssertEqual(0, WriteStatus(["returned": "-3"]).returned)
     }
 
     func testAHeldWriteWaitsOnceItsTimeIsUpAndOffersNothing() throws {
-        let status = WriteStatus(["state": "held", "id": "n-1", "type": "Note", "release_at": "2026-11-28T10:00:00.000000Z", "actions": "amend let_go"])
+        let status = WriteStatus([
+            "state": "held", "id": "n-1", "type": "Note", "mutation": "m-9",
+            "at": "2026-11-28T09:59:50.000000Z", "release_at": "2026-11-28T10:00:00.000000Z",
+            "actions": "amend let_go", "wrote:title": "Draft",
+        ])
         let release = try XCTUnwrap(status.releaseAt)
         XCTAssertEqual(status, status.after(release.addingTimeInterval(-1)))
         let later = status.after(release)
         XCTAssertEqual(.waiting, later.state)
         XCTAssertTrue(later.actions.isEmpty)
+        XCTAssertNil(later.releaseAt)
+        XCTAssertEqual(status.at, later.at)
+        XCTAssertEqual("m-9", later.mutation)
+        XCTAssertEqual(["title": "Draft"], later.wrote)
     }
 
     func testEachActionReachesTheEngineAndTheScreensAreDrawnAgain() {
@@ -96,41 +106,104 @@ final class WriteStatusTests: XCTestCase {
     func testAFormGoesBackToAPageOfThisAppOnly() {
         func back(_ to: String) -> String? { WriteForm(path: "/ir/sync_notices/writes/retry", mount: "/ir", body: "record_type=A&record_id=1&return_to=" + to)?.returnTo }
         XCTAssertEqual("/notes", back("/notes"))
+        XCTAssertEqual("/notes?page=2#top", back("/notes%3Fpage%3D2%23top"))
         XCTAssertEqual("/", back("//elsewhere.test"))
         XCTAssertEqual("/", back("/%5Celsewhere.test"))
         XCTAssertEqual("/", back("https://elsewhere.test"))
+        XCTAssertEqual("/", back("/notes%0d%0aLocation:https://evil.test"))
+        XCTAssertEqual("/", back("/notes%0a"))
+        XCTAssertEqual("/", back("/notes%09"))
+        XCTAssertEqual("/", back("/notes%20space"))
+        XCTAssertEqual("/", back("/notes%7f"))
+        XCTAssertEqual("/", back("/notes%00"))
+        XCTAssertEqual("/", back("/notes%c2%85"))
+        XCTAssertEqual("/", back("/notes%e2%80%a8"))
         XCTAssertNil(WriteForm(path: "/ir/sync_notices/writes/retry", mount: "/ir", body: ""))
+        XCTAssertNil(WriteForm(path: "/ir/sync_notices/writes/retry", mount: "/ir", body: "record_type=&record_id=1"))
+        XCTAssertNil(WriteForm(path: "/ir/sync_notices/writes/retry", mount: "/ir", body: "record_type=A&record_id="))
+        let parsed = WriteForm(path: "/ir/sync_notices/writes/amend", mount: "/ir", body: "record_type=A&record_id=1&overrides%5B%5D=skip&overrides%5Btitle%5D=Hi")
+        XCTAssertEqual(["title": "Hi"], parsed?.overrides)
     }
 
-    @MainActor private func pageChanges(_ body: String, later: String? = nil, pushing: String = "{\"mutations\":[1]}") async -> Int {
+    func testFailureEscapesMarkupAndSelectorControlChars() throws {
+        let form = try XCTUnwrap(WriteForm(path: "/ir/sync_notices/writes/amend", mount: "/ir", body: "record_type=Note%0aBad&record_id=id%0d%09%7f%00&return_to=/notes%3Fa%3D1%26b%3D'2'"))
+        let html = form.failure("a & <b>'c'</b> \"d\"")
+        XCTAssertTrue(html.contains("a &amp; &lt;b>&#39;c&#39;&lt;/b> &quot;d&quot;"), html)
+        XCTAssertTrue(html.contains("href=\"/notes?a=1&amp;b=&#39;2&#39;\""), html)
+        let stream = form.failureStream("bad")
+        XCTAssertFalse(stream.contains("\n"), stream)
+        XCTAssertFalse(stream.contains("\r"), stream)
+        XCTAssertTrue(stream.contains("[data-write-type=&quot;Note\\a Bad&quot;]"), stream)
+        XCTAssertTrue(stream.contains("[data-write-id=&quot;id\\d \\9 \\7f \\fffd &quot;]"), stream)
+    }
+
+    func testAmendFieldsDeduplicatesAndFiltersToWrittenColumns() {
+        XCTAssertEqual(
+            ["title", "body"],
+            WriteStanding.amendFields("title body title missing", wrote: ["title": "a", "body": "b"])
+        )
+    }
+
+    @MainActor
+    func testWriteStandingDrawsPastHeldAndReturnedWrites() {
+        let engine = FakeEngine()
+        let app = host(engine)
+        let pastHeld = Node(
+            kind: "write", id: "", text: "", action: "", params: [:],
+            args: [
+                "state": "held", "label": "Held", "type": "Note", "id": "n-1",
+                "release_at": "2020-01-01T00:00:00.000000Z", "actions": "amend let_go", "wrote:title": "Draft",
+            ],
+            props: ["amend": "title title"], children: []
+        )
+        let returned = Node(
+            kind: "write", id: "", text: "", action: "", params: [:],
+            args: [
+                "state": "returned", "label": "Returned", "type": "Note", "id": "n-2",
+                "reason": "Rejected", "actions": "amend retry let_go", "wrote:title": "Bad",
+            ],
+            props: ["amend": "title title"], children: []
+        )
+        XCTAssertNotNil(ImageRenderer(content: WriteStanding(node: pastHeld, host: app).frame(width: 300)).cgImage)
+        XCTAssertNotNil(ImageRenderer(content: WriteStanding(node: returned, host: app).frame(width: 300)).cgImage)
+    }
+
+    private final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() { lock.withLock { count += 1 } }
+        var value: Int { lock.withLock { count } }
+    }
+
+    private func pageChanges(_ body: String, later: String? = nil, pushing: String = "{\"mutations\":[1]}") async -> Int {
         let engine = FakeEngine()
         engine.pageBody = body
         let clock = ManualClock()
         let host = host(engine, clock)
         host.start()
-        await settled(host)
+        await Self.settled(host)
         clock.fire()
-        await settled(host)
+        await Self.settled(host)
         _ = await host.page("GET /notes HTTP/1.1\r\n\r\n")
-        var changes = 0
-        host.changed = { changes += 1 }
+        let changes = Counter()
+        host.changed = { changes.increment() }
         for _ in 0..<2 {
             engine.push = pushing
             host.changeWrite(.retry, type: "Note", id: "n-1")
-            await settled(host)
+            await Self.settled(host)
             engine.push = pushing
             clock.fire()
-            await settled(host)
+            await Self.settled(host)
             if let later {
                 engine.pageBody = later
                 _ = await host.page("GET /notes HTTP/1.1\r\n\r\n")
             }
         }
-        return changes
+        return changes.value
     }
 
     // What is left for the main queue runs while this waits.
-    private func settled(_ host: AppHost) async {
+    private static func settled(_ host: AppHost) async {
         struct Box: @unchecked Sendable { let host: AppHost }
         let box = Box(host: host)
         await withCheckedContinuation { done in
