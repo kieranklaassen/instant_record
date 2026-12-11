@@ -16,7 +16,7 @@ private final class PageEngine: Engine {
     func error() -> String { "" }
     func onExchange(_ answer: @escaping (String) -> String) {}
     func call(_ entry: String, _ input: String) -> String? {
-        if entry == "routes" { return "GET /orders\nPATCH /orders\nGET /orders/:id\nPOST /pay\nPOST /out\nGET /cookies/set\nGET /cookies/clear-space\nGET /cookies/clear-neg\nGET /cookies/echo" }
+        if entry == "routes" { return "GET /orders\nPATCH /orders\nGET /orders/:id\nPOST /pay\nPOST /out\nPOST /redirect-file\nPOST /redirect-js\nPOST /redirect-blank\nGET /cookies/set\nGET /cookies/clear-space\nGET /cookies/clear-neg\nGET /cookies/echo" }
         if entry == "notices" {
             lock.withLock { kept.append("notices " + input) }
             return input.contains("blank") ? "{\"ok\":false,\"error\":\"Title can't be blank\"}" : "{\"ok\":true,\"notices\":[]}"
@@ -29,6 +29,9 @@ private final class PageEngine: Engine {
         case "PATCH /orders HTTP/1.1": lock.withLock { note = "records_changed" }; return "302\nLocation: /orders/1\nSet-Cookie: s=1; path=/\n\n"
         case "POST /pay HTTP/1.1": return "303\nLocation: https://pay.test/x\n\n"
         case "POST /out HTTP/1.1": return "303\nLocation: /account\n\n"
+        case "POST /redirect-file HTTP/1.1": return "303\nLocation: file:///orders\n\n"
+        case "POST /redirect-js HTTP/1.1": return "303\nLocation: javascript:alert(1)\n\n"
+        case "POST /redirect-blank HTTP/1.1": return "303\nLocation: about:blank\n\n"
         case "GET /orders/1 HTTP/1.1": return "200\n\n<title>One</title><h1>order one</h1>"
         case "GET /cookies/set HTTP/1.1": return "200\r\nSet-Cookie:  sess = a=b ; HttpOnly; Secure; Path=/\r\nSet-Cookie: keep=yes; Max-Age=abc\r\nSet-Cookie:  =ignored\r\nSet-Cookie: ; Path=/\r\n\r\nset"
         case "GET /cookies/clear-space HTTP/1.1": return "200\r\nSet-Cookie: sess=gone; max-age = 0\r\n\r\ncleared"
@@ -740,5 +743,24 @@ final class LocalPagesTests: XCTestCase {
         var allowedStream: URLRequest? = target
         stream.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: response, newRequest: target) { allowedStream = $0 }
         XCTAssertNil(allowedStream, "ServerStream must not treat nil == nil Origin as a match")
+    }
+
+    func testAnswerRedirectDoesNotTreatNilOriginsAsOursWhenServerIsNonHTTP() async {
+        let nonHTTPServer = URL(string: "file:///tmp/app")!
+        let nonHTTPPages = LocalPages(app: app, server: nonHTTPServer, bundled: nil, copies: folder.appending(path: "non-http-copies"))
+        await nonHTTPPages.learn()
+
+        for (path, expectedLocation) in [
+            ("/redirect-file", "file:///orders"),
+            ("/redirect-js", "javascript:alert(1)"),
+            ("/redirect-blank", "about:blank"),
+        ] {
+            var request = URLRequest(url: URL(string: "instant-record://app" + path)!)
+            request.httpMethod = "POST"
+            request.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+            let answer = await nonHTTPPages.answer(request)
+            XCTAssertEqual(answer.headers[LocalPages.elsewhere], expectedLocation,
+                           "Redirect to \(expectedLocation) must not be treated as same-origin or rewritten to server")
+        }
     }
 }

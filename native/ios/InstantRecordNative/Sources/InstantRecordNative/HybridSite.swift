@@ -16,7 +16,7 @@ public final class HybridSite {
     private(set) var routes: [HybridConfig.Place] = [] {
         didSet { if routes != oldValue { changed.values.forEach { $0() } } }
     }
-    private var changed: [ObjectIdentifier: () -> Void] = [:]
+    private var changed: [UUID: () -> Void] = [:]
 
     /// `outside` opens what is another server's, or mail's, or the phone's.
     public convenience init(server: URL, outside: @escaping @MainActor (URL) -> Void) {
@@ -182,7 +182,7 @@ public final class HybridSite {
 
     /// Whether an address is this app's: the server's, or the device's own.
     func owns(_ url: URL) -> Bool {
-        url.scheme == LocalPages.scheme ? local != nil && url.host == "app" : Origin(url) == Origin(server)
+        url.scheme == LocalPages.scheme ? local != nil && url.host == "app" : Origin.matches(url, server)
     }
 
     func use(_ routes: [HybridConfig.Place]) { self.routes = routes }
@@ -194,6 +194,6 @@ public final class HybridSite {
         return place.route(for: url).map { ($0, place.sheet) }
     }
 
-    func watch(_ who: AnyObject, _ block: @escaping () -> Void) { changed[ObjectIdentifier(who)] = block }
-    func unwatch(_ who: ObjectIdentifier) { changed[who] = nil }
+    func watch(_ id: UUID, _ block: @escaping () -> Void) { changed[id] = block }
+    func unwatch(_ id: UUID) { changed[id] = nil }
 }

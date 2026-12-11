@@ -102,7 +102,7 @@ struct ElementView: View {
         URL.web(node.prop("url"), relativeTo: host.site?.server)
     }
 
-    static func written(_ number: Double) -> String { number == number.rounded() && abs(number) < 1e15 ? String(Int(number)) : String(number) }
+    nonisolated static func written(_ number: Double) -> String { number == number.rounded() && abs(number) < 1e15 ? String(Int(number)) : String(number) }
 
     // A slider says where it ended, and not every place on the way.
     private var slider: some View { SliderView(label: node.text, range: range, step: step, number: number) }

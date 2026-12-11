@@ -26,17 +26,9 @@ final class LocalState {
     /// "name value" a line, as Screen#local_value writes them. A value that
     /// is another than it was last time is Ruby's word, and wins.
     func declare(_ text: String) {
-        let now = Dictionary(Self.parse(text).map { ($0.name, $0.value) }) { $1 }
+        let now = Dictionary(Modified.parse(text).map { ($0.name, $0.value) }) { $1 }
         for (name, value) in now where declared[name] != value { box(name).value = value }
         declared = now
-    }
-
-    private static func parse(_ text: String) -> [(name: String, value: String)] {
-        guard !text.isEmpty else { return [] }
-        return text.split(separator: "\n").compactMap { line in
-            let parts = line.split(separator: " ", maxSplits: 1)
-            return parts.first.map { (String($0), parts.count > 1 ? String(parts[1]) : "") }
-        }
     }
 
     func write(_ value: String, to name: String) {
@@ -105,12 +97,8 @@ enum LocalWrite: Equatable, Sendable {
         switch self {
         case .set(_, let value): value
         case .toggle: now == "true" ? "false" : "true"
-        case .step(_, let by, let range): Self.written(min(max((Motion.number(now) ?? range.lowerBound) + by, range.lowerBound), range.upperBound))
+        case .step(_, let by, let range): ElementView.written(min(max((Motion.number(now) ?? range.lowerBound) + by, range.lowerBound), range.upperBound))
         }
-    }
-
-    private static func written(_ number: Double) -> String {
-        number == number.rounded() && abs(number) < 1e15 ? String(Int(number)) : String(number)
     }
 }
 

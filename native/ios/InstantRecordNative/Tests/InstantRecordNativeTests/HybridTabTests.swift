@@ -160,4 +160,52 @@ final class HybridTabTests: XCTestCase {
         try await wait("signals") { tab.signals != nil }
         XCTAssertEqual(tab.signals?.tabs, true)
     }
+
+    func testNonHTTPServerDoesNotTrustOpaqueOrFileScriptMessages() async throws {
+        var outside: [URL] = []
+        let nonHTTPSite = HybridSite(server: URL(string: "file:///tmp")!, data: .nonPersistent()) { outside.append($0) }
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("ping") { _ in ["ok": true] }
+        nonHTTPSite.capabilities = capabilities
+
+        for base in ["file:///tmp/page.html", "about:blank"] {
+            let tab = HybridTab(site: nonHTTPSite, path: "/")
+            tab.web.navigationDelegate = nil
+            tab.web.loadSimulatedRequest(
+                URLRequest(url: URL(string: base)!),
+                responseHTML: #"<title>Untrusted</title><div data-native='{"navbar":{"title":"Fake","pullToRefresh":true,"buttons":[],"segments":[]}}' hidden></div>"#
+            )
+            try await wait("page loaded for \(base)") {
+                try await self.js(tab, "return !!window.instantRecordHybrid && document.readyState === 'complete'") as? Bool == true
+            }
+            _ = try await js(tab, "window.InstantRecord.visit('https://elsewhere.test/'); window.InstantRecord.share('https://elsewhere.test/')")
+            let callError = try await js(tab, """
+                try {
+                    await window.webkit.messageHandlers.instantRecordCall.postMessage({ name: 'ping', arguments: {} })
+                    return 'allowed'
+                } catch (e) {
+                    return String(e)
+                }
+            """) as? String
+            try await Task.sleep(nanoseconds: 250_000_000)
+            XCTAssertNil(tab.signals, "signals must be rejected for \(base)")
+            XCTAssertNil(tab.sharing, "sharing must be rejected for \(base)")
+            XCTAssertEqual(outside, [], "visit must be rejected for \(base)")
+            XCTAssertNotEqual(callError, "allowed", "capability call must be rejected for \(base)")
+        }
+    }
+
+    func testDistinctWatchIDsIsolateWatchersAcrossUnwatch() {
+        let localSite = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+        let firstID = UUID()
+        let secondID = UUID()
+        var firstCalls = 0
+        var secondCalls = 0
+        localSite.watch(firstID) { firstCalls += 1 }
+        localSite.watch(secondID) { secondCalls += 1 }
+        localSite.unwatch(firstID)
+        localSite.use([HybridConfig.Place(path: "/orders", screen: "orders", view: nil, sheet: false)])
+        XCTAssertEqual(firstCalls, 0)
+        XCTAssertEqual(secondCalls, 1)
+    }
 }
