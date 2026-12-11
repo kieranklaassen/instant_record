@@ -44,6 +44,7 @@ module InstantRecord
         raise Thor::Error, "Give --screen NAME for an app of Ruby screens, --hybrid for one of Rails pages, or both" unless compiled? || hybrid?
         check_screen if compiled?
         check_server
+        check_mount_path
         check_bundle_id
         check_widgets if widgets?
       end
@@ -162,8 +163,8 @@ module InstantRecord
       end
 
       def check_screen
-        InstantRecord::Native.class_name(options[:screen])
-      rescue ArgumentError
+        return if valid_screen_name?(options[:screen])
+
         raise Thor::Error, "Name --screen as its file in app/screens, without _screen.rb, in lower case with single underscores between words that start with a letter: #{options[:screen].inspect}"
       end
 
@@ -174,9 +175,17 @@ module InstantRecord
         rescue URI::InvalidURIError
           nil
         end
-        return if uri.is_a?(URI::HTTP) && uri.host.present?
+        return if uri.is_a?(URI::HTTP) && uri.host.present? && uri.userinfo.nil? && uri.query.nil? && uri.fragment.nil?
 
-        raise Thor::Error, "Give --server as an http or https URL: #{server.inspect}"
+        raise Thor::Error, "Give --server as an http or https URL without credentials, query, or fragment: #{server.inspect}"
+      end
+
+      def server_url
+        options[:server].to_s.sub(%r{/+\z}, "")
+      end
+
+      def check_mount_path
+        mount_path
       end
 
       def check_bundle_id
@@ -221,15 +230,24 @@ module InstantRecord
       # no place to go.
       def screen_names
         screens_dir = root_path.join("app/screens")
-        found = if screens_dir.directory?
-          Dir.glob("*_screen.rb", base: screens_dir)
-            .select { |file| screens_dir.join(file).file? }
-            .map { |file| file.delete_suffix("_screen.rb") }
-            .reject { |name| name.end_with?("_widget") }
-        else
+        found = begin
+          Dir.children(screens_dir).filter_map do |file|
+            next unless file.end_with?("_screen.rb") && !file.end_with?("_widget_screen.rb")
+
+            name = file.delete_suffix("_screen.rb")
+            name if valid_screen_name?(name) && screens_dir.join(file).file?
+          end
+        rescue Errno::ENOENT, Errno::ENOTDIR
           []
         end
-        (found | [options[:screen]]).sort
+        (found | [options[:screen]].compact).sort
+      end
+
+      def valid_screen_name?(name)
+        InstantRecord::Native.class_name(name)
+        true
+      rescue ArgumentError
+        false
       end
 
       def mount_path
@@ -237,7 +255,22 @@ module InstantRecord
         config = app&.config
         ir = config.instant_record if config.respond_to?(:instant_record)
         configured = ir.mount_path if ir.respond_to?(:mount_path)
-        configured || InstantRecord::DEFAULT_MOUNT_PATH
+        return InstantRecord::DEFAULT_MOUNT_PATH unless configured.is_a?(String)
+        return InstantRecord::DEFAULT_MOUNT_PATH if configured.strip.empty?
+
+        if configured.match?(/["\\[:space:]?#\x00-\x1f\x7f]/)
+          raise Thor::Error, "Invalid config.instant_record.mount_path: #{configured.inspect}"
+        end
+
+        normalized = configured.sub(%r{/+\z}, "")
+        if normalized.empty?
+          raise Thor::Error, "Invalid config.instant_record.mount_path (must not be root '/'): #{configured.inspect}"
+        end
+        normalized = "/#{normalized}" unless normalized.start_with?("/")
+        if normalized.include?("//") || normalized.split("/").any? { |segment| segment == "." || segment == ".." }
+          raise Thor::Error, "Invalid config.instant_record.mount_path: #{configured.inspect}"
+        end
+        normalized
       end
 
       def project

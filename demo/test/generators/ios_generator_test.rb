@@ -25,8 +25,8 @@ class IosGeneratorTest < Rails::Generators::TestCase
       assert_match 'PRODUCT_BUNDLE_IDENTIFIER = "com.acme.Shop";', project
       assert_match "/* ShopApp.swift in Sources */", project
       assert_match "/* LibraryEngine.swift in Sources */", project
-      assert_match %r{relativePath = .*native/ios/InstantRecordNative;}, project
-      assert_match %r{HEADER_SEARCH_PATHS = "\$\(SRCROOT\)/.*compiled/pipeline/native";}, project
+      assert_match %r{relativePath = "?.*native/ios/InstantRecordNative"?;}, project
+      assert_match %r{HEADER_SEARCH_PATHS = (?:"\$\(SRCROOT\)/.*compiled/pipeline/native"|\(\n\t+"\\"\$\(SRCROOT\)/.*compiled/pipeline/native\\"",\n\t+\));}, project
       assert_match %r{LIBRARY_SEARCH_PATHS = "\$\(SRCROOT\)/\.\./\.\./\.\./tmp/instant_record/compiled/\.build-native/\$\(PLATFORM_NAME\)";}, project
     end
     assert_file "native/ios/Shop/Shop.xcodeproj/xcshareddata/xcschemes/Shop.xcscheme", /BlueprintName = "Shop"/
@@ -37,8 +37,10 @@ class IosGeneratorTest < Rails::Generators::TestCase
     folder = File.join(destination_root, "native/ios/Shop")
     project = File.read(File.join(folder, "Shop.xcodeproj/project.pbxproj"))
 
-    assert File.file?(File.expand_path(File.join(project[/relativePath = (.+);/, 1], "Package.swift"), folder))
-    assert File.file?(File.expand_path(File.join(project[%r{HEADER_SEARCH_PATHS = "\$\(SRCROOT\)/(.+)";}, 1], "instant_record_native.h"), folder))
+    assert File.file?(File.expand_path(File.join(project[/relativePath = "?([^;"]+)"?;/, 1], "Package.swift"), folder))
+    header_dir = project[%r{HEADER_SEARCH_PATHS = "\$\(SRCROOT\)/(.+)";}, 1] ||
+      project[%r{HEADER_SEARCH_PATHS = \(\n\t+"\\"\$\(SRCROOT\)/(.+)\\"",\n\t+\);}, 1]
+    assert File.file?(File.expand_path(File.join(header_dir, "instant_record_native.h"), folder))
   end
 
   test "a hybrid app holds no compiled Ruby" do
