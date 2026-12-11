@@ -1,15 +1,15 @@
 #if DEBUG
 import Foundation
+import os
 
 /// What is the same for the whole app while developing.
 enum Development {
-    private static let lock = NSLock()
-    private static var isOffline = false
+    private static let state = OSAllocatedUnfairLock(initialState: false)
 
     /// The developer is trying the app with no network (instant_record:dev:offline).
     static var offline: Bool {
-        get { lock.withLock { isOffline } }
-        set { lock.withLock { isOffline = newValue } }
+        get { state.withLock { $0 } }
+        set { state.withLock { $0 = newValue } }
     }
 }
 
@@ -19,8 +19,8 @@ enum Development {
 /// must not change under a person.
 ///
 /// There is none of it in a release build.
-public final class DevelopmentEngine: Engine {
-    enum News: Equatable {
+public final class DevelopmentEngine: Engine, @unchecked Sendable {
+    enum News: Equatable, Sendable {
         /// Files were saved: draw again, and say when that is on the screen.
         case redraw(Int)
         case offline(Bool)
@@ -29,17 +29,24 @@ public final class DevelopmentEngine: Engine {
     }
 
     /// Where it listens, and the key only this Mac's developer can read.
-    struct Link: Equatable {
+    struct Link: Equatable, Sendable {
         let url: String
         let key: String
     }
 
-    enum Sent {
+    enum Sent: Sendable {
         case answered(Int, Data)
         /// Nothing was there to take it.
         case refused
         /// It was taken, or may have been, and no answer came.
         case lost
+    }
+
+    private struct Event: Decodable {
+        var type: String?
+        var offline: Bool?
+        var on: Bool?
+        var number: Int?
     }
 
     private struct Answer: Decodable {
@@ -55,21 +62,25 @@ public final class DevelopmentEngine: Engine {
     }
 
     static let gone = "The development engine does not answer. Run bin/rails instant_record:dev again."
-    private static let marker = "dev.instantrecord.replica"
+    static let marker = "dev.instantrecord.replica"
 
     /// Who hears of saves. On a thread of its own.
-    var heard: (News) -> Void = { _ in }
+    var heard: (News) -> Void {
+        get { lock.withLock { onHeard } }
+        set { lock.withLock { onHeard = newValue } }
+    }
 
     private let server: String
     private let library: Engine
     private let looks: Bool
-    private let find: (String) -> Link?
-    private let post: (Link, String, Data) -> Sent
+    private let find: @Sendable (String) -> Link?
+    private let post: @Sendable (Link, String, Data) -> Sent
     private let listens: Bool
+    private let reconnectDelay: UInt64
     private let session = UUID().uuidString
     private let lock = NSLock()
     private var kept: Link?
-    private var answering = true
+    private var onHeard: (News) -> Void = { _ in }
     // On the engine's thread only.
     private var database = ""
     private var exchange: (String) -> String = { _ in Transport.offline }
@@ -85,17 +96,30 @@ public final class DevelopmentEngine: Engine {
         self.init(server: server, library: library, looks: defaults.object(forKey: "dev") == nil || defaults.bool(forKey: "dev"))
     }
 
-    init(server: String, library: Engine, looks: Bool, find: @escaping (String) -> Link? = DevelopmentEngine.find,
-         post: @escaping (Link, String, Data) -> Sent = DevelopmentEngine.post, listens: Bool = true) {
+    init(server: String, library: Engine, looks: Bool, find: @escaping @Sendable (String) -> Link? = { DevelopmentEngine.find($0) },
+         post: @escaping @Sendable (Link, String, Data) -> Sent = { DevelopmentEngine.post($0, $1, $2) }, listens: Bool = true,
+         reconnectDelay: UInt64 = 1_000_000_000) {
         self.server = server
         self.library = library
         self.looks = looks
         self.find = find
         self.post = post
         self.listens = listens
+        self.reconnectDelay = reconnectDelay
     }
 
-    deinit { listener?.cancel() }
+    deinit { stopListening() }
+
+    private func stopListening() { setListener(nil) }
+
+    private func setListener(_ task: Task<Void, Never>?) {
+        let previous: Task<Void, Never>? = lock.withLock {
+            let old = listener
+            listener = task
+            return old
+        }
+        previous?.cancel()
+    }
 
     private var link: Link? {
         get { lock.withLock { kept } }
@@ -108,6 +132,8 @@ public final class DevelopmentEngine: Engine {
     public var syncs: Bool { true }
 
     public func boot(database: String) -> Bool {
+        stopListening()
+        link = nil
         if looks, Self.loopback(server), let found = find(server) {
             link = found
             self.database = database
@@ -233,10 +259,12 @@ public final class DevelopmentEngine: Engine {
     // MARK: the connection kept open
 
     private func listen() {
-        listener = Task.detached { [weak self] in
+        let delay = reconnectDelay
+        let task = Task.detached { [weak self] in
             var was = true
             while !Task.isCancelled, let link = self?.link {
                 await Self.follow(link) { news in
+                    if Task.isCancelled { return }
                     if !was {
                         was = true
                         self?.heard(.redraw(0))
@@ -248,26 +276,40 @@ public final class DevelopmentEngine: Engine {
                     was = false
                     self?.heard(.lost)
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                do {
+                    try await Task.sleep(nanoseconds: delay)
+                } catch {
+                    return
+                }
+                if Task.isCancelled { return }
                 await self?.findAgain()
             }
         }
+        setListener(task)
     }
 
     private func findAgain() async {
         let (find, server) = (find, server)
         // It waits, and tasks have few threads.
         let found = await withCheckedContinuation { done in DispatchQueue.global().async { done.resume(returning: find(server)) } }
+        guard !Task.isCancelled else { return }
         if let found { link = found }
     }
 
+    private static func endpoint(_ base: String, _ path: String) -> URL? {
+        var root = base
+        while root.hasSuffix("/") { root.removeLast() }
+        return URL(string: root + path)
+    }
+
     private static func follow(_ link: Link, _ tell: (News) -> Void) async {
-        guard let url = URL(string: link.url + "/events") else { return }
+        guard let url = endpoint(link.url, "/events") else { return }
         var request = URLRequest(url: url)
         // It says something every few seconds.
         request.timeoutInterval = 20
         sign(&request, link)
         guard let (bytes, response) = try? await session.bytes(for: request), (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+        if Task.isCancelled { return }
         do {
             for try await line in bytes.lines {
                 if Task.isCancelled { return }
@@ -277,11 +319,14 @@ public final class DevelopmentEngine: Engine {
     }
 
     static func news(_ line: String) -> News? {
-        guard line.hasPrefix("data: "), let object = (try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8))) as? [String: Any] else { return nil }
-        switch object["type"] as? String {
-        case "hello": return .offline(object["offline"] as? Bool ?? false)
-        case "offline": return .offline(object["on"] as? Bool ?? false)
-        case "redraw": return .redraw(object["number"] as? Int ?? 0)
+        guard line.hasPrefix("data:") else { return nil }
+        var payload = line.dropFirst(5)
+        if payload.first == " " { payload = payload.dropFirst() }
+        guard let event = try? JSONDecoder().decode(Event.self, from: Data(payload.utf8)) else { return nil }
+        switch event.type {
+        case "hello": return .offline(event.offline ?? false)
+        case "offline": return .offline(event.on ?? false)
+        case "redraw": return .redraw(event.number ?? 0)
         default: return nil
         }
     }
@@ -290,7 +335,18 @@ public final class DevelopmentEngine: Engine {
 
     /// A server of this Mac's own.
     static func loopback(_ address: String) -> Bool {
-        ["localhost", "127.0.0.1", "[::1]", "::1"].contains(URL(string: address)?.host?.lowercased() ?? "")
+        guard let origin = URL(string: address).flatMap(Origin.init) else { return false }
+        return ["localhost", "127.0.0.1", "[::1]", "::1"].contains(origin.host)
+    }
+
+    static func localEngine(_ address: String) -> Bool {
+        guard let url = URL(string: address),
+              url.scheme == "http",
+              url.host == "127.0.0.1",
+              url.port != nil,
+              url.user == nil,
+              url.password == nil else { return false }
+        return true
     }
 
     /// The app's server says where the key is, and whoever runs a simulator
@@ -299,7 +355,7 @@ public final class DevelopmentEngine: Engine {
         #if os(iOS) && !targetEnvironment(simulator)
         return nil
         #else
-        guard let url = URL(string: server + "/native/dev") else { return nil }
+        guard let url = endpoint(server, "/native/dev") else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = json([:])
@@ -311,9 +367,18 @@ public final class DevelopmentEngine: Engine {
               let path = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["path"] as? String,
               let file = FileManager.default.contents(atPath: path),
               let object = (try? JSONSerialization.jsonObject(with: file)) as? [String: Any],
-              let engine = object["url"] as? String, let key = object["key"] as? String, engine.hasPrefix("http://127.0.0.1:") else { return nil }
+              let engine = object["url"] as? String, let key = object["key"] as? String, localEngine(engine) else { return nil }
         return Link(url: engine, key: key)
         #endif
+    }
+
+    private static func readMarker(at path: String) -> (uuid: UUID?, missing: Bool) {
+        var room = [UInt8](repeating: 0, count: 64)
+        let size = getxattr(path, marker, &room, room.count, 0, 0)
+        if size > 0 {
+            return (UUID(uuidString: String(decoding: room[0..<size], as: UTF8.self)), false)
+        }
+        return (nil, size < 0 && errno == ENOENT)
     }
 
     /// The name of the replica that stands for a database file. It is kept on
@@ -321,15 +386,18 @@ public final class DevelopmentEngine: Engine {
     /// there is no file an empty one is made, which the library takes for a
     /// new database.
     static func replica(of database: String) -> String {
-        let device = ProcessInfo.processInfo.environment["SIMULATOR_UDID"] ?? "mac"
-        let files = FileManager.default
-        if !files.fileExists(atPath: database) {
-            try? files.createDirectory(atPath: (database as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            files.createFile(atPath: database, contents: nil)
+        let simulator = ProcessInfo.processInfo.environment["SIMULATOR_UDID"]
+        let device = (simulator?.isEmpty == false ? simulator : nil) ?? "mac"
+        let existing = readMarker(at: database)
+        if let uuid = existing.uuid { return "\(device)-\(uuid.uuidString)" }
+        if existing.missing {
+            let parent = (database as NSString).deletingLastPathComponent
+            if !parent.isEmpty {
+                try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+            }
+            let fd = Darwin.open(database, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+            if fd >= 0 { Darwin.close(fd) }
         }
-        var room = [UInt8](repeating: 0, count: 64)
-        let size = getxattr(database, marker, &room, room.count, 0, 0)
-        if size > 0, let name = UUID(uuidString: String(decoding: room[0..<size], as: UTF8.self)) { return "\(device)-\(name.uuidString)" }
         let name = UUID().uuidString
         _ = name.withCString { setxattr(database, marker, $0, strlen($0), 0, 0) }
         return "\(device)-\(name)"
@@ -337,9 +405,9 @@ public final class DevelopmentEngine: Engine {
 
     /// The file that stands in a database's place has its name too.
     static func carry(from old: String, to new: String) {
-        var room = [UInt8](repeating: 0, count: 64)
-        let size = getxattr(old, marker, &room, room.count, 0, 0)
-        if size > 0 { setxattr(new, marker, room, size, 0, 0) }
+        guard let uuid = readMarker(at: old).uuid else { return }
+        let name = uuid.uuidString
+        _ = name.withCString { setxattr(new, marker, $0, strlen($0), 0, 0) }
     }
 
     // MARK: sending
@@ -360,7 +428,7 @@ public final class DevelopmentEngine: Engine {
     private static func json(_ object: [String: Any]) -> Data { (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8) }
 
     static func post(_ link: Link, _ path: String, _ body: Data) -> Sent {
-        guard let url = URL(string: link.url + path) else { return .refused }
+        guard let url = endpoint(link.url, path) else { return .refused }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = body
@@ -372,18 +440,18 @@ public final class DevelopmentEngine: Engine {
     }
 
     private static func send(_ request: URLRequest) -> Sent {
-        var sent = Sent.lost
+        let sent = OSAllocatedUnfairLock(initialState: Sent.lost)
         let done = DispatchSemaphore(value: 0)
         session.dataTask(with: request) { data, response, error in
             if let response = response as? HTTPURLResponse, let data {
-                sent = .answered(response.statusCode, data)
+                sent.withLock { $0 = .answered(response.statusCode, data) }
             } else if (error as? URLError)?.code == .cannotConnectToHost {
-                sent = .refused
+                sent.withLock { $0 = .refused }
             }
             done.signal()
         }.resume()
         done.wait()
-        return sent
+        return sent.withLock { $0 }
     }
 }
 #endif
