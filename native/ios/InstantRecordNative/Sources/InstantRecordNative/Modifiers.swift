@@ -131,7 +131,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func alignment(_ text: String) -> Alignment {
+    nonisolated static func alignment(_ text: String) -> Alignment {
         switch text {
         case "leading": .leading
         case "trailing": .trailing
@@ -296,9 +296,9 @@ struct Modified: ViewModifier {
         case "width": view.frame(width: number(value).map { max(0, $0) })
         case "height": view.frame(height: number(value).map { max(0, $0) })
         case "max-width": view.frame(maxWidth: number(value).map { max(0, $0) })
-        case "fill": view.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment(value))
-        case "fill-width": view.frame(maxWidth: .infinity, alignment: alignment(value))
-        case "fill-height": view.frame(maxHeight: .infinity, alignment: alignment(value))
+        case "fill": view.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: Self.alignment(value))
+        case "fill-width": view.frame(maxWidth: .infinity, alignment: Self.alignment(value))
+        case "fill-height": view.frame(maxHeight: .infinity, alignment: Self.alignment(value))
         case "fixed": view.fixedSize()
         case "ratio": if let n = number(value), n > 0 { view.aspectRatio(n, contentMode: .fit) } else { view }
         case "offset-x": view.offset(x: number(value) ?? 0)

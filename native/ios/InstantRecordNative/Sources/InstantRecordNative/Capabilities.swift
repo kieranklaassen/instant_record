@@ -30,9 +30,15 @@ public final class Capabilities {
     }
 
     private var handlers: [String: Handler] = [:]
+    let sound: Sound
 
     /// `standard` adds the capabilities that ask for no permission.
-    public init(standard: Bool = true) {
+    public convenience init(standard: Bool = true) {
+        self.init(standard: standard, sound: .shared)
+    }
+
+    init(standard: Bool = true, sound: Sound) {
+        self.sound = sound
         if standard { addStandard() }
         add("capabilities.list") { [unowned self] _ in ["names": self.names] }
     }

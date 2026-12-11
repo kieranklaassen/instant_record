@@ -45,13 +45,17 @@ struct MoreElementView: View {
             ContentUnavailableView { Label(node.text, systemImage: Icons.symbol(node.prop("image"))) } description: { Text(node.prop("note")) } actions: { children }
         case "group": GroupBox(node.text) { VStack(alignment: .leading, spacing: 8) { children }.frame(maxWidth: .infinity, alignment: .leading) }
         case "labeled": LabeledContent(node.text) { if node.children.isEmpty { Text(node.prop("value")) } else { children } }
-        case "web-link": if let url = URL(string: node.prop("url"))?.web { Link(node.text, destination: url) }
-        case "layers": ZStack(alignment: node.prop("align") == "bottom" ? .bottom : node.prop("align") == "top" ? .top : .center) { children }
+        case "web-link": if let url = URL.web(node.prop("url")) { Link(node.text, destination: url) }
+        case "layers": ZStack(alignment: Modified.alignment(node.prop("align"))) { children }
         case "shape": shape.frame(width: side("width"), height: side("height"))
         case "gradient": gradient.frame(height: side("height"))
         case "clock":
             TimelineView(.periodic(from: .now, by: 1)) { Text($0.date, style: .time).monospacedDigit() }
-        case "countdown": if let end = Moment.date(node.prop("value")) { Text(timerInterval: Date.now...max(end, .now), countsDown: true).monospacedDigit() }
+        case "countdown":
+            if let end = Moment.date(node.prop("value")) {
+                let now = Date.now
+                Text(timerInterval: now...max(end, now), countsDown: true).monospacedDigit()
+            }
         case "table": table
         case "days": Days(name: node.text, value: value, put: put)
         case "paste": PasteButton(payloadType: String.self) { words in DispatchQueue.main.async { put(words.joined(separator: "\n")) } }
@@ -64,16 +68,17 @@ struct MoreElementView: View {
         case "code": Code(text: node.text).frame(width: side("width") ?? 160, height: side("width") ?? 160).accessibilityLabel("Code")
         case "audio": AudioBar(node: node, host: host)
         case "rating":
+            let stars = Self.clampedRating(value)
             HStack(spacing: 4) {
                 ForEach(1..<6) { star in
-                    Button { put(String(star)) } label: { Image(systemName: star <= (Int(value) ?? 0) ? "star.fill" : "star") }.buttonStyle(.plain)
+                    Button { put(String(star)) } label: { Image(systemName: star <= stars ? "star.fill" : "star") }.buttonStyle(.plain)
                 }
             }
             .foregroundStyle(.yellow)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(node.text.isEmpty ? "Rating" : node.text)
-            .accessibilityValue("\(value.isEmpty ? "0" : value) of 5")
-            .accessibilityAdjustableAction { way in put(String(min(5, max(1, min(5, max(0, Int(value) ?? 0)) + (way == .increment ? 1 : -1))))) }
+            .accessibilityValue("\(stars) of 5")
+            .accessibilityAdjustableAction { way in put(String(Self.adjustedRating(value, increment: way == .increment))) }
         case "avatar": avatar
         case "chip":
             Button(action: act) { Text(node.text).font(.subheadline).padding(.horizontal, 12).padding(.vertical, 6) }
@@ -86,10 +91,10 @@ struct MoreElementView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
                 .background(color(node.prop("color")).opacity(0.15), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        case "skeleton": VStack(alignment: .leading) { ForEach(0..<Int(min(20, max(1, amount("lines")))), id: \.self) { _ in Text("Loading this line of text") } }.redacted(reason: .placeholder)
+        case "skeleton": VStack(alignment: .leading) { ForEach(0..<Self.skeletonLines(node.prop("lines")), id: \.self) { _ in Text("Loading this line of text") } }.redacted(reason: .placeholder)
         case "signature": Signature(put: put).frame(height: side("height") ?? 160)
         case "copy":
-            Button { Task { try? await host.capabilities?.call("clipboard.write", ["text": node.prop("value")]) } } label: { Label(node.text, systemImage: "doc.on.doc") }
+            Button { Task { _ = try? await host.capabilities?.call("clipboard.write", ["text": node.prop("value")]) } } label: { Label(node.text, systemImage: "doc.on.doc") }
         case "glass": glass
         case "edit":
             #if os(iOS)
@@ -120,7 +125,7 @@ struct MoreElementView: View {
     }
 
     @ViewBuilder private var gradient: some View {
-        let colors = node.prop("colors").split(separator: " ").map { color(String($0)) }
+        let colors = Self.gradientColors(node.prop("colors"), theme: theme)
         switch node.prop("style") {
         case "radial": RadialGradient(colors: colors, center: .center, startRadius: 0, endRadius: 200)
         case "elliptical": EllipticalGradient(colors: colors)
@@ -142,13 +147,35 @@ struct MoreElementView: View {
 
     private var avatar: some View {
         let size = side("width") ?? 40
-        let initials = node.text.split(separator: " ").prefix(2).compactMap(\.first).map(String.init).joined()
-        return AsyncImage(url: URL(string: node.prop("url"), relativeTo: host.site?.server)?.absoluteURL.web) { $0.resizable().scaledToFill() } placeholder: {
+        let initials = Self.initials(node.text)
+        return AsyncImage(url: URL.web(node.prop("url"), relativeTo: host.site?.server)) { $0.resizable().scaledToFill() } placeholder: {
             Text(initials).font(.system(size: size * 0.4, weight: .semibold)).frame(maxWidth: .infinity, maxHeight: .infinity).background(theme.tint.opacity(0.18))
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
         .accessibilityLabel(node.text)
+    }
+
+    nonisolated static func initials(_ text: String) -> String {
+        text.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first).map(String.init).joined()
+    }
+
+    nonisolated static func clampedRating(_ raw: String) -> Int {
+        min(5, max(0, Int(raw) ?? 0))
+    }
+
+    nonisolated static func adjustedRating(_ raw: String, increment: Bool) -> Int {
+        min(5, max(1, clampedRating(raw) + (increment ? 1 : -1)))
+    }
+
+    nonisolated static func skeletonLines(_ raw: String) -> Int {
+        let parsed = Double(raw).flatMap { $0.isFinite ? $0 : nil } ?? 0
+        return Int(min(20, max(1, parsed)))
+    }
+
+    static func gradientColors(_ raw: String, theme: Theme) -> [Color] {
+        let parsed = raw.split(whereSeparator: \.isWhitespace).map { Modified.color(String($0), theme: theme) ?? theme.tint }
+        return parsed.isEmpty ? [theme.tint] : parsed
     }
 }
 
@@ -221,27 +248,54 @@ private struct Days: View {
 }
 
 /// Rows that a finger puts in another order. Ruby hears the ids as they are.
-private struct Reorder: View {
+struct Reorder: View {
+    struct Pending: Equatable {
+        var order: [String] = []
+        var generation = 0
+
+        func displayed(given: [String]) -> [String] {
+            guard !order.isEmpty, order.count == given.count, order.sorted() == given.sorted() else { return given }
+            return order
+        }
+
+        mutating func move(given: [String], from: IndexSet, to: Int) -> (order: [String], generation: Int) {
+            var now = displayed(given: given)
+            now.move(fromOffsets: from, toOffset: to)
+            order = now
+            generation += 1
+            return (now, generation)
+        }
+
+        mutating func expire(_ mine: Int) {
+            if mine == generation { order = [] }
+        }
+
+        mutating func sync() {
+            generation += 1
+            order = []
+        }
+    }
+
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
-    @State private var order: [String] = []
+    @State private var pending = Pending()
 
     var body: some View {
         let rows = Dictionary(node.children.map { ($0.id, $0) }) { first, _ in first }
         let given = node.children.map(\.id)
-        ForEach(order.isEmpty || Set(order) != Set(given) ? given : order, id: \.self) { id in
+        ForEach(pending.displayed(given: given), id: \.self) { id in
             if let row = rows[id] { NodeView(node: row, route: route, host: host) }
         }
         .onMove { from, to in
-            var now = order.isEmpty || Set(order) != Set(given) ? given : order
-            now.move(fromOffsets: from, toOffset: to)
-            order = now
-            host.perform(node.action, args: node.args.merging(["order": now.joined(separator: ",")]) { _, new in new }, on: route)
+            let moved = pending.move(given: given, from: from, to: to)
+            host.perform(node.action, args: node.args.merging(["order": moved.order.joined(separator: ",")]) { _, new in new }, on: route)
             // Ruby's order is the one that counts, also when it said no.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { order = [] }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                pending.expire(moved.generation)
+            }
         }
-        .onChange(of: given) { order = [] }
+        .onChange(of: given) { pending.sync() }
     }
 }
 
@@ -265,6 +319,7 @@ private struct Photo: View {
 enum Picture {
     /// At most `side` points a side.
     static func small(_ data: Data, side: CGFloat = 1024) -> Data? {
+        guard side.isFinite, side > 0 else { return nil }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: side] as CFDictionary) else { return nil }
         let out = NSMutableData()
@@ -274,42 +329,114 @@ enum Picture {
     }
 }
 
-private struct Code: View {
+struct Code: View {
+    @MainActor private static let context = CIContext()
     let text: String
     var body: some View {
         if let image = Self.image(text) { Image(decorative: image, scale: 1).interpolation(.none).resizable().scaledToFit() }
     }
 
+    @MainActor
     static func image(_ text: String) -> CGImage? {
+        guard !text.isEmpty else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
-        return filter.outputImage.flatMap { CIContext().createCGImage($0, from: $0.extent) }
+        return filter.outputImage.flatMap { context.createCGImage($0, from: $0.extent) }
     }
 }
 
-private struct AudioBar: View {
+struct AudioBar: View {
+    struct Playback {
+        enum Command: Sendable {
+            case play(Capabilities, URL)
+            case stop(Capabilities)
+        }
+
+        private(set) var playing = false
+        private(set) var generation = 0
+
+        @MainActor
+        mutating func tap(url raw: String, server: URL?, capabilities: Capabilities?) -> (command: Command, generation: Int)? {
+            generation += 1
+            guard let capabilities else {
+                playing = false
+                return nil
+            }
+            if playing {
+                playing = false
+                return (.stop(capabilities), generation)
+            }
+            guard let url = URL.web(raw, relativeTo: server) else {
+                playing = false
+                return nil
+            }
+            playing = true
+            return (.play(capabilities, url), generation)
+        }
+
+        mutating func finish(_ mine: Int, playing next: Bool) {
+            if mine == generation { playing = next }
+        }
+
+        @MainActor
+        static func run(_ command: Command) async -> Bool {
+            switch command {
+            case let .play(capabilities, url):
+                do {
+                    _ = try await capabilities.call("audio.play", ["url": url.absoluteString])
+                    return true
+                } catch {
+                    return false
+                }
+            case let .stop(capabilities):
+                _ = try? await capabilities.call("audio.stop", [:])
+                return false
+            }
+        }
+    }
+
     let node: Node
     let host: AppHost
-    @State private var playing = false
+    @State private var playback = Playback()
+
     var body: some View {
         Button {
-            let url = URL(string: node.prop("url"), relativeTo: host.site?.server)?.absoluteString ?? ""
-            let start = !playing
-            playing = start
+            guard let step = playback.tap(url: node.prop("url"), server: host.site?.server, capabilities: host.capabilities) else { return }
             Task {
-                do { try await host.capabilities?.call(start ? "audio.play" : "audio.stop", ["url": url]) } catch { playing = false }
+                let next = await Playback.run(step.command)
+                playback.finish(step.generation, playing: next)
             }
-        } label: { Label(node.text, systemImage: playing ? "stop.circle.fill" : "play.circle.fill").font(.title3) }
+        } label: { Label(node.text, systemImage: playback.playing ? "stop.circle.fill" : "play.circle.fill").font(.title3) }
     }
 }
 
 /// What a finger draws, as an SVG path.
-private struct Signature: View {
+struct Signature: View {
+    struct Strokes: Equatable {
+        var lines: [[CGPoint]] = []
+        var drawing = false
+
+        mutating func add(_ point: CGPoint) {
+            guard point.x.isFinite, point.y.isFinite else { return }
+            if !drawing || lines.isEmpty {
+                lines.append([point])
+                drawing = true
+            } else {
+                lines[lines.count - 1].append(point)
+            }
+        }
+
+        mutating func end() {
+            drawing = false
+        }
+    }
+
     let put: (String) -> Void
-    @State private var lines: [[CGPoint]] = []
+    @State private var strokes = Strokes()
+    @GestureState private var activeDrag = false
     var body: some View {
         Canvas { context, _ in
-            for line in lines {
+            for line in strokes.lines {
                 var path = Path()
                 path.addLines(line)
                 context.stroke(path, with: .foreground, style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
@@ -317,14 +444,27 @@ private struct Signature: View {
         }
         .background(.gray.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
         .gesture(DragGesture(minimumDistance: 0)
-            .onChanged { touch in
-                if touch.translation == .zero || lines.isEmpty { lines.append([touch.location]) } else { lines[lines.count - 1].append(touch.location) }
+            .updating($activeDrag) { _, state, _ in
+                state = true
             }
-            .onEnded { _ in put(Self.svg(lines)) })
+            .onChanged { touch in
+                strokes.add(touch.location)
+            }
+            .onEnded { _ in
+                strokes.end()
+                put(Self.svg(strokes.lines))
+            })
+        .onChange(of: activeDrag) { _, active in
+            if !active { strokes.end() }
+        }
         .accessibilityLabel("Signature")
     }
 
-    static func svg(_ lines: [[CGPoint]]) -> String {
-        lines.map { line in line.enumerated().map { "\($0 == 0 ? "M" : "L")\(Int($1.x)) \(Int($1.y))" }.joined(separator: " ") }.joined(separator: " ")
+    nonisolated static func svg(_ lines: [[CGPoint]]) -> String {
+        lines.compactMap { line in
+            let finite = line.filter { $0.x.isFinite && $0.y.isFinite && abs($0.x) < 1e15 && abs($0.y) < 1e15 }
+            guard !finite.isEmpty else { return nil }
+            return finite.enumerated().map { "\($0 == 0 ? "M" : "L")\(Int($1.x)) \(Int($1.y))" }.joined(separator: " ")
+        }.joined(separator: " ")
     }
 }
