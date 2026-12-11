@@ -298,6 +298,21 @@ final class ScreenViewTests: XCTestCase {
         ))
     }
 
+    func testRowNodeViewPartitionIsCallableFromNonisolatedContext() async {
+        let nodes = [
+            Self.makeNode("text", id: "subject", text: "Hello"),
+            Self.makeNode("swipe", id: "archive", text: "Archive", action: "archive"),
+        ]
+        let partition = await Task.detached {
+            RowNodeView.partition(nodes)
+        }.value
+        XCTAssertEqual(partition, RowNodeView.SwipePartition(
+            content: [KeyedIndex(id: "subject", index: 0)],
+            trailing: [KeyedIndex(id: "archive", index: 1)],
+            leading: []
+        ))
+    }
+
     #if os(macOS)
     @MainActor
     func testRowsRenderPlainLinkedSwipeEdgesAndInboxShape() {
@@ -609,6 +624,90 @@ final class ScreenViewTests: XCTestCase {
             let bothBannersImage = try XCTUnwrap(render(AppBanners(host: noticeHost, theme: .cora)))
             XCTAssertGreaterThan(bothBannersImage.height, noticesOnlyImage.height)
         }
+    }
+
+    private struct SheetOpensProbe: View {
+        @Environment(\.opens) private var opens
+        let capture: (Opens) -> Void
+
+        var body: some View {
+            Color.clear
+                .frame(width: 10, height: 10)
+                .onAppear { capture(opens) }
+        }
+    }
+
+    private final class SheetProbeEngine: Engine {
+        private let base = FakeEngine()
+        private let probeJSON = #"{"kind":"screen","id":"","text":"feedback","action":"","params":{},"args":{},"props":{},"children":[{"kind":"navigation","id":"","text":"","action":"","params":{},"args":{},"props":{"title":"Feedback"},"children":[{"kind":"text","id":"","text":"Body","action":"","params":{},"args":{},"props":{},"children":[]},{"kind":"swift","id":"","text":"SheetProbe","action":"","params":{},"args":{},"props":{},"children":[]}]}]}"#
+
+        var calls: [String] {
+            get { base.calls }
+            set { base.calls = newValue }
+        }
+
+        func boot(database: String) -> Bool { base.boot(database: database) }
+        func open(database: String) -> Bool { base.open(database: database) }
+        func notice() -> String { base.notice() }
+        func error() -> String { base.error() }
+        func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+
+        func call(_ entry: String, _ input: String) -> String? {
+            let fallback = base.call(entry, input)
+            if entry == "render", input.contains("\"screen\":\"feedback\"") {
+                return probeJSON
+            }
+            return fallback
+        }
+    }
+
+    @MainActor
+    func testSheetViewRegistersInitialRouteWithoutDoubleOpeningSoFirstPushedChildOpens() throws {
+        let engine = SheetProbeEngine()
+        var capturedOpens: Opens?
+        var views = Screens()
+        views.register("SheetProbe") { _, _ in SheetOpensProbe { capturedOpens = $0 } }
+
+        let host = AppHost(
+            engine: engine,
+            root: Route("mailbox", ["member": "maya", "inbox": "support"]),
+            views: views,
+            store: { _ in AppHost.Store(database: "", endpoint: "") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        host.start()
+        host.settle()
+
+        let feedback = Route("feedback", ["member": "maya", "inbox": "support"])
+        host.sheet = feedback
+        host.settle()
+        XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("action feedback") && $0.contains("open") }.count)
+
+        engine.calls = []
+        let (window, hosting) = hostInWindow(
+            SheetView(route: feedback, host: host, site: nil, views: views, theme: .system),
+            height: 400
+        )
+        defer { window.orderOut(nil) }
+        host.settle()
+
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action ") }, "SheetView onAppear must register the initial route without double-firing open")
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("render ") }, "SheetView onAppear must not trigger a redundant draw when host.sheet already holds the root route")
+        let opens = try XCTUnwrap(capturedOpens, "SheetView should expose Opens to its root screen")
+
+        let detail = Route("detail", ["id": "9"])
+        engine.calls = []
+        try XCTUnwrap(opens.push)(detail)
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        host.settle()
+
+        XCTAssertEqual(["action detail id=9 open"], engine.calls.filter { $0.hasPrefix("action ") })
+        XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("render feedback") }.count, "Sheet root route must be rendered once per draw, not duplicated in showing")
+        XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("render detail") }.count)
+        XCTAssertNotNil(host.screens[detail])
     }
     #endif
 }

@@ -4,8 +4,8 @@ import SwiftUI
 /// A quarantined offline write that the server rejected or last-write-wins
 /// overwrote. Kept in the local SQLite ledger until the user retries it, forks
 /// it as a new record, or dismisses it.
-public struct SyncNotice: Identifiable, Equatable, Decodable {
-    public struct FieldDiff: Identifiable, Equatable {
+public struct SyncNotice: Identifiable, Equatable, Decodable, Sendable {
+    public struct FieldDiff: Identifiable, Equatable, Sendable {
         public var id: String { field }
         public let field: String
         public let localValue: String?
@@ -155,7 +155,7 @@ private enum JSONValue: Decodable {
 /// Parses `ir_notice()` output: `"records_changed"`, optional lines naming
 /// each change as JSON, and optional `"sync_notice:<json>"` lines.
 enum NoticeSignal {
-    struct Parsed: Equatable {
+    struct Parsed: Equatable, Sendable {
         let recordsChanged: Bool
         let syncNotices: [SyncNotice]
     }
@@ -179,7 +179,7 @@ enum NoticeSignal {
     }
 }
 
-struct SyncNoticesResponse: Decodable {
+struct SyncNoticesResponse: Decodable, Sendable {
     let ok: Bool
     let error: String?
     let recordId: String?
