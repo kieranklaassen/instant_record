@@ -41,20 +41,42 @@ public struct HybridConfig: Equatable, Sendable {
 
         /// The params of an address that matches, page or place.
         func params(for url: URL) -> [String: String]? {
-            guard let parsed = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return nil }
-            let words = parsed.percentEncodedPath.split(separator: "/")
-            guard words.count == parts.count else { return nil }
-            var params = Dictionary((parsed.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { $1 }
+            let parts = self.parts
+            guard HybridConfig.isSafeRoutePath(path, parts: parts),
+                  let parsed = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return nil }
+            let rawPath = parsed.percentEncodedPath.isEmpty ? "/" : parsed.percentEncodedPath
+            guard rawPath.hasPrefix("/") else { return nil }
+            let words: [Substring]
+            if parts.isEmpty {
+                guard rawPath == "/" else { return nil }
+                words = []
+            } else {
+                guard rawPath != "/" else { return nil }
+                let trimmed = rawPath.hasSuffix("/") ? rawPath.dropLast() : rawPath[...]
+                words = trimmed.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+                guard words.count == parts.count, !words.contains(where: \.isEmpty) else { return nil }
+            }
+            var pathParams: [(Substring, String)] = []
             for (part, word) in zip(parts, words) {
-                let word = word.removingPercentEncoding ?? String(word)
-                if part.hasPrefix(":") { params[String(part.dropFirst())] = word } else if String(part) != word { return nil }
+                guard let decoded = word.removingPercentEncoding else { return nil }
+                if part.hasPrefix(":") {
+                    pathParams.append((part.dropFirst(), decoded))
+                } else if part != decoded[...] {
+                    return nil
+                }
+            }
+            var params = Dictionary((parsed.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { $1 }
+            for (name, value) in pathParams {
+                params[String(name)] = value
             }
             return params
         }
 
         /// The same match, for the page script, which must decide at once.
         var pattern: String {
-            "^/" + parts.map { $0.hasPrefix(":") ? "[^/]+" : NSRegularExpression.escapedPattern(for: String($0)).replacingOccurrences(of: "/", with: "\\/") }.joined(separator: "/") + "/?$"
+            let parts = self.parts
+            guard !parts.isEmpty else { return "^/$" }
+            return "^/" + parts.map { $0.hasPrefix(":") ? "[^/]+" : NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: "/") + "/?$"
         }
     }
 
@@ -81,7 +103,7 @@ public struct HybridConfig: Equatable, Sendable {
         guard let first = listed.first else { return nil }
         let entry = object["start"] as? String ?? ""
         let routes = (object["routes"] as? [Any] ?? []).compactMap { ($0 as? [String: Any]).flatMap(Self.place) }
-        self.init(tabs: listed, routes: routes, entryPath: entry.hasPrefix("/") ? entry : first.path, tint: Self.tint(object["tint"]))
+        self.init(tabs: listed, routes: routes, entryPath: Self.isSafePath(entry) ? entry : first.path, tint: Self.tint(object["tint"]))
     }
 
     public static func == (a: HybridConfig, b: HybridConfig) -> Bool {
@@ -99,8 +121,22 @@ public struct HybridConfig: Equatable, Sendable {
         routes.filter { $0.page || ($0.screen.map(screens.contains) ?? $0.view.map(views.has) ?? false) }
     }
 
+    static func isSafePath(_ path: String) -> Bool {
+        path.hasPrefix("/") && !path.hasPrefix("//") && !path.contains("\\") &&
+            !path.unicodeScalars.contains(where: { $0.value < 33 || $0.value == 127 })
+    }
+
+    static func isSafeRoutePath(_ path: String, parts: [Substring]? = nil) -> Bool {
+        guard isSafePath(path), !path.contains("?"), !path.contains("#"), !path.contains("//") else { return false }
+        for part in (parts ?? path.split(separator: "/")) where part.hasPrefix(":") {
+            let name = part.dropFirst()
+            guard !name.isEmpty, !name.contains(":") else { return false }
+        }
+        return true
+    }
+
     private static func place(_ from: [String: Any]) -> Place? {
-        guard let path = from["path"] as? String, path.hasPrefix("/"), !path.hasPrefix("//") else { return nil }
+        guard let path = from["path"] as? String, Self.isSafeRoutePath(path) else { return nil }
         let screen = from["screen"] as? String, view = from["view"] as? String
         let page = from["page"] as? Bool ?? false
         // One of the three. More is a mistake with no right reading.
@@ -109,13 +145,40 @@ public struct HybridConfig: Equatable, Sendable {
     }
 
     private static func tab(_ from: [String: Any], _ languages: [String]) -> Tab? {
-        guard let path = from["path"] as? String, path.hasPrefix("/"), !path.hasPrefix("//") else { return nil }
+        guard let path = from["path"] as? String, Self.isSafePath(path) else { return nil }
         let titles = from["titles"] as? [String: String] ?? [:]
-        let title = languages.lazy.compactMap { titles[$0] ?? titles[String($0.prefix { $0 != "-" })] }.first
+        let title = Self.localizedTitle(from: titles, languages: languages)
         return Tab(title: title ?? from["title"] as? String ?? "", path: path,
                    icon: from["icon"] as? String ?? "circle",
                    key: from["key"] as? String ?? "",
                    eager: from["eager"] as? Bool ?? false, screen: from["screen"] as? String, view: from["view"] as? String)
+    }
+
+    private static func localizedTitle(from titles: [String: String], languages: [String]) -> String? {
+        guard !titles.isEmpty, !languages.isEmpty else { return nil }
+        var normalized: [String: String]?
+        for language in languages {
+            let subtags = languageSubtags(language)
+            for count in stride(from: subtags.count, through: 1, by: -1) {
+                let candidate = subtags.prefix(count).joined(separator: "-")
+                if let exact = titles[candidate] { return exact }
+                if normalized == nil {
+                    var table: [String: String] = [:]
+                    for (tag, value) in titles.sorted(by: { $0.key < $1.key }) {
+                        let key = languageSubtags(tag).joined(separator: "-").lowercased()
+                        if !key.isEmpty, table[key] == nil { table[key] = value }
+                    }
+                    normalized = table
+                }
+                if let matched = normalized?[candidate.lowercased()] { return matched }
+            }
+        }
+        return nil
+    }
+
+    private static func languageSubtags(_ tag: String) -> [Substring] {
+        tag.replacingOccurrences(of: "_", with: "-")
+            .split(separator: "-", omittingEmptySubsequences: true)
     }
 
     private static func tint(_ value: Any?) -> (light: UInt32, dark: UInt32)? {
@@ -146,13 +209,22 @@ struct HybridConfigStore {
         defaults.data(forKey: key).flatMap { HybridConfig(json: $0) }
     }
 
+    private var configPath: String? {
+        let trimmed = mount.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let path = (trimmed.isEmpty ? "" : "/" + trimmed) + "/native/config"
+        return HybridConfig.isSafePath(path) ? path : nil
+    }
+
     /// The server's config now. Nil, and nothing kept, unless it is a good one.
     func fetch() -> HybridConfig? {
-        guard let address = URL(string: mount + "/native/config", relativeTo: server)?.absoluteString else { return nil }
-        let reply = Reply(exchange("GET \(address)\n"))
+        guard let path = configPath,
+              let url = URL(string: path, relativeTo: server)?.absoluteURL,
+              Origin.matches(url, server) else { return nil }
+        let reply = Reply(exchange("GET \(url.absoluteString)\n"))
+        guard reply.status == 200 else { return nil }
         let body = Data(reply.body.utf8)
-        guard reply.status == 200, let config = HybridConfig(json: body) else { return nil }
-        defaults.set(body, forKey: key)
+        guard let config = HybridConfig(json: body) else { return nil }
+        if defaults.data(forKey: key) != body { defaults.set(body, forKey: key) }
         return config
     }
 }

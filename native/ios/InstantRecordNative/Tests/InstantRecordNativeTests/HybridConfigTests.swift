@@ -221,4 +221,195 @@ final class HybridConfigTests: XCTestCase {
         await host.refresh()
         XCTAssertEqual(host.selected, host.shown[0].id)
     }
+
+    func testEntryPathRejectsUnsafePathsAndFallsBackToFirstTab() throws {
+        let unsafeEntries = [
+            "//evil.test/home",
+            "/bad\\path",
+            "/has space",
+            "/a\nb",
+            "/a\rb",
+            "/a\tb",
+            "/a\0b",
+            "/a\u{7F}b",
+            "https://evil.test/",
+            "relative",
+            "",
+        ]
+        for entry in unsafeEntries {
+            let payload: [String: Any] = [
+                "start": entry,
+                "tabs": [["title": "First", "path": "/first"]],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let parsed = try XCTUnwrap(HybridConfig(json: data), "entry: \(entry.debugDescription)")
+            XCTAssertEqual(parsed.entryPath, "/first", "unsafe start \(entry.debugDescription) must fall back")
+        }
+
+        for safe in ["/welcome", "/orders?state=open"] {
+            let payload: [String: Any] = [
+                "start": safe,
+                "tabs": [["title": "First", "path": "/first"]],
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let parsed = try XCTUnwrap(HybridConfig(json: data))
+            XCTAssertEqual(parsed.entryPath, safe)
+        }
+    }
+
+    func testTabDropsPathsWithBackslashesWhitespaceOrControlChars() throws {
+        let payload: [String: Any] = [
+            "tabs": [
+                ["title": "Proto", "path": "//evil.test/x"],
+                ["title": "Backslash", "path": "/bad\\path"],
+                ["title": "Space", "path": "/has space"],
+                ["title": "LF", "path": "/a\nb"],
+                ["title": "CR", "path": "/a\rb"],
+                ["title": "Tab", "path": "/a\tb"],
+                ["title": "Null", "path": "/a\0b"],
+                ["title": "Del", "path": "/a\u{7F}b"],
+                ["title": "OK", "path": "/ok"],
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let parsed = try XCTUnwrap(HybridConfig(json: data))
+        XCTAssertEqual(parsed.tabs.map(\.path), ["/ok"])
+    }
+
+    func testHybridConfigStoreNormalizesMountSafely() {
+        let validResponse = "200\n" + json
+        let cases: [(mount: String, expectedURL: String)] = [
+            ("/", "http://localhost:3999/native/config"),
+            ("", "http://localhost:3999/native/config"),
+            ("///", "http://localhost:3999/native/config"),
+            ("/instant_record", "http://localhost:3999/instant_record/native/config"),
+            ("/instant_record/", "http://localhost:3999/instant_record/native/config"),
+            ("instant_record", "http://localhost:3999/instant_record/native/config"),
+            ("instant_record/", "http://localhost:3999/instant_record/native/config"),
+            ("/nested/mount/", "http://localhost:3999/nested/mount/native/config"),
+        ]
+        for (mount, expectedURL) in cases {
+            var requested: [String] = []
+            let store = HybridConfigStore(server: server, mount: mount, defaults: defaults(), exchange: { request in
+                requested.append(request)
+                return validResponse
+            })
+            XCTAssertNotNil(store.fetch(), "mount=\(mount)")
+            XCTAssertEqual(requested, ["GET \(expectedURL)\n"], "mount=\(mount)")
+        }
+
+        for unsafeMount in ["/bad\\mount", "/bad\nmount", "/bad mount", "/bad\0mount"] {
+            var called = false
+            let store = HybridConfigStore(server: server, mount: unsafeMount, defaults: defaults(), exchange: { _ in
+                called = true
+                return validResponse
+            })
+            XCTAssertNil(store.fetch(), "unsafe mount \(unsafeMount.debugDescription) must be rejected")
+            XCTAssertFalse(called, "unsafe mount \(unsafeMount.debugDescription) must not call exchange")
+        }
+    }
+
+    func testRootPlacePatternMatchesOnlySingleSlashAndAlignsWithParams() throws {
+        let place = try XCTUnwrap(places(#"[{"path":"/","screen":"home"}]"#).first)
+        XCTAssertEqual(place.pattern, "^/$")
+
+        let regex = try NSRegularExpression(pattern: place.pattern)
+        func regexMatches(_ candidate: String) -> Bool {
+            regex.firstMatch(in: candidate, range: NSRange(candidate.startIndex..., in: candidate)) != nil
+        }
+
+        XCTAssertTrue(regexMatches("/"))
+        XCTAssertFalse(regexMatches("//"))
+        XCTAssertFalse(regexMatches("///"))
+        XCTAssertFalse(regexMatches("/a"))
+        XCTAssertFalse(regexMatches(""))
+
+        XCTAssertEqual(place.params(for: URL(string: "http://localhost:3999/")!), [:])
+        XCTAssertEqual(place.params(for: URL(string: "http://localhost:3999")!), [:])
+        XCTAssertEqual(place.params(for: URL(string: "http://localhost:3999/?tab=1")!), ["tab": "1"])
+        XCTAssertNil(place.params(for: URL(string: "http://localhost:3999//")!))
+        XCTAssertNil(place.params(for: URL(string: "http://localhost:3999///")!))
+        XCTAssertNil(place.params(for: URL(string: "http://localhost:3999/a")!))
+    }
+
+    func testMalformedRoutePathsAreRejected() throws {
+        let payload: [String: Any] = [
+            "tabs": [["title": "Home", "path": "/"]],
+            "routes": [
+                ["path": "/:", "screen": "bad1"],
+                ["path": "/orders/:", "screen": "bad2"],
+                ["path": "/orders/:/edit", "screen": "bad3"],
+                ["path": "/orders/::id", "screen": "bad4"],
+                ["path": "/orders/:id?foo=1", "screen": "bad5"],
+                ["path": "/orders/:id#top", "screen": "bad6"],
+                ["path": "/orders\\:id", "screen": "bad7"],
+                ["path": "/orders/a b", "screen": "bad8"],
+                ["path": "/orders/a\nb", "screen": "bad9"],
+                ["path": "/orders//edit", "screen": "bad10"],
+                ["path": "//evil.test/orders", "screen": "bad11"],
+                ["path": "/", "screen": "home"],
+                ["path": "/orders/:id", "screen": "order"],
+                ["path": "/items/a:b", "screen": "item"],
+                ["path": "/orders/:order_id/edit", "screen": "edit"],
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let parsed = try XCTUnwrap(HybridConfig(json: data))
+        XCTAssertEqual(parsed.routes.map(\.path), ["/", "/orders/:id", "/items/a:b", "/orders/:order_id/edit"])
+    }
+
+    func testPlaceParamsHandlesPercentDecodingInvalidEncodingAndPatternConsistency() throws {
+        let place = try XCTUnwrap(places(#"[{"path":"/inbox/:id","screen":"thread"}]"#).first)
+        let regex = try NSRegularExpression(pattern: place.pattern)
+        func regexMatches(_ candidate: String) -> Bool {
+            regex.firstMatch(in: candidate, range: NSRange(candidate.startIndex..., in: candidate)) != nil
+        }
+
+        XCTAssertEqual(place.params(for: URL(string: "http://localhost:3999/inbox/a%20b")!), ["id": "a b"])
+        XCTAssertEqual(place.params(for: URL(string: "http://localhost:3999/inbox/caf%C3%A9")!), ["id": "café"])
+        XCTAssertEqual(place.params(for: URL(string: "http://localhost:3999/inbox/a%2Fb")!), ["id": "a/b"])
+        XCTAssertEqual(place.params(for: URL(string: "http://localhost:3999/inbox/7/")!), ["id": "7"])
+        XCTAssertNil(place.params(for: URL(string: "http://localhost:3999/inbox/%FF")!))
+
+        for rejected in ["//inbox/7", "/inbox//7", "/inbox/7//", "/inbox/", "/"] {
+            XCTAssertFalse(regexMatches(rejected), "pattern should reject \(rejected)")
+            XCTAssertNil(place.params(for: URL(string: "http://localhost:3999" + rejected)!), "params should reject \(rejected)")
+        }
+
+        let malformed = HybridConfig.Place(path: "/:", screen: "bad", view: nil, sheet: false)
+        XCTAssertNil(malformed.params(for: URL(string: "http://localhost:3999/7")!))
+    }
+
+    func testTabTitleBCP47CaseInsensitiveAndMultiSubtagFallback() throws {
+        let data = Data(#"""
+        {
+          "tabs": [{
+            "title": "Home",
+            "titles": {
+              "zh-Hans": "简体中文",
+              "zh": "中文",
+              "pt-br": "Início",
+              "FR": "Accueil",
+              "es_MX": "Inicio MX"
+            },
+            "path": "/"
+          }]
+        }
+        """#.utf8)
+
+        func title(for languages: [String]) throws -> String {
+            try XCTUnwrap(HybridConfig(json: data, languages: languages)).tabs[0].title
+        }
+
+        XCTAssertEqual(try title(for: ["zh-Hans-CN"]), "简体中文")
+        XCTAssertEqual(try title(for: ["zh-Hant-TW"]), "中文")
+        XCTAssertEqual(try title(for: ["zh-hans-sg"]), "简体中文")
+        XCTAssertEqual(try title(for: ["zh_Hans_CN"]), "简体中文")
+        XCTAssertEqual(try title(for: ["pt-BR"]), "Início")
+        XCTAssertEqual(try title(for: ["fr-CA"]), "Accueil")
+        XCTAssertEqual(try title(for: ["es-mx"]), "Inicio MX")
+        XCTAssertEqual(try title(for: ["de-DE", "pt-BR", "fr-FR"]), "Início")
+        XCTAssertEqual(try title(for: ["de-DE"]), "Home")
+        XCTAssertEqual(try title(for: [""]), "Home")
+    }
 }
