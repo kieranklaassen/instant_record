@@ -2,8 +2,8 @@ import Foundation
 
 /// The native elements one page asks for, as the page script gathered them
 /// from its `data-native` elements (HybridBridge).
-public struct PageSignals: Decodable, Equatable {
-    public struct Item: Decodable, Equatable {
+public struct PageSignals: Decodable, Equatable, Sendable {
+    public struct Item: Decodable, Equatable, Sendable {
         public var title = ""
         public var icon = ""
         public var href: String?
@@ -40,7 +40,7 @@ public struct PageSignals: Decodable, Equatable {
         }
     }
 
-    public struct Navbar: Decodable, Equatable {
+    public struct Navbar: Decodable, Equatable, Sendable {
         public let title: String
         public let pullToRefresh: Bool
         public let buttons: [Item]
@@ -48,7 +48,7 @@ public struct PageSignals: Decodable, Equatable {
         public let submit: Item?
     }
 
-    public struct Toast: Decodable, Equatable {
+    public struct Toast: Decodable, Equatable, Sendable {
         public let message: String
         public let icon: String?
     }
@@ -69,6 +69,7 @@ public struct PageSignals: Decodable, Equatable {
     /// The badge for a tab, as drawn: a count, a short word, or a dot. A dot
     /// is a blank, which iOS draws as one. Nothing for zero or false.
     func badge(for tab: HybridConfig.Tab) -> String? {
+        guard !tab.key.isEmpty else { return nil }
         let said = badges[tab.key]
         switch said {
         case nil, "", "0", "false": return nil

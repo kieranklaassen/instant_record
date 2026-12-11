@@ -33,6 +33,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     private let session: URLSession
     private var cookies: [String: String] = [:]
     private var cacheEpoch = 0
+    private var routesEpoch = 0
     private var running: [ObjectIdentifier: WKURLSchemeTask] = [:]
     private var borrowing: [ObjectIdentifier: Borrower] = [:]
     private(set) var routes: [LocalRoute] = []
@@ -194,6 +195,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
 
     /// Draw pages with a release from the next one on.
     func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil, shares: Bool = false) {
+        routesEpoch &+= 1
         self.release = release
         self.shares = release != nil && shares
         self.before = before
@@ -214,15 +216,17 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
 
     /// Ask the library once which pages it draws.
     func learn() async {
-        guard release == nil, app != nil else { return }
+        guard !Task.isCancelled, release == nil, app != nil else { return }
+        let epoch = routesEpoch
         // Those it knew stay, when the app could not say.
-        guard let text = await fetchRoutes(), release == nil else { return }
+        guard let text = await fetchRoutes(), !Task.isCancelled, routesEpoch == epoch, release == nil else { return }
         routes = LocalRoute.all(text)
     }
 
     /// Another account's session is not this one's.
     func forget() {
         cacheEpoch &+= 1
+        routesEpoch &+= 1
         cookies = [:]
         try? FileManager.default.removeItem(at: copies)
     }

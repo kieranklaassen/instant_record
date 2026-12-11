@@ -30,28 +30,37 @@ public final class HybridSite {
     }
 
     func draw(with app: AppHost?, pages: LocalPages? = nil) {
+        if let previousApp = self.app, previousApp !== app {
+            previousApp.switched = nil
+            #if DEBUG
+            previousApp.redrawn = nil
+            #endif
+            previousApp.changed = nil
+            previousApp.replaced = nil
+            previousApp.shared = nil
+        }
+        self.app = app
         local = pages ?? LocalPages(app: app, server: server)
-        let local = local
-        Task { [weak self] in
-            await self?.settled()
-            await local?.learn()
-            self?.tabs.forEach { $0.tab?.tellRoutes() }
+        scheduleLearn(waitForSettled: true) { site in
+            site.tellRoutes()
         }
         guard let app else { return }
-        self.app = app
         app.switched = { [weak self] in
-            self?.local?.forget()
+            guard let self else { return }
+            self.local?.forget()
             // Records of a release's own are the account's it was taken for.
-            self?.switched = true
-            if self?.local?.shares != true { self?.turn(to: nil) }
-            Task { await self?.local?.learn() }
-            self?.tabs.forEach { $0.tab?.accountChanged() }
+            self.switched = true
+            if self.local?.shares != true { self.turn(to: nil) }
+            self.scheduleLearn { site in
+                site.tellRoutes()
+            }
+            self.tabs.forEach { $0.tab?.accountChanged() }
         }
         #if DEBUG
         app.redrawn = { [weak self] in
-            Task {
-                await self?.local?.learn()
-                self?.tabs.forEach { $0.tab?.redrawn() }
+            self?.scheduleLearn { site in
+                site.tellRoutes()
+                site.tabs.forEach { $0.tab?.redrawn() }
             }
         }
         #endif
@@ -59,6 +68,28 @@ public final class HybridSite {
         // The page that wrote has drawn what it wrote.
         app.replaced = { [weak self] in self?.tabs.forEach { $0.tab?.databaseReplaced() } }
         app.shared = { [weak self] writer in self?.tabs.forEach { if $0.tab?.web !== writer { $0.tab?.recordsChanged() } } }
+    }
+
+    private var learnTask: Task<Void, Never>?
+
+    private func scheduleLearn(
+        waitForSettled: Bool = false,
+        then after: @escaping @MainActor (HybridSite) -> Void
+    ) {
+        let previous = learnTask
+        let expectedLocal = local
+        previous?.cancel()
+        learnTask = Task { @MainActor [weak self, weak expectedLocal] in
+            await previous?.value
+            guard !Task.isCancelled, let self, let expectedLocal, self.local === expectedLocal else { return }
+            if waitForSettled {
+                await self.settled()
+                guard !Task.isCancelled, self.local === expectedLocal else { return }
+            }
+            await expectedLocal.learn()
+            guard !Task.isCancelled, self.local === expectedLocal else { return }
+            after(self)
+        }
     }
 
     private(set) weak var app: AppHost?
@@ -81,7 +112,7 @@ public final class HybridSite {
         // Nothing of it is in a database of its own, so the library may take over at once.
         if await releases.caughtUp() { return await releases.retire() }
         // Its schema is no longer the library's, which has its records and draws.
-        guard await app?.shares(release.list) == true else { return await releases.left() }
+        guard await Self.appShares(WeakAppBox(app), release.list) else { return await releases.left() }
         turn(to: release, before: await releases.previous(), shares: true)
         opening = releases
     }
@@ -122,11 +153,11 @@ public final class HybridSite {
         defer { taking = false }
         do {
             let release = try await releases.take()
-            let shares = await app?.shares(release.list) ?? false
+            let shares = await Self.appShares(WeakAppBox(app), release.list)
             // It would open on an empty database of its own.
             let first = !shares && (local.release == nil || local.shares)
             let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
-            let copy = shares ? await app?.trial() : nil
+            let copy = shares ? await Self.appTrial(WeakAppBox(app)) : nil
             guard !shares || copy != nil else { return .failure(Releases.Trouble.untried) }
             defer { copy?.done() }
             let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: first ? data : .nonPersistent(), lender: copy?.lender)
@@ -165,7 +196,7 @@ public final class HybridSite {
     /// Use a release from the next page on. A page on show is left as it is.
     func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil, shares: Bool = false) {
         local?.turn(to: release, before: before, shares: shares)
-        tabs.forEach { $0.tab?.tellRoutes() }
+        tellRoutes()
     }
 
     /// Say again which addresses the device draws.
@@ -178,7 +209,11 @@ public final class HybridSite {
 
     private struct Held { weak var tab: HybridTab? }
     private var tabs: [Held] = []
-    func hold(_ tab: HybridTab) { tabs = tabs.filter { $0.tab != nil } + [Held(tab: tab)] }
+    func hold(_ tab: HybridTab) {
+        tabs.removeAll { $0.tab == nil }
+        guard !tabs.contains(where: { $0.tab === tab }) else { return }
+        tabs.append(Held(tab: tab))
+    }
 
     /// Whether an address is this app's: the server's, or the device's own.
     func owns(_ url: URL) -> Bool {
@@ -196,4 +231,26 @@ public final class HybridSite {
 
     func watch(_ id: UUID, _ block: @escaping () -> Void) { changed[id] = block }
     func unwatch(_ id: UUID) { changed[id] = nil }
+
+    private nonisolated static func appShares(_ app: WeakAppBox, _ list: Releases.List) async -> Bool {
+        await app.value?.shares(list) ?? false
+    }
+
+    private nonisolated static func appTrial(_ app: WeakAppBox) async -> TrialCopy? {
+        guard let trial = await app.value?.trial() else { return nil }
+        return TrialCopy(lender: trial.lender, done: trial.done)
+    }
+}
+
+private final class WeakAppBox: @unchecked Sendable {
+    weak var value: AppHost?
+
+    init(_ value: AppHost?) {
+        self.value = value
+    }
+}
+
+private struct TrialCopy: @unchecked Sendable {
+    let lender: DatabaseLender
+    let done: () -> Void
 }

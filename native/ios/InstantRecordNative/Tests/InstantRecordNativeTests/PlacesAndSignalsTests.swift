@@ -217,6 +217,34 @@ final class PlacesAndSignalsTests: XCTestCase {
         XCTAssertEqual(signals.badge(for: tab("word")), "new")
     }
 
+    func testPageSignalsBadgeIgnoresEmptyTabKey() throws {
+        let json = """
+        {
+          "url": "https://app.test/",
+          "tabs": true,
+          "form": false,
+          "badges": {
+            "": "9",
+            "inbox": "3"
+          }
+        }
+        """
+        let signals = try JSONDecoder().decode(PageSignals.self, from: Data(json.utf8))
+        let emptyKeyTab = HybridConfig.Tab(title: "Home", path: "/", icon: "house", key: "", eager: false, screen: nil, view: nil)
+        let inboxTab = HybridConfig.Tab(title: "Inbox", path: "/inbox", icon: "tray", key: "inbox", eager: false, screen: nil, view: nil)
+
+        XCTAssertNil(signals.badge(for: emptyKeyTab))
+        XCTAssertEqual(signals.badge(for: inboxTab), "3")
+    }
+
+    func testPageSignalsTypesConformToSendable() {
+        func requireSendable<T: Sendable>(_: T.Type) {}
+        requireSendable(PageSignals.self)
+        requireSendable(PageSignals.Item.self)
+        requireSendable(PageSignals.Navbar.self)
+        requireSendable(PageSignals.Toast.self)
+    }
+
     // MARK: - tabBarShows
 
     func testTabBarShowsRequiresAtLeastTwoTabsAndScreenOrSignalsFlag() throws {
