@@ -463,7 +463,8 @@ struct LocalRoute: Equatable {
 
     /// The same match, for the page script.
     var pattern: String {
-        "^/" + parts.map { $0.hasPrefix(":") ? "[^/]+" : NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "/") + "/?$"
+        guard !parts.isEmpty else { return "^/$" }
+        return "^/" + parts.map { $0.hasPrefix(":") ? "[^/]+" : NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "/") + "/?$"
     }
 }
 

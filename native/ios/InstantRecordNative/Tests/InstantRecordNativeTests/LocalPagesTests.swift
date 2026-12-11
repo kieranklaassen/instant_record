@@ -763,4 +763,39 @@ final class LocalPagesTests: XCTestCase {
                            "Redirect to \(expectedLocation) must not be treated as same-origin or rewritten to server")
         }
     }
+
+    func testLocalRoutePatternMatchesRootWithoutMatchingDoubleSlash() throws {
+        let routes = LocalRoute.all("GET /\nGET /orders\nGET /orders/:id\nGET /v1.0/a+b")
+        XCTAssertEqual(routes.count, 4)
+
+        let root = routes[0]
+        XCTAssertEqual(root.pattern, "^/$")
+        let rootRegex = try NSRegularExpression(pattern: root.pattern)
+        func matches(_ regex: NSRegularExpression, _ path: String) -> Bool {
+            regex.firstMatch(in: path, range: NSRange(path.startIndex..., in: path)) != nil
+        }
+        XCTAssertTrue(matches(rootRegex, "/"))
+        XCTAssertFalse(matches(rootRegex, "//"), "root pattern must not match double slash")
+        XCTAssertFalse(matches(rootRegex, "/orders"))
+        XCTAssertFalse(matches(rootRegex, ""))
+
+        let orders = routes[1]
+        XCTAssertEqual(orders.pattern, "^/orders/?$")
+        let ordersRegex = try NSRegularExpression(pattern: orders.pattern)
+        XCTAssertTrue(matches(ordersRegex, "/orders"))
+        XCTAssertTrue(matches(ordersRegex, "/orders/"))
+        XCTAssertFalse(matches(ordersRegex, "/orders/1"))
+
+        let order = routes[2]
+        XCTAssertEqual(order.pattern, "^/orders/[^/]+/?$")
+        let orderRegex = try NSRegularExpression(pattern: order.pattern)
+        XCTAssertTrue(matches(orderRegex, "/orders/42"))
+        XCTAssertTrue(matches(orderRegex, "/orders/42/"))
+        XCTAssertFalse(matches(orderRegex, "/orders/42/edit"))
+
+        let escaped = routes[3]
+        let escapedRegex = try NSRegularExpression(pattern: escaped.pattern)
+        XCTAssertTrue(matches(escapedRegex, "/v1.0/a+b"))
+        XCTAssertFalse(matches(escapedRegex, "/v1X0/aaab"))
+    }
 }

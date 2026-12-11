@@ -160,22 +160,46 @@ enum NoticeSignal {
         let syncNotices: [SyncNotice]
     }
 
-    private static let prefix = "sync_notice:"
+    private static let header = Array("records_changed".utf8)
+    private static let prefix = Array("sync_notice:".utf8)
 
     static func parse(_ raw: String) -> Parsed {
-        guard raw.hasPrefix("records_changed") else {
+        let bytes = raw.utf8
+        let newline = bytes.firstIndex(of: UInt8(ascii: "\n"))
+        let firstLine = trimCR(newline.map { bytes[..<$0] } ?? bytes[...])
+        guard firstLine.elementsEqual(header) else {
             return Parsed(recordsChanged: false, syncNotices: [])
         }
-        let decoder = JSONDecoder()
+        guard let newline else {
+            return Parsed(recordsChanged: true, syncNotices: [])
+        }
+        var decoder: JSONDecoder?
         var found: [SyncNotice] = []
-        for line in raw.split(separator: "\n", omittingEmptySubsequences: true).dropFirst() {
-            guard line.hasPrefix(prefix) else { continue }
-            let json = String(line.dropFirst(prefix.count))
-            if let notice = try? decoder.decode(SyncNotice.self, from: Data(json.utf8)) {
-                found.append(notice)
+        var cursor = bytes.index(after: newline)
+        while cursor < bytes.endIndex {
+            let lineEnd = bytes[cursor...].firstIndex(of: UInt8(ascii: "\n")) ?? bytes.endIndex
+            let line = trimCR(bytes[cursor..<lineEnd])
+            if line.starts(with: prefix) {
+                let payload = line.dropFirst(prefix.count)
+                if !payload.isEmpty {
+                    let active = decoder ?? {
+                        let created = JSONDecoder()
+                        decoder = created
+                        return created
+                    }()
+                    if let notice = try? active.decode(SyncNotice.self, from: Data(payload)) {
+                        found.append(notice)
+                    }
+                }
             }
+            guard lineEnd < bytes.endIndex else { break }
+            cursor = bytes.index(after: lineEnd)
         }
         return Parsed(recordsChanged: true, syncNotices: found)
+    }
+
+    private static func trimCR(_ bytes: Substring.UTF8View) -> Substring.UTF8View {
+        bytes.last == UInt8(ascii: "\r") ? bytes.dropLast() : bytes
     }
 }
 
