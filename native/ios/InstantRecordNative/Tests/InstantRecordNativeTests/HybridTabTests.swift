@@ -427,14 +427,32 @@ final class HybridTabTests: XCTestCase {
             return visit?.first as? String == "http://localhost:3999/orders/2" && visit?.last as? Bool == true
         }
 
-        let provisionalServerTab = HybridTab(site: site, path: "/")
-        provisionalServerTab.web.load(URLRequest(url: URL(string: "http://localhost:3999/provisional-one")!))
-        try await wait("provisional server load set web.url") {
-            provisionalServerTab.web.url?.path == "/provisional-one"
-        }
-        provisionalServerTab.visit("/provisional-two")
+        let provisionalCommittedTab = HybridTab(site: site, path: "/")
+        let simulatedNav = provisionalCommittedTab.web.loadSimulatedRequest(
+            URLRequest(url: URL(string: "http://localhost:3999/orders/1")!),
+            responseHTML: "<body><p>committed</p></body>"
+        )
+        try await wait("provisional committed page signals") { provisionalCommittedTab.signals != nil }
+        _ = try await js(provisionalCommittedTab, "window.recordedVisit = null; window.instantRecordHybrid.visit = (u, r) => { window.recordedVisit = [u, r] }")
+        let navSpy = CancellingNavigationSpy(forwardingTo: provisionalCommittedTab)
+        provisionalCommittedTab.web.navigationDelegate = navSpy
+        // Simulate an in-flight provisional navigation over a committed same-scheme page:
+        // web.url is still http://localhost:3999/orders/1, but isCommitted is now false,
+        // so synchronous move(to:) must call web.load instead of JS instantRecordHybrid.visit.
+        provisionalCommittedTab.webView(provisionalCommittedTab.web, didStartProvisionalNavigation: simulatedNav)
+        provisionalCommittedTab.visit("/provisional-two")
         try await wait("synchronous move(to:) on uncommitted provisional load used web.load") {
-            provisionalServerTab.web.url?.path == "/provisional-two"
+            navSpy.allowedURLs.contains(where: { $0.path == "/provisional-two" })
+        }
+        let provisionalRecordedVisit = try await js(provisionalCommittedTab, "return window.recordedVisit")
+        XCTAssertTrue(provisionalRecordedVisit == nil || provisionalRecordedVisit is NSNull, "uncommitted provisional load must not use JS visit")
+
+        let neverCommittedTab = HybridTab(site: site, path: "/")
+        let neverCommittedSpy = CancellingNavigationSpy(forwardingTo: neverCommittedTab)
+        neverCommittedTab.web.navigationDelegate = neverCommittedSpy
+        neverCommittedTab.visit("/provisional-two")
+        try await wait("synchronous move(to:) on never-committed tab used web.load") {
+            neverCommittedSpy.allowedURLs.contains(where: { $0.path == "/provisional-two" })
         }
 
         // Part 1: move(to:) during an uncommitted provisional local load uses web.load, not JS visit.
@@ -657,6 +675,76 @@ final class HybridTabTests: XCTestCase {
         XCTAssertFalse(engine.requestedPaths.contains("/second"), "user-initiated form submission must supersede pendingNavigation")
     }
 
+    func testWebContentProcessTerminationRetriesFailedAskedURLOverErrorOverlayAndReloadsCommittedURLOtherwise() async throws {
+        // Case 1: Normal committed page (with history.pushState changing web.url away from asked)
+        // reloads the current committed webView.url when the WebContent process terminates.
+        let normalEngine = LocalTestEngine()
+        let normalHarness = makeLocalHarness(engine: normalEngine)
+        defer { try? FileManager.default.removeItem(at: normalHarness.folder) }
+        try await waitForLocalRoutes(normalHarness.site)
+
+        let normalTab = HybridTab(site: normalHarness.site, path: "/orders")
+        normalTab.load()
+        try await wait("orders committed") {
+            normalTab.web.url?.path == "/orders" && normalTab.signals?.navbar?.title == "Orders"
+        }
+        _ = try await js(normalTab, "history.pushState({}, '', '/second')")
+        try await wait("history pushed to /second") { normalTab.web.url?.path == "/second" }
+        XCTAssertNil(normalTab.failure)
+
+        let ordersBeforeNormalCrash = normalEngine.requestedPaths.filter { $0 == "/orders" }.count
+        normalTab.webViewWebContentProcessDidTerminate(normalTab.web)
+        try await wait("normal crash reloaded current committed /second") {
+            normalTab.web.url?.path == "/second" && normalTab.signals?.navbar?.title == "Second"
+        }
+        XCTAssertEqual(normalEngine.requestedPaths.filter { $0 == "/orders" }.count, ordersBeforeNormalCrash)
+        XCTAssertEqual(normalEngine.requestedPaths.filter { $0 == "/second" }.count, 1)
+
+        // Case 2: Provisional navigation error overlay (failure != nil) over an earlier committed page
+        // must preserve and retry the failed asked URL instead of overwriting it with stale webView.url.
+        let errorEngine = LocalTestEngine()
+        let errorHarness = makeLocalHarness(engine: errorEngine)
+        defer { try? FileManager.default.removeItem(at: errorHarness.folder) }
+        try await waitForLocalRoutes(errorHarness.site)
+
+        let errorTab = HybridTab(site: errorHarness.site, path: "/orders")
+        errorTab.load()
+        try await wait("initial /orders committed") {
+            errorTab.web.url?.path == "/orders" && errorTab.signals?.navbar?.title == "Orders" && !errorTab.web.isLoading
+        }
+
+        let blockSecond = DispatchSemaphore(value: 0)
+        defer { blockSecond.signal() }
+        errorEngine.blockPath("/second", on: blockSecond)
+
+        let failedNav = errorTab.web.load(URLRequest(url: URL(string: "instant-record://app/second")!))
+        try await wait("provisional /second load reached engine") {
+            errorEngine.requestedPaths.contains("/second") && errorTab.web.isLoading
+        }
+
+        // Stop the provisional load so WebKit reverts web.url back to /orders and clears provisionalNavigation,
+        // then deliver the provisional failure to mirror an error overlay over the earlier committed page.
+        errorTab.web.stopLoading()
+        try await wait("provisional /second stopped and web.url reverted to /orders") {
+            !errorTab.web.isLoading && errorTab.web.url?.path == "/orders"
+        }
+        errorTab.webView(errorTab.web, didFailProvisionalNavigation: failedNav, withError: URLError(.notConnectedToInternet))
+        XCTAssertEqual(errorTab.web.url?.path, "/orders")
+        XCTAssertNotNil(errorTab.failure)
+
+        // Release the blocked first request so the retry of /second succeeds cleanly.
+        blockSecond.signal()
+        let ordersBeforeErrorCrash = errorEngine.requestedPaths.filter { $0 == "/orders" }.count
+        let secondBeforeErrorCrash = errorEngine.requestedPaths.filter { $0 == "/second" }.count
+
+        errorTab.webViewWebContentProcessDidTerminate(errorTab.web)
+        try await wait("crash over error overlay retried failed asked /second") {
+            errorTab.web.url?.path == "/second" && errorTab.signals?.navbar?.title == "Second" && errorTab.failure == nil
+        }
+        XCTAssertEqual(errorEngine.requestedPaths.filter { $0 == "/orders" }.count, ordersBeforeErrorCrash, "must not overwrite asked with stale committed /orders")
+        XCTAssertGreaterThan(errorEngine.requestedPaths.filter { $0 == "/second" }.count, secondBeforeErrorCrash)
+    }
+
     func testAsyncGoAndRedrawnDoNotRetainDeallocatedHybridTab() async throws {
         // Part 1: Async go() does not retain HybridTab across site.settled().
         let goEngine = LocalTestEngine()
@@ -706,6 +794,26 @@ final class HybridTabTests: XCTestCase {
         redrawnGate.signal()
         try await Task.sleep(nanoseconds: 50_000_000)
         #endif
+    }
+}
+
+@MainActor
+private final class CancellingNavigationSpy: NSObject, WKNavigationDelegate {
+    private unowned let target: HybridTab
+    private(set) var allowedURLs: [URL] = []
+
+    init(forwardingTo target: HybridTab) {
+        self.target = target
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        target.webView(webView, decidePolicyFor: navigationAction) { policy in
+            if policy == .allow, let url = navigationAction.request.url {
+                self.allowedURLs.append(url)
+            }
+            // Cancel before WebKit opens any real network socket.
+            decisionHandler(.cancel)
+        }
     }
 }
 

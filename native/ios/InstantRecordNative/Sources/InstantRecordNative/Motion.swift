@@ -10,14 +10,10 @@ enum Motion {
     ]
 
     /// Reduce Motion, outside a view.
+    @MainActor
     static var reduced: Bool {
         #if os(iOS)
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated { UIAccessibility.isReduceMotionEnabled }
-        }
-        return DispatchQueue.main.sync {
-            MainActor.assumeIsolated { UIAccessibility.isReduceMotionEnabled }
-        }
+        UIAccessibility.isReduceMotionEnabled
         #else
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         #endif

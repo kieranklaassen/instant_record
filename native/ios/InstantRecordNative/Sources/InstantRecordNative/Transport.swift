@@ -5,7 +5,9 @@ import Foundation
 /// line and then the response body, or "0\n" when the network failed.
 ///
 /// `prepare` sees every request before it goes: an app adds what says who is
-/// asking there, such as an Authorization header.
+/// asking there, such as an Authorization header. It may run off the main
+/// thread and concurrently across sync, stream, and file requests, so callers
+/// should keep it thread-safe without relying on external locking.
 public struct Transport {
     public static let offline = "0\n"
     let session: URLSession

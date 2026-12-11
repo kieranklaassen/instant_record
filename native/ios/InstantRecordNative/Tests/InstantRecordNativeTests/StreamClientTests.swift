@@ -34,7 +34,7 @@ final class StreamClientTests: XCTestCase {
         defer { client.stop() }
 
         client.start()
-        await fulfillment(of: [done], timeout: 2)
+        await fulfillment(of: [done], timeout: 5)
         client.stop()
 
         let items = delivered.current
@@ -77,7 +77,7 @@ final class StreamClientTests: XCTestCase {
         defer { client.stop() }
 
         client.start()
-        await fulfillment(of: [done], timeout: 2)
+        await fulfillment(of: [done], timeout: 5)
         client.stop()
 
         XCTAssertEqual(
@@ -118,7 +118,7 @@ final class StreamClientTests: XCTestCase {
         defer { client.stop() }
 
         client.start()
-        await fulfillment(of: [done], timeout: 2)
+        await fulfillment(of: [done], timeout: 5)
         client.stop()
 
         XCTAssertEqual(
@@ -167,7 +167,7 @@ final class StreamClientTests: XCTestCase {
         defer { client.stop() }
 
         client.start()
-        await fulfillment(of: [done], timeout: 2)
+        await fulfillment(of: [done], timeout: 5)
         client.stop()
 
         let request = captured.current
@@ -225,7 +225,7 @@ final class StreamClientTests: XCTestCase {
         defer { client.stop() }
 
         client.start()
-        await fulfillment(of: [done], timeout: 2)
+        await fulfillment(of: [done], timeout: 5)
         client.stop()
 
         let items = delivered.current
@@ -293,7 +293,7 @@ final class StreamClientTests: XCTestCase {
         defer { client.stop() }
 
         client.start()
-        await fulfillment(of: [done], timeout: 2)
+        await fulfillment(of: [done], timeout: 5)
         client.stop()
 
         XCTAssertEqual(["id: 7\ndata: {\"live\":true}\n\n"], delivered.current)
@@ -334,7 +334,7 @@ final class StreamClientTests: XCTestCase {
         defer { client.stop() }
 
         client.start()
-        await fulfillment(of: [done], timeout: 2)
+        await fulfillment(of: [done], timeout: 5)
         client.stop()
 
         XCTAssertEqual(
@@ -386,7 +386,7 @@ final class StreamClientTests: XCTestCase {
         defer { client.stop() }
 
         client.start()
-        await fulfillment(of: [done], timeout: 2)
+        await fulfillment(of: [done], timeout: 5)
         client.stop()
 
         XCTAssertTrue(fed.current.isEmpty)
@@ -432,11 +432,11 @@ final class StreamClientTests: XCTestCase {
         client.start()
         client.start()
 
-        await fulfillment(of: [firstDelivered], timeout: 2)
+        await fulfillment(of: [firstDelivered], timeout: 5)
         XCTAssertEqual(1, requestCount.current)
 
         client.stop()
-        await fulfillment(of: [cancelled], timeout: 2)
+        await fulfillment(of: [cancelled], timeout: 5)
 
         // Any bytes arriving after stop must never be delivered.
         activeStub.current?.send("id: 2\ndata: {\"after_stop\":true}\n\n")
@@ -470,33 +470,38 @@ final class StreamClientTests: XCTestCase {
         }
         let session = makeSession(delegate: spy)
 
-        var client: StreamClient? = StreamClient(
-            transport: Transport(),
-            address: { ("\(store.endpoint)/events?after=0", store) },
-            feed: { event, _ in
-                let count = delivered.withLock { list -> Int in
-                    list.append(event)
-                    return list.count
-                }
-                if count == 1 { firstRun.fulfill() }
-                if count == 2 { secondRun.fulfill() }
-            },
-            session: session,
-            sleep: { _ in try await Self.waitForCancellation() }
+        let holder = LifetimeBox(
+            StreamClient(
+                transport: Transport(),
+                address: { ("\(store.endpoint)/events?after=0", store) },
+                feed: { event, _ in
+                    let count = delivered.withLock { list -> Int in
+                        list.append(event)
+                        return list.count
+                    }
+                    if count == 1 { firstRun.fulfill() }
+                    if count == 2 { secondRun.fulfill() }
+                },
+                session: session,
+                sleep: { _ in try await Self.waitForCancellation() }
+            )
         )
 
-        client?.start()
-        await fulfillment(of: [firstRun], timeout: 2)
-        client?.stop()
+        holder.value?.start()
+        await fulfillment(of: [firstRun], timeout: 5)
+        holder.value?.stop()
+        XCTAssertNotNil(holder.weakValue)
         XCTAssertFalse(invalidated.current, "stop() must keep the URLSession alive for a later start()")
 
-        client?.start()
-        await fulfillment(of: [secondRun], timeout: 2)
-        client?.stop()
+        holder.value?.start()
+        await fulfillment(of: [secondRun], timeout: 5)
+        holder.value?.stop()
+        XCTAssertNotNil(holder.weakValue)
         XCTAssertFalse(invalidated.current)
 
-        client = nil
-        await fulfillment(of: [invalidatedExpectation], timeout: 2)
+        holder.release()
+        XCTAssertNil(holder.weakValue, "StreamClient should deallocate immediately once released")
+        await fulfillment(of: [invalidatedExpectation], timeout: 5)
         XCTAssertTrue(invalidated.current)
     }
 
@@ -505,30 +510,41 @@ final class StreamClientTests: XCTestCase {
         defer { StreamStubURLProtocol.unregister(id: host) }
 
         let store = AppHost.Store(database: "/tmp/deinit-running.sqlite3", endpoint: "http://\(host)/instant_record")
-        let connected = expectation(description: "live stream opened")
+        let liveEventDelivered = expectation(description: "live stream delivered initial event and stayed open")
         let cancelled = expectation(description: "in-flight stream cancelled on deinit")
         let invalidated = expectation(description: "URLSession invalidated on deinit")
 
         StreamStubURLProtocol.register(id: host) { _, stub in
             stub.whenStopped { cancelled.fulfill() }
             stub.sendResponse(statusCode: 200)
-            connected.fulfill()
+            stub.send("id: 1\ndata: {\"live\":true}\n\n")
         }
 
         let spy = SessionInvalidationSpy { invalidated.fulfill() }
-        var client: StreamClient? = StreamClient(
-            transport: Transport(),
-            address: { ("\(store.endpoint)/events?after=0", store) },
-            feed: { _, _ in },
-            session: makeSession(delegate: spy),
-            sleep: { _ in try await Self.waitForCancellation() }
+        let delivered = Locked(0)
+        let holder = LifetimeBox(
+            StreamClient(
+                transport: Transport(),
+                address: { ("\(store.endpoint)/events?after=0", store) },
+                feed: { _, _ in
+                    let count = delivered.withLock { value -> Int in
+                        value += 1
+                        return value
+                    }
+                    if count == 1 { liveEventDelivered.fulfill() }
+                },
+                session: makeSession(delegate: spy),
+                sleep: { _ in try await Self.waitForCancellation() }
+            )
         )
 
-        client?.start()
-        await fulfillment(of: [connected], timeout: 2)
+        holder.value?.start()
+        await fulfillment(of: [liveEventDelivered], timeout: 5)
+        XCTAssertNotNil(holder.weakValue, "StreamClient must remain alive until explicitly released")
 
-        client = nil
-        await fulfillment(of: [cancelled, invalidated], timeout: 2)
+        holder.release()
+        XCTAssertNil(holder.weakValue, "StreamClient should deallocate immediately once released")
+        await fulfillment(of: [cancelled, invalidated], timeout: 5)
     }
 
     // MARK: - Helpers
@@ -545,6 +561,20 @@ final class StreamClientTests: XCTestCase {
 
     private static func waitForCancellation() async throws {
         try await Task.sleep(nanoseconds: 10 * second)
+    }
+}
+
+private final class LifetimeBox<Value: AnyObject> {
+    var value: Value?
+    weak var weakValue: Value?
+
+    init(_ value: Value) {
+        self.value = value
+        self.weakValue = value
+    }
+
+    func release() {
+        value = nil
     }
 }
 

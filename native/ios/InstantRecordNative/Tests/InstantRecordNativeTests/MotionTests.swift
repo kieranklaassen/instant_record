@@ -50,6 +50,11 @@ final class MotionTests: XCTestCase {
     }
 
     @MainActor
+    func testReducedMotionReadsOnMainActor() {
+        _ = Motion.reduced
+    }
+
+    @MainActor
     func testAStyleNamedForSomeOfTheTimeIsNamed() {
         XCTAssertEqual(["when", "color", "padding"], Modified.named("when liked true color red else ink\npadding 4"))
     }

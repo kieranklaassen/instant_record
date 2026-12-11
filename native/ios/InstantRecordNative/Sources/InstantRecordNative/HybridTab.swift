@@ -181,7 +181,7 @@ public final class HybridTab: NSObject, ObservableObject {
     /// now is left as it is, with what is typed, which is put back in one
     /// that can.
     func redrawn() {
-        guard hasCommittedScheme(LocalPages.scheme), let url = web.url, let local = site.local, local.release == nil else { return }
+        guard hasCommittedScheme(LocalPages.scheme), failure == nil, let url = web.url, let local = site.local, local.release == nil else { return }
         let generation = navigationGeneration
         tellRoutes()
         Task { [weak self] in
@@ -460,7 +460,7 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
     }
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        let currentURL = isCommitted ? webView.url : nil
+        let currentURL = isCommitted && failure == nil ? webView.url : nil
         committedURL = nil
         provisionalNavigation = nil
         // It may have had the database on loan.
