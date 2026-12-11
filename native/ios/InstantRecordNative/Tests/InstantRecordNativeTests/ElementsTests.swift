@@ -126,6 +126,7 @@ final class ElementsTests: XCTestCase {
 
     // MARK: - Model.load
 
+    @MainActor
     func testModelLoadRejectsNon2xxAndNonHTTPResponsesAndCleansUpTempFiles() async throws {
         let host = "model-test-\(UUID().uuidString.lowercased()).invalid"
         defer { ModelStubURLProtocol.unregister(host: host) }
@@ -304,30 +305,50 @@ final class ElementsTests: XCTestCase {
     }
 }
 
-private final class ModelStubURLProtocol: URLProtocol, @unchecked Sendable {
-    typealias Handler = @Sendable (URLRequest) -> (URLResponse, Data)
+private final class ModelStubRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [String: ModelStubURLProtocol.Handler] = [:]
 
-    private static let lock = NSLock()
-    private static var handlers: [String: Handler] = [:]
-
-    static func register(host: String, handler: @escaping Handler) {
+    func register(host: String, handler: @escaping ModelStubURLProtocol.Handler) {
         lock.withLock { handlers[host] = handler }
     }
 
-    static func unregister(host: String) {
+    func unregister(host: String) {
         _ = lock.withLock { handlers.removeValue(forKey: host) }
+    }
+
+    func hasHandler(for host: String) -> Bool {
+        lock.withLock { handlers[host] != nil }
+    }
+
+    func handler(for host: String) -> ModelStubURLProtocol.Handler? {
+        lock.withLock { handlers[host] }
+    }
+}
+
+private final class ModelStubURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest) -> (URLResponse, Data)
+
+    private static let registry = ModelStubRegistry()
+
+    static func register(host: String, handler: @escaping Handler) {
+        registry.register(host: host, handler: handler)
+    }
+
+    static func unregister(host: String) {
+        registry.unregister(host: host)
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
         guard let host = request.url?.host else { return false }
-        return lock.withLock { handlers[host] != nil }
+        return registry.hasHandler(for: host)
     }
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         guard let host = request.url?.host,
-              let handler = Self.lock.withLock({ Self.handlers[host] }) else {
+              let handler = Self.registry.handler(for: host) else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
             return
         }

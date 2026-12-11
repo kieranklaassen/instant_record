@@ -256,7 +256,10 @@ private struct HybridPage: View {
     }
 
     private func segment(_ segments: [PageSignals.Item]) -> Binding<Int> {
-        Binding(get: { segments.firstIndex(where: \.selected) ?? 0 }, set: { page.tap(segments[$0], replace: true) })
+        Binding(get: { segments.firstIndex(where: \.selected) ?? 0 }, set: {
+            guard segments.indices.contains($0) else { return }
+            page.tap(segments[$0], replace: true)
+        })
     }
 
     private func buttons(_ items: [PageSignals.Item]) -> some View {
@@ -336,9 +339,9 @@ private struct Roomy: ViewModifier {
 
 private extension ToolbarItemPlacement {
     #if os(iOS)
-    static let start = ToolbarItemPlacement.topBarLeading
+    static var start: ToolbarItemPlacement { .topBarLeading }
     #else
-    static let start = ToolbarItemPlacement.navigation
+    static var start: ToolbarItemPlacement { .navigation }
     #endif
 }
 

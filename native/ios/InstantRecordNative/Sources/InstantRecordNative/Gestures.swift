@@ -4,24 +4,34 @@ import SwiftUI
 /// node whose kind is the gesture, with the action and `args` it performs.
 /// SwiftUI follows the finger, and Ruby is told once, when it ends.
 enum Touch {
-    private final class Held {
+    private final class Held: Sendable {
         let node: Node?
         init(_ node: Node?) { self.node = node }
     }
 
-    private static let read: NSCache<NSString, Held> = {
-        let cache = NSCache<NSString, Held>()
-        cache.countLimit = 1000
-        return cache
-    }()
+    private final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let storage: NSCache<NSString, Held>
+
+        init(limit: Int) {
+            let cache = NSCache<NSString, Held>()
+            cache.countLimit = limit
+            storage = cache
+        }
+
+        func node(for line: String) -> Node? {
+            let key = line as NSString
+            if let held = lock.withLock({ storage.object(forKey: key) }) { return held.node }
+            let node = try? Node(json: line)
+            lock.withLock { storage.setObject(Held(node), forKey: key) }
+            return node
+        }
+    }
+
+    private static let cache = Cache(limit: 1000)
 
     /// Read once, however often it is drawn.
-    static func read(_ line: String) -> Node? {
-        if let held = read.object(forKey: line as NSString) { return held.node }
-        let node = try? Node(json: line)
-        read.setObject(Held(node), forKey: line as NSString)
-        return node
-    }
+    static func read(_ line: String) -> Node? { cache.node(for: line) }
 
     /// Those of an element.
     static func lines(_ node: Node) -> [Node] { Modified.parse(node.prop("with")).filter { $0.name == "gesture" }.compactMap { read($0.value) } }
@@ -457,7 +467,8 @@ struct DragOrder: View {
     }
 
     private func one(_ item: Node, _ id: String) -> some View {
-        NodeView(node: item, route: route, host: host)
+        let space = space
+        return NodeView(node: item, route: route, host: host)
             .offset(held == id ? offset(id) : .zero)
             .scaleEffect(held == id && !reduced ? 1.03 : 1)
             .shadow(color: .black.opacity(held == id ? 0.2 : 0), radius: 8, y: 4)

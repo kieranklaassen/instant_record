@@ -400,7 +400,7 @@ final class StreamClientTests: XCTestCase {
         let store = AppHost.Store(database: "/tmp/lifecycle.sqlite3", endpoint: "http://\(host)/instant_record")
         let requestCount = Locked(0)
         let delivered = Locked<[String]>([])
-        let activeStub = Locked<StreamStubURLProtocol?>(nil)
+        let activeStub = Locked<StreamStubHandle?>(nil)
         let firstDelivered = expectation(description: "first live event delivered")
         let cancelled = expectation(description: "in-flight stream cancelled by stop")
 
@@ -577,18 +577,74 @@ private final class SessionInvalidationSpy: NSObject, URLSessionDelegate, @unche
     }
 }
 
-private final class StreamStubURLProtocol: URLProtocol, @unchecked Sendable {
-    typealias Handler = @Sendable (URLRequest, StreamStubURLProtocol) -> Void
+private final class StreamStubHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var proto: StreamStubURLProtocol?
+    private var stopped = false
+    private var onStop: (@Sendable () -> Void)?
 
-    private static let registryLock = NSLock()
-    private static var handlers: [String: Handler] = [:]
+    func attach(_ proto: StreamStubURLProtocol) {
+        lock.withLock { self.proto = proto }
+    }
+
+    private var activeProtocol: StreamStubURLProtocol? {
+        lock.withLock { stopped ? nil : proto }
+    }
+
+    func whenStopped(_ action: @escaping @Sendable () -> Void) {
+        let alreadyStopped: Bool = lock.withLock {
+            if stopped { return true }
+            onStop = action
+            return false
+        }
+        if alreadyStopped { action() }
+    }
+
+    func sendResponse(statusCode: Int, headers: [String: String] = ["Content-Type": "text/event-stream"]) {
+        guard let proto = activeProtocol, let url = proto.request.url,
+              let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers)
+        else { return }
+        proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: .notAllowed)
+    }
+
+    func send(_ text: String) {
+        guard let proto = activeProtocol else { return }
+        proto.client?.urlProtocol(proto, didLoad: Data(text.utf8))
+    }
+
+    func finish() {
+        guard let proto = activeProtocol else { return }
+        proto.client?.urlProtocolDidFinishLoading(proto)
+    }
+
+    func fail(_ error: Error = URLError(.networkConnectionLost)) {
+        guard let proto = activeProtocol else { return }
+        proto.client?.urlProtocol(proto, didFailWithError: error)
+    }
+
+    func stop() {
+        let callback: (@Sendable () -> Void)? = lock.withLock {
+            stopped = true
+            proto = nil
+            let cb = onStop
+            onStop = nil
+            return cb
+        }
+        callback?()
+    }
+}
+
+private final class StreamStubURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest, StreamStubHandle) -> Void
+
+    private static let handlers = Locked<[String: Handler]>([:])
 
     static func register(id: String, handler: @escaping Handler) {
-        registryLock.withLock { handlers[id] = handler }
+        handlers.withLock { $0[id] = handler }
     }
 
     static func unregister(id: String) {
-        registryLock.withLock { _ = handlers.removeValue(forKey: id) }
+        handlers.withLock { _ = $0.removeValue(forKey: id) }
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
@@ -599,65 +655,22 @@ private final class StreamStubURLProtocol: URLProtocol, @unchecked Sendable {
         request
     }
 
-    private let stateLock = NSLock()
-    private var stopped = false
-    private var onStop: (@Sendable () -> Void)?
-
-    private var isStopped: Bool {
-        stateLock.withLock { stopped }
-    }
-
-    func whenStopped(_ action: @escaping @Sendable () -> Void) {
-        let alreadyStopped: Bool = stateLock.withLock {
-            if stopped { return true }
-            onStop = action
-            return false
-        }
-        if alreadyStopped { action() }
-    }
-
-    func sendResponse(statusCode: Int, headers: [String: String] = ["Content-Type": "text/event-stream"]) {
-        guard !isStopped, let url = request.url,
-              let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers)
-        else { return }
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-    }
-
-    func send(_ text: String) {
-        guard !isStopped else { return }
-        client?.urlProtocol(self, didLoad: Data(text.utf8))
-    }
-
-    func finish() {
-        guard !isStopped else { return }
-        client?.urlProtocolDidFinishLoading(self)
-    }
-
-    func fail(_ error: Error = URLError(.networkConnectionLost)) {
-        guard !isStopped else { return }
-        client?.urlProtocol(self, didFailWithError: error)
-    }
+    private let handle = StreamStubHandle()
 
     override func startLoading() {
+        handle.attach(self)
         guard let host = request.url?.host else {
-            fail(URLError(.badURL))
+            handle.fail(URLError(.badURL))
             return
         }
-        let handler = Self.registryLock.withLock { Self.handlers[host] }
-        guard let handler else {
-            fail(URLError(.cannotFindHost))
+        guard let handler = Self.handlers.withLock({ $0[host] }) else {
+            handle.fail(URLError(.cannotFindHost))
             return
         }
-        handler(request, self)
+        handler(request, handle)
     }
 
     override func stopLoading() {
-        let callback: (@Sendable () -> Void)? = stateLock.withLock {
-            stopped = true
-            let cb = onStop
-            onStop = nil
-            return cb
-        }
-        callback?()
+        handle.stop()
     }
 }

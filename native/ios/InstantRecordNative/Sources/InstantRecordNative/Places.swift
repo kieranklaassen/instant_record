@@ -25,11 +25,11 @@ public extension Route {
 
 /// Where a link opens what it names: in the stack it is in, or as a sheet
 /// over it. Set by whoever draws the stack.
-struct Opens {
-    var push: ((Route) -> Void)?
-    var sheet: ((Route) -> Void)?
+struct Opens: Sendable {
+    var push: (@MainActor @Sendable (Route) -> Void)?
+    var sheet: (@MainActor @Sendable (Route) -> Void)?
     /// Puts a place in the top one's place. Without one, in the app's first.
-    var replace: ((Route) -> Void)?
+    var replace: (@MainActor @Sendable (Route) -> Void)?
 }
 
 private struct OpensKey: EnvironmentKey { static let defaultValue = Opens() }
