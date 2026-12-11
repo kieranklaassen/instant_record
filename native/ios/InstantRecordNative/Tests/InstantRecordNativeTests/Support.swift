@@ -1,4 +1,8 @@
 import Foundation
+import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 @testable import InstantRecordNative
 
 /// A clock the test turns by hand. It holds at most one planned block, as the
@@ -186,3 +190,55 @@ final class FakeEngine: Engine {
         return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"\(name)\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(items.joined(separator: ","))]}"
     }
 }
+
+func makeNode(
+    _ kind: String,
+    id: String = "",
+    text: String = "",
+    action: String = "",
+    params: [String: String] = [:],
+    args: [String: String] = [:],
+    props: [String: String] = [:],
+    children: [Node] = []
+) -> Node {
+    Node(kind: kind, id: id, text: text, action: action, params: params, args: args, props: props, children: children)
+}
+
+func makeHost(views: Screens = Screens(), engine: Engine = FakeEngine()) -> AppHost {
+    AppHost(
+        engine: engine,
+        root: Route("mailbox", ["member": "maya", "inbox": "support"]),
+        views: views,
+        store: { _ in AppHost.Store(database: "", endpoint: "") },
+        exchange: { _ in "200\n" },
+        clock: ManualClock(),
+        reachability: ManualReachability()
+    )
+}
+
+#if os(macOS)
+@MainActor
+func hostInWindow<V: View>(
+    _ view: V,
+    width: CGFloat = 390,
+    height: CGFloat = 600,
+    fixedHeight: Bool = false
+) -> (window: NSWindow, hosting: NSHostingView<AnyView>) {
+    let sized = fixedHeight
+        ? AnyView(view.frame(width: width, height: height))
+        : AnyView(view.frame(width: width))
+    let hosting = NSHostingView(rootView: sized)
+    hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+    let window = NSWindow(
+        contentRect: hosting.frame,
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: false
+    )
+    window.contentView = hosting
+    hosting.layoutSubtreeIfNeeded()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+    hosting.layoutSubtreeIfNeeded()
+    return (window, hosting)
+}
+#endif

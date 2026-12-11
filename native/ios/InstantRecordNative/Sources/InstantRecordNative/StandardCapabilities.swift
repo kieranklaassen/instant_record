@@ -26,7 +26,7 @@ extension Capabilities {
             return ["system": system, "kind": kind, "version": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
                     "locale": Locale.current.identifier, "timeZone": TimeZone.current.identifier, "lowPower": ProcessInfo.processInfo.isLowPowerModeEnabled]
         }
-        add("network.status") { _ in await Network.status() }
+        add("network.status") { _ in try await Network.status() }
         add("haptics.play") { arguments in
             Haptics.play(arguments["style"] ?? "success")
             return [:]
@@ -77,8 +77,8 @@ extension Capabilities {
         add("torch.set") { arguments in
             guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { throw Failure("This device has no torch") }
             try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
             device.torchMode = arguments["on"] == "true" ? .on : .off
-            device.unlockForConfiguration()
             return [:]
         }
         #endif
@@ -103,7 +103,7 @@ extension Capabilities {
             }
         case .keychain:
             add("keychain.set") { try Keychain.set(Self.named($0), $0["value"] ?? ""); return [:] }
-            add("keychain.get") { Keychain.get(try Self.named($0)).map { ["value": $0] } ?? [:] }
+            add("keychain.get") { try Keychain.get(Self.named($0)).map { ["value": $0] } ?? [:] }
             add("keychain.delete") { try Keychain.delete(Self.named($0)); return [:] }
         case .location:
             add("location.current") { _ in
@@ -120,12 +120,13 @@ extension Capabilities {
                 content.body = arguments["body"] ?? ""
                 content.sound = .default
                 let trigger = UNTimeIntervalNotificationTrigger(timeInterval: Self.notificationDelay(arguments["seconds"]), repeats: false)
-                let id = arguments["id"] ?? UUID().uuidString
+                let id = Self.scheduleNotificationID(arguments["id"])
                 try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
                 return ["id": id]
             }
             add("notifications.cancel") { arguments in
-                UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [arguments["id"] ?? ""])
+                let id = try Self.cancelNotificationID(arguments["id"])
+                UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
                 return [:]
             }
         case .recording:
@@ -147,6 +148,22 @@ extension Capabilities {
     static func notificationDelay(_ raw: String?) -> TimeInterval {
         guard let value = Double(raw ?? ""), value.isFinite else { return 1 }
         return max(1, value)
+    }
+
+    static func scheduleNotificationID(_ raw: String?) -> String {
+        nonBlank(raw) ?? UUID().uuidString
+    }
+
+    static func cancelNotificationID(_ raw: String?) throws -> String {
+        guard let id = nonBlank(raw) else {
+            throw Failure("notifications.cancel needs an id")
+        }
+        return id
+    }
+
+    private static func nonBlank(_ raw: String?) -> String? {
+        guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return raw
     }
 
     private static func named(_ arguments: Arguments) throws -> String {
@@ -171,14 +188,66 @@ enum Haptics {
     }
 }
 
-private enum Network {
-    static func status() async -> [String: Any] {
-        let monitor = NWPathMonitor()
-        for await path in monitor {
-            let kind = path.usesInterfaceType(.wifi) ? "wifi" : path.usesInterfaceType(.cellular) ? "cellular" : "other"
-            return ["online": path.status == .satisfied, "kind": kind, "expensive": path.isExpensive]
+enum Network {
+    struct Snapshot: Sendable, Equatable {
+        let satisfied: Bool
+        let kind: String
+        let expensive: Bool
+
+        static let offline = Snapshot(satisfied: false, kind: "other", expensive: false)
+
+        init(satisfied: Bool, kind: String, expensive: Bool) {
+            self.satisfied = satisfied
+            self.kind = kind
+            self.expensive = expensive
         }
-        return ["online": false]
+
+        init(path: NWPath) {
+            self.satisfied = path.status == .satisfied
+            self.kind = path.usesInterfaceType(.wifi) ? "wifi" : path.usesInterfaceType(.cellular) ? "cellular" : "other"
+            self.expensive = path.isExpensive
+        }
+
+        var dictionary: [String: Any] {
+            ["online": satisfied, "kind": kind, "expensive": expensive]
+        }
+    }
+
+    @MainActor
+    static func status() async throws -> [String: Any] {
+        try Task.checkCancellation()
+        let monitor = NWPathMonitor()
+        return try await firstSnapshot(from: monitor, cancel: { monitor.cancel() }, map: { Snapshot(path: $0) }).dictionary
+    }
+
+    @MainActor
+    static func status<S: AsyncSequence & Sendable>(
+        stream: S,
+        cancel: @escaping @Sendable () -> Void
+    ) async throws -> [String: Any] where S.Element == Snapshot {
+        try await firstSnapshot(from: stream, cancel: cancel, map: { $0 }).dictionary
+    }
+
+    private static func firstSnapshot<S: AsyncSequence & Sendable>(
+        from stream: S,
+        cancel: @escaping @Sendable () -> Void,
+        map: @Sendable (S.Element) -> Snapshot
+    ) async throws -> Snapshot {
+        if Task.isCancelled {
+            cancel()
+            throw CancellationError()
+        }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            defer { cancel() }
+            for try await element in stream {
+                return map(element)
+            }
+            try Task.checkCancellation()
+            return .offline
+        } onCancel: {
+            cancel()
+        }
     }
 }
 
@@ -242,6 +311,7 @@ final class Sound {
     private(set) var player: (any Player)?
     private let voice = AVSpeechSynthesizer()
     private var recorder: (any Recorder)?
+    private var startingRecording = false
 
     private let makePlayer: @MainActor (URL, Bool) -> any Player
     private let requestAudioAccess: @MainActor () async -> Bool
@@ -301,7 +371,13 @@ final class Sound {
     func hush() { voice.stopSpeaking(at: .immediate) }
 
     func record() async throws {
-        guard await requestAudioAccess() else { throw Capabilities.Failure("The microphone is not allowed") }
+        guard !startingRecording else { throw Capabilities.Failure("Recording is already starting") }
+        try Task.checkCancellation()
+        startingRecording = true
+        defer { startingRecording = false }
+        let allowed = await requestAudioAccess()
+        try Task.checkCancellation()
+        guard allowed else { throw Capabilities.Failure("The microphone is not allowed") }
         discardRecording()
         #if os(iOS)
         try AVAudioSession.sharedInstance().setCategory(.playAndRecord, options: .defaultToSpeaker)
@@ -330,63 +406,158 @@ final class Sound {
     }
 }
 
-private enum Keychain {
+@MainActor
+enum Keychain {
+    struct Store {
+        let add: ([CFString: Any]) -> OSStatus
+        let update: ([CFString: Any], [CFString: Any]) -> OSStatus
+        let copyMatching: ([CFString: Any]) -> (OSStatus, Data?)
+        let delete: ([CFString: Any]) -> OSStatus
+
+        static var system: Store {
+            Store(
+                add: { SecItemAdd($0 as CFDictionary, nil) },
+                update: { SecItemUpdate($0 as CFDictionary, $1 as CFDictionary) },
+                copyMatching: { query in
+                    var found: CFTypeRef?
+                    let status = SecItemCopyMatching(query as CFDictionary, &found)
+                    return (status, found as? Data)
+                },
+                delete: { SecItemDelete($0 as CFDictionary) }
+            )
+        }
+    }
+
     // A service of its own, so that a page cannot read what the app keeps.
     private static func query(_ name: String) -> [CFString: Any] {
         [kSecClass: kSecClassGenericPassword, kSecAttrService: "instant-record-capabilities", kSecAttrAccount: name]
     }
 
-    static func set(_ name: String, _ value: String) throws {
-        SecItemDelete(query(name) as CFDictionary)
-        var item = query(name)
-        item[kSecValueData] = Data(value.utf8)
-        item[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(item as CFDictionary, nil)
-        guard status == errSecSuccess else { throw Capabilities.Failure("The keychain answered \(status)") }
+    static func set(_ name: String, _ value: String, store: Store = .system) throws {
+        let match = query(name)
+        let attributes: [CFString: Any] = [
+            kSecValueData: Data(value.utf8),
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = store.update(match, attributes)
+        if updateStatus == errSecSuccess { return }
+        guard updateStatus == errSecItemNotFound else {
+            throw Capabilities.Failure("The keychain answered \(updateStatus)")
+        }
+        let item = match.merging(attributes) { _, new in new }
+        let addStatus = store.add(item)
+        if addStatus == errSecSuccess { return }
+        if addStatus == errSecDuplicateItem {
+            let retryStatus = store.update(match, attributes)
+            guard retryStatus == errSecSuccess else {
+                throw Capabilities.Failure("The keychain answered \(retryStatus)")
+            }
+            return
+        }
+        throw Capabilities.Failure("The keychain answered \(addStatus)")
     }
 
-    static func get(_ name: String) -> String? {
+    static func get(_ name: String, store: Store = .system) throws -> String? {
         var item = query(name)
         item[kSecReturnData] = true
-        var found: CFTypeRef?
-        guard SecItemCopyMatching(item as CFDictionary, &found) == errSecSuccess else { return nil }
-        return (found as? Data).map { String(decoding: $0, as: UTF8.self) }
+        item[kSecMatchLimit] = kSecMatchLimitOne
+        let (status, data) = store.copyMatching(item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else {
+            throw Capabilities.Failure("The keychain answered \(status)")
+        }
+        return data.map { String(decoding: $0, as: UTF8.self) }
     }
 
-    static func delete(_ name: String) throws {
-        let status = SecItemDelete(query(name) as CFDictionary)
-        guard [errSecSuccess, errSecItemNotFound].contains(status) else { throw Capabilities.Failure("The keychain answered \(status)") }
+    static func delete(_ name: String, store: Store = .system) throws {
+        let status = store.delete(query(name))
+        guard [errSecSuccess, errSecItemNotFound].contains(status) else {
+            throw Capabilities.Failure("The keychain answered \(status)")
+        }
     }
 }
 
 /// Where the device is, once. It keeps itself until it has an answer.
 @MainActor
-private final class Locator: NSObject, @preconcurrency CLLocationManagerDelegate {
-    private let manager = CLLocationManager()
+final class Locator: NSObject, @preconcurrency CLLocationManagerDelegate {
+    @MainActor
+    protocol Client: AnyObject {
+        var authorizationStatus: CLAuthorizationStatus { get }
+        func attach(_ delegate: CLLocationManagerDelegate?)
+        func requestWhenInUseAuthorization()
+        func requestLocation()
+        func cancelLocation()
+    }
+
+    @MainActor
+    private final class SystemClient: Client {
+        private let manager = CLLocationManager()
+        var authorizationStatus: CLAuthorizationStatus { manager.authorizationStatus }
+        func attach(_ delegate: CLLocationManagerDelegate?) { manager.delegate = delegate }
+        func requestWhenInUseAuthorization() { manager.requestWhenInUseAuthorization() }
+        func requestLocation() { manager.requestLocation() }
+        func cancelLocation() { manager.stopUpdatingLocation() }
+    }
+
+    private let client: any Client
     private var answer: CheckedContinuation<CLLocation, Error>?
     private var kept: Locator?
+    private var requestedLocation = false
+
+    init(client: (any Client)? = nil) {
+        self.client = client ?? SystemClient()
+        super.init()
+    }
 
     func current() async throws -> CLLocation {
-        try await withCheckedThrowingContinuation { answer in
-            self.answer = answer
-            kept = self
-            manager.delegate = self
-            if manager.authorizationStatus == .notDetermined { manager.requestWhenInUseAuthorization() } else { begin() }
+        try Task.checkCancellation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { answer in
+                if Task.isCancelled {
+                    answer.resume(throwing: CancellationError())
+                    return
+                }
+                self.answer = answer
+                kept = self
+                client.attach(self)
+                guard self.answer != nil else { return }
+                if client.authorizationStatus == .notDetermined {
+                    client.requestWhenInUseAuthorization()
+                } else {
+                    begin()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.end(.failure(CancellationError()))
+            }
         }
     }
 
     private func begin() {
-        switch manager.authorizationStatus {
+        guard answer != nil else { return }
+        switch client.authorizationStatus {
         case .notDetermined: break
         case .denied, .restricted: end(.failure(Capabilities.Failure("Location is not allowed")))
-        default: manager.requestLocation()
+        default:
+            guard !requestedLocation else { return }
+            requestedLocation = true
+            client.requestLocation()
         }
     }
 
-    private func end(_ result: Result<CLLocation, Error>) {
-        answer?.resume(with: result)
-        answer = nil
+    private func cleanup() {
+        requestedLocation = false
+        client.cancelLocation()
+        client.attach(nil)
         kept = nil
+    }
+
+    private func end(_ result: Result<CLLocation, Error>) {
+        guard let pending = answer else { return }
+        answer = nil
+        cleanup()
+        pending.resume(with: result)
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) { if answer != nil { begin() } }

@@ -327,4 +327,208 @@ final class TypedContractsTests: XCTestCase {
 
         XCTAssertEqual([], failures.all)
     }
+
+    func testNativeWireDoubleNormalizesNegativeZeroAndPreservesNonFiniteForDownstreamValidation() throws {
+        XCTAssertEqual("3.5", NativeWire.encode(3.5))
+        XCTAssertEqual("-2.25", NativeWire.encode(-2.25))
+        XCTAssertEqual("0.0", NativeWire.encode(0.0))
+        XCTAssertEqual("0.0", NativeWire.encode(-0.0))
+        XCTAssertEqual("nan", NativeWire.encode(Double.nan))
+        XCTAssertEqual("inf", NativeWire.encode(Double.infinity))
+        XCTAssertEqual("-inf", NativeWire.encode(-Double.infinity))
+
+        struct MetricProps: Decodable, Equatable {
+            let value: Double
+        }
+        for sample in [0.0, -0.0, 3.5, -2.25] {
+            let wire = NativeWire.encode(sample)
+            let node = try Node(json: Self.node("swift", text: "Metric", [
+                Self.node("prop", text: wire, props: ["name": "value", "type": "float"]),
+            ]))
+            let decoded = try Props(node).decode(MetricProps.self)
+            XCTAssertTrue(decoded.value.isFinite)
+            XCTAssertEqual(decoded.value, sample == 0 ? 0 : sample)
+            if sample == 0 {
+                XCTAssertFalse(decoded.value.sign == .minus)
+            }
+        }
+        for (sample, expectedWire) in [(Double.nan, "nan"), (Double.infinity, "inf"), (-Double.infinity, "-inf")] {
+            let wire = NativeWire.encode(sample)
+            XCTAssertEqual(wire, expectedWire)
+            let node = try Node(json: Self.node("swift", text: "Metric", [
+                Self.node("prop", text: wire, props: ["name": "value", "type": "float"]),
+            ]))
+            XCTAssertThrowsError(try Props(node).decode(MetricProps.self)) { error in
+                XCTAssertEqual(
+                    PropsDecodingError.invalidValue(name: "value", expected: "float", actual: expectedWire),
+                    error as? PropsDecodingError
+                )
+            }
+        }
+    }
+
+    func testPropsDecodeReportsQualifiedErrorPathsAndConformsToSendable() async throws {
+        for badFloat in ["nan", "inf", "-inf", "1e999", "not-a-float"] {
+            let node = try Node(json: Self.node("swift", text: "Metric", [
+                Self.node("prop", text: badFloat, props: ["name": "ratio", "type": "float"]),
+            ]))
+            XCTAssertThrowsError(try Props(node).jsonObject()) { error in
+                XCTAssertEqual(
+                    PropsDecodingError.invalidValue(name: "ratio", expected: "float", actual: badFloat),
+                    error as? PropsDecodingError
+                )
+            }
+        }
+
+        let badNested = try Node(json: Self.node("swift", text: "SampleView", [
+            Self.node("record", props: ["name": "sender"], [
+                Self.node("prop", text: "maybe", props: ["name": "verified", "type": "bool"]),
+            ]),
+        ]))
+        XCTAssertThrowsError(try Props(badNested).jsonObject()) { error in
+            XCTAssertEqual(
+                PropsDecodingError.invalidValue(name: "sender.verified", expected: "bool", actual: "maybe"),
+                error as? PropsDecodingError
+            )
+        }
+
+        let badRecordList = try Node(json: Self.node("swift", text: "SampleView", [
+            Self.node("props", props: ["name": "items"], [
+                Self.node("record", [
+                    Self.node("prop", text: "inf", props: ["name": "score", "type": "float"]),
+                ]),
+            ]),
+        ]))
+        XCTAssertThrowsError(try Props(badRecordList).jsonObject()) { error in
+            XCTAssertEqual(
+                PropsDecodingError.invalidValue(name: "items[0].score", expected: "float", actual: "inf"),
+                error as? PropsDecodingError
+            )
+        }
+
+        let badScalarList = try Node(json: Self.node("swift", text: "SampleView", [
+            Self.node("props", props: ["name": "scores"], [
+                Self.node("prop", text: "1", props: ["type": "int"]),
+                Self.node("prop", text: "two", props: ["type": "int"]),
+            ]),
+        ]))
+        XCTAssertThrowsError(try Props(badScalarList).jsonObject()) { error in
+            XCTAssertEqual(
+                PropsDecodingError.invalidValue(name: "scores[1]", expected: "int", actual: "two"),
+                error as? PropsDecodingError
+            )
+        }
+
+        let detachedError = await Task.detached {
+            PropsDecodingError.invalidValue(name: "ratio", expected: "float", actual: "nan")
+        }.value
+        XCTAssertEqual(detachedError.errorDescription, "Prop ratio expected float, got nan")
+    }
+
+    #if os(macOS)
+    private final class InitCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func reset() { lock.withLock { count = 0 } }
+        func increment() { lock.withLock { count += 1 } }
+        var value: Int { lock.withLock { count } }
+    }
+
+    @Observable
+    final class CountingState: NativePropsState {
+        typealias Props = SampleProps
+
+        private(set) var unreadCount: Int
+        private(set) var applyCount = 0
+        @ObservationIgnored private let actions: TypedActions<SampleAction>
+        @ObservationIgnored private static let counter = InitCounter()
+
+        static func resetInitCount() { counter.reset() }
+        static var initCount: Int { counter.value }
+
+        init(props: SampleProps, actions: TypedActions<SampleAction>) {
+            Self.counter.increment()
+            self.unreadCount = props.unreadCount
+            self.actions = actions
+        }
+
+        func apply(_ props: SampleProps) {
+            applyCount += 1
+            unreadCount = props.unreadCount
+        }
+
+        func send(_ action: SampleAction) {
+            actions.send(action)
+        }
+    }
+
+    @MainActor
+    func testNativeStateHostInitializesOnceAcrossRedrawsAppliesInPlaceAndResetsOnRouteChange() throws {
+        CountingState.resetInitCount()
+        let engine = FakeEngine()
+        var observed: [CountingState] = []
+        var views = Screens()
+        views.register(state: CountingState.self) { state in
+            observed.append(state)
+            return Text("\(state.unreadCount)")
+        }
+
+        let appHost = host(views, engine: engine)
+        let routeA = Route("mailbox", ["member": "maya"])
+        let routeB = Route("mailbox", ["member": "alex"])
+
+        let (window, hosting) = hostInWindow(
+            NodeView(node: try sampleNode(unread: "4"), route: routeA, host: appHost),
+            width: 300,
+            height: 200,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+
+        let initial = try XCTUnwrap(observed.last)
+        XCTAssertEqual(CountingState.initCount, 1)
+        XCTAssertEqual(initial.unreadCount, 4)
+
+        hosting.rootView = AnyView(NodeView(node: try sampleNode(unread: "11"), route: routeA, host: appHost).frame(width: 300, height: 200))
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(CountingState.initCount, 1, "NativeStateHost must not re-instantiate state on same-route redraws")
+        XCTAssertTrue(observed.last === initial, "Same state instance must be preserved across redraws")
+        XCTAssertEqual(initial.unreadCount, 11)
+        XCTAssertEqual(initial.applyCount, 1)
+
+        hosting.rootView = AnyView(NodeView(node: try sampleNode(unread: "2"), route: routeB, host: appHost).frame(width: 300, height: 200))
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+
+        let replaced = try XCTUnwrap(observed.last)
+        XCTAssertEqual(CountingState.initCount, 2)
+        XCTAssertFalse(replaced === initial)
+        XCTAssertEqual(replaced.unreadCount, 2)
+
+        replaced.send(.archive(id: "m5"))
+        appHost.settle()
+        XCTAssertEqual(["action mailbox member=alex archive id=m5"], engine.calls.filter { $0.hasPrefix("action") })
+
+        let secondEngine = FakeEngine()
+        let secondHost = host(views, engine: secondEngine)
+        hosting.rootView = AnyView(NodeView(node: try sampleNode(unread: "7"), route: routeB, host: secondHost).frame(width: 300, height: 200))
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+
+        let rebound = try XCTUnwrap(observed.last)
+        XCTAssertEqual(CountingState.initCount, 3)
+        XCTAssertFalse(rebound === replaced)
+        XCTAssertEqual(rebound.unreadCount, 7)
+
+        rebound.send(.archive(id: "m8"))
+        secondHost.settle()
+        XCTAssertEqual(["action mailbox member=alex archive id=m8"], secondEngine.calls.filter { $0.hasPrefix("action") })
+        XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("action") }.count)
+    }
+    #endif
 }
