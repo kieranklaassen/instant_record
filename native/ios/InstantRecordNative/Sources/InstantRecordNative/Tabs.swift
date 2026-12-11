@@ -6,18 +6,51 @@ import SwiftUI
 struct RootTabs: View {
     @ObservedObject var host: AppHost
     let tabs: Node
+    @State private var tokens = TabTokens()
 
     var body: some View {
         let name = tabs.prop("name")
         let route = host.root
+        let items = Self.keyed(tabs.children(of: "tab"))
+        let keys = items.map(\.key)
         TabView(selection: Binding(get: { host.local(name, on: route) }, set: { host.write($0, to: name, on: route, moving: false) })) {
-            ForEach(Node.keyed(tabs.children(of: "tab"))) { keyed in
-                TabStack(tab: keyed.node, host: host, shown: host.local(name, on: route) == keyed.node.prop("value"))
+            ForEach(items) { keyed in
+                TabStack(tab: keyed.node, host: host, token: tokens.entry(for: keyed.key), shown: host.local(name, on: route) == keyed.node.prop("value"))
                     .tabItem { Label(keyed.node.text, systemImage: Icons.symbol(keyed.node.prop("image"))) }
                     .tag(keyed.node.prop("value"))
             }
         }
         .modifier(MinimizedBar())
+        .onAppear { tokens.restore(to: host) }
+        .onChange(of: keys) { _, now in tokens.prune(keeping: Set(now), from: host) }
+        .onDisappear { tokens.clear(from: host) }
+    }
+
+    /// Stable identities for each tab: `id` when set, else `value`, falling
+    /// back to position only when both are empty, with duplicate keys
+    /// disambiguated so `ForEach` and `TabTokens` never collide.
+    static func keyed(_ nodes: [Node]) -> [Node.Keyed] {
+        var counts: [String: Int] = [:]
+        var used: Set<String> = []
+        return nodes.enumerated().map { offset, node in
+            let base: String
+            if !node.id.isEmpty {
+                base = node.id
+            } else if !node.prop("value").isEmpty {
+                base = node.prop("value")
+            } else {
+                base = "#\(offset)"
+            }
+            var count = counts[base, default: 0] + 1
+            var key = count == 1 ? base : "\(base)#\(count)"
+            while used.contains(key) {
+                count += 1
+                key = "\(base)#\(count)"
+            }
+            counts[base] = count
+            used.insert(key)
+            return Node.Keyed(key: key, node: node)
+        }
     }
 
     /// The tab view a screen's body is, if it is one.
@@ -27,15 +60,57 @@ struct RootTabs: View {
     }
 }
 
+/// Owned by `RootTabs` because switching tabs fires each tab's `onDisappear`
+/// while `TabView` stays mounted; teardown and dropped tabs clear `AppHost`.
+private final class TabTokens {
+    final class Entry {
+        var routes: [Route] = []
+        var id: ObjectIdentifier { ObjectIdentifier(self) }
+
+        func record(_ routes: [Route], on host: AppHost) {
+            self.routes = routes
+            host.visited(routes, in: id)
+        }
+    }
+
+    private var byKey: [String: Entry] = [:]
+
+    func entry(for key: String) -> Entry {
+        if let existing = byKey[key] { return existing }
+        let entry = Entry()
+        byKey[key] = entry
+        return entry
+    }
+
+    func prune(keeping keys: Set<String>, from host: AppHost) {
+        for key in Array(byKey.keys) where !keys.contains(key) {
+            if let removed = byKey.removeValue(forKey: key) {
+                host.visited([], in: removed.id)
+            }
+        }
+    }
+
+    func clear(from host: AppHost) {
+        for entry in byKey.values {
+            host.visited([], in: entry.id)
+        }
+    }
+
+    func restore(to host: AppHost) {
+        for entry in byKey.values where !entry.routes.isEmpty {
+            host.visited(entry.routes, in: entry.id)
+        }
+    }
+}
+
 /// One tab: what it holds, with the screens its rows open pushed over it.
 /// They are on show, and kept up to date, while the tab is not.
 private struct TabStack: View {
     let tab: Node
     @ObservedObject var host: AppHost
+    let token: TabTokens.Entry
     /// The tab on show takes what a link opens, which the host pushes.
     let shown: Bool
-    private final class Token {}
-    @State private var token = Token()
     @State private var path: [Route] = []
 
     var body: some View {
@@ -49,7 +124,7 @@ private struct TabStack: View {
         }
         .modifier(ZoomStack())
         .environment(\.opens, Opens(push: { path.append($0) }, sheet: { host.sheet = $0 }))
-        .onChange(of: path) { _, now in host.visited(now, in: ObjectIdentifier(token)) }
+        .onChange(of: path) { _, now in token.record(now, on: host) }
         .onChange(of: host.path, initial: true) { _, now in
             guard shown, !now.isEmpty else { return }
             path = now
