@@ -59,12 +59,16 @@ public struct Theme {
     /// for one of the three whatever the style ("title", "ui", "reading"),
     /// as for figures set large in the interface's face.
     func font(_ style: Font.TextStyle, reading: Bool = false, face: String? = nil) -> Font? {
-        let titled: Set<Font.TextStyle> = [.largeTitle, .title, .title2, .title3, .headline]
-        let named = switch face {
+        guard titleFont != nil || uiFont != nil || readingFont != nil else { return nil }
+        let named: String? = switch face {
         case "title": titleFont ?? uiFont
         case "ui": uiFont
         case "reading": readingFont
-        default: titled.contains(style) ? titleFont ?? uiFont : reading ? readingFont : uiFont
+        default:
+            switch style {
+            case .largeTitle, .title, .title2, .title3, .headline: titleFont ?? uiFont
+            default: reading ? readingFont : uiFont
+            }
         }
         guard let named else { return nil }
         return .custom(named, size: Self.size(style), relativeTo: style)

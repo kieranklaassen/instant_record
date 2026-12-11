@@ -54,6 +54,16 @@ final class ThemeTests: XCTestCase {
         XCTAssertNil(theme.font(.body, reading: true))
     }
 
+    func testReadingFontAloneAppliesOnlyToReadingTextOrExplicitReadingFace() {
+        var theme = Theme()
+        theme.readingFont = "Reading"
+
+        XCTAssertEqual(Font.custom("Reading", size: 17, relativeTo: .body), theme.font(.body, reading: true))
+        XCTAssertEqual(Font.custom("Reading", size: 28, relativeTo: .title), theme.font(.title, face: "reading"))
+        XCTAssertNil(theme.font(.headline))
+        XCTAssertNil(theme.font(.caption))
+    }
+
     func testCoraSetsItsPaperAndItsTwoFaces() {
         let theme = Theme.cora
 
