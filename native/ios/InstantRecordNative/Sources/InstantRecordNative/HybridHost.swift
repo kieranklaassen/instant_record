@@ -111,7 +111,7 @@ public final class HybridHost: ObservableObject {
             #endif
             await site.heed(releases, mount: mount, prepare: prepare)
             await site.retire(releases, mount: mount, prepare: prepare)
-            update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app] in app?.status.pending ?? 0 })
+            update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app = self.app] in app?.status.pending ?? 0 })
             await releases.tell()
         }
     }
