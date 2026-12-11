@@ -26,6 +26,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `align` | `leading`, `trailing`, `center` |
 | `tracking` | a number |
 | `line-spacing` | a number |
+| `line-height` | `normal`, `tight`, `loose`, `variable`, `multiple` with a positive factor, `exact` with positive points, or `leading` with a non-negative increase |
 | `case` | `upper`, `lower` |
 | `monospaced` | no value |
 | `selectable` | no value |
@@ -65,7 +66,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `color` | a colour |
 | `background` | a colour |
 | `tint` | a colour, or nothing |
-| `border` | a colour, or nothing |
+| `border` | a colour with an optional width, or `rectangle` with an optional colour and width, or nothing |
 | `corner` | a number, or four non-negative numbers (`topLeading topTrailing bottomTrailing bottomLeading`), or nothing |
 | `shadow` | a number, or nothing |
 | `blur` | a number, or nothing |
@@ -74,6 +75,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `material` | no value |
 | `clip` | `capsule`, `circle`, or nothing |
 | `mask` | `capsule`, `circle`, or `rounded` with an optional corner radius |
+| `container-shape` | `capsule`, `circle`, `rectangle`, or `rounded` with an optional corner radius |
 | `saturation` | a number |
 | `contrast` | a number |
 | `brightness` | a number |
@@ -167,6 +169,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | Name | Value |
 |---|---|
 | `anchor` | `top`, `bottom`, `leading`, `trailing`, `center` |
+| `copyable` | words |
 | `draggable` | words |
 | `subtitle` | words |
 | `scheme` | `dark`, `light` |

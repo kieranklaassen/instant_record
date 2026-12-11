@@ -639,4 +639,29 @@ class NativeScreenTest < ActiveSupport::TestCase
     assert_equal ["grid", { "width" => "150" }], [vertical.kind, vertical.props]
     assert_equal ["grid", { "width" => "120", "axis" => "horizontal" }], [horizontal.kind, horizontal.props]
   end
+
+  test "shape_view supports container style alongside container-shape, copyable, border and line-height styles" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        stack do
+          shape_view("container", color: "tint", width: "40", height: "40")
+            .styled("border", "rectangle red 2")
+          text("Order #42")
+            .styled("copyable", "Order #42")
+            .styled("line-height", "multiple 1.4")
+        end.styled("container-shape", "rounded 16")
+      end
+    end
+
+    stack_node = screen.new.render.children.sole
+    shape_node, text_node = stack_node.children
+    assert_empty told
+    assert_equal "container-shape rounded 16", stack_node.props["with"]
+    assert_equal ["shape", { "style" => "container", "color" => "tint", "width" => "40", "height" => "40", "with" => "border rectangle red 2" }], [shape_node.kind, shape_node.props]
+    assert_equal "copyable Order #42\nline-height multiple 1.4", text_node.props["with"]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
 end

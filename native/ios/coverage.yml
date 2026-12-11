@@ -18,6 +18,7 @@ views:
     Circle: shape_view, styled clip
     Color: styled color, styled background
     ColorPicker: color_picker
+    ContainerRelativeShape: shape_view
     ContentUnavailableView: empty_state
     ControlGroup: control_group
     DatePicker: date_picker
@@ -73,7 +74,6 @@ views:
   view:
     Canvas: signature_pad draws on one, and no method gives you your own
     ConcentricRectangle:
-    ContainerRelativeShape:
     GeometryReader:
     InsettableShape:
     KeyframeAnimator:
@@ -210,6 +210,7 @@ modifiers:
     blendMode: styled blend
     blur: styled blur
     bold: styled bold
+    border: styled border
     brightness: styled brightness
     buttonBorderShape: styled button-border-shape
     buttonRepeatBehavior: styled button-repeat-behavior
@@ -224,6 +225,7 @@ modifiers:
     containerBackground: styled container-background
     containerCornerOffset: styled container-corner-offset
     containerRelativeFrame: carousel
+    containerShape: styled container-shape
     contentMargins: carousel
     contentShape: styled tap
     contentTransition: styled number, styled content
@@ -231,6 +233,7 @@ modifiers:
     contrast: styled contrast
     controlGroupStyle: styled control-group-style
     controlSize: styled size
+    copyable: styled copyable
     datePickerStyle: styled date-picker-style
     defaultAdaptableTabBarPlacement: styled default-adaptable-tab-bar-placement
     defaultHoverEffect: styled default-hover-effect
@@ -298,6 +301,7 @@ modifiers:
     labelsVisibility: styled labels-visibility
     layoutDirectionBehavior: styled layout-direction-behavior
     layoutPriority: styled priority
+    lineHeight: styled line-height
     lineLimit: styled lines
     lineSpacing: styled line-spacing
     listItemTint: styled list-item-tint
@@ -478,12 +482,9 @@ modifiers:
     alignmentGuide:
     asyncImageURLSession:
     attributedTextFormattingDefinition:
-    border:
     colorEffect:
-    containerShape:
     contentToolbar:
     coordinateSpace:
-    copyable:
     cuttable:
     defaultFocus:
     dialogIcon:
@@ -509,7 +510,6 @@ modifiers:
     highPriorityGesture:
     inspector:
     layerEffect:
-    lineHeight:
     navigationDocument:
     onAppear: "`more` hears of it, and `perform(\"open\")` is the screen's"
     onChange:
@@ -537,7 +537,7 @@ modifiers:
     reorderContainer:
     safeAreaBar:
     sceneAccessory:
-    scrollInputBehavior:
+    scrollInputBehavior: "every ScrollInputKind is watchOS- or visionOS-only"
     searchable: "search_field draws a field in the screen, not in the bar"
     searchFocused:
     searchScopes:

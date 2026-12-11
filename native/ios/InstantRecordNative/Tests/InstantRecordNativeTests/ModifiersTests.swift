@@ -205,8 +205,80 @@ final class ModifiersTests: XCTestCase {
         XCTAssertEqual(Modified.maskShape("rounded -5"), .rounded(0))
         XCTAssertEqual(Modified.maskShape("rounded 8.5"), .rounded(8.5))
 
-        for bad in ["", "   ", "star", "capsule 12", "circle 12", "rounded bad", "rounded nan", "rounded inf", "rounded -inf", "rounded 12 16"] {
+        for bad in ["", "   ", "star", "rectangle", "capsule 12", "circle 12", "rounded bad", "rounded nan", "rounded inf", "rounded -inf", "rounded 12 16"] {
             XCTAssertNil(Modified.maskShape(bad), "Expected nil maskShape for \(bad)")
+        }
+    }
+
+    // MARK: - containerShape
+
+    func testContainerShapeParsesAllInsettableShapesAndRejectsInvalidValues() {
+        XCTAssertEqual(Modified.containerShape("capsule"), .capsule)
+        XCTAssertEqual(Modified.containerShape(" capsule "), .capsule)
+        XCTAssertEqual(Modified.containerShape("circle"), .circle)
+        XCTAssertEqual(Modified.containerShape(" circle "), .circle)
+        XCTAssertEqual(Modified.containerShape("rectangle"), .rectangle)
+        XCTAssertEqual(Modified.containerShape(" rectangle "), .rectangle)
+        XCTAssertEqual(Modified.containerShape("rounded"), .rounded(12))
+        XCTAssertEqual(Modified.containerShape(" rounded "), .rounded(12))
+        XCTAssertEqual(Modified.containerShape("rounded 16"), .rounded(16))
+        XCTAssertEqual(Modified.containerShape(" rounded  16 "), .rounded(16))
+        XCTAssertEqual(Modified.containerShape("rounded 0"), .rounded(0))
+        XCTAssertEqual(Modified.containerShape("rounded -5"), .rounded(0))
+        XCTAssertEqual(Modified.containerShape("rounded 8.5"), .rounded(8.5))
+
+        for bad in ["", "   ", "star", "capsule 12", "circle 12", "rectangle 8", "rounded bad", "rounded nan", "rounded inf", "rounded -inf", "rounded 12 16"] {
+            XCTAssertNil(Modified.containerShape(bad), "Expected nil containerShape for \(bad)")
+        }
+    }
+
+    // MARK: - borderSpec
+
+    func testBorderSpecParsesRoundedAndRectangularBordersWithOptionalWidth() {
+        let theme = Theme.system
+
+        XCTAssertEqual(Modified.borderSpec("", theme: theme), Modified.BorderSpec(color: nil, width: 1, rectangular: false))
+        XCTAssertEqual(Modified.borderSpec("   ", theme: theme), Modified.BorderSpec(color: nil, width: 1, rectangular: false))
+        XCTAssertEqual(Modified.borderSpec("red", theme: theme), Modified.BorderSpec(color: .red, width: 1, rectangular: false))
+        XCTAssertEqual(Modified.borderSpec("tint 2", theme: theme), Modified.BorderSpec(color: theme.tint, width: 2, rectangular: false))
+        XCTAssertEqual(Modified.borderSpec("red 2.5", theme: theme), Modified.BorderSpec(color: .red, width: 2.5, rectangular: false))
+        XCTAssertEqual(Modified.borderSpec("red 0", theme: theme), Modified.BorderSpec(color: .red, width: 0, rectangular: false))
+        XCTAssertEqual(Modified.borderSpec("red -3", theme: theme), Modified.BorderSpec(color: .red, width: 0, rectangular: false))
+        XCTAssertEqual(Modified.borderSpec("red nan", theme: theme), Modified.BorderSpec(color: .red, width: 1, rectangular: false))
+        XCTAssertEqual(Modified.borderSpec("red inf", theme: theme), Modified.BorderSpec(color: .red, width: 1, rectangular: false))
+        XCTAssertEqual(Modified.borderSpec("red wide", theme: theme), Modified.BorderSpec(color: .red, width: 1, rectangular: false))
+        XCTAssertEqual(Modified.borderSpec("unknown", theme: theme), Modified.BorderSpec(color: nil, width: 1, rectangular: false))
+
+        XCTAssertEqual(Modified.borderSpec("rectangle", theme: theme), Modified.BorderSpec(color: nil, width: 1, rectangular: true))
+        XCTAssertEqual(Modified.borderSpec("rectangle 2", theme: theme), Modified.BorderSpec(color: nil, width: 1, rectangular: true))
+        XCTAssertEqual(Modified.borderSpec("rectangle red", theme: theme), Modified.BorderSpec(color: .red, width: 1, rectangular: true))
+        XCTAssertEqual(Modified.borderSpec("rectangle red 3", theme: theme), Modified.BorderSpec(color: .red, width: 3, rectangular: true))
+        XCTAssertEqual(Modified.borderSpec("rectangle #112233 1.5", theme: theme).color?.hex, "#112233")
+        XCTAssertEqual(Modified.borderSpec("rectangle #112233 1.5", theme: theme).width, 1.5)
+        XCTAssertTrue(Modified.borderSpec("rectangle #112233 1.5", theme: theme).rectangular)
+        XCTAssertEqual(Modified.borderSpec("rectangle red -2", theme: theme), Modified.BorderSpec(color: .red, width: 0, rectangular: true))
+        XCTAssertEqual(Modified.borderSpec("rectangle red 2 extra", theme: theme), Modified.BorderSpec(color: .red, width: 1, rectangular: true))
+    }
+
+    // MARK: - lineHeight
+
+    func testLineHeightParsesPresetsAndParameterizedFormsAndRejectsInvalidValues() {
+        XCTAssertEqual(Modified.lineHeight("normal"), .normal)
+        XCTAssertEqual(Modified.lineHeight(" normal "), .normal)
+        XCTAssertEqual(Modified.lineHeight("tight"), .tight)
+        XCTAssertEqual(Modified.lineHeight(" tight "), .tight)
+        XCTAssertEqual(Modified.lineHeight("loose"), .loose)
+        XCTAssertEqual(Modified.lineHeight(" loose "), .loose)
+        XCTAssertEqual(Modified.lineHeight("variable"), .variable)
+        XCTAssertEqual(Modified.lineHeight(" variable "), .variable)
+        XCTAssertEqual(Modified.lineHeight("multiple 1.4"), .multiple(1.4))
+        XCTAssertEqual(Modified.lineHeight(" multiple  1.4 "), .multiple(1.4))
+        XCTAssertEqual(Modified.lineHeight("exact 24"), .exact(24))
+        XCTAssertEqual(Modified.lineHeight("leading 4"), .leading(4))
+        XCTAssertEqual(Modified.lineHeight("leading 0"), .leading(0))
+
+        for bad in ["", "   ", "wide", "normal 2", "multiple 0", "multiple -1", "multiple nan", "multiple inf", "exact 0", "exact -4", "leading -1", "exact 12 14"] {
+            XCTAssertNil(Modified.lineHeight(bad), "Expected nil lineHeight for \(bad)")
         }
     }
 
@@ -270,6 +342,134 @@ final class ModifiersTests: XCTestCase {
         XCTAssertNotEqual(proportional, monospacedOn)
         XCTAssertEqual(monospacedOn, textPixels(for: "monospaced-text true"))
         XCTAssertEqual(proportional, textPixels(for: "monospaced-text false"))
+    }
+
+    func testModifiedBodyAppliesCopyableContainerShapeBordersAndLineHeightSafely() {
+        let cases = [
+            "copyable Order #42",
+            "copyable",
+            "container-shape capsule",
+            "container-shape circle",
+            "container-shape rectangle",
+            "container-shape rounded",
+            "container-shape rounded 16",
+            "container-shape unknown",
+            "border",
+            "border red",
+            "border red 4",
+            "border rectangle",
+            "border rectangle red",
+            "border rectangle red 4",
+            "line-height normal",
+            "line-height tight",
+            "line-height loose",
+            "line-height variable",
+            "line-height multiple 1.6",
+            "line-height exact 28",
+            "line-height leading 6",
+            "line-height unknown",
+        ]
+
+        for raw in cases {
+            let view = Text("Line one\nLine two")
+                .frame(width: 140, height: 64)
+                .modifier(Modified(list: Modified.parse(raw), act: { _ in }))
+            let renderer = ImageRenderer(content: view)
+            XCTAssertNotNil(renderer.cgImage, "Expected view to render for '\(raw)'")
+        }
+
+        func boxPixels(for style: String) -> Data? {
+            let box = Color.white
+                .frame(width: 64, height: 64)
+                .modifier(Modified(list: Modified.parse(style), act: { _ in }))
+            return ImageRenderer(content: box).cgImage?.dataProvider?.data as Data?
+        }
+
+        let plain = boxPixels(for: "")
+        let roundedBorder = boxPixels(for: "border red 4")
+        let rectBorder = boxPixels(for: "border rectangle red 4")
+        XCTAssertNotNil(plain)
+        XCTAssertNotNil(roundedBorder)
+        XCTAssertNotNil(rectBorder)
+        XCTAssertNotEqual(plain, roundedBorder)
+        XCTAssertNotEqual(plain, rectBorder)
+        XCTAssertNotEqual(roundedBorder, rectBorder)
+        XCTAssertNotEqual(boxPixels(for: "border red 1"), roundedBorder)
+        XCTAssertNotEqual(boxPixels(for: "border rectangle red 1"), rectBorder)
+        XCTAssertEqual(plain, boxPixels(for: "border red 0"))
+        XCTAssertEqual(plain, boxPixels(for: "border rectangle red 0"))
+
+        func multilinePixels(for style: String) -> Data? {
+            let sample = Text("Alpha\nBeta")
+                .font(.body)
+                .frame(width: 120, height: 80, alignment: .topLeading)
+                .modifier(Modified(list: Modified.parse(style), act: { _ in }))
+            return ImageRenderer(content: sample).cgImage?.dataProvider?.data as Data?
+        }
+
+        let tightText = multilinePixels(for: "line-height tight")
+        let exactText = multilinePixels(for: "line-height exact 36")
+        XCTAssertNotNil(tightText)
+        XCTAssertNotNil(exactText)
+        if #available(iOS 26, macOS 26, *) {
+            XCTAssertNotEqual(tightText, exactText)
+        } else {
+            XCTAssertEqual(tightText, exactText)
+        }
+
+        func containerShapePixels<Outer: InsettableShape>(for style: String, outer: Outer) -> Data? {
+            let sample = ContainerRelativeShape()
+                .fill(Color.blue)
+                .frame(width: 80, height: 40)
+                .modifier(Modified(list: Modified.parse(style), act: { _ in }))
+                .containerShape(outer)
+            return ImageRenderer(content: sample).cgImage?.dataProvider?.data as Data?
+        }
+
+        let unknownInCircle = containerShapePixels(for: "container-shape unknown", outer: Circle())
+        let rectInCircle = containerShapePixels(for: "container-shape rectangle", outer: Circle())
+        let capsuleInCircle = containerShapePixels(for: "container-shape capsule", outer: Circle())
+        let roundedInCircle = containerShapePixels(for: "container-shape rounded 8", outer: Circle())
+        let unknownInRect = containerShapePixels(for: "container-shape unknown", outer: Rectangle())
+        let circleInRect = containerShapePixels(for: "container-shape circle", outer: Rectangle())
+
+        XCTAssertNotNil(unknownInCircle)
+        XCTAssertNotNil(rectInCircle)
+        XCTAssertNotNil(capsuleInCircle)
+        XCTAssertNotNil(roundedInCircle)
+        XCTAssertNotNil(unknownInRect)
+        XCTAssertNotNil(circleInRect)
+        XCTAssertNotEqual(rectInCircle, unknownInCircle)
+        XCTAssertNotEqual(capsuleInCircle, unknownInCircle)
+        XCTAssertNotEqual(roundedInCircle, unknownInCircle)
+        XCTAssertNotEqual(rectInCircle, capsuleInCircle)
+        XCTAssertNotEqual(rectInCircle, roundedInCircle)
+        XCTAssertNotEqual(capsuleInCircle, roundedInCircle)
+        XCTAssertNotEqual(circleInRect, unknownInRect)
+
+        // Swapping between rounded and rectangular borders via `when` resolves both branches and
+        // renders distinct borders through the unconditional border modifier chain.
+        let activeTrue = Motion.when("active true border red 3 else rectangle blue 3", local: { $0 == "active" ? "true" : "" })
+        let activeFalse = Motion.when("active true border red 3 else rectangle blue 3", local: { $0 == "active" ? "false" : "" })
+        XCTAssertEqual(activeTrue?.name, "border")
+        XCTAssertEqual(activeTrue?.value, "red 3")
+        XCTAssertEqual(activeFalse?.name, "border")
+        XCTAssertEqual(activeFalse?.value, "rectangle blue 3")
+
+        func whenBorderPixels(active: Bool) -> Data? {
+            let host = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "", endpoint: "") },
+                               exchange: { _ in "200\n" }, clock: ManualClock(), reachability: ManualReachability())
+            host.locals.of(host.root).declare(active ? "active true" : "active false")
+            let node = Node(kind: "text", id: "", text: "Hi", action: "", params: [:], args: [:],
+                            props: ["with": "width 48\nheight 48\nbackground #FFFFFF\nwhen active true border red 3 else rectangle blue 3"], children: [])
+            return ImageRenderer(content: NodeView(node: node, route: host.root, host: host).frame(width: 48, height: 48)).cgImage?.dataProvider?.data as Data?
+        }
+
+        let whenRounded = whenBorderPixels(active: true)
+        let whenRectangular = whenBorderPixels(active: false)
+        XCTAssertNotNil(whenRounded)
+        XCTAssertNotNil(whenRectangular)
+        XCTAssertNotEqual(whenRounded, whenRectangular)
     }
 
     func testModifiedBodyAppliesValidAndEdgeCaseModifiersWithoutCrashing() {

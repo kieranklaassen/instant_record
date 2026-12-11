@@ -120,6 +120,7 @@ struct MoreElementView: View {
         case "capsule": Capsule().fill(fill)
         case "ellipse": Ellipse().fill(fill)
         case "rounded": RoundedRectangle(cornerRadius: 16, style: .continuous).fill(fill)
+        case "container": ContainerRelativeShape().fill(fill)
         default: Rectangle().fill(fill)
         }
     }

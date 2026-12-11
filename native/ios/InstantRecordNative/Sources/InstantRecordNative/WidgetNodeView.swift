@@ -15,9 +15,9 @@ struct WidgetNodeView: View {
     /// The modifiers a widget can have. Those for gestures, controls, lists
     /// and motion mean nothing here, and glass is not drawn.
     static let modifiers: Set<String> = [
-        "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "scale", "truncate",
+        "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "line-height", "scale", "truncate",
         "padding", "padding-x", "padding-y", "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-width", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z",
-        "color", "background", "tint", "corner", "border", "shadow", "opacity", "clip", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient",
+        "color", "background", "tint", "corner", "border", "shadow", "opacity", "clip", "container-shape", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient",
         "rotate", "zoom", "hidden", "label", "value", "heading", "decorative", "redacted", "private", "rendering", "number", "scheme",
     ]
 
@@ -183,6 +183,7 @@ struct WidgetNodeView: View {
         case "capsule": Capsule().fill(fill)
         case "ellipse": Ellipse().fill(fill)
         case "rounded": RoundedRectangle(cornerRadius: 12, style: .continuous).fill(fill)
+        case "container": ContainerRelativeShape().fill(fill)
         default: Rectangle().fill(fill)
         }
     }
