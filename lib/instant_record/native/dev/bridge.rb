@@ -96,6 +96,7 @@ module InstantRecord
           Answer.new(ok: true, out: slots.fetch("out", ""), notice: slots.fetch("notify", ""), reads: slots.fetch("reads", ""), error: "")
         ensure
           NativeHost.exchange = nil
+          NativeHost::SLOTS.clear
         end
       end
     end

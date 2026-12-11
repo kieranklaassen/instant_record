@@ -25,6 +25,7 @@ module InstantRecord
         SAMPLES = "config/native_samples.yml".freeze
         FAMILIES = %w[small medium large accessoryRectangular].freeze
         COMPILED = %w[app/screens app/widgets app/models].freeze
+        BUSY_TIMEOUT_MS = 5000
         CHILD = 'require "./config/application"; require "instant_record/native/dev/boot"; require "instant_record/native/dev/parity"; InstantRecord::Native::Dev::Parity.child'.freeze
 
         Case = Struct.new(:screen, :params) do
@@ -67,13 +68,23 @@ module InstantRecord
                 found << "#{at} #{key}: #{mine.inspect} under CRuby, #{theirs.inspect} compiled"
               end
             end
-            mine, theirs = ruby["children"] || [], compiled["children"] || []
+            mine = ruby["children"].nil? ? [] : ruby["children"]
+            theirs = compiled["children"].nil? ? [] : compiled["children"]
+            unless mine.is_a?(Array) && theirs.is_a?(Array)
+              found << "#{at} children: #{ruby["children"].inspect} under CRuby, #{compiled["children"].inspect} compiled" unless ruby["children"] == compiled["children"]
+              return found
+            end
             [mine.size, theirs.size].max.times do |n|
-              place = "#{at} > #{(mine[n] || theirs[n])["kind"]}[#{n}]"
-              if mine[n].nil? || theirs[n].nil?
-                found << "#{place}: only #{mine[n] ? "under CRuby" : "compiled"}"
+              left, right = mine[n], theirs[n]
+              next if left == right && n < mine.size && n < theirs.size
+
+              node = left.is_a?(Hash) ? left : right
+              kind = node.is_a?(Hash) ? node["kind"] : nil
+              place = "#{at} > #{kind}[#{n}]"
+              if n >= mine.size || n >= theirs.size
+                found << "#{place}: only #{n < mine.size ? "under CRuby" : "compiled"}"
               else
-                found.concat(differences(mine[n], theirs[n], place))
+                found.concat(differences(left, right, place))
               end
             end
             found
@@ -113,6 +124,7 @@ module InstantRecord
 
         def copy(from, name)
           db = SQLite3::Database.new(from)
+          db.busy_timeout = BUSY_TIMEOUT_MS
           db.execute("VACUUM INTO ?", [path(name)])
         ensure
           db&.close
@@ -150,7 +162,16 @@ module InstantRecord
 
         def same?(one, host)
           ruby = @runtime.call("parity", "render", one.input)
-          mine = ruby.ok ? JSON.parse(ruby.out) : "raised #{ruby.error.lines.first.strip}"
+          mine =
+            if ruby.ok
+              begin
+                JSON.parse(ruby.out)
+              rescue JSON::ParserError => error
+                "raised #{error.message.lines.first.to_s.strip}"
+              end
+            else
+              "raised #{ruby.error.lines.first.to_s.strip}"
+            end
           theirs =
             begin
               JSON.parse(host.call("render", one.input).out)

@@ -2,7 +2,9 @@ require "test_helper"
 require "stringio"
 require "timeout"
 require "tmpdir"
+require "instant_record/native/dev/boot"
 require "instant_record/native/dev/command"
+require "instant_record/native/dev/pages"
 require "instant_record/native/dev/parity"
 require "instant_record/native/dev/replica"
 require "instant_record/native/dev/runner"
@@ -22,6 +24,356 @@ class NativeDevTest < ActiveSupport::TestCase
       assert Dev::Doors.refusal(good.merge("host" => host)), host.inspect
     end
     assert_equal({ "host" => "a", "x-forwarded-for" => "b" }, Dev::Doors.headers("HTTP_HOST" => "a", "HTTP_X_FORWARDED_FOR" => "b", "PATH_INFO" => "/"))
+  end
+
+  test "doors rejects out-of-range ports and header edge cases" do
+    good = { "host" => "127.0.0.1:4000", "x-instant-record-development" => "1" }
+
+    ["localhost:1", "127.0.0.1:65535", "[::1]:8080"].each do |host|
+      assert_nil Dev::Doors.refusal(good.merge("host" => host)), host
+    end
+    ["localhost:0", "localhost:080", "127.0.0.1:65536", "[::1]:99999", "localhost:", "localhost:3000\n"].each do |host|
+      assert Dev::Doors.refusal(good.merge("host" => host)), host.inspect
+    end
+
+    assert Dev::Doors.refusal(good.merge("x-instant-record-development" => "   "))
+    assert Dev::Doors.refusal({ "Host" => "localhost:3000", "host" => "evil.test", "x-instant-record-development" => "1" })
+    assert Dev::Doors.refusal(good.merge("Origin" => "http://evil.test"))
+    assert Dev::Doors.refusal(good.merge("Origin" => "http://evil.test", "origin" => ""))
+    assert Dev::Doors.refusal(good.merge("Sec-Fetch-Site" => "cross-site"))
+    assert Dev::Doors.refusal(good.merge("X-Forwarded-For" => "203.0.113.1"))
+    assert Dev::Doors.refusal(nil)
+    assert_equal({ "host" => "a" }, Dev::Doors.headers("HTTP_HOST" => "a", "HTTP_" => "empty", 123 => "non-string"))
+  end
+
+  test "pages compiles wildcard routes as multi-segment globs while keeping params single-segment" do
+    previous_routes = Dev::Pages.routes
+    seen = []
+    app = ->(env) do
+      seen << [env["REQUEST_METHOD"], env["PATH_INFO"]]
+      [200, { "content-type" => "text/plain" }, ["ok"]]
+    end
+
+    with_rails_application(app) do
+      Dev::Pages.routes = ["GET /files/*path", "GET /files/*path/raw", "GET /notes/:id"]
+
+      assert_equal ["200\ncontent-type: text/plain\n", "ok"], Dev::Pages.answer("GET /files/a HTTP/1.1\r\nHost: app\r\n\r\n")
+      assert_equal ["200\ncontent-type: text/plain\n", "ok"], Dev::Pages.answer("GET /files/a/b/c.txt HTTP/1.1\r\nHost: app\r\n\r\n")
+      assert_equal ["200\ncontent-type: text/plain\n", "ok"], Dev::Pages.answer("GET /files/a/b/raw HTTP/1.1\r\nHost: app\r\n\r\n")
+      assert_equal Dev::Pages::NOT_FOUND, Dev::Pages.answer("GET /files/ HTTP/1.1\r\nHost: app\r\n\r\n")
+
+      assert_equal ["200\ncontent-type: text/plain\n", "ok"], Dev::Pages.answer("GET /notes/42 HTTP/1.1\r\nHost: app\r\n\r\n")
+      assert_equal Dev::Pages::NOT_FOUND, Dev::Pages.answer("GET /notes/42/extra HTTP/1.1\r\nHost: app\r\n\r\n")
+    end
+    assert_equal [["GET", "/files/a"], ["GET", "/files/a/b/c.txt"], ["GET", "/files/a/b/raw"], ["GET", "/notes/42"]], seen
+  ensure
+    Dev::Pages.routes = previous_routes || []
+  end
+
+  test "pages handles malformed requests, flexible HTTP/1.1 headers, bad percent-encoding, and null bytes safely" do
+    previous_routes = Dev::Pages.routes
+    received = nil
+    app = ->(env) do
+      received = env
+      [200, { "content-type" => "text/plain" }, ["ok"]]
+    end
+
+    with_rails_application(app) do
+      Dev::Pages.routes = ["GET /notes/*path", "GET /notes"]
+
+      ["", nil, "\r\n\r\n", "GET\r\n\r\n", "GET HTTP/1.1\r\n\r\n", "GET  HTTP/1.1\r\n\r\n", "   \r\n\r\n",
+       "GET /notes/%ZZ HTTP/1.1\r\n\r\n", "GET /notes/%2 HTTP/1.1\r\n\r\n", "GET /notes/%FF HTTP/1.1\r\n\r\n",
+       "GET /notes/%00 HTTP/1.1\r\n\r\n", "GET /notes/a\0b HTTP/1.1\r\n\r\n"].each do |bad|
+        assert_equal Dev::Pages::BAD_REQUEST, Dev::Pages.answer(bad), bad.inspect
+      end
+      assert_nil received
+
+      req = "GET /notes/hello%20world HTTP/1.1\r\nHost:app\r\nX-Spaced:   val  \r\nX-Empty:\r\nMalformedHeader\r\n: no-name\r\nBad Name: nope\r\n\r\n"
+      head, body = Dev::Pages.answer(req)
+      assert_match(/\A200\n/, head)
+      assert_equal "ok", body
+      assert_equal "/notes/hello world", received["PATH_INFO"]
+      assert_equal "app", received["HTTP_HOST"]
+      assert_equal "val", received["HTTP_X_SPACED"]
+      assert_equal "", received["HTTP_X_EMPTY"]
+      refute received.key?("HTTP_MALFORMEDHEADER")
+      refute received.key?("HTTP_")
+      refute received.key?("HTTP_BAD_NAME")
+    end
+  ensure
+    Dev::Pages.routes = previous_routes || []
+  end
+
+  test "pages reassembles split multi-byte UTF-8 body chunks and sanitizes response header CRLF" do
+    previous_routes = Dev::Pages.routes
+    chunks = ["Hello ".b, "\xE2\x9C".b, "\x93".b, " \xF0\x9F".b, "\x9A\x80".b]
+    headers = {
+      "content-type" => "text/html; charset=utf-8",
+      "x-crlf" => "ok\r\nX-Injected: evil",
+      "x-cr" => "a\rb",
+      "set-cookie" => ["a=1; path=/", "b=2; path=/"],
+      "x-bad\r\nname" => "ignored"
+    }
+    app = ->(_env) { [200, headers, chunks] }
+
+    with_rails_application(app) do
+      Dev::Pages.routes = ["GET /notes"]
+      head, body = Dev::Pages.answer("GET /notes HTTP/1.1\r\nHost: app\r\n\r\n")
+      assert_equal "Hello ✓ 🚀", body
+      assert_equal Encoding::UTF_8, body.encoding
+      assert body.valid_encoding?
+      refute_includes head, "\r"
+      refute_includes head, "\n\n"
+      refute_match(/^X-Injected:/i, head)
+      assert_includes head, "set-cookie: a=1; path=/\n"
+      assert_includes head, "set-cookie: b=2; path=/\n"
+      assert_includes head, "x-cr: ab\n"
+      refute_includes head, "x-bad"
+    end
+
+    invalid_app = ->(_env) { [200, { "content-type" => "text/plain" }, ["\xFF\xFE".b]] }
+    with_rails_application(invalid_app) do
+      Dev::Pages.routes = ["GET /notes"]
+      assert_raises(ArgumentError) { Dev::Pages.answer("GET /notes HTTP/1.1\r\nHost: app\r\n\r\n") }
+    end
+  ensure
+    Dev::Pages.routes = previous_routes || []
+  end
+
+  test "runner refuses wait after stop, allows re-entrant wait, and stops stuck jobs idempotently" do
+    # Re-entrant wait from inside @thread executes inline without deadlocking.
+    runner = Dev::Runner.new
+    assert_equal 42, Timeout.timeout(2) { runner.wait { runner.wait { 42 } } }
+    nested_out = Queue.new
+    runner.run { nested_out << runner.wait { 99 } }
+    assert_equal 99, nested_out.pop(timeout: 2)
+    assert_raises(ArgumentError) { Timeout.timeout(2) { runner.wait { runner.wait { raise ArgumentError, "inner" } } } }
+
+    # Stop is idempotent and wait/run after stop do not deadlock.
+    runner.stop
+    runner.stop
+    assert_equal false, runner.run { flunk "should not run after stop" }
+    assert_raises(RuntimeError) { Timeout.timeout(2) { runner.wait { 1 } } }
+
+    # Stop interrupts a stuck job promptly, unblocks queued waiters, and exits @thread cleanly.
+    stuck_runner = Dev::Runner.new(patience: 10)
+    entered = Queue.new
+    stuck = Thread.new do
+      stuck_runner.wait do
+        entered << true
+        loop { sleep 0.01 }
+      end
+    end
+    stuck.report_on_exception = false
+    assert entered.pop(timeout: 2)
+
+    queued = Thread.new { stuck_runner.wait { :never } }
+    queued.report_on_exception = false
+    Timeout.timeout(2) { Thread.pass until stuck_runner.instance_variable_get(:@jobs).size == 1 }
+
+    worker_thread = stuck_runner.instance_variable_get(:@thread)
+    Timeout.timeout(2) { stuck_runner.stop }
+    refute worker_thread.alive?
+    assert_raises(Dev::Runner::Stuck) { Timeout.timeout(2) { stuck.value } }
+    assert_raises(RuntimeError) { Timeout.timeout(2) { queued.value } }
+
+    # Self-stop from inside @thread does not deadlock.
+    self_runner = Dev::Runner.new
+    self_thread = self_runner.instance_variable_get(:@thread)
+    Timeout.timeout(2) { self_runner.wait { self_runner.stop; :ok } }
+    Timeout.timeout(2) { self_thread.join }
+    refute self_thread.alive?
+  ensure
+    runner&.stop
+    stuck_runner&.stop
+    self_runner&.stop
+  end
+
+  test "bridge clears NativeHost SLOTS after call returns or raises" do
+    previous_routes = Dev::Pages.routes
+    Dev::Pages.routes = ["GET /notes"]
+    answer = Dev::Bridge.call("routes", "x" * 1024)
+    assert answer.ok
+    assert_equal "GET /notes", answer.out
+    assert_empty NativeHost::SLOTS
+    assert_nil NativeHost.exchange
+
+    assert_raises(ArgumentError) { Dev::Bridge.call("render", JSON.generate("screen" => "no_such_screen")) }
+    assert_empty NativeHost::SLOTS
+    assert_nil NativeHost.exchange
+  ensure
+    Dev::Pages.routes = previous_routes || []
+  end
+
+  test "OnlyReplicas.ours? resolves ancestor symlinks and blocks symlink escapes" do
+    previous_folder = Dev::Boot::OnlyReplicas.instance_variable_get(:@folder)
+    Dir.mktmpdir do |base|
+      real_base = File.realpath(base)
+      folder = File.join(real_base, "dev")
+      outside = File.join(real_base, "outside")
+      sibling = File.join(real_base, "dev2")
+      FileUtils.mkdir_p([File.join(folder, "replicas"), outside, sibling])
+
+      alias_folder = File.join(real_base, "dev_alias")
+      File.symlink(folder, alias_folder)
+      File.symlink(outside, File.join(folder, "escape_dir"))
+      File.symlink(File.join(outside, "missing.sqlite3"), File.join(folder, "dangling.sqlite3"))
+      File.symlink(File.join(folder, "loop_b"), File.join(folder, "loop_a"))
+      File.symlink(File.join(folder, "loop_a"), File.join(folder, "loop_b"))
+
+      existing = File.join(folder, "replicas", "sim.sqlite3")
+      File.write(existing, "")
+      outside_file = File.join(outside, "server.sqlite3")
+      File.write(outside_file, "")
+      File.symlink(outside_file, File.join(folder, "escape_file.sqlite3"))
+
+      Dev::Boot::OnlyReplicas.instance_variable_set(:@folder, File.realpath(folder))
+      cfg = ->(database, adapter: "sqlite3") { Struct.new(:adapter, :database).new(adapter, database) }
+
+      # Valid inside folder (existing, non-existent, nested non-existent, and via symlinked ancestor).
+      assert Dev::Boot::OnlyReplicas.ours?(cfg.call(existing))
+      assert Dev::Boot::OnlyReplicas.ours?(cfg.call(File.join(folder, "replicas", "new.sqlite3")))
+      assert Dev::Boot::OnlyReplicas.ours?(cfg.call(File.join(folder, "new_sub", "deep", "new.sqlite3")))
+      assert Dev::Boot::OnlyReplicas.ours?(cfg.call(File.join(alias_folder, "replicas", "new.sqlite3")))
+
+      # Invalid: wrong adapter, special SQLite names, folder itself, sibling prefix, traversal, symlink escapes, loops.
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(existing, adapter: "postgresql"))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(""))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(":memory:"))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call("file:#{existing}"))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call("#{existing}\0"))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(folder))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(File.join(sibling, "a.sqlite3")))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(File.join(folder, "..", "outside", "new.sqlite3")))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(File.join(folder, "escape_file.sqlite3")))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(File.join(folder, "escape_dir", "new.sqlite3")))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(File.join(folder, "escape_dir", "..", "x.sqlite3")))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(File.join(folder, "dangling.sqlite3")))
+      refute Dev::Boot::OnlyReplicas.ours?(cfg.call(File.join(folder, "loop_a")))
+    end
+  ensure
+    Dev::Boot::OnlyReplicas.instance_variable_set(:@folder, previous_folder)
+  end
+
+  test "Engine#remember caps history at 20 entries and Engine#run cleans up on exit" do
+    Dir.mktmpdir do |root|
+      Dev.prepare(root)
+      engine = Dev::Engine.allocate
+      engine.instance_variable_set(:@root, root)
+      engine.instance_variable_set(:@redraws, {})
+      engine.instance_variable_set(:@count, 0)
+      engine.instance_variable_set(:@lock, Mutex.new)
+
+      25.times do |i|
+        engine.send(:remember, Time.now, ["app/screens/s#{i}.rb"])
+        assert_operator engine.instance_variable_get(:@redraws).size, :<=, 20
+      end
+      assert_equal (6..25).to_a, engine.instance_variable_get(:@redraws).keys
+
+      stopped = []
+      runner = Object.new
+      runner.define_singleton_method(:wait) { |&block| block.call }
+      runner.define_singleton_method(:stop) { stopped << :runner }
+      server = Object.new
+      server.define_singleton_method(:start) { nil }
+      server.define_singleton_method(:url) { "http://127.0.0.1:41234" }
+      server.define_singleton_method(:key) { "k" }
+      server.define_singleton_method(:stop) { stopped << :server }
+      watcher = Object.new
+      watcher.define_singleton_method(:start) { nil }
+      watcher.define_singleton_method(:stop) { stopped << :watcher }
+      app = Object.new
+      executor = Object.new
+      executor.define_singleton_method(:wrap) { |&block| block.call }
+      app.define_singleton_method(:executor) { executor }
+      runtime = Object.new
+      runtime.define_singleton_method(:load_app) { nil }
+
+      engine.instance_variable_set(:@app, app)
+      engine.instance_variable_set(:@runner, runner)
+      engine.instance_variable_set(:@server, server)
+      engine.instance_variable_set(:@watcher, watcher)
+      engine.instance_variable_set(:@runtime, runtime)
+      engine.define_singleton_method(:say) { |_line| nil }
+
+      # Run with a non-matching parent PID so the wait loop returns immediately.
+      previous_parent = ENV["INSTANT_RECORD_DEV_PARENT"]
+      ENV["INSTANT_RECORD_DEV_PARENT"] = "0"
+      begin
+        with_singleton_override(Dev::Bridge, :install, ->(_orig) { nil }) { engine.run }
+      ensure
+        ENV["INSTANT_RECORD_DEV_PARENT"] = previous_parent
+      end
+
+      assert_equal %i[watcher server runner], stopped
+      assert_nil Dev.running(root)
+      refute File.exist?(Dev.key_file(root))
+    end
+  end
+
+  test "parity guards non-Hash children, rescues malformed CRuby JSON, and uses busy_timeout on copy" do
+    # Non-Hash entries in children and non-Array children do not raise.
+    left = { "kind" => "stack", "children" => ["oops", 123, nil, false] }
+    right = { "kind" => "stack", "children" => [{ "kind" => "text" }, 456, { "kind" => "text" }] }
+    diffs = Dev::Parity.differences(left, right)
+    assert_equal 4, diffs.size
+    assert_match(/screen > text\[0\]: "oops" under CRuby/, diffs[0])
+    assert_match(/screen > \[1\]: 123 under CRuby, 456 compiled/, diffs[1])
+    assert_match(/screen > text\[2\]: nil under CRuby/, diffs[2])
+    assert_match(/screen > \[3\]: only under CRuby/, diffs[3])
+
+    non_array = Dev::Parity.differences({ "kind" => "stack", "children" => "bad" }, { "kind" => "stack", "children" => [] })
+    assert_equal ['screen children: "bad" under CRuby, [] compiled'], non_array
+
+    false_children = Dev::Parity.differences({ "kind" => "stack", "children" => false }, { "kind" => "stack", "children" => [] })
+    assert_equal ["screen children: false under CRuby, [] compiled"], false_children
+    false_vs_nil = Dev::Parity.differences({ "kind" => "stack", "children" => false }, { "kind" => "stack" })
+    assert_equal ["screen children: false under CRuby, nil compiled"], false_vs_nil
+
+    # Malformed JSON from ruby.out is handled like host.call instead of raising JSON::ParserError.
+    out = StringIO.new
+    fake_runtime = Object.new
+    fake_runtime.define_singleton_method(:call) do |_session, _entry, _input|
+      Dev::Bridge::Answer.new(ok: true, out: "{not valid json", notice: "", reads: "", error: "")
+    end
+    fake_host = Object.new
+    fake_host.define_singleton_method(:call) do |_entry, _input|
+      Dev::Bridge::Answer.new(ok: true, out: '{"kind":"text","text":"hi"}', notice: "", reads: "", error: "")
+    end
+    parity = Dev::Parity.new(root: "/tmp", folder: "/tmp", library: "/tmp/host", out: out, runtime: fake_runtime)
+    refute parity.send(:same?, Dev::Parity::Case.new("home", {}), fake_host)
+    assert_includes out.string, "raised"
+
+    # Parity#copy sets busy_timeout and copies a live WAL database while a writer holds a brief lock.
+    Dir.mktmpdir do |root|
+      source = File.join(root, "live.sqlite3")
+      db = SQLite3::Database.new(source)
+      db.execute("PRAGMA journal_mode = WAL")
+      db.execute("CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT)")
+      db.execute("INSERT INTO notes VALUES ('1', 'hello')")
+      db.close
+
+      p = Dev::Parity.new(root: root, folder: root, library: "/tmp/host", out: StringIO.new)
+      FileUtils.mkdir_p(File.join(root, "parity"))
+      observed_timeout = nil
+      with_singleton_override(SQLite3::Database, :new, ->(orig, *args, **kwargs) {
+        conn = orig.call(*args, **kwargs)
+        orig_exec = conn.method(:execute)
+        conn.define_singleton_method(:execute) do |sql, *rest|
+          observed_timeout ||= orig_exec.call("PRAGMA busy_timeout").flatten.first
+          orig_exec.call(sql, *rest)
+        end
+        conn
+      }) do
+        p.send(:copy, source, "cruby")
+      end
+
+      assert_operator observed_timeout.to_i, :>=, 1000
+      copied = SQLite3::Database.new(File.join(root, "parity", "cruby.sqlite3"))
+      assert_equal [["1", "hello"]], copied.execute("SELECT id, title FROM notes")
+    ensure
+      copied&.close
+    end
   end
 
   test "a schema written by PostgreSQL is read for SQLite" do

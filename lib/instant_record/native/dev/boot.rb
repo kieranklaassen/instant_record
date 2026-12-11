@@ -30,7 +30,11 @@ module InstantRecord
             end
 
             def ours?(config)
-              config.adapter == "sqlite3" && File.expand_path(config.database.to_s).start_with?("#{folder}/")
+              return false unless folder && config.adapter == "sqlite3"
+
+              resolved = resolve(config.database.to_s)
+              prefix = folder.end_with?("/") ? folder : "#{folder}/"
+              !resolved.nil? && resolved.start_with?(prefix)
             end
 
             def check(config)
@@ -71,6 +75,47 @@ module InstantRecord
             def file(path) = { adapter: "sqlite3", database: path }
 
             def elsewhere = file(File.join(folder, "none", "elsewhere.sqlite3"))
+
+            def resolve(path)
+              return nil if path.empty? || path.include?("\0") || path == ":memory:" || path.start_with?("file:")
+
+              absolute = path.start_with?("/") ? path : File.join(Dir.pwd, path)
+              File.realpath(absolute)
+            rescue Errno::ENOENT
+              resolve_missing(absolute)
+            rescue SystemCallError
+              nil
+            end
+
+            def resolve_missing(absolute)
+              queue = absolute.split("/").reject(&:empty?)
+              current = "/"
+              hops = 0
+              until queue.empty?
+                segment = queue.shift
+                next if segment == "."
+
+                if segment == ".."
+                  current = File.dirname(current)
+                  next
+                end
+
+                candidate = current == "/" ? "/#{segment}" : "#{current}/#{segment}"
+                if File.symlink?(candidate)
+                  hops += 1
+                  return nil if hops > 40
+
+                  target = File.readlink(candidate)
+                  current = "/" if target.start_with?("/")
+                  queue.unshift(*target.split("/").reject(&:empty?))
+                else
+                  current = candidate
+                end
+              end
+              current
+            rescue SystemCallError
+              nil
+            end
           end
 
           def establish_connection(config, owner_name: ActiveRecord::Base, role: nil, shard: nil, **options)
@@ -215,6 +260,7 @@ module InstantRecord
         end
 
         def run
+          previous_traps = nil
           @runner.wait do
             Bridge.install
             @app.executor.wrap { begin_app }
@@ -222,8 +268,7 @@ module InstantRecord
           @server.start
           @watcher.start
           Dev.announce(@root, url: @server.url, key: @server.key)
-          at_exit { Dev.withdraw(@root) }
-          %w[TERM INT].each { |signal| trap(signal) { exit } }
+          previous_traps = %w[TERM INT].to_h { |signal| [signal, trap(signal) { exit }] }
           say "The development engine is ready. Open the debug app, then save a file in app/."
           # What this was started by is gone, so this goes too, and the
           # server that went with it.
@@ -233,9 +278,21 @@ module InstantRecord
           Process.kill("-TERM", server) if server > 1
         rescue Errno::ESRCH, Errno::EPERM
           nil
+        ensure
+          previous_traps&.each { |signal, handler| trap(signal, handler) }
+          shutdown
         end
 
         private
+
+        def shutdown
+          [@watcher, @server, @runner].each do |part|
+            part&.stop
+          rescue StandardError
+            nil
+          end
+          Dev.withdraw(@root)
+        end
 
         def say(line) = $stdout.puts("[native] #{line}")
 
@@ -276,7 +333,7 @@ module InstantRecord
 
         def remember(at, names)
           @lock.synchronize do
-            @redraws.delete(@redraws.keys.first) if @redraws.size > 20
+            @redraws.shift while @redraws.size >= 20
             @count += 1
             @redraws[@count] = { at: at, names: names }
             @count
