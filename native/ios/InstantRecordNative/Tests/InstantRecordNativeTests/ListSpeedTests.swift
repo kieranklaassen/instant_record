@@ -18,6 +18,30 @@ final class ListSpeedTests: XCTestCase {
         return "{\"kind\":\"stack\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[" + (0..<rows).map(row).joined(separator: ",") + "]}"
     }
 
+    private func inboxJSON(_ rows: Int, note: String) -> String {
+        let row = { (n: Int) in
+            let unread = n.isMultiple(of: 3)
+                ? "{\"kind\":\"image\",\"id\":\"\",\"text\":\"unread\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{\"tone\":\"accent\"},\"children\":[]},"
+                : ""
+            let day = 1 + (n % 28)
+            let hour = n % 24
+            let minute = (n * 7) % 60
+            let stamp = String(format: "2026-11-%02dT%02d:%02d:00.123456Z", day, hour, minute)
+            return """
+            {"kind":"row","id":"m\(n)","text":"","action":"","params":{"member":"maya","inbox":"support","thread":"m\(n)"},"args":{},"props":{"link":"thread"},"children":[\
+            {"kind":"stack","id":"","text":"","action":"","params":{},"args":{},"props":{"axis":"horizontal"},"children":[\
+            \(unread)\
+            {"kind":"text","id":"","text":"Person \(n)","action":"","params":{},"args":{},"props":{"style":"headline","lines":"1"},"children":[]},\
+            {"kind":"spacer","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[]},\
+            {"kind":"date","id":"","text":"\(stamp)","action":"","params":{},"args":{},"props":{"style":"caption","tone":"secondary"},"children":[]}]},\
+            {"kind":"text","id":"","text":"Subject \(n) \(note)","action":"","params":{},"args":{},"props":{"lines":"1"},"children":[]},\
+            {"kind":"text","id":"","text":"Preview body for message \(n) in the inbox","action":"","params":{},"args":{},"props":{"style":"subheadline","tone":"secondary","lines":"2"},"children":[]},\
+            {"kind":"swipe","id":"","text":"Archive","action":"archive","params":{},"args":{"id":"m\(n)"},"props":{"role":"destructive","image":"archive"},"children":[]}]}
+            """
+        }
+        return "{\"kind\":\"stack\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[" + (0..<rows).map(row).joined(separator: ",") + "]}"
+    }
+
     private func milliseconds(_ work: () throws -> Void) rethrows -> Double {
         // This thread's own time, which a busy machine hardly changes.
         let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
@@ -32,10 +56,8 @@ final class ListSpeedTests: XCTestCase {
 
     #if os(macOS)
     @MainActor
-    func testFiveHundredRows() throws {
-        try XCTSkipUnless(ProcessInfo.processInfo.environment["IR_MEASURE"] != nil, "a measurement, run by hand")
-        let first = json(500, note: "a"), second = json(500, note: "b")
-        let host = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "", endpoint: "") },
+    private func measure(prefix: String = "", first: String, second: String, root: Route) throws {
+        let host = AppHost(engine: FakeEngine(), root: root, store: { _ in AppHost.Store(database: "", endpoint: "") },
                            exchange: { _ in "200\n" }, clock: ManualClock(), reachability: ManualReachability())
         var read: [Double] = [], drawn: [Double] = [], again: [Double] = []
         for turn in 0..<25 {
@@ -56,9 +78,22 @@ final class ListSpeedTests: XCTestCase {
             }
             if turn >= 5 { read.append(reading); drawn.append(drawing); again.append(redrawing) }
         }
-        told("read", read)
-        told("draw", drawn)
-        told("draw again", again)
+        told(prefix + "read", read)
+        told(prefix + "draw", drawn)
+        told(prefix + "draw again", again)
+    }
+
+    @MainActor
+    func testFiveHundredRows() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["IR_MEASURE"] != nil, "a measurement, run by hand")
+        try measure(first: json(500, note: "a"), second: json(500, note: "b"), root: Route("mailbox"))
+    }
+
+    @MainActor
+    func testFiveHundredInboxRows() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["IR_MEASURE"] != nil, "a measurement, run by hand")
+        try measure(prefix: "inbox ", first: inboxJSON(500, note: "a"), second: inboxJSON(500, note: "b"),
+                    root: Route("mailbox", ["member": "maya", "inbox": "support"]))
     }
     #endif
 }
