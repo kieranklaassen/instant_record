@@ -48,7 +48,8 @@ struct Modified: ViewModifier {
         return (value == "title" || value == "ui" || value == "reading") ? value : nil
     }
 
-    private func number(_ text: String) -> CGFloat? { Double(text).flatMap { $0.isFinite ? CGFloat($0) : nil } }
+    private nonisolated static func number<S: StringProtocol>(_ text: S) -> CGFloat? { Double(text).flatMap { $0.isFinite ? CGFloat($0) : nil } }
+    private func number(_ text: String) -> CGFloat? { Self.number(text) }
 
     static func color(_ text: String, theme: Theme) -> Color? {
         switch text {
@@ -142,6 +143,69 @@ struct Modified: ViewModifier {
         case "bottomLeading": .bottomLeading
         case "bottomTrailing": .bottomTrailing
         default: .center
+        }
+    }
+
+    nonisolated static func detents(_ text: String) -> Set<PresentationDetent> {
+        guard !text.isEmpty else { return [] }
+        var out: Set<PresentationDetent> = []
+        for token in text.split(whereSeparator: \.isWhitespace) {
+            switch token {
+            case "medium":
+                out.insert(.medium)
+            case "large":
+                out.insert(.large)
+            default:
+                if let n = Self.number(token), n > 0 {
+                    out.insert(n <= 1 ? .fraction(n) : .height(n))
+                }
+            }
+        }
+        return out
+    }
+
+    nonisolated static func corners(_ text: String) -> RectangleCornerRadii? {
+        guard text.contains(where: \.isWhitespace) else { return nil }
+        let parts = text.split(whereSeparator: \.isWhitespace)
+        guard parts.count == 4,
+              let tl = Self.number(parts[0]),
+              let tr = Self.number(parts[1]),
+              let br = Self.number(parts[2]),
+              let bl = Self.number(parts[3]) else { return nil }
+        return RectangleCornerRadii(
+            topLeading: max(0, tl),
+            bottomLeading: max(0, bl),
+            bottomTrailing: max(0, br),
+            topTrailing: max(0, tr)
+        )
+    }
+
+    enum MaskShape: Equatable, Sendable {
+        case capsule
+        case circle
+        case rounded(CGFloat)
+    }
+
+    nonisolated static func maskShape(_ text: String) -> MaskShape? {
+        switch text {
+        case "capsule": return .capsule
+        case "circle": return .circle
+        case "rounded": return .rounded(12)
+        default: break
+        }
+        let parts = text.split(whereSeparator: \.isWhitespace)
+        switch parts.first {
+        case "capsule" where parts.count == 1:
+            return .capsule
+        case "circle" where parts.count == 1:
+            return .circle
+        case "rounded" where parts.count == 1:
+            return .rounded(12)
+        case "rounded" where parts.count == 2:
+            guard let n = Self.number(parts[1]) else { return nil }
+            return .rounded(max(0, n))
+        default:
+            return nil
         }
     }
 
@@ -250,13 +314,13 @@ struct Modified: ViewModifier {
     @ViewBuilder private func apply(_ name: String, _ value: String, to view: AnyView) -> some View {
         switch name {
         // Text
-        case "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "selectable", "scale", "truncate", "line-spacing", "font-width", "type-size", "face":
+        case "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "monospaced-text", "selectable", "scale", "truncate", "line-spacing", "font-width", "type-size", "face":
             text(name, value, view)
         // Room
         case "padding", "padding-x", "padding-y", "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-width", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z":
             room(name, value, view)
         // Look
-        case "color", "background", "tint", "corner", "border", "shadow", "opacity", "blur", "glass", "material", "clip", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient":
+        case "color", "background", "tint", "corner", "border", "shadow", "opacity", "blur", "glass", "material", "clip", "mask", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient":
             look(name, value, view)
         default: behave(name, value, view)
         }
@@ -277,6 +341,7 @@ struct Modified: ViewModifier {
         case "tracking": view.tracking(number(value) ?? 0)
         case "case": view.textCase(textCase(value))
         case "monospaced": view.monospacedDigit()
+        case "monospaced-text": view.monospaced(value != "false")
         case "selectable": view.textSelection(.enabled)
         case "line-spacing": view.lineSpacing(max(0, number(value) ?? 0))
         case "font-width": view.fontWidth(fontWidth(value))
@@ -313,7 +378,10 @@ struct Modified: ViewModifier {
         case "color": if let color = color(value) { view.foregroundStyle(color) } else { view }
         case "background": if let color = color(value) { view.background(color) } else { view }
         case "tint": view.tint(color(value))
-        case "corner": view.clipShape(RoundedRectangle(cornerRadius: max(0, number(value) ?? 12), style: .continuous))
+        case "corner":
+            let radius = max(0, number(value) ?? 12)
+            let radii = Self.corners(value) ?? RectangleCornerRadii(topLeading: radius, bottomLeading: radius, bottomTrailing: radius, topTrailing: radius)
+            view.clipShape(UnevenRoundedRectangle(cornerRadii: radii, style: .continuous))
         case "border": view.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(color(value) ?? theme.hairline ?? .gray.opacity(0.3)))
         case "shadow": view.shadow(color: .black.opacity(0.18), radius: max(0, number(value) ?? 6), y: 2)
         case "opacity": view.opacity(Double(min(max(number(value) ?? 1, 0), 1)))
@@ -321,6 +389,13 @@ struct Modified: ViewModifier {
         case "glass": glass(view)
         case "material": view.background(.regularMaterial)
         case "clip": if value == "capsule" { view.clipShape(Capsule()) } else if value == "circle" { view.clipShape(Circle()) } else { view.clipped() }
+        case "mask":
+            switch Self.maskShape(value) {
+            case .capsule: view.mask { Capsule() }
+            case .circle: view.mask { Circle() }
+            case .rounded(let radius): view.mask { RoundedRectangle(cornerRadius: radius, style: .continuous) }
+            case nil: view
+            }
         case "saturation": view.saturation(Double(number(value) ?? 1))
         case "contrast": view.contrast(Double(number(value) ?? 1))
         case "brightness": view.brightness(Double(number(value) ?? 0))
@@ -379,6 +454,9 @@ struct Modified: ViewModifier {
         case "scheme": view.environment(\.colorScheme, value == "dark" ? .dark : .light)
         case "keyboard": keyboard(view, value)
         case "safe": view.ignoresSafeArea()
+        case "detents":
+            let parsed = Self.detents(value)
+            if parsed.isEmpty { view } else { view.presentationDetents(parsed) }
         case "help": view.help(value)
         default: GeneratedModifiers.apply(name, value, to: view, theme: theme)
         }

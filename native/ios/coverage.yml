@@ -36,6 +36,7 @@ views:
     Image: image
     Label: labeled
     LabeledContent: labeled_value
+    LazyHGrid: grid
     LazyHStack: scroll
     LazyVGrid: grid
     LazyVStack: scroll
@@ -51,7 +52,7 @@ views:
     ProgressView: progress
     RadialGradient: gradient
     Rectangle: shape_view
-    RoundedRectangle: shape_view, styled corner
+    RoundedRectangle: shape_view, styled mask, styled border
     ScrollView: scroll
     Section: section
     SecureField: secure_field
@@ -65,6 +66,7 @@ views:
     TextField: field
     TimelineView: clock_text
     Toggle: toggle
+    UnevenRoundedRectangle: styled corner
     VStack: stack
     ViewThatFits: first_that_fits
     ZStack: layers
@@ -75,7 +77,6 @@ views:
     GeometryReader:
     InsettableShape:
     KeyframeAnimator:
-    LazyHGrid:
     MeshGradient:
     NavigationSplitView: two_panes lays two parts side by side with no navigation between them
     OutlineGroup:
@@ -88,7 +89,6 @@ views:
     Table: data_table draws a Grid, which does not sort or select
     UIViewControllerRepresentable:
     UIViewRepresentable:
-    UnevenRoundedRectangle:
   internal:
     - AnyShape
     - AnyView
@@ -313,6 +313,7 @@ modifiers:
     listSectionSpacing: styled list-section-spacing
     listStyle: styled list
     luminanceToAlpha: styled luminance-to-alpha
+    mask: styled mask
     matchedGeometryEffect: styled matched
     matchedTransitionSource: styled opens
     materialActiveAppearance: styled material-active-appearance
@@ -321,6 +322,7 @@ modifiers:
     menuOrder: styled menu-order
     menuStyle: styled menu-style
     minimumScaleFactor: styled scale
+    monospaced: styled monospaced-text
     monospacedDigit: styled monospaced
     moveDisabled: styled move-disabled
     multilineTextAlignment: styled align
@@ -354,6 +356,7 @@ modifiers:
     presentationCompactAdaptation: popover
     presentationContentInteraction: styled presentation-content-interaction
     presentationCornerRadius: styled presentation-corner-radius
+    presentationDetents: styled detents
     presentationDragIndicator: styled presentation-drag-indicator
     presentationPlacement: styled presentation-placement
     presentationSizing: styled presentation-sizing
@@ -507,8 +510,6 @@ modifiers:
     inspector:
     layerEffect:
     lineHeight:
-    mask:
-    monospaced: "`styled design monospaced` is close"
     navigationDocument:
     onAppear: "`more` hears of it, and `perform(\"open\")` is the screen's"
     onChange:
@@ -531,7 +532,6 @@ modifiers:
     onScrollTargetVisibilityChange:
     onScrollVisibilityChange:
     pasteDestination:
-    presentationDetents: "the share sheet of a page has them, a Ruby screen's sheet does not"
     projectionEffect:
     renameAction:
     reorderContainer:

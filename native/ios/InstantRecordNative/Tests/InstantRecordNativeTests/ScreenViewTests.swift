@@ -709,5 +709,50 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("render detail") }.count)
         XCTAssertNotNil(host.screens[detail])
     }
+
+    private final class DetentsSheetEngine: Engine {
+        private let base = FakeEngine()
+        private let sheetJSON = #"{"kind":"screen","id":"","text":"options","action":"","params":{},"args":{},"props":{},"children":[{"kind":"navigation","id":"","text":"","action":"","params":{},"args":{},"props":{"title":"Options","with":"detents medium large"},"children":[{"kind":"text","id":"","text":"Pick one","action":"","params":{},"args":{},"props":{},"children":[]}]}]}"#
+
+        func boot(database: String) -> Bool { base.boot(database: database) }
+        func open(database: String) -> Bool { base.open(database: database) }
+        func notice() -> String { base.notice() }
+        func error() -> String { base.error() }
+        func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+
+        func call(_ entry: String, _ input: String) -> String? {
+            if entry == "render", input.contains("\"screen\":\"options\"") {
+                return sheetJSON
+            }
+            return base.call(entry, input)
+        }
+    }
+
+    @MainActor
+    func testSheetViewRendersRubyScreenWithPresentationDetents() {
+        let host = AppHost(
+            engine: DetentsSheetEngine(),
+            root: Route("mailbox", ["member": "maya", "inbox": "support"]),
+            views: Screens(),
+            store: { _ in AppHost.Store(database: "", endpoint: "") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        host.start()
+        host.settle()
+
+        let sheetRoute = Route("options")
+        host.sheet = sheetRoute
+        host.settle()
+        XCTAssertNotNil(host.screens[sheetRoute])
+
+        let (window, hosting) = hostInWindow(
+            SheetView(route: sheetRoute, host: host, site: nil, views: Screens(), theme: .system),
+            height: 400
+        )
+        defer { window.orderOut(nil) }
+        XCTAssertGreaterThan(hosting.fittingSize.height, 0)
+    }
     #endif
 }

@@ -358,4 +358,14 @@ final class WidgetTests: XCTestCase {
         }
         for illegal in ["tap", "long-press", "button", "keyboard", "list", "glass", "animate", "symbol"] { XCTAssertFalse(WidgetNodeView.modifiers.contains(illegal)) }
     }
+
+    @MainActor func testHorizontalGridDrawsInWidget() throws {
+        let grid = node("grid", props: #"{"width":"40","axis":"horizontal"}"#, children: [
+            node("text", text: "One"),
+            node("text", text: "Two"),
+        ])
+        let widget = try Node(json: node("screen", children: [grid]))
+        let renderer = ImageRenderer(content: WidgetNodeView(node: widget, size: .medium, scheme: "s").frame(width: 240, height: 120))
+        XCTAssertNotNil(renderer.cgImage)
+    }
 }

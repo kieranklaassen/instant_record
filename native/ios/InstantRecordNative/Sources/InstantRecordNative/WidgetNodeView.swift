@@ -43,7 +43,13 @@ struct WidgetNodeView: View {
         case "gauge": gauge
         case "progress": progress
         case "divider": Divider()
-        case "grid": LazyVGrid(columns: [GridItem(.adaptive(minimum: max(16, amount("width"))), spacing: 6)], spacing: 6) { children }
+        case "grid":
+            let item = GridItem(.adaptive(minimum: max(16, amount("width"))), spacing: 6)
+            if node.prop("axis") == "horizontal" {
+                LazyHGrid(rows: [item], spacing: 6) { children }
+            } else {
+                LazyVGrid(columns: [item], spacing: 6) { children }
+            }
         case "layers": ZStack(alignment: node.prop("align") == "bottom" ? .bottom : node.prop("align") == "top" ? .top : .center) { children }
         case "fit": ViewThatFits { children }
         case "card", "group": VStack(alignment: .leading, spacing: 4) { children }.padding(8).background(.gray.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))

@@ -29,6 +29,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `case` | `upper`, `lower` |
 | `monospaced` | no value |
 | `selectable` | no value |
+| `monospaced-text` | nothing, `true` or `false` |
 | `scale` | the smallest it may shrink to: a number |
 | `truncate` | `head`, `middle`, `tail` |
 | `font-width` | `compressed`, `condensed`, `expanded`, `standard` |
@@ -65,13 +66,14 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `background` | a colour |
 | `tint` | a colour, or nothing |
 | `border` | a colour, or nothing |
-| `corner` | a number, or nothing |
+| `corner` | a number, or four non-negative numbers (`topLeading topTrailing bottomTrailing bottomLeading`), or nothing |
 | `shadow` | a number, or nothing |
 | `blur` | a number, or nothing |
 | `opacity` | a number |
 | `glass` | no value |
 | `material` | no value |
 | `clip` | `capsule`, `circle`, or nothing |
+| `mask` | `capsule`, `circle`, or `rounded` with an optional corner radius |
 | `saturation` | a number |
 | `contrast` | a number |
 | `brightness` | a number |
@@ -171,6 +173,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `safe` | no value |
 | `redacted` | no value |
 | `private` | no value |
+| `detents` | on a sheet: one or more of `medium`, `large`, a fraction up to `1`, or a height in points |
 
 ### SwiftUI
 

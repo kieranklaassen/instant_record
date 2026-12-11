@@ -486,10 +486,12 @@ module InstantRecord
         inside(node) { yield }
       end
 
-      # As many columns as fit, each at least `width` points.
-      def grid(width: "150")
+      # As many columns as fit, each at least `width` points. With `axis: "horizontal"`,
+      # as many rows as fit instead.
+      def grid(width: "150", axis: "")
         node = add("grid")
         node.set("width", width)
+        node.set("axis", axis)
         inside(node) { yield }
       end
 

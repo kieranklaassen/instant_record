@@ -39,7 +39,12 @@ struct ElementView: View {
                 if node.prop("axis") == "horizontal" { LazyHStack(spacing: 12) { children }.scrollTargetLayout() } else { LazyVStack(alignment: .leading, spacing: 12) { children }.scrollTargetLayout().padding(.horizontal) }
             }
         case "grid":
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: max(40, amount("width"))), spacing: 12)], spacing: 12) { children }
+            let item = GridItem(.adaptive(minimum: max(40, amount("width"))), spacing: 12)
+            if node.prop("axis") == "horizontal" {
+                LazyHGrid(rows: [item], spacing: 12) { children }
+            } else {
+                LazyVGrid(columns: [item], spacing: 12) { children }
+            }
         case "disclosure":
             if node.prop("name").isEmpty {
                 DisclosureGroup(node.text) { children }

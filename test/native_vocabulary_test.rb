@@ -14,12 +14,17 @@ class NativeVocabularyTest < ActiveSupport::TestCase
 
   GOOD = {
     flag: ["", "true", "false"], number: %w[12 -3 0.5 .5 1.0e-05], whole: %w[0 3], text: ["two words"], action: ["archive"], color: ["tint", "#A1b2C3"], colors: ["red #000000"],
+    corners: ["12", "-3", "0", "16 16 0 0", "0 8 12.5 4"], mask: ["capsule", "circle", "rounded", "rounded 12", "rounded 0", "rounded 8.5"],
+    detents: ["medium", "large", "medium large", "0.4", "1", "240", "0.5 medium 300 large"],
     curve: ["spring", "spring 0.4 0.2 delay 0.1", "ease-in 1", "default", "delay 1"], effects: ["fade", "fade bottom", "none"], stagger: ["3", "3 0.08"], matched: ["hero", "hero follow"],
     phases: ["scale 1; scale 1.1 opacity 0.8"], frames: ["0.1 scale 1.3; 0.2 scale 1"], shown: ["open", "tab 2", "tab !2"],
     when: ["liked true zoom 1.3", "liked true zoom 1.3 else 0.9", "tab 1 color tint else muted"], gesture: ['{"kind":"drag"}', '{"kind":"swipe","props":{"edge":"top"}}'], key: %w[s return], none: [""]
   }.freeze
   BAD = {
     flag: ["yes"], number: ["", "12pt", "1_000", "nan", "."], whole: ["-1", "1.5"], text: [""], action: [""], color: ["", "reddish", "#12345"], colors: ["", "red reddish"],
+    corners: ["", "12pt", "12 12", "12 12 12", "12 12 12 12 12", "-1 0 0 0", "12 nan 0 0"],
+    mask: ["", "star", "capsule 12", "circle 12", "rounded -4", "rounded big", "rounded 12 16"],
+    detents: ["", "0", "-0.5", "small", "medium small", "nan"],
     curve: ["wobble", "spring fast", "spring 1 2 3", "spring delay", "spring delay -1"], effects: ["spin", "fade none"], stagger: ["x", "-1", "1 2 3"], matched: ["", "hero leads"],
     phases: ["scale 1", "scale; scale 1", "size 1; size 2"], frames: ["scale 1", "0.1", "-1 scale 2"], shown: [""],
     when: ["", "liked true", "liked true zoom big", "liked true zoom 1 else big", "tab 1 color tint", "liked true font", "liked true shadow 3", "liked true gesture {}"], gesture: ["{}", "not json", "[1]", '{"kind":"swipe","props":{"edge":"left"}}', '{"kind":"drag","props":{"axis":"x"}}'], key: ["", "abc"], none: ["x"]
@@ -51,6 +56,34 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_equal 'styled("opacity") was given "half". It takes a number.', Vocabulary.problem("opacity", "half")
     assert_equal 'styled("opacity") was given nothing. It takes a number.', Vocabulary.problem("opacity")
     assert_equal 'styled("when") was given "tab 1 color tint": color needs an else.', Vocabulary.problem("when", "tab 1 color tint")
+  end
+
+  test "detents, uneven corners, monospaced-text and mask are checked by the vocabulary" do
+    assert_nil Vocabulary.problem("detents", "medium large")
+    assert_nil Vocabulary.problem("detents", "0.4 300")
+    assert Vocabulary.problem("detents", "")
+    assert Vocabulary.problem("detents", "medium 0")
+
+    assert_nil Vocabulary.problem("corner", "")
+    assert_nil Vocabulary.problem("corner", "12")
+    assert_nil Vocabulary.problem("corner", "16 16 0 0")
+    assert Vocabulary.problem("corner", "16 -1 0 0")
+    assert Vocabulary.problem("corner", "16 16")
+
+    assert_nil Vocabulary.problem("monospaced", "")
+    assert Vocabulary.problem("monospaced", "true")
+    assert_nil Vocabulary.problem("monospaced-text", "")
+    assert_nil Vocabulary.problem("monospaced-text", "true")
+    assert_nil Vocabulary.problem("monospaced-text", "false")
+    assert Vocabulary.problem("monospaced-text", "yes")
+
+    assert_nil Vocabulary.problem("mask", "capsule")
+    assert_nil Vocabulary.problem("mask", "circle")
+    assert_nil Vocabulary.problem("mask", "rounded")
+    assert_nil Vocabulary.problem("mask", "rounded 16")
+    assert Vocabulary.problem("mask", "")
+    assert Vocabulary.problem("mask", "rounded -1")
+    assert Vocabulary.problem("mask", "star")
   end
 
   test "the table and the Swift hold the same names" do

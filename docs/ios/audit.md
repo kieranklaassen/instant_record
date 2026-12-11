@@ -13,7 +13,7 @@ How common iOS design patterns are reached from this package, and why. Every Vie
 | Pattern | How |
 |---|---|
 | Tabs, sidebar on iPad | Built in |
-| Navigation stack, sheets | Built in |
+| Navigation stack, sheets, sheet detents | Built in |
 | Lists, sections, swipe actions, pull to refresh | Built in |
 | Menus, toolbars, title menu, floating button, toast | Built in |
 | Toggle, slider, stepper, picker, date, colour | Built in |
@@ -28,7 +28,7 @@ How common iOS design patterns are reached from this package, and why. Every Vie
 | Dark mode, Dynamic Type, VoiceOver labels | Built in |
 | Search field in the screen, context menu, popover, dragging out | Built in |
 | Two panes side by side | Built in |
-| Search in the bar, dropping in, full-screen cover, a Ruby sheet's detents | View |
+| Search in the bar, dropping in, full-screen cover | View |
 | Split navigation, inspector, multiple windows | View |
 | Matched and zoom transitions, springs, phases, key frames, scroll effects, haptics | Built in: [motion](motion.md) |
 | Drag, swipe away, hold, pinch, turn, reorder outside a list | Built in |

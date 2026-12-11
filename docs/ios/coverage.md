@@ -6,8 +6,8 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 58 | 290 | 15 | from Ruby or a page now |
-| view | 20 | 93 | 31 | write it in SwiftUI and register the view |
+| covered | 60 | 293 | 15 | from Ruby or a page now |
+| view | 18 | 90 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
@@ -49,6 +49,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `Image` | `image` |
 | `Label` | `labeled` |
 | `LabeledContent` | `labeled_value` |
+| `LazyHGrid` | `grid` |
 | `LazyHStack` | `scroll` |
 | `LazyVGrid` | `grid` |
 | `LazyVStack` | `scroll` |
@@ -64,7 +65,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `ProgressView` | `progress` |
 | `RadialGradient` | `gradient` |
 | `Rectangle` | `shape_view` |
-| `RoundedRectangle` | `shape_view`, `styled corner` |
+| `RoundedRectangle` | `shape_view`, `styled mask`, `styled border` |
 | `ScrollView` | `scroll` |
 | `Section` | `section` |
 | `SecureField` | `secure_field` |
@@ -78,6 +79,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `TextField` | `field` |
 | `TimelineView` | `clock_text` |
 | `Toggle` | `toggle` |
+| `UnevenRoundedRectangle` | `styled corner` |
 | `ViewThatFits` | `first_that_fits` |
 | `VStack` | `stack` |
 | `ZStack` | `layers` |
@@ -90,7 +92,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `NavigationSplitView` | two_panes lays two parts side by side with no navigation between them |
 | `Table` | data_table draws a Grid, which does not sort or select |
 
-`ConcentricRectangle`, `ContainerRelativeShape`, `GeometryReader`, `InsettableShape`, `KeyframeAnimator`, `LazyHGrid`, `MeshGradient`, `OutlineGroup`, `Path`, `PhaseAnimator`, `RenameButton`, `RoundedRectangularShape`, `ScrollViewReader`, `Shape`, `UIViewControllerRepresentable`, `UIViewRepresentable`, `UnevenRoundedRectangle`
+`ConcentricRectangle`, `ContainerRelativeShape`, `GeometryReader`, `InsettableShape`, `KeyframeAnimator`, `MeshGradient`, `OutlineGroup`, `Path`, `PhaseAnimator`, `RenameButton`, `RoundedRectangularShape`, `ScrollViewReader`, `Shape`, `UIViewControllerRepresentable`, `UIViewRepresentable`
 
 ### Views: internal
 
@@ -253,6 +255,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `listSectionSpacing` | `styled list-section-spacing` |
 | `listStyle` | `styled list` |
 | `luminanceToAlpha` | `styled luminance-to-alpha` |
+| `mask` | `styled mask` |
 | `matchedGeometryEffect` | `styled matched` |
 | `matchedTransitionSource` | `styled opens` |
 | `materialActiveAppearance` | `styled material-active-appearance` |
@@ -261,6 +264,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `menuOrder` | `styled menu-order` |
 | `menuStyle` | `styled menu-style` |
 | `minimumScaleFactor` | `styled scale` |
+| `monospaced` | `styled monospaced-text` |
 | `monospacedDigit` | `styled monospaced` |
 | `moveDisabled` | `styled move-disabled` |
 | `multilineTextAlignment` | `styled align` |
@@ -294,6 +298,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `presentationCompactAdaptation` | `popover` |
 | `presentationContentInteraction` | `styled presentation-content-interaction` |
 | `presentationCornerRadius` | `styled presentation-corner-radius` |
+| `presentationDetents` | `styled detents` |
 | `presentationDragIndicator` | `styled presentation-drag-indicator` |
 | `presentationPlacement` | `styled presentation-placement` |
 | `presentationSizing` | `styled presentation-sizing` |
@@ -408,12 +413,10 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `dropDestination` | `styled draggable` gives, and nothing in Ruby takes |
 | `environment` | `styled scheme` sets the colour scheme, and nothing else can be set from Ruby |
 | `fullScreenCover` | a menu item's `sheet:` is a sheet |
-| `monospaced` | `styled design monospaced` is close |
 | `onAppear` | `more` hears of it, and `perform("open")` is the screen's |
-| `presentationDetents` | the share sheet of a page has them, a Ruby screen's sheet does not |
 | `searchable` | search_field draws a field in the screen, not in the bar |
 
-`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityCustomContent`, `accessibilityDefaultFocus`, `accessibilityFocused`, `accessibilityInputLabels`, `accessibilityLinkedGroup`, `accessibilityRepresentation`, `accessibilityRotor`, `accessibilityRotorEntry`, `accessibilityScrollAction`, `alignmentGuide`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `border`, `colorEffect`, `containerShape`, `contentToolbar`, `coordinateSpace`, `copyable`, `cuttable`, `defaultFocus`, `dialogIcon`, `dialogSuppressionToggle`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `findNavigator`, `focused`, `glassEffectUnion`, `handlesExternalEvents`, `highPriorityGesture`, `inspector`, `layerEffect`, `lineHeight`, `mask`, `navigationDocument`, `onChange`, `onContinueUserActivity`, `onContinuousHover`, `onDisappear`, `onDrag`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onGeometryChange`, `onHingeChange`, `onHover`, `onInteractiveResizeChange`, `onKeyPress`, `onPencilDoubleTap`, `onPencilSqueeze`, `onScrollGeometryChange`, `onScrollPhaseChange`, `onScrollTargetVisibilityChange`, `onScrollVisibilityChange`, `pasteDestination`, `projectionEffect`, `renameAction`, `reorderContainer`, `safeAreaBar`, `sceneAccessory`, `scrollInputBehavior`, `searchFocused`, `searchScopes`, `searchSelection`, `sectionActions`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `task`, `textRenderer`, `toolbarOverflowMenu`, `transformEffect`, `userActivity`
+`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityCustomContent`, `accessibilityDefaultFocus`, `accessibilityFocused`, `accessibilityInputLabels`, `accessibilityLinkedGroup`, `accessibilityRepresentation`, `accessibilityRotor`, `accessibilityRotorEntry`, `accessibilityScrollAction`, `alignmentGuide`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `border`, `colorEffect`, `containerShape`, `contentToolbar`, `coordinateSpace`, `copyable`, `cuttable`, `defaultFocus`, `dialogIcon`, `dialogSuppressionToggle`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `findNavigator`, `focused`, `glassEffectUnion`, `handlesExternalEvents`, `highPriorityGesture`, `inspector`, `layerEffect`, `lineHeight`, `navigationDocument`, `onChange`, `onContinueUserActivity`, `onContinuousHover`, `onDisappear`, `onDrag`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onGeometryChange`, `onHingeChange`, `onHover`, `onInteractiveResizeChange`, `onKeyPress`, `onPencilDoubleTap`, `onPencilSqueeze`, `onScrollGeometryChange`, `onScrollPhaseChange`, `onScrollTargetVisibilityChange`, `onScrollVisibilityChange`, `pasteDestination`, `projectionEffect`, `renameAction`, `reorderContainer`, `safeAreaBar`, `sceneAccessory`, `scrollInputBehavior`, `searchFocused`, `searchScopes`, `searchSelection`, `sectionActions`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `task`, `textRenderer`, `toolbarOverflowMenu`, `transformEffect`, `userActivity`
 
 ### Modifiers: internal
 
