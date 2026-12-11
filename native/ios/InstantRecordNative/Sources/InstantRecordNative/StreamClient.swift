@@ -11,25 +11,52 @@ final class StreamClient {
     private let address: () async -> (address: String, store: AppHost.Store)?
     private let feed: (String, AppHost.Store) async -> Void
     private let session: URLSession
+    private let sleep: (UInt64) async throws -> Void
     private var task: Task<Void, Never>?
 
     /// `address` is where to ask from the app's present cursor and the
     /// database that address belongs to, or nil while there is nothing to
     /// follow. `feed` takes one event's text and that same database, so an
     /// event that arrives after the app has moved to another is not given to it.
-    init(transport: Transport, address: @escaping () async -> (address: String, store: AppHost.Store)?, feed: @escaping (String, AppHost.Store) async -> Void) {
+    /// When a custom `session` is supplied (for tests), `StreamClient` owns it
+    /// and invalidates it on `deinit`.
+    init(
+        transport: Transport,
+        address: @escaping () async -> (address: String, store: AppHost.Store)?,
+        feed: @escaping (String, AppHost.Store) async -> Void,
+        session: URLSession? = nil,
+        sleep: @escaping (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    ) {
         self.transport = transport
         self.address = address
         self.feed = feed
-        // A held stream is quiet between events, so it gets longer than a request does.
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 90
-        session = URLSession(configuration: configuration)
+        self.sleep = sleep
+        if let session {
+            self.session = session
+        } else {
+            // A held stream is quiet between events, so it gets longer than a request does.
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = 90
+            self.session = URLSession(configuration: configuration)
+        }
+    }
+
+    deinit {
+        task?.cancel()
+        session.invalidateAndCancel()
     }
 
     func start() {
         guard task == nil else { return }
-        task = Task { [weak self] in await self?.follow() }
+        task = Task { [transport, address, feed, session, sleep] in
+            await Self.follow(
+                transport: transport,
+                address: address,
+                feed: feed,
+                session: session,
+                sleep: sleep
+            )
+        }
     }
 
     func stop() {
@@ -37,38 +64,84 @@ final class StreamClient {
         task = nil
     }
 
-    private func follow() async {
+    private static func follow(
+        transport: Transport,
+        address: () async -> (address: String, store: AppHost.Store)?,
+        feed: (String, AppHost.Store) async -> Void,
+        session: URLSession,
+        sleep: (UInt64) async throws -> Void
+    ) async {
         var wait: UInt64 = 5
         while !Task.isCancelled {
             do {
                 guard let (address, store) = await address() else {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    try await sleep(1_000_000_000)
                     continue
                 }
+                if Task.isCancelled { return }
                 let headerBlock = store.headers.isEmpty ? "" : store.headers.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: "\n") + "\n\n"
                 guard let request = transport.request("GET " + address + "\n" + headerBlock) else {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    try await sleep(1_000_000_000)
                     continue
                 }
                 let (bytes, response) = try await session.bytes(for: request)
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
-                var event: [UInt8] = []
-                for try await byte in bytes {
-                    event.append(byte)
-                    if event.count >= 2, event[event.count - 1] == 10, event[event.count - 2] == 10 {
-                        await feed(String(decoding: event, as: UTF8.self), store)
-                        event = []
-                    }
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                    throw URLError(.badServerResponse)
                 }
                 wait = 5
-                try await Task.sleep(nanoseconds: 1_000_000_000)
+                var decoder = FrameDecoder()
+                for try await byte in bytes {
+                    if Task.isCancelled { return }
+                    if let event = decoder.append(byte) {
+                        await feed(event, store)
+                    }
+                }
+                try await sleep(1_000_000_000)
             } catch is CancellationError {
                 return
             } catch {
                 if Task.isCancelled { return }
-                try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+                do {
+                    try await sleep(wait * 1_000_000_000)
+                } catch {
+                    return
+                }
                 wait = min(wait * 2, 60)
             }
+        }
+    }
+
+    /// Normalizes SSE line endings (`\r\n`, `\r`, `\n`) to `\n` and emits each
+    /// non-empty event once its blank-line delimiter arrives. Trailing bytes
+    /// without a closing blank line are dropped when the stream ends.
+    private struct FrameDecoder {
+        private var buffer: [UInt8] = []
+        private var sawCR = false
+
+        mutating func append(_ byte: UInt8) -> String? {
+            if byte == 10 {
+                if sawCR {
+                    sawCR = false
+                    return nil
+                }
+                return appendNewline()
+            }
+            if byte == 13 {
+                sawCR = true
+                return appendNewline()
+            }
+            sawCR = false
+            buffer.append(byte)
+            return nil
+        }
+
+        private mutating func appendNewline() -> String? {
+            guard !buffer.isEmpty else { return nil }
+            buffer.append(10)
+            guard buffer.count >= 2, buffer[buffer.count - 2] == 10 else { return nil }
+            let frame = String(decoding: buffer, as: UTF8.self)
+            buffer.removeAll(keepingCapacity: true)
+            return frame
         }
     }
 }
