@@ -7,7 +7,9 @@ import Foundation
 /// connection delivers as it goes. Only a failed request waits longer: five
 /// seconds, then twice that, up to a minute.
 final class StreamClient {
-    // Mirrors TransportFileHTTPClient: Transport.prepare may run on background queues.
+    // Mirrors TransportFileHTTPClient: Transport.prepare may run on background
+    // queues, so we pass Transport across tasks without holding a lock across
+    // the caller-supplied prepare closure.
     private final class RequestBuilder: @unchecked Sendable {
         private let transport: Transport
 

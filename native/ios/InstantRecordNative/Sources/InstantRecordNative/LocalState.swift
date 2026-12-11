@@ -130,7 +130,8 @@ extension AppHost {
     /// Writes a local, under the curve of what reads it.
     func write(_ value: String, to name: String, on route: Route, moving: Bool = true) {
         guard local(name, on: route) != value else { return }
-        withAnimation(moving && !Motion.reduced ? .default : nil) {
+        let animate = moving && Thread.isMainThread && !MainActor.assumeIsolated { Motion.reduced }
+        withAnimation(animate ? .default : nil) {
             // What is typed in a field of its name is written over too.
             if typed[route]?[name] != nil { typed[route]?[name] = value }
             locals.of(route).write(value, to: name)

@@ -152,6 +152,20 @@ final class LocalStateTests: XCTestCase {
         XCTAssertEqual(["page": "2"], host.locals.values(route))
     }
 
+    func testWriteFromBackgroundThreadDoesNotDeadlockMainThread() {
+        declare("page 1")
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) let backgroundHost = host
+        let targetRoute = route
+        DispatchQueue.global(qos: .userInitiated).async {
+            backgroundHost.write("2", to: "page", on: targetRoute)
+            backgroundHost.perform("local:set page 3", on: targetRoute)
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success, "write off main thread must never block on DispatchQueue.main.sync")
+        XCTAssertEqual("3", host.local("page", on: route))
+    }
+
     func testTheLastOfTwoDeclarationsStandsAndAnOldOneIsForgotten() {
         declare("open false\nopen true")
         host.perform("local:set open maybe", on: route)
