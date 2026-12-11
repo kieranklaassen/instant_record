@@ -7,14 +7,20 @@ import Foundation
 /// no database on the phone in this mode and nothing to sync.
 public final class HTTPEngine: Engine {
     private let server: String
-    private let transport: Transport
+    private let exchange: (String) -> String
     private var problem = ""
 
     /// `server` is where the gem's engine is mounted, such as
     /// http://localhost:3000/instant_record.
-    public init(server: String, transport: Transport = Transport()) {
-        self.server = server
-        self.transport = transport
+    public convenience init(server: String, transport: Transport = Transport()) {
+        self.init(server: server, exchange: transport.exchange)
+    }
+
+    init(server: String, exchange: @escaping (String) -> String) {
+        var trimmed = server
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        self.server = trimmed
+        self.exchange = exchange
     }
 
     public var syncs: Bool { false }
@@ -27,10 +33,19 @@ public final class HTTPEngine: Engine {
     public func call(_ entry: String, _ input: String) -> String? {
         // Nothing is kept on the phone in this mode: only screens and taps go to the server.
         guard entry == "render" || entry == "action" else { return "" }
-        let reply = Reply(transport.exchange("POST \(server)/native/\(entry)\n\(input)"))
+        let reply = Reply(exchange("POST \(server)/native/\(entry)\n\(input)"))
         // An action answers with no content, a render with the screen.
-        if reply.ok { return reply.body }
-        problem = reply.status == 0 ? "The server at \(server) did not answer." : reply.body
+        if reply.ok {
+            problem = ""
+            return reply.body
+        }
+        if reply.status == 0 {
+            problem = "The server at \(server) did not answer."
+        } else if reply.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            problem = "The server at \(server) answered \(reply.status)."
+        } else {
+            problem = reply.body
+        }
         return nil
     }
 }

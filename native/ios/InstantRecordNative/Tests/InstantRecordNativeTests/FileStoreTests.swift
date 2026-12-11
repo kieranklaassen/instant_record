@@ -669,4 +669,119 @@ final class FileStoreTests: XCTestCase {
         transport.prepareRequest(&request)
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
     }
+
+    func testTransportFileHTTPClientPreparesRequestsHandlesBadResponseAndInvalidatesSessionOnDeinit() async throws {
+        let host = "filestore-test-\(UUID().uuidString.lowercased()).invalid"
+        defer { FileHTTPStubURLProtocol.unregister(host: host) }
+
+        let captured = LockedRequest()
+        let invalidated = expectation(description: "URLSession invalidated on client deinit")
+        let delegate = SessionInvalidationDelegate { invalidated.fulfill() }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FileHTTPStubURLProtocol.self]
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+
+        FileHTTPStubURLProtocol.register(host: host) { request in
+            captured.store(request)
+            if request.url?.path == "/non-http" {
+                let response = URLResponse(url: request.url!, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)
+                return (response, Data())
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/octet-stream"]
+            )!
+            return (response, Data("payload".utf8))
+        }
+
+        let transport = Transport(prepare: {
+            $0.setValue("Bearer file-secret", forHTTPHeaderField: "Authorization")
+        })
+
+        var client: TransportFileHTTPClient? = TransportFileHTTPClient(transport: transport, session: session)
+        weak let weakClient = client
+
+        var okRequest = URLRequest(url: URL(string: "http://\(host)/files/Clip/1")!)
+        okRequest.httpMethod = "GET"
+        okRequest.setValue("bytes=0-6", forHTTPHeaderField: "Range")
+
+        let (data, response) = try await client!.send(okRequest)
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertEqual(data, Data("payload".utf8))
+        XCTAssertEqual(captured.load()?.value(forHTTPHeaderField: "Authorization"), "Bearer file-secret")
+        XCTAssertEqual(captured.load()?.value(forHTTPHeaderField: "Range"), "bytes=0-6")
+
+        let nonHTTPRequest = URLRequest(url: URL(string: "http://\(host)/non-http")!)
+        do {
+            _ = try await client!.send(nonHTTPRequest)
+            XCTFail("Expected URLError.badServerResponse for non-HTTP URLResponse")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .badServerResponse)
+        }
+
+        client = nil
+        XCTAssertNil(weakClient)
+        await fulfillment(of: [invalidated], timeout: 2)
+    }
+}
+
+private final class LockedRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: URLRequest?
+
+    func store(_ request: URLRequest) { lock.withLock { value = request } }
+    func load() -> URLRequest? { lock.withLock { value } }
+}
+
+private final class SessionInvalidationDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+    private let onInvalidate: @Sendable () -> Void
+
+    init(onInvalidate: @escaping @Sendable () -> Void) {
+        self.onInvalidate = onInvalidate
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        onInvalidate()
+    }
+}
+
+private final class FileHTTPStubURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) -> (URLResponse, Data)
+
+    private static let lock = NSLock()
+    private static var handlers: [String: Handler] = [:]
+
+    static func register(host: String, handler: @escaping Handler) {
+        lock.withLock { handlers[host] = handler }
+    }
+
+    static func unregister(host: String) {
+        _ = lock.withLock { handlers.removeValue(forKey: host) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host else { return false }
+        return lock.withLock { handlers[host] != nil }
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let host = request.url?.host,
+              let handler = Self.lock.withLock({ Self.handlers[host] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+        let (response, data) = handler(request)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !data.isEmpty {
+            client?.urlProtocol(self, didLoad: data)
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
