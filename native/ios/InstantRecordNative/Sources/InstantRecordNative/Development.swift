@@ -63,6 +63,10 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
 
     static let gone = "The development engine does not answer. Run bin/rails instant_record:dev again."
     static let marker = "dev.instantrecord.replica"
+    static let maxExchanges = 64
+    static let maxLinkFileBytes = 16 * 1024
+
+    private static let replicaLock = NSLock()
 
     /// Who hears of saves. On a thread of its own.
     var heard: (News) -> Void {
@@ -77,16 +81,21 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
     private let post: @Sendable (Link, String, Data) -> Sent
     private let listens: Bool
     private let reconnectDelay: UInt64
+    private let maxExchanges: Int
     private let session = UUID().uuidString
     private let lock = NSLock()
+    private let drawQueue = DispatchQueue(label: "instant-record.dev.drawn", qos: .utility)
     private var kept: Link?
+    private var pendingDraw: (link: Link, number: Int)?
+    private var drawing = false
     private var onHeard: (News) -> Void = { _ in }
+    private var listener: Task<Void, Never>?
+    private var listenGeneration: UInt64 = 0
     // On the engine's thread only.
     private var database = ""
     private var exchange: (String) -> String = { _ in Transport.offline }
     private var last = Answer()
     private var problem = ""
-    private var listener: Task<Void, Never>?
 
     /// `server` is where the gem's engine is mounted, such as
     /// http://localhost:3000/instant_record. Launch with `-dev NO` to use the
@@ -98,7 +107,7 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
 
     init(server: String, library: Engine, looks: Bool, find: @escaping @Sendable (String) -> Link? = { DevelopmentEngine.find($0) },
          post: @escaping @Sendable (Link, String, Data) -> Sent = { DevelopmentEngine.post($0, $1, $2) }, listens: Bool = true,
-         reconnectDelay: UInt64 = 1_000_000_000) {
+         reconnectDelay: UInt64 = 1_000_000_000, maxExchanges: Int = DevelopmentEngine.maxExchanges) {
         self.server = server
         self.library = library
         self.looks = looks
@@ -106,16 +115,16 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
         self.post = post
         self.listens = listens
         self.reconnectDelay = reconnectDelay
+        self.maxExchanges = max(1, maxExchanges)
     }
 
-    deinit { stopListening() }
+    deinit { replaceListener() }
 
-    private func stopListening() { setListener(nil) }
-
-    private func setListener(_ task: Task<Void, Never>?) {
+    private func replaceListener(_ make: ((UInt64) -> Task<Void, Never>)? = nil) {
         let previous: Task<Void, Never>? = lock.withLock {
+            listenGeneration &+= 1
             let old = listener
-            listener = task
+            listener = make?(listenGeneration)
             return old
         }
         previous?.cancel()
@@ -132,16 +141,18 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
     public var syncs: Bool { true }
 
     public func boot(database: String) -> Bool {
-        stopListening()
-        link = nil
+        replaceListener()
+        lock.withLock {
+            kept = nil
+            pendingDraw = nil
+        }
         if looks, Self.loopback(server), let found = find(server) {
-            link = found
             self.database = database
-            if start() {
+            if start(over: found) {
+                link = found
                 if listens { listen() }
                 return true
             }
-            link = nil
         }
         if looks { NSLog("[instant_record] The compiled library draws this app: %@.", problem.isEmpty ? "no development engine answered for \(server)" : problem) }
         return library.boot(database: database)
@@ -173,16 +184,48 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
 
     /// A redraw is on the screen.
     func drew(_ number: Int) {
-        guard let link, number > 0 else { return }
-        let post = post
-        DispatchQueue.global().async { _ = post(link, "/drawn", Self.json(["redraw": number])) }
+        guard number > 0 else { return }
+        let shouldStart: Bool = lock.withLock {
+            guard let current = kept else { return false }
+            if let pending = pendingDraw, pending.link == current {
+                pendingDraw = (current, max(pending.number, number))
+            } else {
+                pendingDraw = (current, number)
+            }
+            if drawing { return false }
+            drawing = true
+            return true
+        }
+        guard shouldStart else { return }
+        drawQueue.async { [weak self] in
+            self?.drainDraws()
+        }
     }
 
-    private func start() -> Bool {
+    private func drainDraws() {
+        while true {
+            let next: (link: Link, number: Int)? = lock.withLock {
+                guard let item = pendingDraw else {
+                    drawing = false
+                    return nil
+                }
+                pendingDraw = nil
+                guard item.link == kept else {
+                    drawing = false
+                    return nil
+                }
+                return item
+            }
+            guard let next else { return }
+            _ = send(["redraw": next.number], to: "/drawn", over: next.link)
+        }
+    }
+
+    private func start(over current: Link) -> Bool {
         problem = ""
         let device = ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"] ?? "This Mac"
         let name = Bundle.main.infoDictionary?["CFBundleName"] as? String ?? "An app"
-        guard case .answered(200, let data)? = send(["session": session, "entry": "boot", "input": Self.replica(of: database), "label": "\(name) on \(device)"]),
+        guard case .answered(200, let data) = send(["session": session, "entry": "boot", "input": Self.replica(of: database), "label": "\(name) on \(device)"], over: current),
               let answer = try? JSONDecoder().decode(Answer.self, from: data) else { return false }
         problem = answer.error ?? ""
         // Before anything is sent.
@@ -193,40 +236,53 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
         return answer.ok == true || !problem.isEmpty
     }
 
-    private func send(_ body: [String: Any], to path: String = "/call") -> Sent? {
-        link.map { post($0, path, Self.json(body)) }
+    private func send(_ body: [String: Any], to path: String = "/call", over link: Link) -> Sent {
+        post(link, path, Self.json(body))
     }
 
     // One call, answered, or nil with `problem` saying why not. One that was
     // not run is asked again of an engine that was started again. One that
     // may have been run is, only if running it twice is running it once.
-    private func ask(_ entry: String, _ input: String, again: Bool = true) -> Answer? {
+    private func ask(_ entry: String, _ input: String, over fixed: Link? = nil, again: Bool = true) -> Answer? {
         last = Answer()
+        guard let current = fixed ?? link else { return nil }
         let body: [String: Any] = ["session": session, "entry": entry, "input": input]
-        guard var sent = send(body) else { return nil }
-        var began = false
-        // The app wants the network in the middle of the call.
-        while case .answered(200, let data) = sent, let part = try? JSONDecoder().decode(Answer.self, from: data), let call = part.call, let wants = part.wants {
-            guard let next = send(["call": call, "number": part.number ?? 0, "answer": exchange(wants)], to: "/answer") else { return nil }
-            began = true
-            sent = next
-        }
-        switch sent {
-        case .answered(200, let data):
-            guard let answer = try? JSONDecoder().decode(Answer.self, from: data) else {
-                problem = "The development engine could not be read."
+        let decoder = JSONDecoder()
+        var sent = send(body, over: current)
+        var exchanges = 0
+        while true {
+            let began = exchanges > 0
+            switch sent {
+            case .answered(200, let data):
+                guard let answer = try? decoder.decode(Answer.self, from: data) else {
+                    problem = "The development engine could not be read."
+                    return nil
+                }
+                // The app wants the network in the middle of the call.
+                if let call = answer.call, let wants = answer.wants {
+                    guard exchanges < maxExchanges else {
+                        problem = "The development engine asked for too many network exchanges."
+                        return nil
+                    }
+                    exchanges += 1
+                    sent = send(["call": call, "number": answer.number ?? 0, "answer": exchange(wants)], to: "/answer", over: current)
+                    continue
+                }
+                if answer.ok != true, answer.reads == "unknown" {
+                    if !began || Self.repeatable(entry, input) { return restarted(entry, input, again) }
+                    problem = Self.gone
+                    return nil
+                }
+                last = answer
+                problem = answer.error ?? ""
+                return answer.ok == true ? answer : nil
+            case .refused where !began, .answered(403, _) where !began:
+                return restarted(entry, input, again)
+            case .lost, .refused, .answered:
+                if Self.repeatable(entry, input) { return restarted(entry, input, again) }
+                problem = Self.gone
                 return nil
             }
-            if answer.ok != true, answer.reads == "unknown" { return restarted(entry, input, again) }
-            last = answer
-            problem = answer.error ?? ""
-            return answer.ok == true ? answer : nil
-        case .refused where !began, .answered(403, _) where !began:
-            return restarted(entry, input, again)
-        case .lost, .refused, .answered:
-            if Self.repeatable(entry, input) { return restarted(entry, input, again) }
-            problem = Self.gone
-            return nil
         }
     }
 
@@ -236,12 +292,18 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
             if problem.isEmpty { problem = Self.gone }
             return nil
         }
-        if let found = find(server) { link = found }
-        guard start() else {
+        let current: Link?
+        if let found = find(server) {
+            link = found
+            current = found
+        } else {
+            current = link
+        }
+        guard let current, start(over: current) else {
             if problem.isEmpty { problem = Self.gone }
             return nil
         }
-        return ask(entry, input, again: false)
+        return ask(entry, input, over: current, again: false)
     }
 
     /// Whether a call that may have run can be made again. A tap, a form and
@@ -260,40 +322,44 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
 
     private func listen() {
         let delay = reconnectDelay
-        let task = Task.detached { [weak self] in
-            var was = true
-            while !Task.isCancelled, let link = self?.link {
-                await Self.follow(link) { news in
-                    if Task.isCancelled { return }
-                    if !was {
-                        was = true
-                        self?.heard(.redraw(0))
+        replaceListener { [weak self] next in
+            Task.detached { [weak self] in
+                var was = true
+                while !Task.isCancelled, let link = self?.link {
+                    await Self.follow(link) { news in
+                        if Task.isCancelled { return }
+                        if !was {
+                            was = true
+                            self?.heard(.redraw(0))
+                        }
+                        self?.heard(news)
                     }
-                    self?.heard(news)
+                    if Task.isCancelled { return }
+                    if was {
+                        was = false
+                        self?.heard(.lost)
+                    }
+                    do {
+                        try await Task.sleep(nanoseconds: delay)
+                    } catch {
+                        return
+                    }
+                    if Task.isCancelled { return }
+                    await self?.findAgain(generation: next)
                 }
-                if Task.isCancelled { return }
-                if was {
-                    was = false
-                    self?.heard(.lost)
-                }
-                do {
-                    try await Task.sleep(nanoseconds: delay)
-                } catch {
-                    return
-                }
-                if Task.isCancelled { return }
-                await self?.findAgain()
             }
         }
-        setListener(task)
     }
 
-    private func findAgain() async {
+    private func findAgain(generation: UInt64) async {
         let (find, server) = (find, server)
         // It waits, and tasks have few threads.
         let found = await withCheckedContinuation { done in DispatchQueue.global().async { done.resume(returning: find(server)) } }
-        guard !Task.isCancelled else { return }
-        if let found { link = found }
+        guard let found else { return }
+        lock.withLock {
+            guard !Task.isCancelled, listenGeneration == generation else { return }
+            kept = found
+        }
     }
 
     private static func endpoint(_ base: String, _ path: String) -> URL? {
@@ -340,13 +406,54 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
     }
 
     static func localEngine(_ address: String) -> Bool {
-        guard let url = URL(string: address),
-              url.scheme == "http",
-              url.host == "127.0.0.1",
-              url.port != nil,
-              url.user == nil,
-              url.password == nil else { return false }
+        guard let components = URLComponents(string: address),
+              URL(string: address) != nil,
+              components.scheme?.lowercased() == "http",
+              components.host == "127.0.0.1",
+              let port = components.port, (1...65535).contains(port),
+              components.user == nil,
+              components.password == nil,
+              components.path.isEmpty,
+              components.query == nil,
+              components.fragment == nil else { return false }
         return true
+    }
+
+    static func readLink(at path: String) -> Link? {
+        guard !path.isEmpty else { return nil }
+        let fd = Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0,
+              info.st_size <= Int64(maxLinkFileBytes) else { return nil }
+        var data = Data()
+        data.reserveCapacity(Int(info.st_size))
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let toRead = min(buffer.count, maxLinkFileBytes - data.count + 1)
+            let n = buffer.withUnsafeMutableBytes { ptr in
+                Darwin.read(fd, ptr.baseAddress, toRead)
+            }
+            if n > 0 {
+                data.append(contentsOf: buffer[0..<n])
+                if data.count > maxLinkFileBytes { return nil }
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let engine = object["url"] as? String,
+              let key = object["key"] as? String,
+              !key.isEmpty,
+              localEngine(engine) else { return nil }
+        return Link(url: engine, key: key)
     }
 
     /// The app's server says where the key is, and whoever runs a simulator
@@ -364,21 +471,24 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "X-Instant-Record-Development")
         guard case .answered(200, let data) = send(request),
-              let path = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["path"] as? String,
-              let file = FileManager.default.contents(atPath: path),
-              let object = (try? JSONSerialization.jsonObject(with: file)) as? [String: Any],
-              let engine = object["url"] as? String, let key = object["key"] as? String, localEngine(engine) else { return nil }
-        return Link(url: engine, key: key)
+              let path = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["path"] as? String else { return nil }
+        return readLink(at: path)
         #endif
     }
 
-    private static func readMarker(at path: String) -> (uuid: UUID?, missing: Bool) {
+    private static func readMarker(_ read: (UnsafeMutablePointer<UInt8>, Int) -> Int) -> UUID? {
         var room = [UInt8](repeating: 0, count: 64)
-        let size = getxattr(path, marker, &room, room.count, 0, 0)
-        if size > 0 {
-            return (UUID(uuidString: String(decoding: room[0..<size], as: UTF8.self)), false)
-        }
-        return (nil, size < 0 && errno == ENOENT)
+        let size = read(&room, room.count)
+        guard size > 0 else { return nil }
+        return UUID(uuidString: String(decoding: room[0..<size], as: UTF8.self))
+    }
+
+    private static func readMarker(at path: String) -> UUID? {
+        readMarker { getxattr(path, marker, $0, $1, 0, 0) }
+    }
+
+    private static func readMarker(fd: Int32) -> UUID? {
+        readMarker { fgetxattr(fd, marker, $0, $1, 0, 0) }
     }
 
     /// The name of the replica that stands for a database file. It is kept on
@@ -388,26 +498,49 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
     static func replica(of database: String) -> String {
         let simulator = ProcessInfo.processInfo.environment["SIMULATOR_UDID"]
         let device = (simulator?.isEmpty == false ? simulator : nil) ?? "mac"
-        let existing = readMarker(at: database)
-        if let uuid = existing.uuid { return "\(device)-\(uuid.uuidString)" }
-        if existing.missing {
+        return replicaLock.withLock {
+            if let uuid = readMarker(at: database) {
+                return "\(device)-\(uuid.uuidString)"
+            }
             let parent = (database as NSString).deletingLastPathComponent
             if !parent.isEmpty {
-                try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                do {
+                    try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+                } catch {
+                    NSLog("[instant_record] Could not create replica directory %@: %@", parent, error.localizedDescription)
+                }
             }
-            let fd = Darwin.open(database, O_CREAT | O_EXCL | O_WRONLY, 0o644)
-            if fd >= 0 { Darwin.close(fd) }
+            let fd = Darwin.open(database, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+            guard fd >= 0 else {
+                let code = errno
+                NSLog("[instant_record] Could not open database for replica marker %@: %@", database, String(cString: strerror(code)))
+                return "\(device)-\(UUID().uuidString)"
+            }
+            defer { Darwin.close(fd) }
+            if let uuid = readMarker(fd: fd) {
+                return "\(device)-\(uuid.uuidString)"
+            }
+            let name = UUID().uuidString
+            let written = name.withCString { fsetxattr(fd, marker, $0, strlen($0), 0, 0) }
+            if written != 0 {
+                let code = errno
+                NSLog("[instant_record] Could not persist replica marker on %@: %@", database, String(cString: strerror(code)))
+            }
+            return "\(device)-\(name)"
         }
-        let name = UUID().uuidString
-        _ = name.withCString { setxattr(database, marker, $0, strlen($0), 0, 0) }
-        return "\(device)-\(name)"
     }
 
     /// The file that stands in a database's place has its name too.
     static func carry(from old: String, to new: String) {
-        guard let uuid = readMarker(at: old).uuid else { return }
-        let name = uuid.uuidString
-        _ = name.withCString { setxattr(new, marker, $0, strlen($0), 0, 0) }
+        replicaLock.withLock {
+            guard let uuid = readMarker(at: old) else { return }
+            let name = uuid.uuidString
+            let written = name.withCString { setxattr(new, marker, $0, strlen($0), 0, 0) }
+            if written != 0 {
+                let code = errno
+                NSLog("[instant_record] Could not carry replica marker from %@ to %@: %@", old, new, String(cString: strerror(code)))
+            }
+        }
     }
 
     // MARK: sending

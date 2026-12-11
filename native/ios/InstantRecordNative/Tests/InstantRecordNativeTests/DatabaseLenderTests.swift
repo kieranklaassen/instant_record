@@ -319,6 +319,210 @@ final class DatabaseLenderTests: XCTestCase {
         // count = 2, written = 1, page = 1, 0 page bytes (step == 4)
         let emptyPageData = Data([0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1])
         XCTAssertNil(DatabaseLender.pages(emptyPageData))
+
+        func commitBody(count: UInt32, pages: [(UInt32, Data)]) -> Data {
+            var body = Data()
+            var bigCount = count.bigEndian
+            var bigWritten = UInt32(pages.count).bigEndian
+            withUnsafeBytes(of: &bigCount) { body.append(contentsOf: $0) }
+            withUnsafeBytes(of: &bigWritten) { body.append(contentsOf: $0) }
+            for (number, bytes) in pages {
+                var bigNumber = number.bigEndian
+                withUnsafeBytes(of: &bigNumber) { body.append(contentsOf: $0) }
+                body.append(bytes)
+            }
+            return body
+        }
+
+        let duplicatePages = commitBody(count: 2, pages: [(1, Data(repeating: 1, count: 16)), (1, Data(repeating: 2, count: 16))])
+        XCTAssertNil(DatabaseLender.pages(duplicatePages))
+        let writtenExceedsCount = commitBody(count: 1, pages: [(1, Data(repeating: 1, count: 16)), (2, Data(repeating: 2, count: 16))])
+        XCTAssertNil(DatabaseLender.pages(writtenExceedsCount))
+        let validMulti = commitBody(count: 2, pages: [(2, Data(repeating: 2, count: 16)), (1, Data(repeating: 1, count: 16))])
+        let parsed = DatabaseLender.pages(validMulti)
+        XCTAssertEqual(parsed?.numbers, [2, 1])
+        XCTAssertEqual(parsed?.count, 2)
+    }
+
+    func testCommitDirectlyRejectsDuplicateAndExcessPages() {
+        final class RejectingCommitPages: EnginePages {
+            var open = false, rolled = 0
+            func begin() -> (size: Int, count: Int, version: Int)? { open = true; return (16, 2, 1) }
+            func read(first: Int, count: Int) -> Data? { nil }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { XCTFail("invalid commit must be rejected before EnginePages.commit"); return false }
+            func rollback() { if open { rolled += 1 }; open = false }
+            func copy(to path: String) -> Bool { false }
+            func close() {}
+        }
+
+        let path = self.path
+        for (numbers, data, count) in [
+            ([UInt32(1), UInt32(1)], Data(repeating: 9, count: 32), 2),
+            ([UInt32(1), UInt32(2)], Data(repeating: 9, count: 32), 1),
+            ([UInt32(0)], Data(repeating: 9, count: 16), 2),
+            ([UInt32(3)], Data(repeating: 9, count: 16), 2),
+            ([UInt32(1)], Data(repeating: 9, count: 16), Int(UInt32.max) + 1),
+        ] {
+            let pages = RejectingCommitPages()
+            let custom = DatabaseLender(run: thread.run, path: { path }, open: { _ in pages }, idle: 0.3, most: 0.9)
+            let id = fields(wait { custom.open($0) })["database"] as? String ?? ""
+            let token = fields(wait { custom.lease(id, $0) })["token"] as? String ?? ""
+            let answer = wait { custom.ask(token, .commit(numbers, data, count: count), $0) }
+            XCTAssertEqual(answer.status, 409, "\(numbers) / \(count)")
+            thread.wait()
+            XCTAssertFalse(pages.open)
+            XCTAssertEqual(pages.rolled, 1)
+        }
+    }
+
+    func testDeinitClosesOpenPages() {
+        final class ThreadCheckingPages: EnginePages, @unchecked Sendable {
+            private let lock = NSLock()
+            private var openedThreadValue: ObjectIdentifier?
+            private var closedThreadValue: ObjectIdentifier?
+            var openedThread: ObjectIdentifier? { lock.withLock { openedThreadValue } }
+            var closedThread: ObjectIdentifier? { lock.withLock { closedThreadValue } }
+            func recordOpen() { lock.withLock { openedThreadValue = ObjectIdentifier(Thread.current) } }
+            func begin() -> (size: Int, count: Int, version: Int)? { nil }
+            func read(first: Int, count: Int) -> Data? { nil }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { false }
+            func rollback() {}
+            func copy(to path: String) -> Bool { false }
+            func close() { lock.withLock { closedThreadValue = ObjectIdentifier(Thread.current) } }
+        }
+
+        let pages = ThreadCheckingPages()
+        let path = self.path
+        let callerThread = ObjectIdentifier(Thread.current)
+        do {
+            let local = DatabaseLender(run: thread.run, path: { path }, open: { _ in
+                pages.recordOpen()
+                return pages
+            }, idle: 0.3, most: 0.9)
+            XCTAssertEqual(wait { local.open($0) }.status, 200)
+            thread.wait()
+            XCTAssertNil(pages.closedThread)
+        }
+        thread.wait()
+        XCTAssertNotNil(pages.openedThread)
+        XCTAssertNotEqual(pages.openedThread, callerThread)
+        XCTAssertEqual(pages.closedThread, pages.openedThread, "deallocating DatabaseLender must close open EnginePages on the engine thread")
+        XCTAssertNotEqual(pages.closedThread, callerThread, "deinit must not close EnginePages synchronously on the deallocating caller thread")
+    }
+
+    func testServeRollbackDoesNotHoldLockAndRefusesQueuedReplies() {
+        final class ReentrantRollbackPages: EnginePages {
+            weak var lender: DatabaseLender?
+            var open = false, rolled = 0, readDatabaseDuringRollback = false
+            var rollbackEntered: DispatchSemaphore?
+            var rollbackRelease: DispatchSemaphore?
+            func begin() -> (size: Int, count: Int, version: Int)? { open = true; return (16, 2, 1) }
+            func read(first: Int, count: Int) -> Data? { Data(repeating: 1, count: 16) }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { false }
+            func rollback() {
+                if open { rolled += 1 }
+                open = false
+                _ = lender?.database
+                lender?.revoke("nonexistent")
+                readDatabaseDuringRollback = true
+                rollbackEntered?.signal()
+                _ = rollbackRelease?.wait(timeout: .now() + 2)
+            }
+            func copy(to path: String) -> Bool { false }
+            func close() {}
+        }
+
+        let pages = ReentrantRollbackPages()
+        let path = self.path
+        let custom = DatabaseLender(run: thread.run, path: { path }, open: { _ in pages }, idle: 0.08, most: 0.3)
+        pages.lender = custom
+        let id = fields(wait { custom.open($0) })["database"] as? String ?? ""
+        _ = fields(wait { custom.lease(id, $0) })["token"] as? String ?? ""
+        thread.wait()
+        XCTAssertEqual(pages.rolled, 1)
+        XCTAssertTrue(pages.readDatabaseDuringRollback)
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let endPages = ReentrantRollbackPages()
+        endPages.rollbackEntered = entered
+        endPages.rollbackRelease = release
+        let endLender = DatabaseLender(run: thread.run, path: { path }, open: { _ in endPages }, idle: 3, most: 15)
+        endPages.lender = endLender
+        let endId = fields(wait { endLender.open($0) })["database"] as? String ?? ""
+        let token = fields(wait { endLender.lease(endId, $0) })["token"] as? String ?? ""
+        let ended = expectation(description: "end answered")
+        let queued = expectation(description: "queued read refused")
+        let queuedStatus = Box()
+        endLender.ask(token, .end) { answer in
+            XCTAssertEqual(answer.status, 200)
+            ended.fulfill()
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        endLender.ask(token, .read(first: 1, count: 1)) { answer in
+            queuedStatus.answer = answer
+            queued.fulfill()
+        }
+        release.signal()
+        wait(for: [ended, queued], timeout: 3)
+        XCTAssertEqual(queuedStatus.answer.status, 409)
+        thread.wait()
+    }
+
+    func testAnswerRejectsPercentEncodedPathsAndAmbiguousOrMissingQueries() {
+        XCTAssertNil(DatabaseLender.route(for: URL(string: "instant-record://app/%69nstant_record_database/open")!))
+        XCTAssertEqual(DatabaseLender.route(for: URL(string: "instant-record://app/instant_record_database/open")!), "open")
+        XCTAssertEqual(DatabaseLender.route(for: URL(string: "instant-record://app/instant_record_database/open/")!), "open/")
+        XCTAssertEqual(DatabaseLender.route(for: URL(string: "instant-record://app/instant_record_database/%6Fpen")!), "%6Fpen")
+
+        for raw in [
+            "instant-record://app/%69nstant_record_database/open",
+            "instant-record://app/instant_record_database/%6Fpen",
+            "instant-record://app/instant_record_database/open/",
+            "instant-record://app/instant_record_database/lease/extra",
+        ] {
+            let url = URL(string: raw)!
+            XCTAssertFalse(lender.answer(url, body: Data(), from: nil, wanted: { true }) { _ in XCTFail("should not answer \(raw)") }, raw)
+        }
+
+        for raw in [
+            "instant-record://app/instant_record_database/lease",
+            "instant-record://app/instant_record_database/lease?database=",
+            "instant-record://app/instant_record_database/lease?database=a&database=b",
+            "instant-record://app/instant_record_database/read?token=any&first=1&first=2&count=1",
+            "instant-record://app/instant_record_database/read?token=any&first=1&count=1&count=2",
+        ] {
+            let url = URL(string: raw)!
+            XCTAssertEqual(wait { XCTAssertTrue(lender.answer(url, body: Data(), from: nil, wanted: { true }, $0)) }.status, 400, raw)
+        }
+
+        let live = lease(opened())
+        let validCommit = Data([0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1]) + Data(repeating: 9, count: 16)
+        for (raw, body) in [
+            ("instant-record://app/instant_record_database/read?first=1&count=1", Data()),
+            ("instant-record://app/instant_record_database/read?token=&first=1&count=1", Data()),
+            ("instant-record://app/instant_record_database/read?token=\(live)&token=other&first=1&count=1", Data()),
+            ("instant-record://app/instant_record_database/read?token=other&token=\(live)&first=1&count=1", Data()),
+            ("instant-record://app/instant_record_database/commit", validCommit),
+            ("instant-record://app/instant_record_database/commit?token=\(live)&token=other", validCommit),
+            ("instant-record://app/instant_record_database/end", Data()),
+            ("instant-record://app/instant_record_database/end?token=\(live)&token=other", Data()),
+        ] {
+            let url = URL(string: raw)!
+            XCTAssertEqual(wait { XCTAssertTrue(lender.answer(url, body: body, from: nil, wanted: { true }, $0)) }.status, 409, raw)
+        }
+        XCTAssertEqual(wait { lender.ask(live, .read(first: 1, count: 1), $0) }.status, 200, "rejected duplicate-token calls must not end the live lease")
+        let commitURL = URL(string: "instant-record://app/instant_record_database/commit?token=\(live)")!
+        XCTAssertEqual(wait { XCTAssertTrue(lender.answer(commitURL, body: validCommit, from: nil, wanted: { true }, $0)) }.status, 200)
+        thread.wait()
+        XCTAssertEqual(made[0].pages[0], Data(repeating: 9, count: 16))
+
+        let wrongSizeToken = lease(opened())
+        let wrongSizeCommit = Data([0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1]) + Data(repeating: 8, count: 15)
+        let wrongSizeURL = URL(string: "instant-record://app/instant_record_database/commit?token=\(wrongSizeToken)")!
+        XCTAssertEqual(wait { XCTAssertTrue(lender.answer(wrongSizeURL, body: wrongSizeCommit, from: nil, wanted: { true }, $0)) }.status, 409)
+        thread.wait()
+        XCTAssertFalse(made[0].open)
     }
 }
 
@@ -390,6 +594,30 @@ final class LendingTests: XCTestCase {
         pages.turn(to: pages.release, shares: false)
         let said = await ask("/instant_record_database/open")
         XCTAssertEqual(String(decoding: said.body, as: UTF8.self), #"{"shared":false}"#)
+    }
+
+    func testBridgeRejectsPercentEncodedAndTrailingSlashRoutesConsistently() async {
+        let invalidPaths = [
+            "/instant_record_database/%6Fpen",
+            "/instant_record_database/open/",
+            "/%69nstant_record_database/open",
+            "/instant_record_database/%73ync",
+            "/instant_record_database/sync/",
+            "/%69nstant_record_database/sync",
+        ]
+
+        for shares in [true, false] {
+            pages.turn(to: pages.release, shares: shares)
+            let open = await ask("/instant_record_database/open")
+            XCTAssertEqual(open.status, 200, "literal open must succeed when shares == \(shares)")
+            let sync = await ask("/instant_record_database/sync")
+            XCTAssertEqual(sync.status, 200, "literal sync must succeed when shares == \(shares)")
+
+            for path in invalidPaths {
+                let said = await ask(path)
+                XCTAssertEqual(said.status, 404, "\(path) must be rejected when shares == \(shares)")
+            }
+        }
     }
 
     func testAPageLeftBehindByAnotherAccountAsksTheServerNothing() async {

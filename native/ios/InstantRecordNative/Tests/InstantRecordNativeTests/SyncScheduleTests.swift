@@ -242,4 +242,132 @@ final class SyncScheduleTests: XCTestCase {
         unwatched = nil
         XCTAssertNil(unwatchedRef.object)
     }
+
+    func testPlanComparesDeadlinesAgainstElapsedTime() {
+        final class AdvancingClock: Timekeeper {
+            var now: TimeInterval = 0
+            private(set) var planned: [TimeInterval] = []
+            private var block: (() -> Void)?
+
+            func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> () -> Void {
+                planned.append(seconds)
+                self.block = block
+                return { self.block = nil }
+            }
+
+            func fire() {
+                let due = block
+                block = nil
+                due?()
+            }
+        }
+
+        let advancing = AdvancingClock()
+        var runs = 0
+        let localSchedule = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 5), clock: advancing) { runs += 1 }
+
+        localSchedule.front(true)
+        advancing.fire()
+        localSchedule.finished(ok: true, pending: 0)
+        XCTAssertEqual([0, 5], advancing.planned)
+
+        advancing.now = 4.8
+        localSchedule.request()
+        XCTAssertEqual([0, 5], advancing.planned, "sooner remaining timer must not be pushed back by a later request")
+
+        localSchedule.now()
+        XCTAssertEqual([0, 5, 0], advancing.planned)
+        advancing.fire()
+        XCTAssertEqual(2, runs)
+
+        advancing.now = .nan
+        localSchedule.finished(ok: true, pending: 0)
+        XCTAssertEqual([0, 5, 0, 5], advancing.planned)
+    }
+
+    func testStaleOrSynchronousTimekeeperCallbacksAreGuarded() {
+        final class StaleClock: Timekeeper {
+            var blocks: [() -> Void] = []
+            var cancelledCount = 0
+            func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> () -> Void {
+                blocks.append(block)
+                return { self.cancelledCount += 1 }
+            }
+        }
+
+        let staleClock = StaleClock()
+        var runs = 0
+        let local = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 0), clock: staleClock) { runs += 1 }
+        local.request()
+        local.front(false)
+        staleClock.blocks[0]()
+        XCTAssertEqual(0, runs, "stale timer callback firing after front(false) must be ignored")
+
+        local.request()
+        staleClock.blocks[1]()
+        local.finished(ok: true, pending: 0)
+        staleClock.blocks[1]()
+        XCTAssertEqual(1, runs, "duplicate firing of the same timer callback must be ignored even after pass finishes")
+
+        local.request()
+        let supersededIndex = staleClock.blocks.count - 1
+        local.now()
+        let replacementIndex = staleClock.blocks.count - 1
+        staleClock.blocks[supersededIndex]()
+        XCTAssertEqual(1, runs, "timer callback superseded by a sooner plan() must be ignored")
+        staleClock.blocks[replacementIndex]()
+        XCTAssertEqual(2, runs, "replacement timer callback must run")
+        local.finished(ok: true, pending: 0)
+
+        final class SyncClock: Timekeeper {
+            var cancelled: [Int] = []
+            private var nextId = 0
+            func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> () -> Void {
+                nextId += 1
+                let id = nextId
+                if id == 1 {
+                    block()
+                }
+                return { self.cancelled.append(id) }
+            }
+        }
+
+        let syncClock = SyncClock()
+        var syncRuns = 0
+        var syncSchedule: SyncSchedule?
+        syncSchedule = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 0), clock: syncClock) {
+            syncRuns += 1
+            syncSchedule?.finished(ok: false, pending: 1)
+        }
+        syncSchedule?.request()
+        XCTAssertEqual(1, syncRuns)
+        XCTAssertEqual([], syncClock.cancelled)
+
+        syncSchedule?.front(false)
+        XCTAssertEqual([2], syncClock.cancelled, "front(false) must cancel the retry handle, not the already-fired handle")
+        syncSchedule = nil
+    }
+
+    func testSpuriousFinishedWhenNotRunningIsIgnored() {
+        schedule.finished(ok: false, pending: 1)
+        XCTAssertFalse(clock.waiting)
+        XCTAssertEqual([], clock.planned)
+
+        schedule.request()
+        clock.fire()
+        schedule.finished(ok: false, pending: 1)
+        XCTAssertEqual([0.3, 2], clock.planned)
+    }
+
+    func testNetworkPathConcurrentWatchCallsCompleteRaceFreeAndRelease() {
+        weak var weakPath: NetworkPath?
+        do {
+            let path = NetworkPath()
+            weakPath = path
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                path.watch {}
+            }
+        }
+        XCTAssertNil(weakPath, "NetworkPath must release cleanly after concurrent watch calls")
+    }
 }

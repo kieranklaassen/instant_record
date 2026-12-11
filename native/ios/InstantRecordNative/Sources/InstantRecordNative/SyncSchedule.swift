@@ -3,12 +3,22 @@ import Network
 
 /// Something that can run a block later and take it back.
 public protocol Timekeeper {
+    /// Monotonic time in seconds, used to compare planned deadlines against elapsed time.
+    var now: TimeInterval { get }
     func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> () -> Void
+}
+
+public extension Timekeeper {
+    /// Custom test fakes that do not advance time inherit a constant clock so
+    /// scheduling remains deterministic; real clocks override with monotonic time.
+    var now: TimeInterval { 0 }
 }
 
 /// The main queue's clock.
 public struct MainClock: Timekeeper {
     public init() {}
+
+    public var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     public func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> () -> Void {
         let item = DispatchWorkItem(block: block)
@@ -34,27 +44,36 @@ public final class NetworkPath: Reachability, @unchecked Sendable {
     public init() {}
 
     deinit {
+        let (wasStarted, previous): (Bool, (() -> Void)?) = lock.withLock {
+            let old = onReachable
+            onReachable = nil
+            let current = started
+            started = false
+            return (current, old)
+        }
+        withExtendedLifetime(previous) {}
         monitor.pathUpdateHandler = nil
-        if started { monitor.cancel() }
+        if wasStarted { monitor.cancel() }
     }
 
     public func watch(_ reachable: @escaping () -> Void) {
-        let shouldStart: Bool = lock.withLock {
+        let previous: (() -> Void)? = lock.withLock {
+            let old = onReachable
             onReachable = reachable
-            if started { return false }
+            guard !started else { return old }
             started = true
-            return true
-        }
-        guard shouldStart else { return }
-        monitor.pathUpdateHandler = { [weak self] path in
-            guard path.status == .satisfied else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                let callback = self.lock.withLock { self.onReachable }
-                callback?()
+            monitor.pathUpdateHandler = { [weak self] path in
+                guard path.status == .satisfied else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    let callback = self.lock.withLock { self.onReachable }
+                    callback?()
+                }
             }
+            monitor.start(queue: queue)
+            return old
         }
-        monitor.start(queue: queue)
+        withExtendedLifetime(previous) {}
     }
 }
 
@@ -97,6 +116,7 @@ public final class SyncSchedule {
     private let run: () -> Void
     private var cancel: (() -> Void)?
     private var due: TimeInterval?
+    private var scheduleToken: UInt64 = 0
     private var running = false
     private var wanted = false
     private var inFront = false
@@ -111,6 +131,7 @@ public final class SyncSchedule {
     }
 
     deinit {
+        scheduleToken &+= 1
         cancel?()
     }
 
@@ -136,6 +157,7 @@ public final class SyncSchedule {
         if on {
             plan(0)
         } else {
+            scheduleToken &+= 1
             cancel?()
             cancel = nil
             due = nil
@@ -145,6 +167,7 @@ public final class SyncSchedule {
     /// A pass ended. `ok` is false when the server could not be reached.
     /// `nextRelease` is seconds until the earliest held outbox mutation matures, if any.
     public func finished(ok: Bool, pending: Int, nextRelease: TimeInterval? = nil) {
+        guard running else { return }
         running = false
         // The wait starts over only when nothing is left to send. A server
         // that answers but keeps refusing the writes is asked less and less often.
@@ -174,13 +197,25 @@ public final class SyncSchedule {
             wanted = true
             return
         }
-        if let due, due <= clamped { return }
+        let current = clock.now
+        let base = current.isFinite ? current : 0
+        let target = base + clamped
+        guard target.isFinite else { return }
+        if let due, due <= target { return }
         cancel?()
-        due = clamped
-        cancel = clock.after(clamped) { [weak self] in self?.start() }
+        scheduleToken &+= 1
+        let token = scheduleToken
+        due = target
+        cancel = nil
+        let scheduledCancel = clock.after(clamped) { [weak self] in self?.start(token: token) }
+        if scheduleToken == token {
+            cancel = scheduledCancel
+        }
     }
 
-    private func start() {
+    private func start(token: UInt64) {
+        guard token == scheduleToken, !running else { return }
+        scheduleToken &+= 1
         cancel = nil
         due = nil
         running = true

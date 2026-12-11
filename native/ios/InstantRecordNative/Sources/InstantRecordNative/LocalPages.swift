@@ -96,7 +96,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         let id = ObjectIdentifier(task)
         running[id] = task
-        if let url = task.request.url, url.host == "app", url.path.hasPrefix(DatabaseLender.bridge) { return lend(task, id, to: webView) }
+        if let url = task.request.url, url.host == "app", DatabaseLender.route(for: url) != nil { return lend(task, id, to: webView) }
         // A release's own sync speaks to the server, through here, so that it
         // is one origin with its pages and carries the app's token.
         if release != nil, let url = task.request.url, url.host == "app", url.path == mount || url.path.hasPrefix(mount + "/") { return proxy(task, id) }
@@ -135,10 +135,9 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
                 task.didFinish()
             }
         }
-        guard task.request.httpMethod == "POST", Self.own(task.request), let url = task.request.url else { return reply(.init(status: 403)) }
-        let name = String(url.path.dropFirst(DatabaseLender.bridge.count))
-        guard let lender, shares || name != "open" else { return reply(name == "open" ? .json(["shared": false]) : .init(status: 404)) }
-        if name == "sync" {
+        guard task.request.httpMethod == "POST", Self.own(task.request), let url = task.request.url, let route = DatabaseLender.route(for: url) else { return reply(.init(status: 403)) }
+        guard let lender, shares || route != "open" else { return reply(route == "open" ? .json(["shared": false]) : .init(status: 404)) }
+        if route == "sync" {
             Task {
                 // A release on trial has nobody to send to.
                 let said = await self.app?.passed() ?? ["pending": 0, "offline": true, "failed": false]
@@ -568,12 +567,66 @@ enum HTTPText {
         guard method == "POST" else { return method }
         var asked: String?
         if type.isEmpty || type.hasPrefix("application/x-www-form-urlencoded") {
-            asked = URLComponents(string: "?" + text)?.queryItems?.first { $0.name == "_method" }?.value
+            asked = decodeFormBody(text).first { $0.name == "_method" }?.value
         } else if type.hasPrefix("multipart/form-data"), let found = text.range(of: #"name="_method"\r\n\r\n[A-Za-z]+"#, options: .regularExpression) {
             asked = text[found].components(separatedBy: "\r\n").last
         }
         let verb = asked?.uppercased() ?? method
         return ["PATCH", "PUT", "DELETE"].contains(verb) ? verb : method
+    }
+
+    static func decodeFormBody(_ body: String) -> [(name: String, value: String)] {
+        var items: [(String, String)] = []
+        for pair in body.utf8.split(separator: 0x26, omittingEmptySubsequences: true) {
+            if let eq = pair.firstIndex(of: 0x3D) {
+                let name = decodeFormComponent(pair[..<eq])
+                let value = decodeFormComponent(pair[pair.index(after: eq)...])
+                items.append((name, value))
+            } else {
+                items.append((decodeFormComponent(pair), ""))
+            }
+        }
+        return items
+    }
+
+    private static func decodeFormComponent(_ raw: Substring.UTF8View) -> String {
+        var decoded: [UInt8] = []
+        decoded.reserveCapacity(raw.count)
+        var index = raw.startIndex
+        while index < raw.endIndex {
+            let byte = raw[index]
+            if byte == 0x2B {
+                decoded.append(0x20)
+                index = raw.index(after: index)
+            } else if byte == 0x25 {
+                let first = raw.index(after: index)
+                if first < raw.endIndex {
+                    let second = raw.index(after: first)
+                    if second < raw.endIndex,
+                       let hi = hexValue(raw[first]),
+                       let lo = hexValue(raw[second]) {
+                        decoded.append((hi << 4) | lo)
+                        index = raw.index(after: second)
+                        continue
+                    }
+                }
+                decoded.append(byte)
+                index = first
+            } else {
+                decoded.append(byte)
+                index = raw.index(after: index)
+            }
+        }
+        return String(decoding: decoded, as: UTF8.self)
+    }
+
+    private static func hexValue(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: byte - 0x30
+        case 0x41...0x46: byte - 0x41 + 10
+        case 0x61...0x66: byte - 0x61 + 10
+        default: nil
+        }
     }
 
     static func request(method: String, path: String, headers: [String: String], body: Data, host: String, cookies: [String: String]) -> String {

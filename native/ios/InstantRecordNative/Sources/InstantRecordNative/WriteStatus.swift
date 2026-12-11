@@ -31,13 +31,17 @@ public struct WriteStatus: Equatable, Sendable {
         recordType = facts["type"] ?? ""
         recordId = facts["id"] ?? ""
         mutation = facts["mutation"] ?? ""
-        at = facts["at"].flatMap(Moment.date)
-        releaseAt = facts["release_at"].flatMap(Moment.date)
+        at = facts["at"].flatMap { $0.isEmpty ? nil : Moment.date($0) }
+        releaseAt = facts["release_at"].flatMap { $0.isEmpty ? nil : Moment.date($0) }
         reason = facts["reason"] ?? ""
         returned = max(0, Int(facts["returned"] ?? "") ?? 0)
-        actions = Set((facts["actions"] ?? "").split(separator: " ").map(String.init))
+        actions = Set((facts["actions"] ?? "").split(whereSeparator: \.isWhitespace).lazy.map(String.init))
         let prefix = "wrote:"
-        wrote = Dictionary(uniqueKeysWithValues: facts.filter { $0.key.hasPrefix(prefix) }.map { (String($0.key.dropFirst(prefix.count)), $0.value) })
+        var written: [String: String] = [:]
+        for (key, value) in facts where key.hasPrefix(prefix) && key.count > prefix.count {
+            written[String(key.dropFirst(prefix.count))] = value
+        }
+        wrote = written
     }
 
     private init(
@@ -108,18 +112,17 @@ struct WriteForm: Equatable, Sendable {
     let returnTo: String
 
     init?(path: String, mount: String, body: String) {
-        let prefix = mount + "/sync_notices/writes/"
+        let normalizedMount = mount.hasSuffix("/") ? String(mount.dropLast()) : mount
+        let prefix = normalizedMount + "/sync_notices/writes/"
         guard path.hasPrefix(prefix), let action = WriteAction(rawValue: String(path.dropFirst(prefix.count))) else { return nil }
-        var parts = URLComponents()
-        parts.percentEncodedQuery = body.replacingOccurrences(of: "+", with: "%20")
         var fields: [String: String] = [:]
         var overrides: [String: String] = [:]
-        for item in parts.queryItems ?? [] {
+        for item in HTTPText.decodeFormBody(body) {
             if item.name.hasPrefix("overrides["), item.name.hasSuffix("]") {
                 let key = String(item.name.dropFirst("overrides[".count).dropLast())
-                if !key.isEmpty { overrides[key] = item.value ?? "" }
+                if !key.isEmpty { overrides[key] = item.value }
             } else {
-                fields[item.name] = item.value ?? ""
+                fields[item.name] = item.value
             }
         }
         guard let type = fields["record_type"], !type.isEmpty, let id = fields["record_id"], !id.isEmpty else { return nil }
@@ -142,6 +145,7 @@ struct WriteForm: Equatable, Sendable {
     private static func escapeHTML(_ text: String) -> String {
         text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
             .replacingOccurrences(of: "'", with: "&#39;")
     }
@@ -201,7 +205,7 @@ struct WriteStanding: View {
 
     nonisolated static func amendFields(_ prop: String, wrote: [String: String]) -> [String] {
         var seen: Set<String> = []
-        return prop.split(separator: " ").map(String.init).filter { wrote[$0] != nil && seen.insert($0).inserted }
+        return prop.split(whereSeparator: \.isWhitespace).map(String.init).filter { wrote[$0] != nil && seen.insert($0).inserted }
     }
 
     // The sheet hangs on the outside, which stands still as the write moves on.
@@ -271,7 +275,7 @@ struct WriteStanding: View {
 }
 
 /// What was written, to be changed and sent again.
-private struct AmendSheet: View {
+struct AmendSheet: View {
     let status: WriteStatus
     let fields: [String]
     let theme: Theme
@@ -282,7 +286,18 @@ private struct AmendSheet: View {
     @State private var sending = false
     @Environment(\.dismiss) private var dismiss
 
+    nonisolated static func overrides(edited: [String: String], original: [String: String], fields: [String]) -> [String: String] {
+        var changed: [String: String] = [:]
+        for name in fields {
+            if let value = edited[name], value != (original[name] ?? "") {
+                changed[name] = value
+            }
+        }
+        return changed
+    }
+
     var body: some View {
+        let effectiveOverrides = Self.overrides(edited: values, original: status.wrote, fields: fields)
         NavigationStack {
             Form {
                 if !problem.isEmpty { Section { Text(problem).foregroundStyle(.red).accessibilityIdentifier("amend-problem") } }
@@ -290,6 +305,7 @@ private struct AmendSheet: View {
                 ForEach(fields, id: \.self) { name in
                     Section(name) {
                         TextField(name, text: Binding(get: { values[name] ?? status.wrote[name] ?? "" }, set: { values[name] = $0 }), axis: .vertical)
+                            .disabled(sending)
                             .accessibilityIdentifier("amend-\(name)")
                     }
                 }
@@ -297,20 +313,28 @@ private struct AmendSheet: View {
             .formStyle(.grouped)
             .navigationTitle("Amend")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(sending) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Send") {
+                        guard !sending else { return }
+                        let payload = Self.overrides(edited: values, original: status.wrote, fields: fields)
+                        guard !payload.isEmpty else { return }
                         problem = ""
                         sending = true
-                        send(values) { said in
+                        send(payload) { said in
                             sending = false
-                            if let said { problem = said } else { dismiss() }
+                            if let said {
+                                problem = said.isEmpty ? "The write could not be changed." : said
+                            } else {
+                                dismiss()
+                            }
                         }
                     }
-                    .disabled(sending || values.isEmpty)
+                    .disabled(sending || effectiveOverrides.isEmpty)
                 }
             }
         }
+        .interactiveDismissDisabled(sending)
         .tint(theme.tint)
         .environment(\.theme, theme)
     }

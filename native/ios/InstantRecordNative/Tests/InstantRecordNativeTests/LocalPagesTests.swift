@@ -351,6 +351,15 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertNil(HTTPText.reply("not-a-status\r\n\r\n"))
     }
 
+    func testHTTPTextMethodDecodesFormBodiesWithRawHashAndMalformedPercent() {
+        let form = "application/x-www-form-urlencoded"
+        XCTAssertEqual(HTTPText.method("POST", type: form, text: "note=a#b&_method=patch"), "PATCH")
+        XCTAssertEqual(HTTPText.method("POST", type: form, text: "broken=%ZZ&_method=delete"), "DELETE")
+        XCTAssertEqual(HTTPText.method("POST", type: "", text: "title=hello+world#frag&_method=put"), "PUT")
+        XCTAssertEqual(HTTPText.method("POST", type: form, text: "_method=trace"), "POST")
+        XCTAssertEqual(HTTPText.method("GET", type: form, text: "_method=delete"), "GET")
+    }
+
     func testCookiesTrimWhitespaceAndHonorZeroOrNegativeMaxAge() async throws {
         func get(_ path: String) async -> LocalPages.Answer {
             await pages.answer(URLRequest(url: URL(string: "instant-record://app" + path)!))
