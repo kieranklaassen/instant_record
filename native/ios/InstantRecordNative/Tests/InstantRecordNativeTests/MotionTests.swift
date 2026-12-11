@@ -49,6 +49,7 @@ final class MotionTests: XCTestCase {
         XCTAssertEqual(1, Motion.Away("none", reduced: true).opacity)
     }
 
+    @MainActor
     func testAStyleNamedForSomeOfTheTimeIsNamed() {
         XCTAssertEqual(["when", "color", "padding"], Modified.named("when liked true color red else ink\npadding 4"))
     }

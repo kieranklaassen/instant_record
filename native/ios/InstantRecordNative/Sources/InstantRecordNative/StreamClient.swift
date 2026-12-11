@@ -7,11 +7,24 @@ import Foundation
 /// connection delivers as it goes. Only a failed request waits longer: five
 /// seconds, then twice that, up to a minute.
 final class StreamClient {
-    private let transport: Transport
-    private let address: () async -> (address: String, store: AppHost.Store)?
-    private let feed: (String, AppHost.Store) async -> Void
+    // Mirrors TransportFileHTTPClient: Transport.prepare may run on background queues.
+    private final class RequestBuilder: @unchecked Sendable {
+        private let transport: Transport
+
+        init(_ transport: Transport) {
+            self.transport = transport
+        }
+
+        func request(_ exchange: String) -> URLRequest? {
+            transport.request(exchange)
+        }
+    }
+
+    private let requests: RequestBuilder
+    private let address: @Sendable () async -> (address: String, store: AppHost.Store)?
+    private let feed: @Sendable (String, AppHost.Store) async -> Void
     private let session: URLSession
-    private let sleep: (UInt64) async throws -> Void
+    private let sleep: @Sendable (UInt64) async throws -> Void
     private var task: Task<Void, Never>?
 
     /// `address` is where to ask from the app's present cursor and the
@@ -22,12 +35,12 @@ final class StreamClient {
     /// and invalidates it on `deinit`.
     init(
         transport: Transport,
-        address: @escaping () async -> (address: String, store: AppHost.Store)?,
-        feed: @escaping (String, AppHost.Store) async -> Void,
+        address: @escaping @Sendable () async -> (address: String, store: AppHost.Store)?,
+        feed: @escaping @Sendable (String, AppHost.Store) async -> Void,
         session: URLSession? = nil,
-        sleep: @escaping (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+        sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
     ) {
-        self.transport = transport
+        self.requests = RequestBuilder(transport)
         self.address = address
         self.feed = feed
         self.sleep = sleep
@@ -48,9 +61,9 @@ final class StreamClient {
 
     func start() {
         guard task == nil else { return }
-        task = Task { [transport, address, feed, session, sleep] in
+        task = Task { [requests, address, feed, session, sleep] in
             await Self.follow(
-                transport: transport,
+                requests: requests,
                 address: address,
                 feed: feed,
                 session: session,
@@ -65,11 +78,11 @@ final class StreamClient {
     }
 
     private static func follow(
-        transport: Transport,
-        address: () async -> (address: String, store: AppHost.Store)?,
-        feed: (String, AppHost.Store) async -> Void,
+        requests: RequestBuilder,
+        address: @Sendable () async -> (address: String, store: AppHost.Store)?,
+        feed: @Sendable (String, AppHost.Store) async -> Void,
         session: URLSession,
-        sleep: (UInt64) async throws -> Void
+        sleep: @Sendable (UInt64) async throws -> Void
     ) async {
         var wait: UInt64 = 5
         while !Task.isCancelled {
@@ -80,7 +93,7 @@ final class StreamClient {
                 }
                 if Task.isCancelled { return }
                 let headerBlock = store.headers.isEmpty ? "" : store.headers.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: "\n") + "\n\n"
-                guard let request = transport.request("GET " + address + "\n" + headerBlock) else {
+                guard let request = requests.request("GET " + address + "\n" + headerBlock) else {
                     try await sleep(1_000_000_000)
                     continue
                 }

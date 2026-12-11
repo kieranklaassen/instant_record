@@ -10,7 +10,7 @@ import SwiftUI
 ///
 /// The default, `.system`, changes nothing: lists, bars and text are iOS's
 /// own. Every size stays a system text style, so Dynamic Type works as before.
-public struct Theme {
+public struct Theme: Sendable {
     /// Behind a screen, and behind a list. Nil leaves the system's.
     public var page: Color?
     /// A list's rows, and a card. Nil leaves the system's.
@@ -123,7 +123,7 @@ public struct Theme {
     }()
 
     /// One colour as 0xRRGGBB, in the light and in the dark.
-    struct Shade {
+    struct Shade: Sendable {
         let light: UInt32
         let dark: UInt32
     }
@@ -146,6 +146,7 @@ public struct Theme {
     #if canImport(UIKit)
     /// The navigation bar's titles are UIKit's to draw. Give them the
     /// theme's face and ink. The system theme leaves them alone.
+    @MainActor
     func styleBars() {
         _ = Self.carried
         guard ui != .default || titleFont != nil || uiFont != nil else { return }
@@ -165,6 +166,7 @@ public struct Theme {
         UITabBarItem.appearance().setTitleTextAttributes([.font: scaled.withSize(10)], for: .normal)
     }
     #else
+    @MainActor
     func styleBars() { _ = Self.carried }
     #endif
 }

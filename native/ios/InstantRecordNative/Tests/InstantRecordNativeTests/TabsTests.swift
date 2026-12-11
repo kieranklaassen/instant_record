@@ -82,6 +82,7 @@ final class TabsTests: XCTestCase {
         )
     }
 
+    @MainActor
     func testRootTabsOfDetectsOnlyAScreenWhoseFirstChildIsTabs() {
         let tabs = makeNode("tabs", props: ["name": "tab"], children: [
             makeNode("tab", text: "Inbox", props: ["value": "inbox", "image": "inbox"]),
@@ -99,6 +100,7 @@ final class TabsTests: XCTestCase {
         XCTAssertNil(RootTabs.of(nonFirstTabsScreen))
     }
 
+    @MainActor
     func testRootTabsKeyedPrefersIdThenValueThenPositionAndDisambiguatesDuplicates() {
         let nodes = [
             makeNode("tab", id: "primary", text: "Primary", props: ["value": "inbox"]),

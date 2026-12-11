@@ -748,30 +748,50 @@ private final class SessionInvalidationDelegate: NSObject, URLSessionDelegate, @
     }
 }
 
-private final class FileHTTPStubURLProtocol: URLProtocol, @unchecked Sendable {
-    typealias Handler = @Sendable (URLRequest) -> (URLResponse, Data)
+private final class FileHTTPStubRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [String: FileHTTPStubURLProtocol.Handler] = [:]
 
-    private static let lock = NSLock()
-    private static var handlers: [String: Handler] = [:]
-
-    static func register(host: String, handler: @escaping Handler) {
+    func register(host: String, handler: @escaping FileHTTPStubURLProtocol.Handler) {
         lock.withLock { handlers[host] = handler }
     }
 
-    static func unregister(host: String) {
+    func unregister(host: String) {
         _ = lock.withLock { handlers.removeValue(forKey: host) }
+    }
+
+    func hasHandler(for host: String) -> Bool {
+        lock.withLock { handlers[host] != nil }
+    }
+
+    func handler(for host: String) -> FileHTTPStubURLProtocol.Handler? {
+        lock.withLock { handlers[host] }
+    }
+}
+
+private final class FileHTTPStubURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest) -> (URLResponse, Data)
+
+    private static let registry = FileHTTPStubRegistry()
+
+    static func register(host: String, handler: @escaping Handler) {
+        registry.register(host: host, handler: handler)
+    }
+
+    static func unregister(host: String) {
+        registry.unregister(host: host)
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
         guard let host = request.url?.host else { return false }
-        return lock.withLock { handlers[host] != nil }
+        return registry.hasHandler(for: host)
     }
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         guard let host = request.url?.host,
-              let handler = Self.lock.withLock({ Self.handlers[host] }) else {
+              let handler = Self.registry.handler(for: host) else {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
             return
         }

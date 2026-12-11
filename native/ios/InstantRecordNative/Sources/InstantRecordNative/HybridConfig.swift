@@ -3,8 +3,8 @@ import Foundation
 /// The app's tabs, routes and tint: `config/native.yml`, which the gem serves
 /// at `native/config`, so a deploy changes them. Keys this app has no use for
 /// are ignored, so that an older app reads a newer file.
-public struct HybridConfig: Equatable {
-    public struct Tab: Equatable {
+public struct HybridConfig: Equatable, Sendable {
+    public struct Tab: Equatable, Sendable {
         public let title: String
         public let path: String
         /// An SF Symbol's name.
@@ -20,7 +20,7 @@ public struct HybridConfig: Equatable {
 
     /// An address that opens a native place in an app that has it, and is an
     /// ordinary page in one that does not, and on the web.
-    public struct Place: Equatable {
+    public struct Place: Equatable, Sendable {
         /// "/orders/:id": a word after a colon is a param of the place.
         public let path: String
         public let screen: String?

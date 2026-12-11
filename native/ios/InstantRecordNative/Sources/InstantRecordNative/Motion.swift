@@ -12,7 +12,12 @@ enum Motion {
     /// Reduce Motion, outside a view.
     static var reduced: Bool {
         #if os(iOS)
-        UIAccessibility.isReduceMotionEnabled
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { UIAccessibility.isReduceMotionEnabled }
+        }
+        return DispatchQueue.main.sync {
+            MainActor.assumeIsolated { UIAccessibility.isReduceMotionEnabled }
+        }
         #else
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         #endif
@@ -172,7 +177,7 @@ final class Zooms {
     func went(_ route: Route) { shown[route] = contains(route) && shown[route] != 1 ? shown[route]! - 1 : nil }
 }
 
-private struct ZoomSpaceKey: EnvironmentKey { static let defaultValue: (space: Namespace.ID, zooms: Zooms)? = nil }
+private struct ZoomSpaceKey: EnvironmentKey { static var defaultValue: (space: Namespace.ID, zooms: Zooms)? { nil } }
 
 extension EnvironmentValues {
     var motionSpace: Namespace.ID? {

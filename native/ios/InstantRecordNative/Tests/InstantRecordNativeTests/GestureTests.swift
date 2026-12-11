@@ -62,6 +62,7 @@ final class GestureTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testACardThatLeavesIsTakenForAnotherOnlyWhenItIs() {
         func card(_ text: String, _ args: String) -> Node {
             let line = #"{"kind":"swipe","id":"","text":"","action":"keep","params":{},"args":{\#(args)},"props":{"edge":"leading"},"children":[]}"#
@@ -73,10 +74,12 @@ final class GestureTests: XCTestCase {
         XCTAssertTrue(Dragged.another(card("a", ""), card("b", ""), told: true))
     }
 
+    @MainActor
     func testAnOrderUnderAFingerKeepsUpWithWhatThereIs() {
         XCTAssertEqual(["c", "a", "d"], DragOrder.kept(["c", "b", "a"], of: ["a", "c", "d"]))
     }
 
+    @MainActor
     func testWhatVoiceOverWorksIsNotReadAsOne() {
         func card(_ kind: String) -> Node { Node(kind: "card", id: "", text: "", action: "", params: [:], args: [:], props: [:], children: [touch("stack"), touch(kind)]) }
         XCTAssertTrue(Gestures.readAsOne(card("text")))
@@ -84,6 +87,7 @@ final class GestureTests: XCTestCase {
         XCTAssertFalse(Gestures.readAsOne(touch("text")))
     }
 
+    @MainActor
     func testAnElementGoesWhereItsMiddleIs() {
         let middles = ["a": 10.0, "b": 30, "c": 50]
         XCTAssertEqual(["a", "b", "c"], DragOrder.order(["a", "b", "c"], moving: "a", to: 12, middles: middles))
