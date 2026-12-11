@@ -147,7 +147,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `draggable` | `styled draggable` |
 | `dynamicTypeSize` | `styled type-size` |
 | `fixedSize` | `styled fixed` |
-| `font` | `styled font` |
+| `font` | `styled font`, `styled face` |
 | `fontDesign` | `styled design` |
 | `fontWeight` | `styled weight` |
 | `fontWidth` | `styled font-width` |

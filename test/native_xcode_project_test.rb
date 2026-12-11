@@ -45,6 +45,29 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
     end
   end
 
+  test "a font file in the app's folder is carried as a resource, beside the pages" do
+    Dir.mktmpdir do |folder|
+      FileUtils.mkdir_p(File.join(folder, "Shop"))
+      File.write(File.join(folder, "Shop/ShopApp.swift"), "")
+      project = InstantRecord::Native::XcodeProject.new(folder: folder, name: "Shop", bundle_id: "com.example.Shop", package: "../pkg")
+      assert_not_includes project.pbxproj, "PBXResourcesBuildPhase section"
+
+      File.write(File.join(folder, "Shop/Body-Regular.otf"), "not a real font")
+      File.write(File.join(folder, "Shop/Display.ttf"), "not a real font")
+      assert_equal %w[Body-Regular.otf Display.ttf], project.fonts
+      pbxproj = project.pbxproj
+      assert_includes pbxproj, %(path = "Body-Regular.otf";)
+      assert_includes pbxproj, "/* Display.ttf in Resources */,"
+      assert_match(/isa = PBXResourcesBuildPhase;.*Body-Regular.otf in Resources.*Display.ttf in Resources/m, pbxproj)
+      assert_no_match(/\.(ttf|otf) in Sources/, pbxproj)
+      assert_unique_object_ids(pbxproj)
+
+      with_pages = InstantRecord::Native::XcodeProject.new(folder: folder, name: "Shop", bundle_id: "com.example.Shop", package: "../pkg", pages: "../Pages").pbxproj
+      assert_match(/isa = PBXResourcesBuildPhase;.*Pages in Resources.*Body-Regular.otf in Resources/m, with_pages)
+      assert_unique_object_ids(with_pages)
+    end
+  end
+
   test "an app with no libraries links none, and headers and libraries come together" do
     Dir.mktmpdir do |folder|
       FileUtils.mkdir_p(File.join(folder, "Shop"))

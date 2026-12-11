@@ -1,3 +1,4 @@
+import CoreText
 import SwiftUI
 
 /// How the app looks: its colours and the two faces its text is set in. The
@@ -36,8 +37,62 @@ public struct Theme {
     /// `.fontDesign(theme.reading)` or `.fontDesign(theme.ui)`: set around
     /// a whole screen, one face wins over every other inside it.
     public var reading: Font.Design = .default
+    /// A face the app carries in place of a system one, named as
+    /// `Font.custom` takes it: its PostScript name, such as "Charter-Roman".
+    /// The font files go in the app's folder, and the renderer registers
+    /// them when it starts. Each size stays relative to its text style, so
+    /// Dynamic Type works. Nil leaves `ui` and `reading` as they are.
+    ///
+    /// `titleFont` sets largeTitle to headline and the navigation bar's
+    /// titles, `uiFont` the smaller styles, labels and controls, and
+    /// `readingFont` running text.
+    public var titleFont: String?
+    public var uiFont: String?
+    public var readingFont: String?
+    /// How round a card's corners are, in points.
+    public var corner: CGFloat = 16
 
     public init() {}
+
+    /// A text style's face when the theme names one, or nil for the system's.
+    /// `reading` is for running text: a `text` with no style. `face` asks
+    /// for one of the three whatever the style ("title", "ui", "reading"),
+    /// as for figures set large in the interface's face.
+    func font(_ style: Font.TextStyle, reading: Bool = false, face: String? = nil) -> Font? {
+        let titled: Set<Font.TextStyle> = [.largeTitle, .title, .title2, .title3, .headline]
+        let named = switch face {
+        case "title": titleFont ?? uiFont
+        case "ui": uiFont
+        case "reading": readingFont
+        default: titled.contains(style) ? titleFont ?? uiFont : reading ? readingFont : uiFont
+        }
+        guard let named else { return nil }
+        return .custom(named, size: Self.size(style), relativeTo: style)
+    }
+
+    /// Each style's size at the default text size, which Dynamic Type scales.
+    static func size(_ style: Font.TextStyle) -> CGFloat {
+        switch style {
+        case .largeTitle: 34
+        case .title: 28
+        case .title2: 22
+        case .title3: 20
+        case .callout: 16
+        case .subheadline: 15
+        case .footnote: 13
+        case .caption: 12
+        case .caption2: 11
+        default: 17
+        }
+    }
+
+    /// The font files in the app, registered for this process once.
+    static let carried: Void = {
+        let files = ["ttf", "otf"].flatMap { Bundle.main.urls(forResourcesWithExtension: $0, subdirectory: nil) ?? [] }
+        // One at a time and at once: the list form finishes later, after the
+        // first screen has looked for the faces and fallen back to the system's.
+        for file in files { CTFontManagerRegisterFontsForURL(file as CFURL, .process, nil) }
+    }()
 
     /// iOS as it comes.
     public static let system = Theme()
@@ -88,18 +143,25 @@ public struct Theme {
     /// The navigation bar's titles are UIKit's to draw. Give them the
     /// theme's face and ink. The system theme leaves them alone.
     func styleBars() {
-        guard ui != .default else { return }
+        _ = Self.carried
+        guard ui != .default || titleFont != nil || uiFont != nil else { return }
         let design: UIFontDescriptor.SystemDesign = ui == .rounded ? .rounded : ui == .serif ? .serif : .default
-        func face(_ style: UIFont.TextStyle) -> UIFont {
+        func face(_ style: UIFont.TextStyle, named: String?) -> UIFont {
+            let size = UIFontDescriptor.preferredFontDescriptor(withTextStyle: style).pointSize
+            if let named, let font = UIFont(name: named, size: size) { return UIFontMetrics(forTextStyle: style).scaledFont(for: font) }
             let plain = UIFontDescriptor.preferredFontDescriptor(withTextStyle: style).withSymbolicTraits(.traitBold)
             return UIFont(descriptor: plain?.withDesign(design) ?? plain ?? .preferredFontDescriptor(withTextStyle: style), size: 0)
         }
         let bar = UINavigationBar.appearance()
-        bar.largeTitleTextAttributes = [.font: face(.largeTitle), .foregroundColor: UIColor(ink)]
-        bar.titleTextAttributes = [.font: face(.headline), .foregroundColor: UIColor(ink)]
+        bar.largeTitleTextAttributes = [.font: face(.largeTitle, named: titleFont ?? uiFont), .foregroundColor: UIColor(ink)]
+        bar.titleTextAttributes = [.font: face(.headline, named: titleFont ?? uiFont), .foregroundColor: UIColor(ink)]
+        guard let uiFont, let small = UIFont(name: uiFont, size: 13) else { return }
+        let scaled = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: small)
+        UISegmentedControl.appearance().setTitleTextAttributes([.font: scaled], for: .normal)
+        UITabBarItem.appearance().setTitleTextAttributes([.font: scaled.withSize(10)], for: .normal)
     }
     #else
-    func styleBars() {}
+    func styleBars() { _ = Self.carried }
     #endif
 }
 

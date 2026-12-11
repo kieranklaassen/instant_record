@@ -32,6 +32,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `scale` | the smallest it may shrink to: a number |
 | `truncate` | `head`, `middle`, `tail` |
 | `font-width` | `compressed`, `condensed`, `expanded`, `standard` |
+| `face` | which of the theme's named faces, whatever the style: `title`, `ui`, `reading` |
 | `type-size` | the largest the text may grow: `small`, `medium`, `large`, `xLarge`, `xxLarge`, `xxxLarge`, `accessibility1`, `accessibility2`, `accessibility3` |
 
 ### Room

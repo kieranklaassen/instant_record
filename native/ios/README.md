@@ -207,7 +207,7 @@ sheet down to put it away.
 (`Theme.swift`) is a few colours and two faces: the page, a row's surface, a
 quiet fill, a hairline, ink, muted ink, the tint of links and buttons, an
 accent fill with the ink that goes on it, the face of labels and controls,
-and the face of what is read. The stock elements use it: a list's ground,
+and the face of what is read, and how round a card is. The stock elements use it: a list's ground,
 rows and separators, `tone: "secondary"` and `tone: "accent"`, the status
 line, the reply box and its bar, the foot of a list, and the bar's titles.
 A `text` with no `style:` is running text and is set in the reading face.
@@ -227,6 +227,25 @@ works as before, and a test holds every text and ground pair to AA contrast
 in both appearances.
 
 A sheet takes the theme too: its paper, its tint and its faces.
+
+### An app's own fonts
+
+A font file (`.ttf` or `.otf`) put in the app's folder, beside its Swift
+files, is in the Xcode project the next time the generator writes it, and the
+renderer registers it when the app starts. The theme names it by its
+PostScript name:
+
+```swift
+var theme = Theme.system
+theme.titleFont = "Charter-Roman"   // largeTitle to headline, and the bar's titles
+theme.uiFont = "Inter-Medium"        // the smaller styles, labels, buttons, tabs
+theme.readingFont = "Charter-Roman" // a `text` with no style
+```
+
+Each size is the style's own, relative to it, so Dynamic Type still scales
+it. A named face stands in for `ui` or `reading`; leave one nil and that part
+keeps the system's face. A `styled("font", ...)` takes the theme's face too.
+Fonts are the app's to license: keep the files in the app's repository.
 
 ## Sync, and what the app tells you
 

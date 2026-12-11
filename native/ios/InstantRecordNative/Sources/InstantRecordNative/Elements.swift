@@ -61,7 +61,7 @@ struct ElementView: View {
             VStack(alignment: .leading, spacing: 8) { children }
                 .padding()
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(theme.surface ?? Color.gray.opacity(0.12), in: RoundedRectangle(cornerRadius: 16))
+                .background(theme.surface ?? Color.gray.opacity(0.12), in: RoundedRectangle(cornerRadius: theme.corner))
         default: EmptyView()
         }
     }
@@ -120,7 +120,13 @@ struct ElementView: View {
         let series: String
     }
 
-    private var chart: some View {
+    // One series is drawn in the theme's tint, as a link is, not Charts' blue.
+    @ViewBuilder private var chart: some View {
+        let several = node.prop("style") == "pie" || node.children(of: "point").contains { !$0.prop("series").isEmpty }
+        if several { plot } else { plot.chartForegroundStyleScale(range: [theme.tint]) }
+    }
+
+    private var plot: some View {
         let points = node.children(of: "point").enumerated().map { Point(id: $0, label: $1.text, value: Double($1.prop("value")).flatMap { $0.isFinite ? $0 : nil } ?? 0, series: $1.prop("series")) }
         return Chart(points) { point in
             switch node.prop("style") {

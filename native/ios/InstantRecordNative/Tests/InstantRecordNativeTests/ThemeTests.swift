@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import InstantRecordNative
 
@@ -11,6 +12,46 @@ final class ThemeTests: XCTestCase {
         XCTAssertNil(theme.hairline)
         XCTAssertEqual(.default, theme.ui)
         XCTAssertEqual(.default, theme.reading)
+        XCTAssertEqual(16, theme.corner)
+    }
+
+    func testTheSystemsFacesStandUntilAThemeNamesOne() {
+        XCTAssertNil(Theme.system.font(.largeTitle))
+        XCTAssertNil(Theme.system.font(.body, reading: true))
+        XCTAssertNil(Theme.cora.font(.headline))
+    }
+
+    /// Titles take the title face, the rest the interface's, and running
+    /// text the reading face, each at its style's size, scaled with it.
+    func testANamedFaceTakesEachStyleItIsFor() {
+        var theme = Theme()
+        theme.titleFont = "Display"
+        theme.uiFont = "Interface"
+        theme.readingFont = "Reading"
+
+        XCTAssertEqual(Font.custom("Display", size: 34, relativeTo: .largeTitle), theme.font(.largeTitle))
+        XCTAssertEqual(Font.custom("Display", size: 17, relativeTo: .headline), theme.font(.headline))
+        XCTAssertEqual(Font.custom("Interface", size: 12, relativeTo: .caption), theme.font(.caption))
+        XCTAssertEqual(Font.custom("Interface", size: 17, relativeTo: .body), theme.font(.body))
+        XCTAssertEqual(Font.custom("Reading", size: 17, relativeTo: .body), theme.font(.body, reading: true))
+    }
+
+    func testAFaceIsAskedForWhateverTheStyle() {
+        var theme = Theme()
+        theme.titleFont = "Display"
+        theme.uiFont = "Interface"
+
+        XCTAssertEqual(Font.custom("Interface", size: 28, relativeTo: .title), theme.font(.title, face: "ui"))
+        XCTAssertEqual(Font.custom("Display", size: 12, relativeTo: .caption), theme.font(.caption, face: "title"))
+        XCTAssertNil(theme.font(.title, face: "reading"))
+    }
+
+    func testTitlesFallBackToTheInterfaceFaceAndReadingToTheSystem() {
+        var theme = Theme()
+        theme.uiFont = "Interface"
+
+        XCTAssertEqual(Font.custom("Interface", size: 28, relativeTo: .title), theme.font(.title))
+        XCTAssertNil(theme.font(.body, reading: true))
     }
 
     func testCoraSetsItsPaperAndItsTwoFaces() {

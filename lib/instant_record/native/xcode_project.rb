@@ -26,6 +26,9 @@ module InstantRecord
     # `pages` is a folder whose files the app carries as `Pages`: the styles
     # and scripts of pages drawn on the device.
     #
+    # Font files (.ttf, .otf) in `<name>/` are the app's resources: the
+    # renderer registers them when it starts, and a Theme names them.
+    #
     # `widgets` names a WidgetKit extension the app carries, "ShopWidgets",
     # whose files are in a folder of that name: Swift, Info.plist and
     # ShopWidgets.entitlements. The app's own entitlements are then
@@ -53,6 +56,7 @@ module InstantRecord
       end
 
       def sources = swift_files(@name)
+      def fonts = files(@name, ".ttf", ".otf")
       def ui_tests = swift_files("#{@name}UITests")
 
       def widget_sources = @widgets ? swift_files(@widgets) : []
@@ -68,6 +72,7 @@ module InstantRecord
             source_build_files(tests),
             package_build_files(app),
             (build_file(:pages_build, "Pages", "Resources", ref: :pages_file) if @pages),
+            (font_build_files if fonts.any?),
             *(widget_build_files(widgets) if widgets)
           ]),
           pbxproj_section("PBXContainerItemProxy", linked.map { |target| container_item_proxy(target) }),
@@ -77,12 +82,13 @@ module InstantRecord
             other_references(app),
             source_references(tests),
             (pages_reference if @pages),
+            (file_references(fonts, :font_file) { "file" } if fonts.any?),
             product_reference(app),
             product_reference(tests),
             *(widget_references(widgets) if widgets)
           ]),
           pbxproj_section("PBXFrameworksBuildPhase", linked.map { |target| frameworks_phase(target) }),
-          (pbxproj_section("PBXResourcesBuildPhase", [resources_phase]) if @pages),
+          (pbxproj_section("PBXResourcesBuildPhase", [resources_phase]) if resources?),
           pbxproj_section("PBXGroup", groups(targets)),
           pbxproj_section("PBXNativeTarget", targets.map { |target| native_target(target) }),
           pbxproj_section("PBXProject", [project_object(targets)]),
@@ -159,7 +165,7 @@ module InstantRecord
         app_file app_other app_build test_file test_build resources pages_file pages_build
         widget_target widget_group widget_product widget_file widget_build widget_other widget_sources widget_frameworks
         widget_package_product widget_package_build widget_embed widget_embed_build widget_proxy widget_dependency
-        widget_configurations widget_debug widget_release].freeze
+        widget_configurations widget_debug widget_release font_file font_build].freeze
       KIND_INDEX = KINDS.each_with_index.to_h.freeze
 
       PROJECT_SETTINGS = [
@@ -197,7 +203,7 @@ module InstantRecord
           sources: sources,
           others: [("#{@name}-Bridging-Header.h" if @libraries), "Info.plist", ("#{@name}.entitlements" if @widgets)].compact,
           packages: @packages,
-          extra_phases: [([:resources, "Resources"] if @pages), ([:widget_embed, "Embed Widgets"] if @widgets)].compact,
+          extra_phases: [([:resources, "Resources"] if resources?), ([:widget_embed, "Embed Widgets"] if @widgets)].compact,
           dependencies: @widgets ? [:widget_dependency] : [],
           settings: app_settings)
       end
@@ -222,11 +228,19 @@ module InstantRecord
         format("1D%02X%020X", kind_index, index)
       end
 
-      def swift_files(subfolder)
+      def swift_files(subfolder) = files(subfolder, ".swift")
+
+      def files(subfolder, *endings)
         dir = @folder.join(subfolder)
-        Dir.children(dir).select { |file| file.end_with?(".swift") && dir.join(file).file? }.sort
+        Dir.children(dir).select { |file| file.end_with?(*endings) && dir.join(file).file? }.sort
       rescue Errno::ENOENT, Errno::ENOTDIR
         []
+      end
+
+      def resources? = @pages || fonts.any?
+
+      def font_build_files
+        numbered(fonts) { |file, n| build_file(:font_build, file, "Resources", ref: :font_file, index: n) }
       end
 
       def pbxproj_section(name, objects)
@@ -328,7 +342,9 @@ module InstantRecord
       end
 
       def resources_phase
-        build_phase(:resources, "Resources", entry(id(:pages_build), "Pages in Resources"))
+        entries = [(entry(id(:pages_build), "Pages in Resources") if @pages)]
+        entries += fonts.each_with_index.map { |file, n| entry(id(:font_build, n), "#{file} in Resources") }
+        build_phase(:resources, "Resources", entries.compact.join("\n"))
       end
 
       def build_phase(kind, label, files)
@@ -373,9 +389,12 @@ module InstantRecord
       end
 
       def target_files(target)
-        { file: target.sources, other: target.others }.flat_map do |part, files|
+        listed = { file: target.sources, other: target.others }.flat_map do |part, files|
           files.each_with_index.map { |file, n| entry(id(target.kind(part), n), file) }
         end
+        return listed unless target.prefix == :app
+
+        listed + fonts.each_with_index.map { |file, n| entry(id(:font_file, n), file) }
       end
 
       def group(kind, children:, comment: nil, path: nil, name: nil)

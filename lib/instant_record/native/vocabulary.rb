@@ -214,6 +214,7 @@ module InstantRecord
         add.call "Text", :number, "scale", says: "the smallest it may shrink to"
         add.call "Text", :words, "truncate", words: "head middle", usual: "tail"
         add.call "Text", :words, "font-width", words: "compressed condensed expanded", usual: "standard"
+        add.call "Text", :words, "face", words: "title ui reading", says: "which of the theme's named faces, whatever the style"
         add.call "Text", :words, "type-size", words: "small medium large xLarge xxLarge xxxLarge accessibility1 accessibility2 accessibility3", says: "the largest the text may grow"
 
         add.call "Room", :number, "padding padding-x padding-y padding-top padding-bottom", optional: true

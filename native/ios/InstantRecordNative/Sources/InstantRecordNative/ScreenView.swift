@@ -55,6 +55,7 @@ public struct AppView: View {
             if let route = host.sheet { SheetView(route: route, host: host, site: host.site, views: host.views, theme: theme) }
         }
         .tint(theme.tint)
+        .modifier(BodyFace(theme: theme))
         .environment(\.theme, theme)
         .environment(\.opens, Opens(push: { host.path.append($0) }, sheet: { host.sheet = $0 }))
         .onChange(of: phase, initial: true) { _, now in host.front(now == .active) }
@@ -62,6 +63,16 @@ public struct AppView: View {
         .onChange(of: host.status.message) { _, now in
             if let now { AccessibilityNotification.Announcement(now).post() }
         }
+    }
+}
+
+/// The theme's interface face, for what sets no style of its own: a button's
+/// label, a row, a menu. The system's when the theme names none.
+struct BodyFace: ViewModifier {
+    let theme: Theme
+
+    func body(content: Content) -> some View {
+        if let font = theme.font(.body) { content.font(font) } else { content }
     }
 }
 
@@ -317,9 +328,12 @@ struct NodeView: View {
     // What a style names is left to it: of two, SwiftUI takes the inner.
     private var text: some View {
         let named = Modified.named(styled.isEmpty ? node.prop("with") : styled)
+        let asked = Modified.parse(styled.isEmpty ? node.prop("with") : styled).last { $0.name == "face" }?.value
+        let themed = theme.font(style, reading: reading, face: asked)
         var words = Text(node.text)
-        if !named.contains("font") { words = words.font(font) }
-        if !named.contains("design") { words = words.fontDesign(face) }
+        if !named.contains("font") { words = words.font(themed ?? .system(style)) }
+        // A design on a Text sets the system's face again over a named one.
+        if !named.contains("design"), !named.contains("font"), themed == nil { words = words.fontDesign(face) }
         if !named.contains("color") { words = words.foregroundStyle(tone) }
         return Lines(words: words, lines: named.contains("lines") ? nil : Int(node.prop("lines")))
     }
@@ -557,7 +571,7 @@ struct NodeView: View {
 
     static func unregistered(_ name: String) -> String { "No Swift view is registered as \(name)" }
 
-    private var font: Font {
+    private var style: Font.TextStyle {
         switch node.prop("style") {
         case "title": .title
         case "headline": .headline
@@ -566,6 +580,10 @@ struct NodeView: View {
         default: .body
         }
     }
+
+    private var reading: Bool { node.prop("style").isEmpty }
+
+    private var font: Font { theme.font(style, reading: reading) ?? .system(style) }
 
     // A text with no style is running text, set in the theme's reading
     // face. Every other style is a label, in the face of the controls.
