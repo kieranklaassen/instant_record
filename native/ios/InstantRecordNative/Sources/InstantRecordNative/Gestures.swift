@@ -38,13 +38,19 @@ enum Touch {
 
     static func amount(_ touch: Node, _ name: String, _ usual: Double) -> Double { Motion.number(touch.prop(name)) ?? usual }
 
-    static func written(_ number: Double) -> String { ElementView.written((number * 100).rounded() / 100) }
+    static func written(_ number: Double) -> String {
+        guard number.isFinite else { return "0" }
+        let rounded = (number * 100).rounded() / 100
+        return ElementView.written(rounded.isFinite ? rounded : number)
+    }
 
     /// The action's name for who cannot make the gesture.
     static func label(_ touch: Node) -> String {
-        if !touch.text.isEmpty { return touch.text }
-        let words = touch.action.replacingOccurrences(of: "_", with: " ")
-        return words.prefix(1).uppercased() + words.dropFirst()
+        let text = touch.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { return text }
+        let words = touch.action.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = words.isEmpty ? touch.kind.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines) : words
+        return fallback.prefix(1).uppercased() + fallback.dropFirst()
     }
 
     /// How far a drag went towards an edge.
@@ -67,11 +73,13 @@ enum Touch {
     /// The swipe a drag that ended comes to: the edge it went beyond, or was
     /// thrown at. Nil when it went nowhere far enough.
     static func swipe(_ touches: [Node], way: CGSize, thrown: CGSize, rightToLeft: Bool) -> Node? {
-        touches.filter { $0.kind == "swipe" }
+        guard way.width.isFinite, way.height.isFinite else { return nil }
+        let safeThrown = thrown.width.isFinite && thrown.height.isFinite ? thrown : .zero
+        return touches.filter { $0.kind == "swipe" }
             .filter { touch in
                 let room = max(1, amount(touch, "threshold", 110))
                 let went = towards(touch.prop("edge"), way, rightToLeft: rightToLeft)
-                return went >= room || (went >= room / 3 && towards(touch.prop("edge"), thrown, rightToLeft: rightToLeft) >= room * 2)
+                return went >= room || (went >= room / 3 && towards(touch.prop("edge"), safeThrown, rightToLeft: rightToLeft) >= room * 2)
             }
             .max { towards($0.prop("edge"), way, rightToLeft: rightToLeft) < towards($1.prop("edge"), way, rightToLeft: rightToLeft) }
     }
@@ -80,13 +88,27 @@ enum Touch {
     static func drag(_ touch: Node, way: CGSize, rightToLeft: Bool) -> [String: String]? {
         let axis = touch.prop("axis")
         let x = axis == "vertical" ? 0 : way.width, y = axis == "horizontal" ? 0 : way.height
-        guard hypot(x, y) >= max(1, amount(touch, "threshold", 60)) else { return nil }
+        guard x.isFinite, y.isFinite, hypot(x, y) >= max(1, amount(touch, "threshold", 60)) else { return nil }
         return ["x": written(x), "y": written(y), "edge": edge(CGSize(width: x, height: y), axis: axis, rightToLeft: rightToLeft)]
     }
 
     static func scale(_ touch: Node, _ scale: Double) -> Double {
-        let least = amount(touch, "least", 0.5)
-        return min(max(scale, least), max(least, amount(touch, "most", 4)))
+        let rawLeast = amount(touch, "least", 0.5)
+        let least = rawLeast > 0 ? rawLeast : 0.5
+        let rawMost = amount(touch, "most", 4)
+        let most = max(least, rawMost > 0 ? rawMost : 4)
+        let value = scale.isNaN ? 1 : scale
+        return min(max(value, least), most)
+    }
+
+    static func begins(speed: CGPoint, translation: CGPoint = .zero, across: Bool, down: Bool) -> Bool {
+        let vector = speed.x == 0 && speed.y == 0 ? translation : speed
+        guard vector.x.isFinite, vector.y.isFinite else { return false }
+        let x = abs(vector.x), y = abs(vector.y)
+        if x == 0 && y == 0 { return false }
+        if x > y { return across }
+        if y > x { return down }
+        return across && down
     }
 
     /// What VoiceOver offers in the gestures' place. A pinch has the
@@ -96,13 +118,17 @@ enum Touch {
             let label = label(touch)
             switch touch.kind {
             case "drag":
-                let far = amount(touch, "threshold", 60)
+                let far = max(1, amount(touch, "threshold", 60))
                 let all: [(String, String, Double, Double)] = [("left", rightToLeft ? "trailing" : "leading", -far, 0), ("right", rightToLeft ? "leading" : "trailing", far, 0), ("up", "top", 0, -far), ("down", "bottom", 0, far)]
                 let ways = touch.prop("axis") == "horizontal" ? Array(all[..<2]) : touch.prop("axis") == "vertical" ? Array(all[2...]) : all
                 return ways.map { ("\(label) \($0.0)", touch, ["edge": $0.1, "x": written($0.2), "y": written($0.3)]) }
-            case "swipe": return [(label, touch, ["edge": touch.prop("edge")])]
+            case "swipe":
+                let edge = touch.prop("edge")
+                guard ["leading", "trailing", "top", "bottom"].contains(edge) else { return [] }
+                return [(label, touch, ["edge": edge])]
             case "turn":
-                let step = abs(amount(touch, "step", 90))
+                let rawStep = abs(amount(touch, "step", 90))
+                let step = rawStep > 0 ? rawStep : 90
                 return [("\(label) right", touch, ["degrees": written(step)]), ("\(label) left", touch, ["degrees": written(-step)])]
             case "hold", "taps", "pull": return [(label, touch, [:])]
             default: return []
@@ -280,7 +306,7 @@ struct Dragged: ViewModifier {
         flight += 1
         told = false
         let mine = flight
-        withAnimation(.easeOut(duration: 0.25)) {
+        withAnimation(reduced ? nil : .easeOut(duration: 0.25)) {
             leaving = true
             way = switch edge {
             case "leading": CGSize(width: rightToLeft ? far : -far, height: at.height)
@@ -325,7 +351,7 @@ private struct Pan: ViewModifier {
             .gesture(DragGesture(minimumDistance: 14)
                 .updating($held) { _, held, _ in held = true }
                 .onChanged { now in
-                    if begun == nil { begun = abs(now.translation.width) > abs(now.translation.height) ? across : down }
+                    if begun == nil { begun = Touch.begins(speed: .zero, translation: CGPoint(x: now.translation.width, y: now.translation.height), across: across, down: down) }
                     if begun == true { moved(now.translation) }
                 }
                 .onEnded { now in
@@ -356,8 +382,7 @@ private struct AxisPan: UIGestureRecognizerRepresentable {
         var across = false, down = false
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard let pan = recognizer as? UIPanGestureRecognizer else { return true }
-            let speed = pan.velocity(in: pan.view)
-            return abs(speed.x) > abs(speed.y) ? across : down
+            return Touch.begins(speed: pan.velocity(in: pan.view), translation: pan.translation(in: pan.view), across: across, down: down)
         }
     }
 

@@ -54,24 +54,29 @@ public struct Theme: Sendable {
 
     public init() {}
 
+    private static func named(_ face: String?) -> String? {
+        guard let face else { return nil }
+        let trimmed = face.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     /// A text style's face when the theme names one, or nil for the system's.
     /// `reading` is for running text: a `text` with no style. `face` asks
     /// for one of the three whatever the style ("title", "ui", "reading"),
     /// as for figures set large in the interface's face.
     func font(_ style: Font.TextStyle, reading: Bool = false, face: String? = nil) -> Font? {
-        guard titleFont != nil || uiFont != nil || readingFont != nil else { return nil }
-        let named: String? = switch face {
-        case "title": titleFont ?? uiFont
-        case "ui": uiFont
-        case "reading": readingFont
+        let chosen: String? = switch face {
+        case "title": Self.named(titleFont) ?? Self.named(uiFont)
+        case "ui": Self.named(uiFont)
+        case "reading": Self.named(readingFont)
         default:
             switch style {
-            case .largeTitle, .title, .title2, .title3, .headline: titleFont ?? uiFont
-            default: reading ? readingFont : uiFont
+            case .largeTitle, .title, .title2, .title3, .headline: Self.named(titleFont) ?? Self.named(uiFont)
+            default: Self.named(reading ? readingFont : uiFont)
             }
         }
-        guard let named else { return nil }
-        return .custom(named, size: Self.size(style), relativeTo: style)
+        guard let chosen else { return nil }
+        return .custom(chosen, size: Self.size(style), relativeTo: style)
     }
 
     /// Each style's size at the default text size, which Dynamic Type scales.
@@ -149,7 +154,9 @@ public struct Theme: Sendable {
     @MainActor
     func styleBars() {
         _ = Self.carried
-        guard ui != .default || titleFont != nil || uiFont != nil else { return }
+        let title = Self.named(titleFont)
+        let interface = Self.named(uiFont)
+        guard ui != .default || title != nil || interface != nil else { return }
         let design: UIFontDescriptor.SystemDesign = ui == .rounded ? .rounded : ui == .serif ? .serif : .default
         func face(_ style: UIFont.TextStyle, named: String?) -> UIFont {
             let size = UIFontDescriptor.preferredFontDescriptor(withTextStyle: style).pointSize
@@ -158,9 +165,9 @@ public struct Theme: Sendable {
             return UIFont(descriptor: plain?.withDesign(design) ?? plain ?? .preferredFontDescriptor(withTextStyle: style), size: 0)
         }
         let bar = UINavigationBar.appearance()
-        bar.largeTitleTextAttributes = [.font: face(.largeTitle, named: titleFont ?? uiFont), .foregroundColor: UIColor(ink)]
-        bar.titleTextAttributes = [.font: face(.headline, named: titleFont ?? uiFont), .foregroundColor: UIColor(ink)]
-        guard let uiFont, let small = UIFont(name: uiFont, size: 13) else { return }
+        bar.largeTitleTextAttributes = [.font: face(.largeTitle, named: title ?? interface), .foregroundColor: UIColor(ink)]
+        bar.titleTextAttributes = [.font: face(.headline, named: title ?? interface), .foregroundColor: UIColor(ink)]
+        guard let interface, let small = UIFont(name: interface, size: 13) else { return }
         let scaled = UIFontMetrics(forTextStyle: .footnote).scaledFont(for: small)
         UISegmentedControl.appearance().setTitleTextAttributes([.font: scaled], for: .normal)
         UITabBarItem.appearance().setTitleTextAttributes([.font: scaled.withSize(10)], for: .normal)

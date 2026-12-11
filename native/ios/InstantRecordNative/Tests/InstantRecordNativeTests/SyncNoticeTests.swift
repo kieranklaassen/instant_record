@@ -271,6 +271,106 @@ final class SyncNoticeTests: XCTestCase {
         XCTAssertEqual(1, summary.3)
         XCTAssertEqual(.loading, summary.4)
     }
+
+    func testNoticeSignalRequiresExactRecordsChangedHeaderAndHandlesCRLF() {
+        for rejected in [
+            "records_changed_other",
+            "records_changed:foo",
+            "records_changed ",
+            "records_changed_other\nsync_notice:\(sampleNoticeJSON)",
+            "\nrecords_changed",
+            "records_changed\r\r\n",
+        ] {
+            XCTAssertEqual(
+                NoticeSignal.Parsed(recordsChanged: false, syncNotices: []),
+                NoticeSignal.parse(rejected),
+                "unexpected match for \(rejected.debugDescription)"
+            )
+        }
+
+        XCTAssertEqual(NoticeSignal.Parsed(recordsChanged: true, syncNotices: []), NoticeSignal.parse("records_changed"))
+        XCTAssertEqual(NoticeSignal.Parsed(recordsChanged: true, syncNotices: []), NoticeSignal.parse("records_changed\r\n"))
+
+        let secondJSON = """
+        {"id":"n-2","kind":"rejected","record_type":"Issue","record_id":"i-2","operation":"create","reason":"Denied"}
+        """
+        let crlf = "records_changed\r\nMailEntry:e-1\r\nsync_notice:\(sampleNoticeJSON)\r\nsync_notice:\r\nsync_notice:not-json\r\nsync_notice:\(secondJSON)\r\n"
+        let parsed = NoticeSignal.parse(crlf)
+        XCTAssertTrue(parsed.recordsChanged)
+        XCTAssertEqual(["n-1", "n-2"], parsed.syncNotices.map(\.id))
+    }
+
+    func testSyncNoticeDecodingAndFieldDiffsEdgeCases() throws {
+        let mixedJSON = """
+        {"id":"n-mix","kind":"rejected","record_type":"Issue","record_id":"i-1","operation":"update","attempted_changes":{"id":"i-1","title":"New","count":3,"score":1.5,"pinned":true,"empty":"","ignored":null,"nested":{"a":1},"list":[1,2],"same":"keep","updated_at":"2026-11-21"},"server_attributes":{"id":"i-1","title":"Old","same":"keep","server_version":4,"sync_state":"clean","created_at":"2026-11-20"}}
+        """
+        let decoded = try JSONDecoder().decode(SyncNotice.self, from: Data(mixedJSON.utf8))
+        XCTAssertEqual("", decoded.mutationId)
+        XCTAssertEqual("", decoded.reason)
+        XCTAssertEqual(0, decoded.serverVersion)
+        XCTAssertNil(decoded.createdAt)
+        XCTAssertTrue(decoded.isRejected)
+        XCTAssertFalse(decoded.isConflict)
+        XCTAssertEqual("3", decoded.attemptedChanges["count"])
+        XCTAssertEqual("1.5", decoded.attemptedChanges["score"])
+        XCTAssertEqual("true", decoded.attemptedChanges["pinned"])
+        XCTAssertEqual("", decoded.attemptedChanges["empty"])
+        XCTAssertNil(decoded.attemptedChanges["ignored"])
+        XCTAssertNil(decoded.attemptedChanges["nested"])
+        XCTAssertNil(decoded.attemptedChanges["list"])
+        XCTAssertEqual(
+            [
+                SyncNotice.FieldDiff(field: "count", localValue: "3", serverValue: nil),
+                SyncNotice.FieldDiff(field: "empty", localValue: "", serverValue: nil),
+                SyncNotice.FieldDiff(field: "pinned", localValue: "true", serverValue: nil),
+                SyncNotice.FieldDiff(field: "score", localValue: "1.5", serverValue: nil),
+                SyncNotice.FieldDiff(field: "title", localValue: "New", serverValue: "Old"),
+            ],
+            decoded.fieldDiffs
+        )
+
+        let created = SyncNotice(
+            id: "n-create",
+            kind: "unknown",
+            recordType: "Issue",
+            recordId: "i-2",
+            operation: "create",
+            reason: "Rejected",
+            attemptedChanges: ["id": "i-2", "title": "Draft"],
+            serverAttributes: [:]
+        )
+        XCTAssertFalse(created.isConflict)
+        XCTAssertFalse(created.isRejected)
+        XCTAssertEqual([SyncNotice.FieldDiff(field: "title", localValue: "Draft", serverValue: nil)], created.fieldDiffs)
+
+        let destroyed = SyncNotice(
+            id: "n-destroy",
+            kind: "conflict",
+            recordType: "Issue",
+            recordId: "i-3",
+            operation: "destroy",
+            reason: "Updated on server",
+            attemptedChanges: ["ignored": "yes"],
+            serverAttributes: ["id": "i-3", "sync_state": "clean", "subject": "Kept", "body": "Hello"]
+        )
+        XCTAssertEqual(
+            [
+                SyncNotice.FieldDiff(field: "body", localValue: nil, serverValue: "Hello"),
+                SyncNotice.FieldDiff(field: "subject", localValue: nil, serverValue: "Kept"),
+            ],
+            destroyed.fieldDiffs
+        )
+
+        let emptyDestroy = SyncNotice(
+            id: "n-destroy-empty",
+            kind: "conflict",
+            recordType: "Issue",
+            recordId: "i-4",
+            operation: "destroy",
+            reason: "Gone"
+        )
+        XCTAssertTrue(emptyDestroy.fieldDiffs.isEmpty)
+    }
 }
 
 private final class NoticeTrackingEngine: Engine {

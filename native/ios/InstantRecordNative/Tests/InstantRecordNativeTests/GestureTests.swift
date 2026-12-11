@@ -106,4 +106,153 @@ final class GestureTests: XCTestCase {
                          children: ["a", "b"].map { Node(kind: "text", id: $0, text: $0, action: "", params: [:], args: [:], props: [:], children: []) })
         XCTAssertNotNil(ImageRenderer(content: NodeView(node: order, route: host.root, host: host)).cgImage)
     }
+
+    func testPinchScaleGuardsNonPositiveAndNonFiniteBoundsAndInput() {
+        for badLeast in ["0", "-2", "NaN", "inf", "-inf"] {
+            let pinch = touch("pinch", ["least": badLeast, "most": "4"])
+            XCTAssertEqual(0.5, Touch.scale(pinch, -1), "least=\(badLeast) must fall back to 0.5")
+            XCTAssertEqual(0.5, Touch.scale(pinch, 0), "least=\(badLeast) must never return 0")
+            XCTAssertEqual(2, Touch.scale(pinch, 2))
+        }
+
+        for badMost in ["0", "-1", "NaN", "inf", "-inf"] {
+            let pinch = touch("pinch", ["least": "0.5", "most": badMost])
+            XCTAssertEqual(2, Touch.scale(pinch, 2), "most=\(badMost) must fall back to 4")
+            XCTAssertEqual(4, Touch.scale(pinch, 9), "most=\(badMost) must clamp at 4")
+        }
+
+        let wide = touch("pinch", ["least": "5", "most": "0"])
+        XCTAssertEqual(5, Touch.scale(wide, 2))
+        XCTAssertEqual(5, Touch.scale(wide, 9))
+
+        let defaults = touch("pinch")
+        XCTAssertEqual(1, Touch.scale(defaults, .nan))
+        XCTAssertEqual(4, Touch.scale(defaults, .infinity))
+        XCTAssertEqual(0.5, Touch.scale(defaults, -.infinity))
+        XCTAssertEqual(0.5, Touch.scale(defaults, -3))
+
+        let raised = touch("pinch", ["least": "2", "most": "3"])
+        XCTAssertEqual(2, Touch.scale(raised, .nan))
+    }
+
+    func testAccessibleClampsDragThresholdAndGuardsZeroTurnStepAndUnknownSwipeEdges() {
+        for badThreshold in ["0", "-50"] {
+            let drag = touch("drag", ["axis": "horizontal", "threshold": badThreshold])
+            let actions = Touch.accessible([drag])
+            XCTAssertEqual(2, actions.count)
+            XCTAssertEqual(["edge": "leading", "x": "-1", "y": "0"], actions[0].values)
+            XCTAssertEqual(["edge": "trailing", "x": "1", "y": "0"], actions[1].values)
+            XCTAssertEqual(Touch.drag(drag, way: CGSize(width: -1, height: 0), rightToLeft: false), actions[0].values)
+            XCTAssertEqual(Touch.drag(drag, way: CGSize(width: 1, height: 0), rightToLeft: false), actions[1].values)
+        }
+
+        for zeroStep in ["0", "-0"] {
+            let turn = touch("turn", ["step": zeroStep])
+            XCTAssertEqual(["90", "-90"], Touch.accessible([turn]).map { $0.values["degrees"] })
+        }
+        let negativeStep = touch("turn", ["step": "-45"])
+        XCTAssertEqual(["45", "-45"], Touch.accessible([negativeStep]).map { $0.values["degrees"] })
+
+        XCTAssertTrue(Touch.accessible([touch("swipe", ["edge": "diagonal"]), touch("swipe"), touch("pinch"), touch("unknown")]).isEmpty)
+    }
+
+    func testTouchWrittenAndLabelHandleEdgeCases() {
+        XCTAssertEqual("0", Touch.written(.nan))
+        XCTAssertEqual("0", Touch.written(.infinity))
+        XCTAssertEqual("0", Touch.written(-.infinity))
+        XCTAssertEqual("0", Touch.written(-0.001))
+        XCTAssertEqual("12.35", Touch.written(12.345))
+        XCTAssertEqual("-12.35", Touch.written(-12.345))
+
+        XCTAssertEqual("Archive mail", Touch.label(touch("hold", action: "archive_mail", label: "   ")))
+        XCTAssertEqual("Swipe", Touch.label(touch("swipe", action: "", label: "")))
+        XCTAssertEqual("Drag", Touch.label(touch("drag", action: "___", label: "  ")))
+        XCTAssertEqual(["Drag left", "Drag right"], Touch.accessible([touch("drag", ["axis": "horizontal"], action: "", label: "")]).map(\.label))
+    }
+
+    func testSwipeAndDragHandleEdgeCasesAndMultiSwipeTies() {
+        let vertical = [
+            touch("swipe", ["edge": "top", "threshold": "80"], action: "dismiss_up"),
+            touch("swipe", ["edge": "bottom", "threshold": "80"], action: "dismiss_down"),
+        ]
+        XCTAssertEqual("dismiss_up", Touch.swipe(vertical, way: CGSize(width: 0, height: -80), thrown: .zero, rightToLeft: false)?.action)
+        XCTAssertEqual("dismiss_down", Touch.swipe(vertical, way: CGSize(width: 0, height: 30), thrown: CGSize(width: 0, height: 180), rightToLeft: false)?.action)
+        XCTAssertNil(Touch.swipe([touch("swipe", ["edge": "diagonal", "threshold": "10"])], way: CGSize(width: 200, height: 200), thrown: .zero, rightToLeft: false))
+
+        let clampedSwipe = [touch("swipe", ["edge": "trailing", "threshold": "-20"], action: "go")]
+        XCTAssertNil(Touch.swipe(clampedSwipe, way: .zero, thrown: .zero, rightToLeft: false))
+        XCTAssertEqual("go", Touch.swipe(clampedSwipe, way: CGSize(width: 1, height: 0), thrown: .zero, rightToLeft: false)?.action)
+        XCTAssertNil(Touch.swipe(clampedSwipe, way: CGSize(width: Double.nan, height: 0), thrown: .zero, rightToLeft: false))
+        XCTAssertNil(Touch.swipe(clampedSwipe, way: CGSize(width: Double.infinity, height: 0), thrown: .zero, rightToLeft: false))
+        XCTAssertNil(Touch.swipe(both, way: CGSize(width: 40, height: 0), thrown: CGSize(width: Double.infinity, height: 0), rightToLeft: false))
+
+        let tied = [
+            touch("swipe", ["edge": "trailing", "threshold": "100"], action: "first_right"),
+            touch("swipe", ["edge": "bottom", "threshold": "100"], action: "second_down"),
+        ]
+        XCTAssertEqual("first_right", Touch.swipe(tied, way: CGSize(width: 120, height: 120), thrown: .zero, rightToLeft: false)?.action)
+        XCTAssertEqual("second_down", Touch.swipe(tied, way: CGSize(width: 120, height: 150), thrown: .zero, rightToLeft: false)?.action)
+
+        let clampedDrag = touch("drag", ["axis": "horizontal", "threshold": "0"])
+        XCTAssertNil(Touch.drag(clampedDrag, way: .zero, rightToLeft: false))
+        XCTAssertEqual(["x": "1", "y": "0", "edge": "trailing"], Touch.drag(clampedDrag, way: CGSize(width: 1, height: 0), rightToLeft: false))
+        XCTAssertNil(Touch.drag(clampedDrag, way: CGSize(width: Double.nan, height: 0), rightToLeft: false))
+        XCTAssertNil(Touch.drag(clampedDrag, way: CGSize(width: Double.infinity, height: 0), rightToLeft: false))
+        XCTAssertEqual("trailing", Touch.drag(touch("drag", ["axis": "any"]), way: CGSize(width: 60, height: 60), rightToLeft: false)?["edge"])
+        XCTAssertEqual("leading", Touch.drag(touch("drag", ["axis": "any"]), way: CGSize(width: 60, height: 60), rightToLeft: true)?["edge"])
+    }
+
+    @MainActor
+    func testDraggedAnotherAndReadAsOneEdgeCases() {
+        let plain = Node(kind: "card", id: "", text: "a", action: "", params: [:], args: [:], props: [:], children: [])
+        XCTAssertFalse(Dragged.another(plain, plain, told: false))
+        XCTAssertTrue(Dragged.another(plain, plain, told: true))
+
+        let swipeLine = #"{"kind":"swipe","id":"","text":"","action":"keep","params":{},"args":{"id":"1"},"props":{"edge":"leading"},"children":[]}"#
+        let holdLine = #"{"kind":"hold","id":"","text":"","action":"menu","params":{},"args":{},"props":{},"children":[]}"#
+        let mixed = Node(kind: "card", id: "", text: "a", action: "", params: [:], args: [:], props: ["with": "gesture \(swipeLine)\ngesture \(holdLine)"], children: [])
+        XCTAssertFalse(Dragged.another(mixed, mixed, told: true))
+        XCTAssertTrue(Dragged.another(mixed, plain, told: false))
+
+        let nestedWorked = Node(kind: "card", id: "", text: "", action: "", params: [:], args: [:], props: [:], children: [
+            Node(kind: "stack", id: "", text: "", action: "", params: [:], args: [:], props: [:], children: [touch("toggle")]),
+        ])
+        XCTAssertFalse(Gestures.readAsOne(nestedWorked))
+
+        let workedRoot = Node(kind: "scroll", id: "", text: "", action: "", params: [:], args: [:], props: [:], children: [touch("text")])
+        XCTAssertFalse(Gestures.readAsOne(workedRoot))
+
+        let nestedStatic = Node(kind: "card", id: "", text: "", action: "", params: [:], args: [:], props: [:], children: [
+            Node(kind: "stack", id: "", text: "", action: "", params: [:], args: [:], props: [:], children: [touch("text")]),
+        ])
+        XCTAssertTrue(Gestures.readAsOne(nestedStatic))
+    }
+
+    func testPanBeginsHandlesAxesZeroVelocityDiagonalTiesAndNonFinite() {
+        XCTAssertTrue(Touch.begins(speed: CGPoint(x: 120, y: 20), across: true, down: false))
+        XCTAssertFalse(Touch.begins(speed: CGPoint(x: -120, y: 20), across: false, down: true))
+        XCTAssertTrue(Touch.begins(speed: CGPoint(x: 20, y: -120), across: false, down: true))
+        XCTAssertFalse(Touch.begins(speed: CGPoint(x: 20, y: 120), across: true, down: false))
+
+        for (across, down) in [(false, false), (true, false), (false, true), (true, true)] {
+            XCTAssertFalse(Touch.begins(speed: .zero, across: across, down: down))
+        }
+
+        XCTAssertTrue(Touch.begins(speed: .zero, translation: CGPoint(x: -16, y: 2), across: true, down: false))
+        XCTAssertFalse(Touch.begins(speed: .zero, translation: CGPoint(x: -16, y: 2), across: false, down: true))
+        XCTAssertTrue(Touch.begins(speed: .zero, translation: CGPoint(x: 2, y: 16), across: false, down: true))
+        XCTAssertTrue(Touch.begins(speed: .zero, translation: CGPoint(x: 16, y: 16), across: true, down: true))
+        XCTAssertFalse(Touch.begins(speed: .zero, translation: CGPoint(x: 16, y: 16), across: false, down: true))
+
+        for tie in [CGPoint(x: 50, y: 50), CGPoint(x: -50, y: 50), CGPoint(x: 50, y: -50)] {
+            XCTAssertTrue(Touch.begins(speed: tie, across: true, down: true))
+            XCTAssertFalse(Touch.begins(speed: tie, across: true, down: false))
+            XCTAssertFalse(Touch.begins(speed: tie, across: false, down: true))
+            XCTAssertFalse(Touch.begins(speed: tie, across: false, down: false))
+        }
+
+        XCTAssertFalse(Touch.begins(speed: CGPoint(x: Double.nan, y: 10), across: true, down: true))
+        XCTAssertFalse(Touch.begins(speed: CGPoint(x: Double.infinity, y: 0), across: true, down: true))
+        XCTAssertFalse(Touch.begins(speed: .zero, translation: CGPoint(x: 0, y: Double.nan), across: true, down: true))
+    }
 }
