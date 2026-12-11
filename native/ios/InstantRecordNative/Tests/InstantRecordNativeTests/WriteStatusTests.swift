@@ -131,9 +131,11 @@ final class WriteStatusTests: XCTestCase {
 
     // What is left for the main queue runs while this waits.
     private func settled(_ host: AppHost) async {
+        struct Box: @unchecked Sendable { let host: AppHost }
+        let box = Box(host: host)
         await withCheckedContinuation { done in
             DispatchQueue.global().async {
-                host.settle()
+                box.host.settle()
                 done.resume()
             }
         }

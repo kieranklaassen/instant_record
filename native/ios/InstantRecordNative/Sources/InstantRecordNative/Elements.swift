@@ -48,8 +48,9 @@ struct ElementView: View {
             }
         case "label": Label(node.text, systemImage: Icons.symbol(node.prop("image")))
         case "picture":
+            let maxHeight = amount("height")
             AsyncImage(url: url) { $0.resizable().scaledToFit() } placeholder: { theme.fill ?? Color.gray.opacity(0.15) }
-                .frame(maxHeight: node.prop("height").isEmpty ? nil : amount("height"))
+                .frame(maxHeight: maxHeight > 0 ? maxHeight : nil)
                 .accessibilityLabel(node.prop("label"))
         case "share": if let url { ShareLink(node.text, item: url) }
         case "chart": chart
@@ -89,7 +90,13 @@ struct ElementView: View {
     // A range that ends before it starts would stop the app.
     private var range: ClosedRange<Double> { amount("min")...max(amount("max"), amount("min")) }
     private var number: Binding<Double> {
-        Binding(get: { min(max(Double(value) ?? range.lowerBound, range.lowerBound), range.upperBound) }, set: { put(Self.written($0)) })
+        Binding(
+            get: {
+                let parsed = Double(value).flatMap { $0.isFinite ? $0 : nil } ?? range.lowerBound
+                return min(max(parsed, range.lowerBound), range.upperBound)
+            },
+            set: { put(Self.written($0)) }
+        )
     }
     private var url: URL? {
         URL(string: node.prop("url"), relativeTo: host.site?.server)?.absoluteURL.web
@@ -161,17 +168,37 @@ struct ElementView: View {
 
 /// A day with no time, as the calendar on the wall has it.
 enum Day {
-    private static func formatter(_ zone: TimeZone) -> DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = zone
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter
+    private final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter: DateFormatter = {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.dateFormat = "yyyy-MM-dd"
+            return formatter
+        }()
+
+        func date(_ text: String, zone: TimeZone) -> Date? {
+            lock.withLock {
+                if formatter.timeZone != zone { formatter.timeZone = zone }
+                guard let parsed = formatter.date(from: text),
+                      formatter.string(from: parsed) == text else { return nil }
+                return parsed
+            }
+        }
+
+        func written(_ date: Date, zone: TimeZone) -> String {
+            lock.withLock {
+                if formatter.timeZone != zone { formatter.timeZone = zone }
+                return formatter.string(from: date)
+            }
+        }
     }
 
-    static func date(_ text: String, zone: TimeZone = .current) -> Date? { formatter(zone).date(from: text) }
-    static func written(_ date: Date, zone: TimeZone = .current) -> String { formatter(zone).string(from: date) }
+    private static let cache = Cache()
+
+    static func date(_ text: String, zone: TimeZone = .current) -> Date? { cache.date(text, zone: zone) }
+    static func written(_ date: Date, zone: TimeZone = .current) -> String { cache.written(date, zone: zone) }
 }
 
 private struct SliderView: View {
@@ -204,7 +231,7 @@ private struct Film: View {
 }
 
 /// A 3D model that a finger turns: a USDZ, fetched once.
-private struct Model: View {
+struct Model: View {
     let url: URL
     @State private var scene: SCNScene?
     @State private var failed = false
@@ -220,20 +247,33 @@ private struct Model: View {
             }
         }
         .task(id: url) {
+            scene = nil
+            failed = false
             do {
-                let (file, _) = try await URLSession.shared.download(from: url)
-                let named = file.deletingPathExtension().appendingPathExtension("usdz")
-                try FileManager.default.moveItem(at: file, to: named)
-                defer { try? FileManager.default.removeItem(at: named) }
-                scene = try SCNScene(url: named)
+                scene = try await Self.load(from: url)
             } catch { failed = !Task.isCancelled }
         }
+    }
+
+    static func load(from url: URL, session: URLSession = .shared) async throws -> SCNScene {
+        let (file, response) = try await session.download(from: url)
+        var cleanup = file
+        defer { try? FileManager.default.removeItem(at: cleanup) }
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        let named = file.deletingLastPathComponent()
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("usdz")
+        try FileManager.default.moveItem(at: file, to: named)
+        cleanup = named
+        return try SCNScene(url: named)
     }
 }
 
 extension URL {
     /// Itself when it is the web's. A screen names no file of the phone's.
-    var web: URL? { ["http", "https"].contains(scheme ?? "") ? self : nil }
+    var web: URL? { ["http", "https"].contains(scheme?.lowercased() ?? "") ? self : nil }
 }
 
 extension Color {

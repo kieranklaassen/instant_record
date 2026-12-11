@@ -343,25 +343,27 @@ public final class AppHost: ObservableObject {
     /// known: another account's is not written to.
     func page(_ request: String, of database: String? = nil) async -> HTTPText.Reply? {
         let reading = request.hasPrefix("GET ") || request.hasPrefix("HEAD ")
-        let text: String? = await onThread {
-            if self.left(database) { return nil }
+        let outcome: (text: String?, trouble: String??) = await onThread {
+            if self.left(database) { return (nil, nil) }
             let text = self.engine.call("request", request)
             if text == nil { self.report() } else if !reading { self.draw() }
             #if DEBUG
-            if self.developing {
-                let trouble = text == nil ? self.engine.error() : nil
-                DispatchQueue.main.async { self.pageTrouble = trouble }
-            }
+            let trouble: String?? = self.developing ? .some(text == nil ? self.engine.error() : nil) : nil
+            #else
+            let trouble: String?? = nil
             #endif
             if reading, let text {
                 let page = String(request.prefix { !$0.isNewline })
                 if WriteForm.shown(in: text) { self.pagesUnsettled[page] = 5 } else { self.pagesUnsettled[page] = nil }
             }
-            return text
+            return (text, trouble)
         }
+        #if DEBUG
+        if let trouble = outcome.trouble { await MainActor.run { pageTrouble = trouble } }
+        #endif
         // What a form wrote goes to the server soon after, as a tap's does.
         if !reading { await MainActor.run { schedule.request() } }
-        return text.flatMap(HTTPText.reply)
+        return outcome.text.flatMap(HTTPText.reply)
     }
 
     /// The app's widgets, if it has any. Given before `start`, they are drawn
