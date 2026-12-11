@@ -119,4 +119,206 @@ final class SyncNoticeTests: XCTestCase {
         XCTAssertTrue(engine.calls.contains("notices dismiss n-1"))
         XCTAssertFalse(clock.waiting, "dismiss does not need to schedule a sync pass")
     }
+
+    func testDrawParsesAndMergesSyncNoticesFromActionAndPageWrites() async {
+        let engine = FakeEngine()
+        let clock = ManualClock()
+        let network = ManualReachability()
+        let host = AppHost(engine: engine, root: mailbox, store: { _ in
+            AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support)
+        }, exchange: { _ in "200\n" }, clock: clock, reachability: network)
+
+        var changedCount = 0
+        host.changed = { changedCount += 1 }
+
+        host.start()
+        host.settle()
+        clock.fire()
+        host.settle()
+        changedCount = 0
+
+        engine.noticeAfter["action"] = "records_changed\nsync_notice:\(sampleNoticeJSON)"
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+
+        XCTAssertEqual(["n-1"], host.notices.map(\.id))
+        XCTAssertEqual(1, changedCount)
+
+        let pageNoticeJSON = """
+        {"id":"n-page","mutation_id":"m-page","kind":"rejected","record_type":"Order","record_id":"o-1","operation":"update","reason":"Rejected during page write","attempted_changes":{"state":"closed"},"server_attributes":{},"server_version":1}
+        """
+        engine.pageBody = "ok"
+        engine.noticeAfter["request"] = "records_changed\nsync_notice:\(pageNoticeJSON)"
+        _ = await host.page("POST /orders HTTP/1.1\r\n\r\n")
+        host.settle()
+
+        XCTAssertEqual(["n-page", "n-1"], host.notices.map(\.id))
+        XCTAssertEqual(2, changedCount)
+    }
+
+    func testSyncAndStreamConsumeNoticeOnceWithoutDroppingCallbacksOrDuplicatingReads() async {
+        let engine = NoticeTrackingEngine(consumeOnRead: true)
+        let clock = ManualClock()
+        let network = ManualReachability()
+        let store = AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: support)
+        let host = AppHost(engine: engine, root: mailbox, store: { _ in store },
+                           exchange: { _ in "200\n" }, clock: clock, reachability: network)
+
+        var changedCount = 0
+        host.changed = { changedCount += 1 }
+
+        host.start()
+        host.settle()
+        clock.fire()
+        host.settle()
+        changedCount = 0
+        engine.resetNoticeReads()
+
+        engine.noticeAfter["sync"] = "records_changed\nsync_notice:\(sampleNoticeJSON)"
+        host.sync()
+        clock.fire()
+        host.settle()
+
+        XCTAssertEqual(["n-1"], host.notices.map(\.id))
+        XCTAssertEqual(1, changedCount, "sync with consume-on-read notice() must still fire changed callback")
+        XCTAssertEqual(["sync"], engine.noticeReadEntries.filter { $0 == "sync" }, "sync must consume engine.notice() once")
+
+        let streamNoticeJSON = """
+        {"id":"n-stream","mutation_id":"m-stream","kind":"conflict","record_type":"MailEntry","record_id":"e-2","operation":"update","reason":"Stream conflict","attempted_changes":{"subject":"Mine"},"server_attributes":{"subject":"Theirs"},"server_version":4}
+        """
+        engine.resetNoticeReads()
+        engine.noticeAfter["stream"] = "records_changed\nsync_notice:\(streamNoticeJSON)"
+        await host.feed("id: 10\ndata: {}\n\n", from: store)
+        host.settle()
+
+        XCTAssertEqual(["n-stream", "n-1"], host.notices.map(\.id))
+        XCTAssertEqual(2, changedCount, "stream with consume-on-read notice() must still fire changed callback")
+        XCTAssertEqual(["stream"], engine.noticeReadEntries, "stream must consume engine.notice() exactly once")
+    }
+
+    func testSyncAndStreamWithRetainingNoticeEngineReadNoticeOncePerUpdate() async {
+        let engine = NoticeTrackingEngine(consumeOnRead: false)
+        let clock = ManualClock()
+        let network = ManualReachability()
+        let store = AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: support)
+        let host = AppHost(engine: engine, root: mailbox, store: { _ in store },
+                           exchange: { _ in "200\n" }, clock: clock, reachability: network)
+
+        var changedCount = 0
+        host.changed = { changedCount += 1 }
+
+        host.start()
+        host.settle()
+        clock.fire()
+        host.settle()
+        changedCount = 0
+        engine.resetNoticeReads()
+
+        engine.noticeAfter["sync"] = "records_changed\nsync_notice:\(sampleNoticeJSON)"
+        host.sync()
+        clock.fire()
+        host.settle()
+
+        XCTAssertEqual(["n-1"], host.notices.map(\.id))
+        XCTAssertEqual(1, changedCount)
+        XCTAssertEqual(["sync"], engine.noticeReadEntries.filter { $0 == "sync" }, "sync must not double-read a retaining engine.notice()")
+
+        let streamNoticeJSON = """
+        {"id":"n-stream","mutation_id":"m-stream","kind":"conflict","record_type":"MailEntry","record_id":"e-2","operation":"update","reason":"Stream conflict","attempted_changes":{"subject":"Mine"},"server_attributes":{"subject":"Theirs"},"server_version":4}
+        """
+        engine.resetNoticeReads()
+        engine.noticeAfter["stream"] = "records_changed\nsync_notice:\(streamNoticeJSON)"
+        await host.feed("id: 11\ndata: {}\n\n", from: store)
+        host.settle()
+
+        XCTAssertEqual(["n-stream", "n-1"], host.notices.map(\.id))
+        XCTAssertEqual(2, changedCount)
+        XCTAssertEqual(["stream"], engine.noticeReadEntries, "stream must not double-read a retaining engine.notice()")
+    }
+
+    func testSyncNoticeAndAppHostValueTypesConformToSendable() async {
+        func requireSendable<T: Sendable>(_: T.Type) {}
+        requireSendable(SyncNotice.self)
+        requireSendable(SyncNotice.FieldDiff.self)
+        requireSendable(NoticeSignal.Parsed.self)
+        requireSendable(SyncNoticesResponse.self)
+        requireSendable(AppHost.Store.self)
+        requireSendable(AppHost.Status.self)
+        requireSendable(AppHost.Paging.self)
+
+        let parsed = NoticeSignal.parse("records_changed\nsync_notice:\(sampleNoticeJSON)")
+        let store = AppHost.Store(database: "/tmp/sendable.sqlite3", endpoint: support)
+        let status = AppHost.Status(pending: 1, offline: false, error: "", syncError: "")
+        let paging = AppHost.Paging.loading
+        let response = try? JSONDecoder().decode(
+            SyncNoticesResponse.self,
+            from: Data("{\"ok\":true,\"notices\":[\(sampleNoticeJSON)]}".utf8)
+        )
+
+        let summary = await Task.detached {
+            (
+                parsed.syncNotices.first?.fieldDiffs.first?.field,
+                response?.ok,
+                store.endpoint,
+                status.pending,
+                paging
+            )
+        }.value
+
+        XCTAssertEqual("subject", summary.0)
+        XCTAssertEqual(true, summary.1)
+        XCTAssertEqual(support, summary.2)
+        XCTAssertEqual(1, summary.3)
+        XCTAssertEqual(.loading, summary.4)
+    }
+}
+
+private final class NoticeTrackingEngine: Engine {
+    private let base = FakeEngine()
+    private let lock = NSLock()
+    private let consumeOnRead: Bool
+    private var lastEntry = ""
+    private var pendingNotice = ""
+    private var reads: [String] = []
+
+    init(consumeOnRead: Bool) {
+        self.consumeOnRead = consumeOnRead
+    }
+
+    var noticeAfter: [String: String] {
+        get { base.noticeAfter }
+        set { base.noticeAfter = newValue }
+    }
+
+    var noticeReadEntries: [String] {
+        lock.withLock { reads }
+    }
+
+    func resetNoticeReads() {
+        lock.withLock { reads = [] }
+    }
+
+    func boot(database: String) -> Bool { base.boot(database: database) }
+    func open(database: String) -> Bool { base.open(database: database) }
+    func error() -> String { base.error() }
+    func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+
+    func call(_ entry: String, _ input: String) -> String? {
+        let result = base.call(entry, input)
+        let notice = base.notice()
+        lock.withLock {
+            lastEntry = entry
+            pendingNotice = notice
+        }
+        return result
+    }
+
+    func notice() -> String {
+        lock.withLock {
+            reads.append(lastEntry)
+            let value = pendingNotice
+            if consumeOnRead { pendingNotice = "" }
+            return value
+        }
+    }
 }

@@ -12,7 +12,7 @@ import Foundation
 public final class AppHost: ObservableObject {
     /// Where a first screen keeps its data: the SQLite file, the sync endpoint,
     /// and any per-store headers (e.g. X-Instant-Record-Partition).
-    public struct Store: Equatable {
+    public struct Store: Equatable, Sendable {
         public let database: String
         public let endpoint: String
         public let headers: [String: String]
@@ -27,7 +27,7 @@ public final class AppHost: ObservableObject {
     /// What the app's one line says: what went wrong with a tap or a screen,
     /// then what went wrong with sync, then whether it is offline, then how
     /// many changes wait.
-    public struct Status: Equatable {
+    public struct Status: Equatable, Sendable {
         public var pending = 0
         public var offline = false
         /// What a tap, an opened screen or a draw reported. It stays until it
@@ -46,7 +46,7 @@ public final class AppHost: ObservableObject {
     }
 
     /// How a list's next page stands, by the key its `more` element gave.
-    public enum Paging: Equatable {
+    public enum Paging: Equatable, Sendable {
         case loading, failed
     }
 
@@ -95,7 +95,9 @@ public final class AppHost: ObservableObject {
     // Screens on show in another's stack, such as one a web page opened.
     private var guests: [ObjectIdentifier: [Route]] = [:]
     private var showing: [Route] {
-        ([root] + path + (sheet.map { [$0] } ?? []) + guests.values.flatMap { $0 }).filter(\.isScreen)
+        var seen: Set<Route> = []
+        return ([root] + path + (sheet.map { [$0] } ?? []) + guests.values.flatMap { $0 })
+            .filter { $0.isScreen && seen.insert($0).inserted }
     }
 
     /// The server whose pages this app's screens can link to (`page:/orders`)
@@ -658,12 +660,14 @@ public final class AppHost: ObservableObject {
 
     /// What another's stack shows over its own first page, oldest first. A
     /// screen that was just pushed there is told it opened.
-    func visited(_ routes: [Route], in stack: ObjectIdentifier) {
+    func visited(_ routes: [Route], in stack: ObjectIdentifier, opening: Bool = true) {
         let before = guests[stack] ?? []
         guard routes != before else { return }
+        let previousShowing = showing
         guests[stack] = routes.isEmpty ? nil : routes
-        if routes.count > before.count, let opened = routes.last { tellOpened(opened) }
-        show()
+        let opened = opening && routes.count == before.count + 1 && Array(routes.dropLast()) == before ? routes.last : nil
+        if let opened { tellOpened(opened) }
+        if opened != nil || showing != previousShowing { show() }
     }
 
     private func tellOpened(_ route: Route) {
@@ -720,7 +724,7 @@ public final class AppHost: ObservableObject {
         await onThread {
             guard self.open == store else { return }
             if self.engine.call("stream", event) == nil { self.report() }
-            if self.recordsChanged() { self.draw() }
+            if self.recordsChanged() { self.draw(recordsChanged: true) }
         }
     }
 
@@ -797,7 +801,7 @@ public final class AppHost: ObservableObject {
                 let synced = self.engine.call("sync", store.endpoint)
                 self.prepared = nil
                 if synced == nil { outcome.error = self.engine.error() }
-                if self.recordsChanged() { self.draw() } else if !push.isEmpty { self.followWrites() }
+                if self.recordsChanged() { self.draw(recordsChanged: true) } else if !push.isEmpty { self.followWrites() }
                 let state = self.position()
                 outcome.pending = Int(state["pending"] ?? "") ?? 0
                 outcome.nextRelease = Self.releaseDelay(from: state)
@@ -1010,11 +1014,11 @@ public final class AppHost: ObservableObject {
 
     // A screen that cannot be drawn keeps the last one that could, and the
     // reason is shown.
-    private func draw() {
-        let recordsChanged = engine.notice().hasPrefix("records_changed")
-        if recordsChanged { DispatchQueue.main.async { self.changed?() } }
+    private func draw(recordsChanged: Bool? = nil) {
+        let changed = recordsChanged ?? self.recordsChanged()
+        if changed { DispatchQueue.main.async { self.changed?() } }
         // An engine that keeps nothing on the phone does not say.
-        if recordsChanged { widgetsChanged() }
+        if changed { widgetsChanged() }
         let routes = lock.withLock { visible }
         var drawn: [Route: Node] = [:]
         var problem: String?

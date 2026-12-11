@@ -181,8 +181,13 @@ struct SheetView: View {
             // Erased, because the view is inside itself.
             if let over { AnyView(SheetView(route: over, host: host, site: site, views: views, theme: theme)) }
         }
-        .onChange(of: [route] + path + (over.map { [$0] } ?? [])) { _, now in host?.visited(now, in: ObjectIdentifier(token)) }
+        .onAppear { host?.visited(routes, in: ObjectIdentifier(token), opening: false) }
+        .onChange(of: routes) { _, now in host?.visited(now, in: ObjectIdentifier(token)) }
         .onDisappear { host?.visited([], in: ObjectIdentifier(token)) }
+    }
+
+    private var routes: [Route] {
+        [route] + path + (over.map { [$0] } ?? [])
     }
 
     private var stack: some View {
@@ -459,7 +464,7 @@ struct RowNodeView: View {
         var leading: [KeyedIndex]
     }
 
-    static func partition(_ children: [Node]) -> SwipePartition? {
+    nonisolated static func partition(_ children: [Node]) -> SwipePartition? {
         var content: [KeyedIndex]?
         var trailing: [KeyedIndex] = []
         var leading: [KeyedIndex] = []

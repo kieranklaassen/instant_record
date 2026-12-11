@@ -809,4 +809,88 @@ final class AppHostTests: XCTestCase {
         XCTAssertTrue(fetched.contains("POST /maya-support/mutations"))
         XCTAssertTrue(fetched.contains("GET /maya-support/bootstrap"))
     }
+
+    func testVisitedOnlyTellsOpenedOnSingleStepPushAndRespectsOpeningFlag() {
+        final class StackToken {}
+        let host = host()
+        let stack = ObjectIdentifier(StackToken())
+        let sheetRoot = Route("feedback", ["member": "maya", "inbox": "support"])
+        let child1 = Route("detail", ["id": "1"])
+        let child2 = Route("detail", ["id": "2"])
+        let child3 = Route("detail", ["id": "3"])
+        let other = Route("other", ["id": "4"])
+        let child4 = Route("detail", ["id": "5"])
+
+        // Registering the initial route with opening: false tracks it without firing open.
+        engine.calls = []
+        host.visited([sheetRoot], in: stack, opening: false)
+        host.settle()
+        XCTAssertNotNil(host.screens[sheetRoot])
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action ") })
+
+        // Pushing a single child over the registered route fires open once.
+        engine.calls = []
+        host.visited([sheetRoot, child1], in: stack)
+        host.settle()
+        XCTAssertNotNil(host.screens[child1])
+        XCTAssertEqual(["action detail id=1 open"], engine.calls.filter { $0.hasPrefix("action ") })
+
+        // Multi-step jump (+2 routes) draws them without firing open.
+        engine.calls = []
+        host.visited([sheetRoot, child1, child2, child3], in: stack)
+        host.settle()
+        XCTAssertNotNil(host.screens[child3])
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action ") })
+
+        // Replacing the top route (same count) does not fire open.
+        engine.calls = []
+        host.visited([sheetRoot, child1, child2, other], in: stack)
+        host.settle()
+        XCTAssertNotNil(host.screens[other])
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action ") })
+
+        // Increasing count by 1 while mutating the prefix is not a single-step push.
+        engine.calls = []
+        host.visited([sheetRoot, other, child2, other, child4], in: stack)
+        host.settle()
+        XCTAssertNotNil(host.screens[child4])
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action ") })
+
+        // Popping removes popped screens without firing open.
+        engine.calls = []
+        host.visited([sheetRoot, child1], in: stack)
+        host.settle()
+        XCTAssertNil(host.screens[child4])
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action ") })
+
+        // Clearing removes all guest routes without firing open.
+        engine.calls = []
+        host.visited([], in: stack)
+        host.settle()
+        XCTAssertNil(host.screens[sheetRoot])
+        XCTAssertNil(host.screens[child1])
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("action ") })
+    }
+
+    func testShowingDeduplicatesSheetAndGuestRoutesPerDraw() {
+        final class StackToken {}
+        let host = host()
+        let stack = ObjectIdentifier(StackToken())
+        let sheetRoot = Route("feedback", ["member": "maya", "inbox": "support"])
+
+        host.sheet = sheetRoot
+        host.settle()
+
+        // Registering the same sheet root as a guest does not trigger an extra draw.
+        engine.calls = []
+        host.visited([sheetRoot], in: stack, opening: false)
+        host.settle()
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("render ") })
+
+        // Subsequent draws render the sheet root once, not twice.
+        engine.calls = []
+        host.perform("archive", args: ["id": "1"], on: host.root)
+        host.settle()
+        XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("render feedback") }.count)
+    }
 }
