@@ -100,6 +100,17 @@ namespace :native do
     abort "iOS SDK audit failed." if check && !settled
   end
 
+  desc "Write the plain-value SwiftUI modifiers from the installed iOS SDK (or from a folder of symbol graphs, with SDK=its version), then audit"
+  task :generate, [:graphs] do |_task, args|
+    require_relative "lib/instant_record/native/node"
+    require_relative "lib/instant_record/native/sdk_generate"
+    extraction = InstantRecord::Native::SdkAudit::Extraction
+    graphs = extraction.graphs(args[:graphs]) or abort "No Xcode with an iOS SDK here."
+    sdk = ENV["SDK"] || extraction.xcrun("--sdk", "iphonesimulator", "--show-sdk-version") or abort "Say which iOS the graphs are of: SDK=27.2"
+    InstantRecord::Native::SdkGenerate.run(root: __dir__, graphs: graphs, sdk: sdk)
+    ruby "-S", "rake", "native:audit"
+  end
+
   desc "Prove the iOS apps in the simulator and write docs/ios/proof.md: all scenarios, or native:prove[hybrid mac] (native/ios/proof)"
   task :prove, [:scenarios] do |_task, args|
     require_relative "native/ios/proof/lib/runner"
