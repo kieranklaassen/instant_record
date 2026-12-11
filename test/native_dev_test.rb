@@ -1,5 +1,6 @@
 require "test_helper"
 require "stringio"
+require "timeout"
 require "tmpdir"
 require "instant_record/native/dev/command"
 require "instant_record/native/dev/parity"
@@ -182,6 +183,202 @@ class NativeDevTest < ActiveSupport::TestCase
     server&.stop
   end
 
+  test "malformed headers and invalid or duplicate content-length are rejected with 400 and closed" do
+    called = 0
+    server = Dev::Server.new(call: ->(_input, _network, &answer) { called += 1; answer.call("ok" => true) })
+    server.start
+    uri = URI(server.url)
+    auth = "Host: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\n#{Dev::KEY_HEADER}: #{server.key}\r\nContent-Type: application/json\r\n"
+
+    bad_requests = [
+      "POST /call HTTP/1.1\r\n#{auth}Content-Length: abc\r\n\r\n{}",
+      "POST /call HTTP/1.1\r\n#{auth}Content-Length: -5\r\n\r\n",
+      "POST /call HTTP/1.1\r\n#{auth}Content-Length: 10abc\r\n\r\n",
+      "POST /call HTTP/1.1\r\n#{auth}Content-Length: 10, 10\r\n\r\n",
+      "POST /call HTTP/1.1\r\n#{auth}Content-Length: \r\n\r\n",
+      "POST /call HTTP/1.1\r\n#{auth}Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+      "POST /call HTTP/1.1\r\n#{auth}Content-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+      "POST /call HTTP/1.1\r\n#{auth}BrokenHeaderWithoutColon\r\nContent-Length: 2\r\n\r\n{}",
+      "POST /call HTTP/1.1\r\n#{auth}: empty-name\r\nContent-Length: 2\r\n\r\n{}",
+      "POST /call HTTP/1.1\r\n#{auth}Content-Length : 2\r\n\r\n{}",
+      "POST /call HTTP/1.1\r\n#{auth}Host: 127.0.0.1:#{uri.port}\r\nContent-Length: 2\r\n\r\n{}",
+      "POST /call HTTP/1.1\r\n#{auth}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      "POST /call HTTP/1.1\r\n#{auth}X-Injected: a\rb\r\nContent-Length: 2\r\n\r\n{}"
+    ]
+
+    bad_requests.each do |raw|
+      reply = raw_exchange(uri, raw, close_write: false)
+      assert_match(/\AHTTP\/1\.1 400 Bad Request\r\n/, reply, raw.inspect)
+      assert_includes reply, "Connection: close\r\n", raw.inspect
+    end
+    assert_equal 0, called
+  ensure
+    server&.stop
+  end
+
+  test "oversized content-length returns 413 for callers and 403 for strangers without reading the body" do
+    called = 0
+    server = Dev::Server.new(call: ->(_input, _network, &answer) { called += 1; answer.call("ok" => true) })
+    server.start
+    uri = URI(server.url)
+    oversized = Dev::Server::LIMIT + 1
+
+    good_raw = "POST /call HTTP/1.1\r\nHost: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\n#{Dev::KEY_HEADER}: #{server.key}\r\nContent-Type: application/json\r\nContent-Length: #{oversized}\r\n\r\n"
+    good_reply = raw_exchange(uri, good_raw, close_write: false)
+    assert_match(/\AHTTP\/1\.1 413 Content Too Large\r\n/, good_reply)
+    assert_includes good_reply, "Connection: close\r\n"
+
+    stranger_raw = "POST /call HTTP/1.1\r\nHost: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\n#{Dev::KEY_HEADER}: #{"0" * 64}\r\nContent-Type: application/json\r\nContent-Length: #{oversized}\r\n\r\n"
+    stranger_reply = raw_exchange(uri, stranger_raw, close_write: false)
+    assert_match(/\AHTTP\/1\.1 403 Forbidden\r\n/, stranger_reply)
+    assert_includes stranger_reply, "Connection: close\r\n"
+
+    assert_equal 0, called
+  ensure
+    server&.stop
+  end
+
+  test "oversized request and header lines without newline are rejected without header desync" do
+    called = 0
+    server = Dev::Server.new(call: ->(_input, _network, &answer) { called += 1; answer.call("ok" => true) })
+    server.start
+    uri = URI(server.url)
+
+    prefix = "X-Pad: "
+    smuggled_header = "#{prefix}#{"a" * (Dev::Server::LINE_LIMIT - prefix.bytesize)}#{Dev::KEY_HEADER}: #{server.key}\r\n"
+    header_raw = "POST /call HTTP/1.1\r\nHost: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n#{smuggled_header}\r\n{}"
+    header_reply = raw_exchange(uri, header_raw, close_write: false)
+    assert_match(/\AHTTP\/1\.1 431 Request Header Fields Too Large\r\n/, header_reply)
+    assert_includes header_reply, "Connection: close\r\n"
+
+    request_line_raw = "POST /#{"a" * Dev::Server::LINE_LIMIT} HTTP/1.1\r\nHost: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\n#{Dev::KEY_HEADER}: #{server.key}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    request_line_reply = raw_exchange(uri, request_line_raw, close_write: false)
+    assert_match(/\AHTTP\/1\.1 400 Bad Request\r\n/, request_line_reply)
+    assert_includes request_line_reply, "Connection: close\r\n"
+
+    assert_equal 0, called
+  ensure
+    server&.stop
+  end
+
+  test "truncated body on premature EOF closes cleanly without bogus 413 or partial execution" do
+    called = 0
+    server = Dev::Server.new(call: ->(_input, _network, &answer) { called += 1; answer.call("ok" => true) })
+    server.start
+    uri = URI(server.url)
+    auth = "Host: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\n#{Dev::KEY_HEADER}: #{server.key}\r\nContent-Type: application/json\r\n"
+
+    [
+      "POST /call HTTP/1.1\r\n#{auth}",
+      "POST /call HTTP/1.1\r\n#{auth}Content-Length: 100\r\n\r\n",
+      "POST /call HTTP/1.1\r\n#{auth}Content-Length: 100\r\n\r\n{}"
+    ].each do |raw|
+      assert_equal "", raw_exchange(uri, raw), raw.inspect
+    end
+    assert_equal 0, called
+
+    reply = Net::HTTP.start(uri.host, uri.port) { |http| http.post("/call", "{}", { "Content-Type" => "application/json", Dev::HEADER => "1", Dev::KEY_HEADER => server.key }) }
+    assert_equal "200", reply.code
+    assert_equal({ "ok" => true }, JSON.parse(reply.body))
+    assert_equal 1, called
+  ensure
+    server&.stop
+  end
+
+  test "synchronous exception in call cleans up and returns error without hanging" do
+    should_fail = true
+    server = Dev::Server.new(call: ->(_input, _network, &answer) do
+      raise "boom" if should_fail
+
+      answer.call("ok" => true)
+    end)
+    server.start
+    uri = URI(server.url)
+    headers = { "Content-Type" => "application/json", Dev::HEADER => "1", Dev::KEY_HEADER => server.key }
+
+    reply = Timeout.timeout(2) do
+      Net::HTTP.start(uri.host, uri.port) { |http| http.post("/call", "{}", headers) }
+    end
+    assert_equal "200", reply.code
+    assert_equal({ "ok" => false, "error" => "RuntimeError: boom" }, JSON.parse(reply.body))
+    assert_empty server.instance_variable_get(:@calls)
+
+    should_fail = false
+    ok_reply = Net::HTTP.start(uri.host, uri.port) { |http| http.post("/call", "{}", headers) }
+    assert_equal "200", ok_reply.code
+    assert_equal({ "ok" => true }, JSON.parse(ok_reply.body))
+  ensure
+    server&.stop
+  end
+
+  test "stop unblocks calls waiting on answer promptly and is idempotent" do
+    heard = Queue.new
+    finished = Queue.new
+    server = Dev::Server.new(patience: 10, call: ->(_input, network, &answer) do
+      Thread.new do
+        heard << network.call("GET /slow")
+        answer.call("ok" => true)
+        finished << true
+      end
+    end)
+    server.start
+    uri = URI(server.url)
+    reply = Net::HTTP.start(uri.host, uri.port) { |http| http.post("/call", "{}", { "Content-Type" => "application/json", Dev::HEADER => "1", Dev::KEY_HEADER => server.key }) }
+    assert_equal "GET /slow", JSON.parse(reply.body)["wants"]
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    server.stop
+    server.stop
+
+    assert_equal "0\n", heard.pop(timeout: 2)
+    assert finished.pop(timeout: 2)
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 2.0
+  ensure
+    server&.stop
+  end
+
+  test "stop unblocks in-flight begin_call and continue promptly" do
+    entered = Queue.new
+    resumed = Queue.new
+    gate = Queue.new
+    server = Dev::Server.new(patience: 10, call: ->(input, network, &_answer) do
+      if input["mode"] == "continue"
+        Thread.new do
+          network.call("GET /step")
+          resumed << true
+          gate.pop
+        end
+      else
+        entered << true
+      end
+    end)
+    server.start
+    uri = URI(server.url)
+    headers = { "Content-Type" => "application/json", Dev::HEADER => "1", Dev::KEY_HEADER => server.key }
+
+    begin_client = Thread.new do
+      Net::HTTP.start(uri.host, uri.port) { |http| http.post("/call", JSON.generate("mode" => "begin"), headers) }
+    end
+    assert entered.pop(timeout: 2)
+
+    wants = JSON.parse(Net::HTTP.start(uri.host, uri.port) { |http| http.post("/call", JSON.generate("mode" => "continue"), headers) }.body)
+    continue_client = Thread.new do
+      Net::HTTP.start(uri.host, uri.port) { |http| http.post("/answer", JSON.generate("call" => wants["call"], "number" => wants["number"], "answer" => "200\nok"), headers) }
+    end
+    assert resumed.pop(timeout: 2)
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    server.stop
+    begin_reply = Timeout.timeout(2) { begin_client.value }
+    continue_reply = Timeout.timeout(2) { continue_client.value }
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 2.0
+    assert_equal false, JSON.parse(begin_reply.body)["ok"]
+    assert_equal false, JSON.parse(continue_reply.body)["ok"]
+  ensure
+    gate&.close
+    server&.stop
+  end
+
   test "parity names each place two trees differ" do
     tree = ->(text, *children) { { "kind" => "stack", "text" => text, "props" => { "a" => "1" }, "children" => children } }
     leaf = { "kind" => "text", "text" => "x", "props" => {}, "children" => [] }
@@ -251,5 +448,16 @@ class NativeDevTest < ActiveSupport::TestCase
       outside = "" if File.read(file).start_with?("#if DEBUG")
       assert_no_match(/Development(Engine|Trouble|\.offline)|developmentTrouble|\.developing/, outside, file)
     end
+  end
+
+  private
+
+  def raw_exchange(uri, raw, close_write: true, timeout: 2)
+    socket = TCPSocket.new(uri.host, uri.port)
+    socket.write(raw)
+    socket.close_write if close_write
+    Timeout.timeout(timeout) { socket.read }
+  ensure
+    socket&.close
   end
 end
