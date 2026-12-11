@@ -26,29 +26,32 @@ public struct Transport {
     }
 
     /// The request as it goes out, or nil when it cannot be read.
-    /// Supports both "METHOD URL\n<body>" and "METHOD URL\nHeader: Value\n\n<body>".
+    /// Supports both "METHOD URL\n<body>" and "METHOD URL\nHeader: Value\n\n<body>"
+    /// with either LF or CRLF line endings.
     func request(_ exchange: String) -> URLRequest? {
-        let parts = exchange.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-        let line = parts[0].split(separator: " ", maxSplits: 1)
-        guard line.count == 2, let url = URL(string: String(line[1])), url.scheme != nil else { return nil }
+        let (firstLine, afterFirstLine) = Self.splitLine(exchange[...])
+        let line = firstLine.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+        guard line.count == 2 else { return nil }
+        let method = String(line[0]).uppercased()
+        let rawURL = String(line[1])
+        guard Self.isToken(method),
+              !rawURL.isEmpty,
+              !rawURL.contains(where: \.isWhitespace),
+              let url = URL(string: rawURL),
+              url.scheme != nil else { return nil }
         #if DEBUG
         if Development.offline { return nil }
         #endif
         var call = URLRequest(url: url)
-        call.httpMethod = String(line[0])
-        var rest = parts.count > 1 ? String(parts[1]) : ""
-        if let boundary = rest.range(of: "\n\n") {
-            let candidate = rest[..<boundary.lowerBound].split(separator: "\n")
-            if !candidate.isEmpty, candidate.allSatisfy({ $0.contains(": ") }) {
-                for header in candidate {
-                    if let colon = header.range(of: ": ") {
-                        call.setValue(String(header[colon.upperBound...]), forHTTPHeaderField: String(header[..<colon.lowerBound]))
-                    }
-                }
-                rest = String(rest[boundary.upperBound...])
+        call.httpMethod = method
+        var rest = afterFirstLine.map(String.init) ?? ""
+        if let parsed = Self.parseHeaders(in: rest) {
+            for (name, value) in parsed.headers {
+                call.setValue(value, forHTTPHeaderField: name)
             }
+            rest = parsed.body
         }
-        if call.httpMethod != "GET" {
+        if method != "GET" && method != "HEAD" {
             call.httpBody = Data(rest.utf8)
             if call.value(forHTTPHeaderField: "Content-Type") == nil {
                 call.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -58,20 +61,66 @@ public struct Transport {
         return call
     }
 
+    private static func splitLine(_ text: Substring) -> (line: Substring, rest: Substring?) {
+        let utf8 = text.utf8
+        guard let lf = utf8.firstIndex(of: 0x0A) else {
+            return (text, nil)
+        }
+        let lineEnd: String.Index
+        if lf > utf8.startIndex {
+            let before = utf8.index(before: lf)
+            lineEnd = utf8[before] == 0x0D ? before : lf
+        } else {
+            lineEnd = lf
+        }
+        let next = utf8.index(after: lf)
+        return (text[..<lineEnd], text[next...])
+    }
+
+    private static func parseHeaders(in text: String) -> (headers: [(String, String)], body: String)? {
+        var remaining = text[...]
+        var headers: [(String, String)] = []
+        while true {
+            let (line, next) = splitLine(remaining)
+            guard let next else { return nil }
+            if line.isEmpty {
+                guard !headers.isEmpty else { return nil }
+                return (headers, String(next))
+            }
+            guard let colon = line.range(of: ": ") else { return nil }
+            let name = String(line[..<colon.lowerBound])
+            guard isToken(name) else { return nil }
+            headers.append((name, String(line[colon.upperBound...])))
+            remaining = next
+        }
+    }
+
+    /// RFC 9110 HTTP token (valid method or header field name).
+    private static func isToken(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) // 0-9
+                || (b >= 0x41 && b <= 0x5A) // A-Z
+                || (b >= 0x61 && b <= 0x7A) // a-z
+                || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26
+                || b == 0x27 || b == 0x2A || b == 0x2B || b == 0x2D || b == 0x2E
+                || b == 0x5E || b == 0x5F || b == 0x60 || b == 0x7C || b == 0x7E
+        }
+    }
+
     /// Blocks the calling thread until the answer is in. Never call it on the
     /// main thread, or on the engine's: a tap would wait behind it.
     public func exchange(_ exchange: String) -> String {
         guard let call = request(exchange) else { return Transport.offline }
-        var answer = Transport.offline
+        let answer = ResultBox(Transport.offline)
         let done = DispatchSemaphore(value: 0)
         session.dataTask(with: call) { data, response, _ in
             if let response = response as? HTTPURLResponse, let data {
-                answer = "\(response.statusCode)\n" + String(decoding: data, as: UTF8.self)
+                answer.set("\(response.statusCode)\n" + String(decoding: data, as: UTF8.self))
             }
             done.signal()
         }.resume()
         done.wait()
-        return answer
+        return answer.get()
     }
 
     /// Downloads raw binary bytes (such as a prebuilt SQLite shell) without
@@ -84,16 +133,33 @@ public struct Transport {
         #endif
         guard var call = request("GET " + address) else { return nil }
         call.cachePolicy = .reloadIgnoringLocalCacheData
-        var result: (status: Int, data: Data)?
+        let result = ResultBox<(status: Int, data: Data)?>(nil)
         let done = DispatchSemaphore(value: 0)
         session.dataTask(with: call) { data, response, _ in
             if let response = response as? HTTPURLResponse, let data {
-                result = (response.statusCode, data)
+                result.set((response.statusCode, data))
             }
             done.signal()
         }.resume()
         done.wait()
-        return result
+        return result.get()
+    }
+}
+
+private final class ResultBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ initial: Value) {
+        value = initial
+    }
+
+    func set(_ newValue: Value) {
+        lock.withLock { value = newValue }
+    }
+
+    func get() -> Value {
+        lock.withLock { value }
     }
 }
 

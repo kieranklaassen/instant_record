@@ -5,7 +5,7 @@ import Foundation
 /// the renderer switches on `kind`. `params` are what the screen a link
 /// leads to is opened with, and `args` are what the element's action is
 /// performed with.
-public struct Node: Decodable, Equatable {
+public struct Node: Decodable, Equatable, Sendable {
     public let kind: String
     public let id: String
     public let text: String
@@ -26,7 +26,7 @@ public struct Node: Decodable, Equatable {
         nodes.enumerated().map { Keyed(key: $0.element.id.isEmpty ? "#\($0.offset)" : $0.element.id, node: $0.element) }
     }
 
-    public struct Keyed: Identifiable, Equatable {
+    public struct Keyed: Identifiable, Equatable, Sendable {
         public let key: String
         public let node: Node
         public var id: String { key }
@@ -38,17 +38,28 @@ extension Node {
     public init(json: String) throws {
         var text = json
         self = try text.withUTF8 { buffer in
-            guard let base = buffer.baseAddress, !buffer.isEmpty else {
-                throw NodeDecodeError.invalidJSON
-            }
-            var parser = NodeParser(base: base, count: buffer.count)
-            return try parser.parseRoot()
+            try Self.parse(utf8: buffer)
         }
+    }
+
+    public init(jsonData: Data) throws {
+        self = try jsonData.withUnsafeBytes { raw in
+            try Self.parse(utf8: raw.bindMemory(to: UInt8.self))
+        }
+    }
+
+    private static func parse(utf8 buffer: UnsafeBufferPointer<UInt8>) throws -> Node {
+        guard let base = buffer.baseAddress, !buffer.isEmpty else {
+            throw NodeDecodeError.invalidJSON
+        }
+        var parser = NodeParser(base: base, count: buffer.count)
+        return try parser.parseRoot()
     }
 }
 
 private enum NodeDecodeError: Error {
     case invalidJSON
+    case invalidUTF8
     case missingField
     case nestingTooDeep
 }
@@ -191,7 +202,11 @@ private struct NodeParser {
                 }
             }
             if b < 0x20 { throw NodeDecodeError.invalidJSON }
-            index += 1
+            if b >= 0x80 {
+                try advanceUTF8Sequence()
+            } else {
+                index += 1
+            }
         }
         throw NodeDecodeError.invalidJSON
     }
@@ -241,7 +256,11 @@ private struct NodeParser {
                 return try parseEscapedString(from: start)
             }
             if b < 0x20 { throw NodeDecodeError.invalidJSON }
-            index += 1
+            if b >= 0x80 {
+                try advanceUTF8Sequence()
+            } else {
+                index += 1
+            }
         }
         throw NodeDecodeError.invalidJSON
     }
@@ -296,12 +315,59 @@ private struct NodeParser {
                 }
             } else if b < 0x20 {
                 throw NodeDecodeError.invalidJSON
+            } else if b >= 0x80 {
+                let seqStart = index
+                try advanceUTF8Sequence()
+                for i in seqStart..<index { out.append(base[i]) }
             } else {
                 out.append(b)
                 index += 1
             }
         }
         throw NodeDecodeError.invalidJSON
+    }
+
+    @inline(__always)
+    private mutating func advanceUTF8Sequence() throws {
+        let b0 = base[index]
+        if b0 >= 0xC2 && b0 <= 0xDF {
+            guard index + 1 < count else { throw NodeDecodeError.invalidUTF8 }
+            let b1 = base[index + 1]
+            guard b1 >= 0x80 && b1 <= 0xBF else { throw NodeDecodeError.invalidUTF8 }
+            index += 2
+        } else if b0 == 0xE0 {
+            guard index + 2 < count else { throw NodeDecodeError.invalidUTF8 }
+            let b1 = base[index + 1], b2 = base[index + 2]
+            guard b1 >= 0xA0 && b1 <= 0xBF, b2 >= 0x80 && b2 <= 0xBF else { throw NodeDecodeError.invalidUTF8 }
+            index += 3
+        } else if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
+            guard index + 2 < count else { throw NodeDecodeError.invalidUTF8 }
+            let b1 = base[index + 1], b2 = base[index + 2]
+            guard b1 >= 0x80 && b1 <= 0xBF, b2 >= 0x80 && b2 <= 0xBF else { throw NodeDecodeError.invalidUTF8 }
+            index += 3
+        } else if b0 == 0xED {
+            guard index + 2 < count else { throw NodeDecodeError.invalidUTF8 }
+            let b1 = base[index + 1], b2 = base[index + 2]
+            guard b1 >= 0x80 && b1 <= 0x9F, b2 >= 0x80 && b2 <= 0xBF else { throw NodeDecodeError.invalidUTF8 }
+            index += 3
+        } else if b0 == 0xF0 {
+            guard index + 3 < count else { throw NodeDecodeError.invalidUTF8 }
+            let b1 = base[index + 1], b2 = base[index + 2], b3 = base[index + 3]
+            guard b1 >= 0x90 && b1 <= 0xBF, b2 >= 0x80 && b2 <= 0xBF, b3 >= 0x80 && b3 <= 0xBF else { throw NodeDecodeError.invalidUTF8 }
+            index += 4
+        } else if b0 >= 0xF1 && b0 <= 0xF3 {
+            guard index + 3 < count else { throw NodeDecodeError.invalidUTF8 }
+            let b1 = base[index + 1], b2 = base[index + 2], b3 = base[index + 3]
+            guard b1 >= 0x80 && b1 <= 0xBF, b2 >= 0x80 && b2 <= 0xBF, b3 >= 0x80 && b3 <= 0xBF else { throw NodeDecodeError.invalidUTF8 }
+            index += 4
+        } else if b0 == 0xF4 {
+            guard index + 3 < count else { throw NodeDecodeError.invalidUTF8 }
+            let b1 = base[index + 1], b2 = base[index + 2], b3 = base[index + 3]
+            guard b1 >= 0x80 && b1 <= 0x8F, b2 >= 0x80 && b2 <= 0xBF, b3 >= 0x80 && b3 <= 0xBF else { throw NodeDecodeError.invalidUTF8 }
+            index += 4
+        } else {
+            throw NodeDecodeError.invalidUTF8
+        }
     }
 
     private mutating func parseHex4() throws -> UInt32 {
@@ -488,7 +554,7 @@ private struct NodeParser {
 }
 
 /// A screen and the named values it was opened with.
-public struct Route: Hashable {
+public struct Route: Hashable, Sendable {
     public let screen: String
     public let params: [String: String]
 

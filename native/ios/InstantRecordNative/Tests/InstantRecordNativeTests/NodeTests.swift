@@ -242,7 +242,60 @@ final class NodeTests: XCTestCase {
         }
     }
 
+    func testInitJsonDataMatchesInitJsonAndJSONDecoderIncludingSlices() throws {
+        let data = Data(NodeTests.screen.utf8)
+        let fromData = try Node(jsonData: data)
+        let fromString = try Node(json: NodeTests.screen)
+        let fromStandard = try JSONDecoder().decode(Node.self, from: data)
+        XCTAssertEqual(fromData, fromString)
+        XCTAssertEqual(fromData, fromStandard)
+
+        // Subrange Data slice (non-zero startIndex) must parse directly without copying.
+        let padded = Data("xx".utf8) + data + Data("yy".utf8)
+        let slice = padded[2..<(padded.count - 2)]
+        XCTAssertEqual(try Node(jsonData: slice), fromStandard)
+
+        // Valid 2-, 3-, and 4-byte UTF-8 sequences in both unescaped and escaped strings.
+        let utf8JSON = #"{"kind":"text","id":"u1","text":"café ☕ 😀","action":"go\ncafé ☕ 😀","params":{"k":"é"},"args":{},"props":{"p":"😀\\n☕"},"children":[]}"#
+        let utf8Data = Data(utf8JSON.utf8)
+        XCTAssertEqual(try Node(jsonData: utf8Data), try JSONDecoder().decode(Node.self, from: utf8Data))
+    }
+
+    func testInitJsonDataRejectsInvalidUTF8MatchingJSONDecoder() {
+        let prefix = Data(#"{"kind":"text","id":"","text":""#.utf8)
+        let suffix = Data(#"","action":"","params":{},"args":{},"props":{},"children":[]}"#.utf8)
+
+        let badSequences: [(String, [UInt8])] = [
+            ("0xFF byte", [0xFF]),
+            ("lone continuation", [0x80]),
+            ("overlong 2-byte", [0xC0, 0xAF]),
+            ("overlong 3-byte", [0xE0, 0x80, 0xAF]),
+            ("UTF-8 surrogate", [0xED, 0xA0, 0x80]),
+            ("overlong 4-byte", [0xF0, 0x80, 0x80, 0xAF]),
+            ("above U+10FFFF", [0xF4, 0x90, 0x80, 0x80]),
+            ("short 2-byte before quote", [0xC3]),
+            ("short 3-byte before quote", [0xE2, 0x82]),
+            ("short 4-byte before quote", [0xF0, 0x9F, 0x98]),
+            ("invalid UTF-8 after escape", [0x5C, 0x6E, 0xFF]),
+        ]
+
+        for (label, bytes) in badSequences {
+            let payload = prefix + Data(bytes) + suffix
+            XCTAssertThrowsError(try Node(jsonData: payload), "Node(jsonData:) should reject \(label)")
+            XCTAssertThrowsError(try JSONDecoder().decode(Node.self, from: payload), "JSONDecoder should reject \(label)")
+        }
+
+        // Invalid UTF-8 in an unknown field key must also be rejected.
+        let badKey = Data(#"{"#.utf8) + Data([0x22, 0xFF, 0x22]) + Data(#":1,"kind":"text","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[]}"#.utf8)
+        XCTAssertThrowsError(try Node(jsonData: badKey))
+        XCTAssertThrowsError(try JSONDecoder().decode(Node.self, from: badKey))
+
+        // Empty Data must fail.
+        XCTAssertThrowsError(try Node(jsonData: Data()))
+    }
+
     #if os(macOS)
+    @MainActor
     private func allSubviews(of view: NSView) -> [NSView] {
         var result: [NSView] = []
         var stack: [NSView] = [view]
