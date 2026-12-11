@@ -58,7 +58,13 @@ module InstantRecord
           end
         rescue *FAILURES => error
           # A phone that could not boot has no session to speak of.
-          @sessions.delete(id) if entry == "boot"
+          if entry == "boot"
+            deleted = @sessions.delete(id)
+            if deleted && @current.equal?(deleted)
+              @current = nil
+              forget
+            end
+          end
           failed(describe(error), reads: entry == "boot" && NO_REPLICA.any? { |kind| kind === error } ? "none" : "")
         end
 
@@ -125,12 +131,18 @@ module InstantRecord
             session.path = prepared(name)
             resume(session)
             connect(session.path)
-          rescue *FAILURES
+          rescue *FAILURES => error
             # Its screens go on working in the one it had.
             session.path = previous
             @connected = nil
-            enter(session) if previous
-            raise
+            if previous
+              begin
+                enter(session)
+              rescue *FAILURES
+                @connected = nil
+              end
+            end
+            raise error
           end
           InstantRecord::Client.forget_database
           Bridge::Answer.new(ok: true, out: "", notice: "", reads: "", error: "")

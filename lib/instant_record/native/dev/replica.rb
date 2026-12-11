@@ -55,7 +55,13 @@ module InstantRecord
           building = "#{@path}.building"
           remove(building)
           build(building, text, wanted)
-          fresh ? File.rename(building, @path) : replace(building, wanted)
+          if fresh
+            checkpoint!(building)
+            remove_companions(@path)
+            File.rename(building, @path)
+          else
+            replace(building, wanted)
+          end
           true
         ensure
           remove("#{@path}.building")
@@ -157,7 +163,7 @@ module InstantRecord
         end
 
         def replace(building, wanted)
-          raw(@path) { |db| db.execute("PRAGMA wal_checkpoint(TRUNCATE)") }
+          checkpoint!(@path)
           raw(building) do |db|
             mine = %w[schema_version] << STAMP
             stamps = mine.to_h { |key| [key, db.get_first_value("SELECT value FROM instant_record_sync_metadata WHERE key = ?", [key])] }
@@ -171,21 +177,61 @@ module InstantRecord
               stamps.each { |key, value| put(db, key, value) }
             end
           end
+          checkpoint!(building)
           keep_before
-          File.rename(@path, "#{@path}.before")
-          remove_companions(@path)
-          File.rename(building, @path)
+          swap(building)
         rescue SQLite3::Exception => error
           raise Unreadable, "The replica could not take the new schema, and was left as it was: #{error.message}. Run bin/rails instant_record:dev:reset to begin with an empty one."
+        end
+
+        def checkpoint!(file)
+          row = raw(file) { |db| db.execute("PRAGMA wal_checkpoint(TRUNCATE)").first }
+          return unless row
+
+          busy = row[0]
+          raise Unreadable, "The replica is busy and could not be checkpointed (busy=#{busy})." unless busy == 0
+        end
+
+        def swap(building)
+          before = "#{@path}.before"
+          File.rename(@path, before)
+          remove_companions(@path)
+          File.rename(building, @path)
+        rescue SystemCallError => error
+          if !File.exist?(@path) && File.exist?(before)
+            begin
+              File.rename(before, @path)
+            rescue SystemCallError
+              nil
+            end
+          end
+          raise Unreadable, "The replica could not be replaced with the new schema, and was left as it was: #{error.message}."
         end
 
         # The ones before that one too: going back a schema, they may hold what
         # no server has.
         def keep_before
-          return unless File.exist?("#{@path}.before")
+          before = "#{@path}.before"
+          return unless File.exist?(before)
 
-          File.rename("#{@path}.before", "#{@path}.before-#{Time.now.utc.strftime("%Y%m%d%H%M%S%6N")}")
-          FileUtils.rm_f(Dir["#{@path}.before-*"].sort[0...-KEPT])
+          dir = File.dirname(@path)
+          prefix = "#{File.basename(@path)}.before-"
+          stem = "#{prefix}#{Time.now.utc.strftime("%Y%m%d%H%M%S%6N")}"
+          same_tick = Dir.children(dir).select { |entry| entry == stem || entry.start_with?("#{stem}-") }
+          target_name =
+            if same_tick.empty?
+              stem
+            else
+              highest = same_tick.map { |entry| entry == stem ? 0 : entry.delete_prefix("#{stem}-").to_i }.max
+              format("%s-%04d", stem, highest + 1)
+            end
+          File.rename(before, File.join(dir, target_name))
+
+          backups = Dir.children(dir)
+            .select { |entry| entry.start_with?(prefix) }
+            .sort_by { |entry| stamp, seq = entry.delete_prefix(prefix).split("-", 2); [stamp, seq.to_i] }
+            .map { |entry| File.join(dir, entry) }
+          FileUtils.rm_f(backups[0...-KEPT])
         end
 
         # True when a synced table's rows are there without all they hold.
