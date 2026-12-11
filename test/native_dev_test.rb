@@ -6,6 +6,7 @@ require "instant_record/native/dev/command"
 require "instant_record/native/dev/parity"
 require "instant_record/native/dev/replica"
 require "instant_record/native/dev/runner"
+require "instant_record/native/dev/runtime"
 require "instant_record/native/dev/server"
 require "instant_record/native/dev/watcher"
 
@@ -64,6 +65,318 @@ class NativeDevTest < ActiveSupport::TestCase
     ["../x", "a/b", "", "a.b", "x" * 121, nil].each do |name|
       assert_raises(ArgumentError, name.inspect) { Dev::Replica.new(folder: "/tmp", name: name, schema: "", synced_tables: []) }
     end
+  end
+
+  test "fresh replica prepare removes stale companions on a zero-byte file and checkpoints building" do
+    Dir.mktmpdir do |root|
+      schema = File.join(root, "schema.rb")
+      File.write(schema, replica_schema(version: "2026_12_01_000001"))
+      replica = buildable_replica(folder: root, name: "sim", schema: schema, wal: true)
+
+      File.write(replica.path, "")
+      %w[-wal -shm -journal].each { |suffix| File.write("#{replica.path}#{suffix}", "stale") }
+
+      assert replica.prepare
+      %w[-wal -shm -journal].each { |suffix| refute File.exist?("#{replica.path}#{suffix}"), "expected #{suffix} removed" }
+
+      db = SQLite3::Database.new(replica.path)
+      assert_equal "00000020261201000001", db.get_first_value("SELECT value FROM instant_record_sync_metadata WHERE key = 'schema_version'")
+      assert_not_nil db.get_first_value("SELECT value FROM instant_record_sync_metadata WHERE key = ?", [Dev::Replica::STAMP])
+      assert_equal [], db.execute("SELECT title FROM notes").flatten
+    ensure
+      db&.close
+    end
+  end
+
+  test "replica replace refuses busy wal_checkpoint and preserves the database and wal" do
+    Dir.mktmpdir do |root|
+      schema = File.join(root, "schema.rb")
+      File.write(schema, replica_schema(version: "2026_12_01_000001"))
+      replica = buildable_replica(folder: root, name: "sim", schema: schema)
+      assert replica.prepare
+
+      writer = SQLite3::Database.new(replica.path)
+      writer.execute("PRAGMA journal_mode = WAL")
+      writer.execute("INSERT INTO notes (id, title) VALUES ('n1', 'before-wal')")
+      writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+      reader = SQLite3::Database.new(replica.path)
+      reader.execute("BEGIN")
+      reader.execute("SELECT * FROM notes")
+
+      writer.execute("INSERT INTO notes (id, title) VALUES ('n2', 'uncheckpointed')")
+      assert File.exist?("#{replica.path}-wal")
+      assert_operator File.size("#{replica.path}-wal"), :>, 0
+
+      File.write(schema, replica_schema(version: "2026_12_01_000002", extra_column: true))
+      error = assert_raises(Dev::Replica::Unreadable) { replica.prepare }
+      assert_match(/busy/i, error.message)
+      assert File.exist?(replica.path)
+      assert File.exist?("#{replica.path}-wal")
+      assert_operator File.size("#{replica.path}-wal"), :>, 0
+
+      reader.execute("ROLLBACK")
+      reader.close
+      reader = nil
+      writer.close
+      writer = nil
+
+      check_db = SQLite3::Database.new(replica.path)
+      assert_equal %w[before-wal uncheckpointed], check_db.execute("SELECT title FROM notes ORDER BY title").flatten
+      check_db.close
+      check_db = nil
+
+      assert replica.prepare
+      migrated = SQLite3::Database.new(replica.path)
+      assert_equal %w[before-wal uncheckpointed], migrated.execute("SELECT title FROM notes ORDER BY title").flatten
+    ensure
+      reader&.close
+      writer&.close
+      check_db&.close
+      migrated&.close
+    end
+  end
+
+  test "replica replace restores before backup and raises Unreadable when final rename fails" do
+    Dir.mktmpdir do |root|
+      schema = File.join(root, "schema.rb")
+      File.write(schema, replica_schema(version: "2026_12_01_000001"))
+      replica = buildable_replica(folder: root, name: "sim", schema: schema)
+      assert replica.prepare
+
+      db = SQLite3::Database.new(replica.path)
+      db.execute("INSERT INTO notes (id, title) VALUES ('n1', 'keep-me')")
+      db.close
+      db = nil
+
+      File.write(schema, replica_schema(version: "2026_12_01_000002", extra_column: true))
+      building = "#{replica.path}.building"
+      with_singleton_override(File, :rename, ->(orig, from, to) {
+        raise Errno::EACCES, "simulated rename failure" if from == building && to == replica.path
+
+        orig.call(from, to)
+      }) do
+        error = assert_raises(Dev::Replica::Unreadable) { replica.prepare }
+        assert_includes error.message, "simulated rename failure"
+      end
+
+      assert File.exist?(replica.path)
+      refute File.exist?("#{replica.path}.before")
+      refute File.exist?(building)
+
+      restored = SQLite3::Database.new(replica.path)
+      assert_equal %w[keep-me], restored.execute("SELECT title FROM notes ORDER BY title").flatten
+    ensure
+      db&.close
+      restored&.close
+    end
+  end
+
+  test "replica keep_before prunes backups in glob-metacharacter directories without same-microsecond collisions" do
+    Dir.mktmpdir do |root|
+      folder = File.join(root, "app[1]")
+      FileUtils.mkdir_p(folder)
+      schema = File.join(root, "schema.rb")
+      File.write(schema, replica_schema(version: "2026_12_01_000001"))
+      replica = Dev::Replica.new(folder: folder, name: "sim", schema: schema, synced_tables: [])
+
+      unrelated = File.join(folder, "other.sqlite3.before-20260101000000000000")
+      File.write(unrelated, "unrelated")
+
+      frozen = Time.utc(2026, 12, 11, 10, 0, 0, 123456)
+      with_singleton_override(Time, :now, ->(_orig) { frozen }) do
+        7.times do |i|
+          File.write("#{replica.path}.before", "backup-#{i + 1}")
+          replica.send(:keep_before)
+        end
+      end
+
+      prefix = "#{File.basename(replica.path)}.before-"
+      kept = Dir.children(folder).select { |entry| entry.start_with?(prefix) }.sort
+      assert_equal Dev::Replica::KEPT, kept.size
+      assert_equal %w[backup-3 backup-4 backup-5 backup-6 backup-7], kept.map { |entry| File.read(File.join(folder, entry)) }
+      assert File.exist?(unrelated)
+
+      # Suffix crossing from 4 digits (-9999) to 5 digits (-10000) keeps -10000 and prunes -9995
+      # (would fail under plain lexicographic sort, where "-10000" sorts before "-9995".."-9999").
+      kept.each { |entry| File.delete(File.join(folder, entry)) }
+      stem = "#{prefix}#{frozen.strftime("%Y%m%d%H%M%S%6N")}"
+      (9995..9999).each { |n| File.write(File.join(folder, format("%s-%04d", stem, n)), "backup-#{n}") }
+      with_singleton_override(Time, :now, ->(_orig) { frozen }) do
+        File.write("#{replica.path}.before", "backup-10000")
+        replica.send(:keep_before)
+      end
+      after_cross = Dir.children(folder).select { |entry| entry.start_with?(prefix) }
+      assert_equal Dev::Replica::KEPT, after_cross.size
+      refute File.exist?(File.join(folder, "#{stem}-9995"))
+      assert File.exist?(File.join(folder, "#{stem}-10000"))
+      assert_equal "backup-10000", File.read(File.join(folder, "#{stem}-10000"))
+    end
+  end
+
+  test "watcher check before start initializes cleanly and detects later changes" do
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, "app/models"))
+      file = File.join(root, "app/models/a.rb")
+      File.write(file, "1")
+      said = nil
+      watcher = Dev::Watcher.new(root) { |paths| said = paths }
+
+      watcher.check
+      assert_nil said
+
+      File.write(file, "22")
+      watcher.check
+      assert_equal [file], said
+    end
+  end
+
+  test "watcher start and stop are idempotent and stop shuts down cooperatively without interrupting an in-flight callback" do
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, "app/models"))
+      file = File.join(root, "app/models/a.rb")
+      File.write(file, "1")
+
+      # Idempotent stop before start, idempotent start, and prompt wake from a long sleep.
+      idle = Dev::Watcher.new(root, every: 10) { |_paths| nil }
+      idle.stop
+      t1 = idle.start
+      t2 = idle.start
+      assert_same t1, t2
+
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      idle.stop
+      idle.stop
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 1.0
+      refute t1.alive?
+
+      # Cooperative shutdown waits for an in-flight callback to finish cleanly, and a concurrent
+      # start during shutdown waits for the stopping thread and spawns a live replacement.
+      entered = Queue.new
+      release = Queue.new
+      completed = Queue.new
+      restarted_seen = Queue.new
+      callbacks = 0
+      watcher = Dev::Watcher.new(root, every: 0.01) do |paths|
+        callbacks += 1
+        if callbacks == 1
+          entered << true
+          release.pop
+          completed << true
+        else
+          restarted_seen << paths
+        end
+      end
+      thread = watcher.start
+      File.write(file, "22")
+      assert entered.pop(timeout: 2)
+
+      stopper = Thread.new { watcher.stop }
+      Timeout.timeout(2) { Thread.pass until watcher.instance_variable_get(:@stopped) && stopper.status == "sleep" }
+      restarter = Thread.new { watcher.start }
+      Timeout.timeout(2) { Thread.pass until restarter.status == "sleep" }
+      release << true
+
+      Timeout.timeout(2) { stopper.join }
+      replacement = Timeout.timeout(2) { restarter.value }
+      assert_equal true, completed.pop(true)
+      refute thread.alive?
+      assert replacement.alive?
+      refute_same thread, replacement
+
+      File.write(file, "333")
+      assert_equal [file], restarted_seen.pop(timeout: 2)
+      Timeout.timeout(2) { watcher.stop }
+      refute replacement.alive?
+      watcher.stop
+
+      # Self-stop from inside the callback does not deadlock and exits cleanly.
+      self_stopped = Queue.new
+      self_watcher = nil
+      self_watcher = Dev::Watcher.new(root, every: 0.01) do |_paths|
+        self_watcher.stop
+        self_stopped << true
+      end
+      self_thread = self_watcher.start
+      File.write(file, "4444")
+      assert self_stopped.pop(timeout: 2)
+      Timeout.timeout(2) { self_thread.join }
+      refute self_thread.alive?
+    ensure
+      release&.close
+      idle&.stop
+      watcher&.stop
+      self_watcher&.stop
+    end
+  end
+
+  test "runtime cleans up current session on failed boot after resume and preserves primary open error on broken rollback" do
+    saved_client_ivars = InstantRecord::Client.instance_variables.to_h { |name| [name, InstantRecord::Client.instance_variable_get(name)] }
+    Dir.mktmpdir do |root|
+      runtime = Dev::Runtime.new(root: root, folder: root, models: -> { [] }, routes: -> { [] })
+      behaviors = {}
+      runtime.define_singleton_method(:prepared) do |name|
+        action = behaviors[:prepared]&.call(name)
+        raise action if action.is_a?(Exception)
+
+        File.join(root, "#{name}.sqlite3")
+      end
+      runtime.define_singleton_method(:connect) do |path|
+        action = behaviors[:connect]&.call(path)
+        raise action if action.is_a?(Exception)
+
+        @connected = path
+      end
+
+      # Boot phone A and give it in-memory client state.
+      assert runtime.call("phone-a", "boot", "a").ok
+      session_a = runtime.instance_variable_get(:@sessions).fetch("phone-a")
+      InstantRecord::Client.instance_variable_set(:@test_half_event, "partial-a")
+
+      # Phone C fails boot before resume: phone A stays current and keeps its live state.
+      behaviors[:prepared] = ->(name) { ArgumentError.new("bad name") if name == "bad-name" }
+      refute runtime.call("phone-c", "boot", "bad-name").ok
+      assert_nil runtime.instance_variable_get(:@sessions)["phone-c"]
+      assert_same session_a, runtime.instance_variable_get(:@current)
+      assert_equal "partial-a", InstantRecord::Client.instance_variable_get(:@test_half_event)
+      behaviors.clear
+
+      # Phone B passes prepared and resume, then fails in connect: deleted session is cleared from @current and forgotten.
+      behaviors[:connect] = ->(path) do
+        if path.end_with?("b.sqlite3")
+          InstantRecord::Client.instance_variable_set(:@test_half_event, "dirty-b")
+          RuntimeError.new("connect failed")
+        end
+      end
+      failed_boot = runtime.call("phone-b", "boot", "b")
+      refute failed_boot.ok
+      assert_includes failed_boot.error, "connect failed"
+      assert_nil runtime.instance_variable_get(:@sessions)["phone-b"]
+      assert_nil runtime.instance_variable_get(:@current)
+      refute InstantRecord::Client.instance_variable_defined?(:@test_half_event)
+      assert_equal({ :@test_half_event => "partial-a" }, session_a.memory.slice(:@test_half_event))
+      behaviors.clear
+
+      # Failed open with a broken rollback still surfaces the primary open error and leaves @connected nil.
+      behaviors[:connect] = ->(path) do
+        if path.end_with?("second.sqlite3")
+          RuntimeError.new("primary open error")
+        elsif path.end_with?("a.sqlite3")
+          RuntimeError.new("secondary rollback error")
+        end
+      end
+      failed_open = runtime.call("phone-a", "open", "second")
+      refute failed_open.ok
+      assert_includes failed_open.error, "primary open error"
+      refute_includes failed_open.error, "secondary rollback error"
+      assert_equal File.join(root, "a.sqlite3"), session_a.path
+      assert_nil runtime.instance_variable_get(:@connected)
+    end
+  ensure
+    (InstantRecord::Client.instance_variables - saved_client_ivars.keys).each do |name|
+      InstantRecord::Client.remove_instance_variable(name)
+    end
+    saved_client_ivars.each { |name, value| InstantRecord::Client.instance_variable_set(name, value) }
   end
 
   test "the watcher says what was saved, added and removed, and nothing a bundler or an editor leaves" do
@@ -451,6 +764,50 @@ class NativeDevTest < ActiveSupport::TestCase
   end
 
   private
+
+  def replica_schema(version:, extra_column: false)
+    extra = extra_column ? %(    t.string "colour", default: "red"\n) : ""
+    <<~RUBY
+      ActiveRecord::Schema[8.0].define(version: #{version}) do
+        create_table "notes", id: :string, force: :cascade do |t|
+          t.string "title"
+      #{extra}  end
+        create_table "instant_record_sync_metadata", id: false, force: :cascade do |t|
+          t.string "key", null: false, primary_key: true
+          t.text "value"
+          t.timestamps
+        end
+      end
+    RUBY
+  end
+
+  def buildable_replica(folder:, name:, schema:, wal: false)
+    replica = Dev::Replica.new(folder: folder, name: name, schema: schema, synced_tables: %w[notes])
+    replica.define_singleton_method(:build) do |file, text, wanted|
+      version = text[/define\(version: ([\d_]+)/, 1].to_s.delete("_")
+      raw(file) do |db|
+        db.execute("PRAGMA journal_mode = WAL") if wal
+        extra = text.include?('"colour"') ? ', colour TEXT DEFAULT "red"' : ""
+        db.execute("CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT#{extra})")
+        db.execute("CREATE TABLE instant_record_sync_metadata (key TEXT PRIMARY KEY NOT NULL, value TEXT, created_at TEXT, updated_at TEXT)")
+        put(db, Dev::Replica::STAMP, wanted)
+        put(db, "schema_version", version.rjust(20, "0"))
+      end
+    end
+    replica
+  end
+
+  def with_singleton_override(target, method_name, replacement)
+    orig = target.method(method_name)
+    backup = :"__original_#{method_name}_for_test"
+    target.singleton_class.alias_method(backup, method_name)
+    target.singleton_class.define_method(method_name) { |*args, **kwargs, &block| replacement.call(orig, *args, **kwargs, &block) }
+    yield
+  ensure
+    target.singleton_class.remove_method(method_name)
+    target.singleton_class.alias_method(method_name, backup)
+    target.singleton_class.remove_method(backup)
+  end
 
   def raw_exchange(uri, raw, close_write: true, timeout: 2)
     socket = TCPSocket.new(uri.host, uri.port)

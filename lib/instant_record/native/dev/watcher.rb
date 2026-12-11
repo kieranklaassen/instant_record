@@ -18,24 +18,61 @@ module InstantRecord
           @root = root.to_s
           @every = every
           @changed = changed
+          @lock = Mutex.new
+          @wake = ConditionVariable.new
+          @stopped = false
+          @thread = nil
         end
 
         def start
-          @seen = look
-          @thread = Thread.new do
-            loop do
-              sleep @every
-              check
-            rescue StandardError => error
-              warn "Watching files: #{error.message}"
+          loop do
+            stopping = nil
+            @lock.synchronize do
+              if @thread&.alive?
+                return @thread unless @stopped
+                if @thread.equal?(Thread.current)
+                  @stopped = false
+                  return @thread
+                end
+                stopping = @thread
+              else
+                @stopped = false
+                @seen = look
+                @thread = Thread.new do
+                  while wait_for_next
+                    begin
+                      check
+                    rescue StandardError => error
+                      warn "Watching files: #{error.message}"
+                    end
+                  end
+                end
+                return @thread
+              end
             end
+            stopping.join
           end
         end
 
-        def stop = @thread&.kill
+        def stop
+          thread = @lock.synchronize do
+            @stopped = true
+            @wake.broadcast
+            @thread
+          end
+          return unless thread
+          return if thread.equal?(Thread.current)
+
+          thread.join
+          @lock.synchronize { @thread = nil if @thread.equal?(thread) }
+        end
 
         # One look. Files still being written are given a moment.
         def check
+          unless @seen
+            @seen = look
+            return
+          end
           now = look
           return if now == @seen
 
@@ -52,6 +89,15 @@ module InstantRecord
         end
 
         private
+
+        def wait_for_next
+          @lock.synchronize do
+            return false if @stopped
+
+            @wake.wait(@lock, @every)
+            !@stopped
+          end
+        end
 
         def look
           listed.each_with_object({}) do |relative, found|
