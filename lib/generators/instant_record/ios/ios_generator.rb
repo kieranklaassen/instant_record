@@ -1,4 +1,6 @@
 require "rails/generators"
+require "uri"
+require "instant_record/native"
 require "instant_record/native/xcode_project"
 
 module InstantRecord
@@ -37,9 +39,12 @@ module InstantRecord
 
       def check_name
         raise Thor::Error, "Name the app with letters and digits, starting with a capital: Shop" unless app_name.match?(/\A[A-Z][A-Za-z0-9]*\z/)
-        raise Thor::Error, "Give --screen NAME for an app of Ruby screens, --hybrid for one of Rails pages, or both" unless compiled? || hybrid?
         raise Thor::Error, "A --standalone app is drawn by its own Ruby: give --screen NAME" if standalone? && !compiled?
         raise Thor::Error, "A --standalone app has no server, and a --hybrid one asks one for its tabs. Choose one" if standalone? && hybrid?
+        raise Thor::Error, "Give --screen NAME for an app of Ruby screens, --hybrid for one of Rails pages, or both" unless compiled? || hybrid?
+        check_screen if compiled?
+        check_server
+        check_bundle_id
         check_widgets if widgets?
       end
 
@@ -127,10 +132,11 @@ module InstantRecord
       def app_file = "#{app_folder}/#{app_name}App.swift"
       def xcodeproj = "#{folder}/#{app_name}.xcodeproj"
 
-      def mine?(path) = File.exist?(File.join(destination_root, path))
+      def root_path = Pathname(destination_root)
+      def mine?(path) = root_path.join(path).exist?
       def standalone? = options[:standalone]
       def hybrid? = options[:hybrid]
-      def compiled? = options[:screen].present?
+      def compiled? = !options[:screen].nil?
       def widgets? = !options[:widgets].nil?
 
       def extension = "#{app_name}Widgets"
@@ -142,9 +148,40 @@ module InstantRecord
 
       # Each widget's name with its sizes, in the order given.
       def widgets
-        @widgets ||= options[:widgets].to_s.split(",").map do |given|
+        @widgets ||= options[:widgets].to_s.split(",", -1).map do |given|
           name, sizes = given.strip.split(":", 2)
-          [name.to_s, sizes ? sizes.split("+") : DEFAULT_WIDGET_SIZES]
+          parsed_sizes = if sizes.nil?
+            DEFAULT_WIDGET_SIZES
+          elsif sizes.strip.empty?
+            []
+          else
+            sizes.split("+", -1).map(&:strip)
+          end
+          [name.to_s, parsed_sizes]
+        end
+      end
+
+      def check_screen
+        InstantRecord::Native.class_name(options[:screen])
+      rescue ArgumentError
+        raise Thor::Error, "Name --screen as its file in app/screens, without _screen.rb, in lower case with single underscores between words that start with a letter: #{options[:screen].inspect}"
+      end
+
+      def check_server
+        server = options[:server].to_s
+        uri = begin
+          URI.parse(server) unless server.empty? || server.match?(/["\\\s\x00-\x1f\x7f]/)
+        rescue URI::InvalidURIError
+          nil
+        end
+        return if uri.is_a?(URI::HTTP) && uri.host.present?
+
+        raise Thor::Error, "Give --server as an http or https URL: #{server.inspect}"
+      end
+
+      def check_bundle_id
+        unless bundle_id.match?(/\A[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)*\z/)
+          raise Thor::Error, "A bundle identifier has letters, digits, dots and dashes: #{bundle_id}"
         end
       end
 
@@ -159,14 +196,14 @@ module InstantRecord
           odd = sizes - WIDGET_SIZES
           raise Thor::Error, "No widget is #{odd.first.inspect} (#{name}). The sizes are #{WIDGET_SIZES.join(", ")}" if odd.any?
           raise Thor::Error, "Give #{name} a size: #{name}:small" if sizes.empty?
+          raise Thor::Error, "Name each size once (#{name})" if sizes.uniq.size != sizes.size
         end
-        raise Thor::Error, "A bundle identifier has letters, digits, dots and dashes: #{bundle_id}" unless bundle_id.match?(/\A[A-Za-z][A-Za-z0-9.-]*\z/)
       end
 
       def swift_sizes(sizes) = "[#{sizes.map { |size| ".#{size}" }.join(", ")}]"
 
       def widget_steps
-        missing = widgets.map { |name, _| "app/screens/#{name}_widget_screen.rb" }.reject { |file| Rails.root.join(file).file? }
+        missing = widgets.map { |name, _| "app/screens/#{name}_widget_screen.rb" }.reject { |file| root_path.join(file).file? }
         steps = +""
         steps << "Write #{missing.join(", ")}: a class under InstantRecord::Native::Widget.\n" if missing.any?
         steps << "Nothing draws the widgets of an app with no Ruby screens: give --screen too.\n" unless compiled?
@@ -176,25 +213,39 @@ module InstantRecord
       end
 
       def app_names_widgets?
-        app = File.join(destination_root, app_file)
-        File.file?(app) && File.read(app).include?("appWidgets")
+        app = root_path.join(app_file)
+        app.file? && app.read.include?("appWidgets")
       end
 
       # The screens a route may open: those in app/screens now. A widget is
       # no place to go.
       def screen_names
-        found = Dir[Rails.root.join("app/screens/*_screen.rb")].map { |file| File.basename(file, "_screen.rb") }.reject { |name| name.end_with?("_widget") }
+        screens_dir = root_path.join("app/screens")
+        found = if screens_dir.directory?
+          Dir.glob("*_screen.rb", base: screens_dir)
+            .select { |file| screens_dir.join(file).file? }
+            .map { |file| file.delete_suffix("_screen.rb") }
+            .reject { |name| name.end_with?("_widget") }
+        else
+          []
+        end
         (found | [options[:screen]]).sort
       end
 
-      def mount_path = Rails.application.config.instant_record.mount_path || InstantRecord::DEFAULT_MOUNT_PATH
+      def mount_path
+        app = Rails.application if defined?(Rails) && Rails.respond_to?(:application)
+        config = app&.config
+        ir = config.instant_record if config.respond_to?(:instant_record)
+        configured = ir.mount_path if ir.respond_to?(:mount_path)
+        configured || InstantRecord::DEFAULT_MOUNT_PATH
+      end
 
       def project
         gem_root = Pathname(__dir__).join("../../../..").realpath
-        here = Pathname(destination_root).join(folder)
+        here = root_path.join(folder)
         here.mkpath
         from = ->(path) { path.relative_path_from(here.realpath).to_s }
-        libraries = Pathname(destination_root).realpath.join("tmp/instant_record/compiled/.build-native")
+        libraries = root_path.realpath.join("tmp/instant_record/compiled/.build-native")
         pages = libraries.join("Pages") if compiled? && hybrid?
         # Xcode wants the folder there before the first build fills it.
         pages&.mkpath

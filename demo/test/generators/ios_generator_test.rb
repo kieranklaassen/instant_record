@@ -58,6 +58,8 @@ class IosGeneratorTest < Rails::Generators::TestCase
   end
 
   test "a hybrid app with a screen holds both, and the screens its routes may open" do
+    FileUtils.mkdir_p(File.join(destination_root, "app/screens"))
+    File.write(File.join(destination_root, "app/screens/thread_screen.rb"), "")
     run_generator %w[Shop --hybrid --screen mailbox]
 
     assert_file "native/ios/Shop/Shop/ShopApp.swift" do |app|
