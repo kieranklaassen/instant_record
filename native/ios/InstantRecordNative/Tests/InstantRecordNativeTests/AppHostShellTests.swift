@@ -1,0 +1,806 @@
+import Foundation
+import XCTest
+@testable import InstantRecordNative
+
+final class AppHostShellTests: XCTestCase {
+    private let mailbox = Route("mailbox", ["member": "maya", "inbox": "support"])
+    private let billing = Route("mailbox", ["member": "maya", "inbox": "billing"])
+    private let broken = Route("mailbox", ["member": "maya", "inbox": "broken"])
+    private let sqliteBytes = Data("SQLite format 3\0prebuilt-shell-payload".utf8)
+    private let fingerprint = "fp-shell-rollback"
+    private let companions = ["-wal", "-shm", "-journal"]
+
+    private var tempDir: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ir-shell-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        try super.tearDownWithError()
+    }
+
+    // MARK: - Helpers
+
+    private func dbPath(_ name: String) -> String {
+        tempDir.appendingPathComponent("\(name).sqlite3").path
+    }
+
+    private func writeFile(_ path: String, text: String) throws {
+        try Data(text.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+
+    private func readText(_ path: String) -> String? {
+        FileManager.default.contents(atPath: path).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    private func shellLeftovers() -> [String] {
+        let items = (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)) ?? []
+        return items.filter { $0.contains(".shell.") || $0.contains(".shell-backup.") }
+    }
+
+    private func pass(_ host: AppHost, clock: ManualClock) {
+        host.settle()
+        clock.fire()
+        host.settle()
+    }
+
+    private func makeHost(
+        engine: SpyEngine,
+        clock: ManualClock,
+        reachability: ManualReachability = ManualReachability(),
+        fetched: LockedArray<String>? = nil,
+        offline: LockedFlag? = nil,
+        grantCursor: Int = 42,
+        grantIdentity: String = "id-ada"
+    ) -> AppHost {
+        let supportPath = dbPath("support")
+        let billingPath = dbPath("billing")
+        let brokenPath = dbPath("broken")
+        let fp = fingerprint
+        let shellData = sqliteBytes
+
+        return AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { route in
+                let inbox = route.params["inbox"] ?? "support"
+                let path: String
+                switch inbox {
+                case "billing": path = billingPath
+                case "broken": path = brokenPath
+                default: path = supportPath
+                }
+                return AppHost.Store(database: path, endpoint: "http://example.test/maya-\(inbox)")
+            },
+            follows: false,
+            exchange: { request in
+                let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                fetched?.append(line)
+                if offline?.value == true {
+                    return Transport.offline
+                }
+                if line.contains("/shell?fingerprint=\(fp)") {
+                    return "200\n{\"cursor\":\(grantCursor),\"identity\":\"\(grantIdentity)\",\"path\":\"/shell/file?token=signed\"}"
+                }
+                return "200\n"
+            },
+            download: { _ in
+                if offline?.value == true {
+                    return nil
+                }
+                return (200, shellData)
+            },
+            clock: clock,
+            reachability: reachability
+        )
+    }
+
+    // MARK: - Tests
+
+    func testSuccessfulShellPromotionCleansUpStagedAndBackupFilesWithCompanions() throws {
+        let target = dbPath("support")
+        try writeFile(target, text: "orig-db")
+        try writeFile(target + "-wal", text: "orig-wal")
+        try writeFile(target + "-shm", text: "orig-shm")
+        try writeFile(target + "-journal", text: "orig-journal")
+
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: [])
+
+        let stagedPathBox = LockedBox<String?>(nil)
+        let stagedExistedDuringPromoteOpen = LockedFlag(false)
+        engine.onUse = { path, _ in
+            if path.contains(".shell.") {
+                stagedPathBox.value = path
+                // Simulate SQLite creating companion files when opening the staged shell.
+                try? Data("staged-wal".utf8).write(to: URL(fileURLWithPath: path + "-wal"))
+                try? Data("staged-shm".utf8).write(to: URL(fileURLWithPath: path + "-shm"))
+                engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1", "shell-2"])
+                return .ok
+            }
+            if path == target, let staged = stagedPathBox.value {
+                // Copy-on-write keeps `staged` on disk while `engine.open(target)` runs.
+                stagedExistedDuringPromoteOpen.value = FileManager.default.fileExists(atPath: staged)
+                engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1", "shell-2"])
+            }
+            return .ok
+        }
+
+        let clock = ManualClock()
+        let fetched = LockedArray<String>()
+        let host = makeHost(engine: engine, clock: clock, fetched: fetched)
+        let replaced = LockedFlag(false)
+        host.replaced = { replaced.value = true }
+
+        host.start()
+        host.settle()
+        XCTAssertTrue(host.fetchingFirst)
+
+        pass(host, clock: clock)
+
+        XCTAssertTrue(stagedExistedDuringPromoteOpen.value, "staged shell must stay on disk while engine.open(target) runs")
+        XCTAssertTrue(replaced.value)
+        XCTAssertFalse(host.fetchingFirst)
+        XCTAssertNil(host.status.message)
+        XCTAssertEqual(host.screens[mailbox]?.children.map(\.id), ["shell-1", "shell-2"])
+        XCTAssertEqual(FileManager.default.contents(atPath: target), sqliteBytes)
+        XCTAssertEqual(shellLeftovers(), [], "staged and backup files (and their companions) must be removed after promotion")
+        for suffix in companions {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target + suffix), "old target companion \(suffix) must not survive promotion")
+        }
+        XCTAssertFalse(fetched.values.contains { $0.contains("/bootstrap") })
+
+        // Catch-up pass continues from the shell's cursor and identity.
+        pass(host, clock: clock)
+        XCTAssertEqual(
+            fetched.values,
+            ["GET /maya-support/shell?fingerprint=\(fingerprint)", "GET /maya-support/events?after=42&window=0&identity=id-ada"]
+        )
+    }
+
+    func testPromotionFailureRollsBackTargetAndAllCompanionsWithLiveStagedForRescue() throws {
+        let target = dbPath("support")
+        try writeFile(target, text: "orig-db")
+        try writeFile(target + "-wal", text: "orig-wal")
+        try writeFile(target + "-shm", text: "orig-shm")
+        try writeFile(target + "-journal", text: "orig-journal")
+
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: ["orig-row"])
+
+        let stagedPathBox = LockedBox<String?>(nil)
+        let targetOpenAttempt = LockedBox<Int>(0)
+        let restoredBytesMatchDuringReopen = LockedFlag(false)
+
+        engine.onUse = { path, _ in
+            if path.contains(".shell.") {
+                stagedPathBox.value = path
+                engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1"])
+                return .ok
+            }
+            if path == target {
+                let attempt = targetOpenAttempt.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    // Simulate SQLite writing new companions onto the copied target before failing.
+                    try? Data("new-wal".utf8).write(to: URL(fileURLWithPath: target + "-wal"))
+                    try? Data("new-shm".utf8).write(to: URL(fileURLWithPath: target + "-shm"))
+                    try? Data("new-journal".utf8).write(to: URL(fileURLWithPath: target + "-journal"))
+                    return .fail("SQLITE_CANTOPEN: promoted shell failed")
+                }
+                if attempt == 2 {
+                    let allRestored =
+                        FileManager.default.contents(atPath: target) == Data("orig-db".utf8) &&
+                        FileManager.default.contents(atPath: target + "-wal") == Data("orig-wal".utf8) &&
+                        FileManager.default.contents(atPath: target + "-shm") == Data("orig-shm".utf8) &&
+                        FileManager.default.contents(atPath: target + "-journal") == Data("orig-journal".utf8)
+                    restoredBytesMatchDuringReopen.value = allRestored
+                    return .ok
+                }
+            }
+            return .ok
+        }
+
+        let clock = ManualClock()
+        let fetched = LockedArray<String>()
+        let host = makeHost(engine: engine, clock: clock, fetched: fetched)
+        host.start()
+        pass(host, clock: clock)
+
+        let staged = try XCTUnwrap(stagedPathBox.value)
+        XCTAssertEqual(engine.rescueAttempts, [SpyEngine.RescueAttempt(path: staged, existed: true)])
+        XCTAssertTrue(restoredBytesMatchDuringReopen.value, "original DB and all companions must be restored before reopen")
+        XCTAssertEqual(readText(target), "orig-db")
+        XCTAssertEqual(readText(target + "-wal"), "orig-wal")
+        XCTAssertEqual(readText(target + "-shm"), "orig-shm")
+        XCTAssertEqual(readText(target + "-journal"), "orig-journal")
+        XCTAssertEqual(shellLeftovers(), [], "no staged or backup leftovers may remain after clean rollback")
+        XCTAssertEqual(
+            fetched.values,
+            ["GET /maya-support/shell?fingerprint=\(fingerprint)", "GET /maya-support/bootstrap"]
+        )
+        XCTAssertNil(host.status.message)
+        XCTAssertFalse(host.fetchingFirst)
+    }
+
+    func testPromotionFailureRemovesNewlyCreatedTargetCompanionsWhenOriginalHadNone() throws {
+        let target = dbPath("support")
+        try writeFile(target, text: "orig-only-db")
+
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: ["orig-row"])
+
+        let targetOpenAttempt = LockedBox<Int>(0)
+        let companionsAbsentDuringReopen = LockedFlag(false)
+        engine.onUse = { path, _ in
+            if path.contains(".shell.") {
+                engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1"])
+                return .ok
+            }
+            if path == target {
+                let attempt = targetOpenAttempt.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    try? Data("stale-wal".utf8).write(to: URL(fileURLWithPath: target + "-wal"))
+                    try? Data("stale-shm".utf8).write(to: URL(fileURLWithPath: target + "-shm"))
+                    try? Data("stale-journal".utf8).write(to: URL(fileURLWithPath: target + "-journal"))
+                    return .fail("SQLITE_IOERR: open promoted failed")
+                }
+                if attempt == 2 {
+                    companionsAbsentDuringReopen.value = self.companions.allSatisfy {
+                        !FileManager.default.fileExists(atPath: target + $0)
+                    }
+                    return .ok
+                }
+            }
+            return .ok
+        }
+
+        let clock = ManualClock()
+        let host = makeHost(engine: engine, clock: clock)
+        host.start()
+        pass(host, clock: clock)
+
+        XCTAssertTrue(companionsAbsentDuringReopen.value, "newly created companions must be removed before reopening original DB")
+        XCTAssertEqual(readText(target), "orig-only-db")
+        for suffix in companions {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target + suffix), "stale companion \(suffix) remained after rollback")
+        }
+        XCTAssertEqual(shellLeftovers(), [])
+    }
+
+    func testPartialBackupRestoreFailureTriggersUndoRestoredWithNoStaleTargetCompanions() throws {
+        let target = dbPath("support")
+        try writeFile(target, text: "orig-db")
+        try writeFile(target + "-wal", text: "orig-wal")
+
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: ["orig-row"])
+
+        let stagedPathBox = LockedBox<String?>(nil)
+        let backupPathBox = LockedBox<String?>(nil)
+        engine.onUse = { path, _ in
+            if path.contains(".shell.") {
+                stagedPathBox.value = path
+                engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1"])
+                return .ok
+            }
+            if path == target {
+                // Create newly spawned target companions, and remove the backed-up `-wal`
+                // so restoring `backup` succeeds while restoring `backup-wal` throws and invokes `undoRestored`.
+                try? Data("stale-shm".utf8).write(to: URL(fileURLWithPath: target + "-shm"))
+                try? Data("stale-journal".utf8).write(to: URL(fileURLWithPath: target + "-journal"))
+                let items = (try? FileManager.default.contentsOfDirectory(atPath: self.tempDir.path)) ?? []
+                if let backupWal = items.first(where: { $0.contains(".shell-backup.") && $0.hasSuffix("-wal") }) {
+                    let backupMain = String(backupWal.dropLast("-wal".count))
+                    backupPathBox.value = self.tempDir.appendingPathComponent(backupMain).path
+                    try? FileManager.default.removeItem(atPath: self.tempDir.appendingPathComponent(backupWal).path)
+                }
+                return .fail("SQLITE_CANTOPEN: promoted shell failed")
+            }
+            return .ok
+        }
+
+        let clock = ManualClock()
+        let host = makeHost(engine: engine, clock: clock)
+        host.start()
+        pass(host, clock: clock)
+
+        let staged = try XCTUnwrap(stagedPathBox.value)
+        let backup = try XCTUnwrap(backupPathBox.value)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target), "undoRestored must move partially restored main DB back to backup")
+        for suffix in companions {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target + suffix), "no stale companion \(suffix) may remain after undoRestored")
+        }
+        XCTAssertEqual(readText(backup), "orig-db", "undoRestored must preserve the original DB in backup")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged), "staged shell must stay retained while unavailable")
+        XCTAssertEqual(
+            host.status.error,
+            "Could not restore local database after shell promotion failed: SQLITE_CANTOPEN: promoted shell failed"
+        )
+        XCTAssertEqual(host.status.syncError, host.status.error)
+    }
+
+    func testDoubleFailureTransitionsToUnavailableRetainsStagedSuppressesNonGetPageSyncAndSurfacesExactMessage() async throws {
+        let target = dbPath("support")
+        try writeFile(target, text: "orig-db")
+
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: ["orig-row"])
+
+        let stagedPathBox = LockedBox<String?>(nil)
+        let targetOpenAttempt = LockedBox<Int>(0)
+        engine.onUse = { path, _ in
+            if path.contains(".shell.") {
+                stagedPathBox.value = path
+                engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1"])
+                return .ok
+            }
+            if path == target {
+                let attempt = targetOpenAttempt.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    return .fail("SQLITE_CANTOPEN: promoted shell failed")
+                }
+                return .fail("SQLITE_CORRUPT: rollback reopen failed")
+            }
+            return .ok
+        }
+
+        let clock = ManualClock()
+        let fetched = LockedArray<String>()
+        let host = makeHost(engine: engine, clock: clock, fetched: fetched)
+        host.start()
+        pass(host, clock: clock)
+
+        let staged = try XCTUnwrap(stagedPathBox.value)
+        let expected = "Could not reopen local database after shell promotion failed: SQLITE_CORRUPT: rollback reopen failed"
+
+        XCTAssertEqual(
+            engine.rescueAttempts,
+            [
+                SpyEngine.RescueAttempt(path: staged, existed: true),
+                SpyEngine.RescueAttempt(path: staged, existed: true),
+            ]
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged), "staged shell must be retained until recovery")
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertEqual(host.status.syncError, expected)
+        XCTAssertEqual(host.status.message, expected)
+        XCTAssertFalse(clock.waiting, "unavailable state must not spin a sync retry timer")
+        XCTAssertFalse(fetched.values.contains { $0.contains("/bootstrap") })
+
+        // Verify all subsequent operations while unavailable avoid the engine,
+        // suppress sync scheduling, and surface the exact unavailable message.
+        engine.resetCalls()
+        host.dismissError()
+        XCTAssertNil(host.status.message)
+
+        let postReply = await host.page("POST /items HTTP/1.1\r\n\r\ntitle=Test")
+        host.settle()
+        XCTAssertNil(postReply)
+        XCTAssertFalse(clock.waiting, "non-GET page() must suppress sync when database is unavailable")
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertEqual(engine.calls, [])
+
+        host.dismissError()
+        let getReply = await host.page("GET /items HTTP/1.1\r\n\r\n")
+        host.settle()
+        XCTAssertNil(getReply)
+        XCTAssertFalse(clock.waiting)
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertEqual(engine.calls, [])
+
+        host.dismissError()
+        let form = try XCTUnwrap(WriteForm(
+            path: "/ir/sync_notices/writes/retry",
+            mount: "/ir",
+            body: "record_type=Note&record_id=n-1"
+        ))
+        let takeProblem = await host.take(form, of: target)
+        host.settle()
+        XCTAssertEqual(takeProblem, expected, "take() must surface the exact unavailable error message")
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertFalse(clock.waiting, "take() must suppress sync when database is unavailable")
+        XCTAssertEqual(engine.calls, [])
+
+        host.dismissError()
+        let changeDone = LockedBox<String?>(nil)
+        host.changeWrite(.retry, type: "Note", id: "n-1") { changeDone.value = $0 }
+        host.settle()
+        XCTAssertEqual(changeDone.value, expected)
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertFalse(clock.waiting)
+        XCTAssertEqual(engine.calls, [])
+
+        host.dismissError()
+        host.perform("archive", args: ["id": "m1"], on: mailbox)
+        host.settle()
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertFalse(clock.waiting)
+        XCTAssertEqual(engine.calls, [])
+
+        let routes = await host.routes()
+        host.settle()
+        XCTAssertNil(routes)
+        XCTAssertEqual(engine.calls, [])
+
+        host.sync()
+        pass(host, clock: clock)
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertEqual(host.status.syncError, expected)
+        XCTAssertFalse(clock.waiting)
+        XCTAssertEqual(engine.calls, [])
+    }
+
+    func testFailedReplacePreservesUnavailableMessageAndOfflineReplaceRecoveryClearsSyncErrorAndRetainedStagedShell() throws {
+        let target = dbPath("support")
+        let billingDB = dbPath("billing")
+        let brokenDB = dbPath("broken")
+        try writeFile(target, text: "orig-db")
+        try writeFile(billingDB, text: "billing-db")
+
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: ["orig-row"])
+        engine.setState(for: billingDB, bootstrapped: true, cursor: 9, identity: "id-billing", rows: ["b1"])
+
+        let stagedPathBox = LockedBox<String?>(nil)
+        engine.onUse = { path, _ in
+            if path.contains(".shell.") {
+                stagedPathBox.value = path
+                engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1"])
+                return .ok
+            }
+            if path == target {
+                return .fail("SQLITE_CORRUPT: cannot open target")
+            }
+            if path == brokenDB {
+                // Return an empty error string to ensure failed replace(with:) preserves
+                // the exact unavailable message instead of wiping status.error.
+                return .fail("")
+            }
+            return .ok
+        }
+
+        let clock = ManualClock()
+        let offline = LockedFlag(false)
+        let host = makeHost(engine: engine, clock: clock, offline: offline)
+        host.start()
+        pass(host, clock: clock)
+
+        let staged = try XCTUnwrap(stagedPathBox.value)
+        let expected = "Could not reopen local database after shell promotion failed: SQLITE_CORRUPT: cannot open target"
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertEqual(host.status.syncError, expected)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged))
+
+        // Failed replace(with:) with an empty engine.error() must:
+        // 1. Let NativeDatabase.open rescue back onto the still-retained staged file.
+        // 2. Keep staged retained on disk.
+        // 3. Preserve the exact unavailable error message in status.error and status.syncError.
+        host.replace(with: broken)
+        host.settle()
+        XCTAssertEqual(engine.rescueAttempts.last, SpyEngine.RescueAttempt(path: staged, existed: true))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged))
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertEqual(host.status.syncError, expected)
+        XCTAssertEqual(host.root, mailbox)
+
+        // Even after dismissing the banner, another failed replace(with:) re-surfaces the exact unavailable message.
+        host.dismissError()
+        host.replace(with: broken)
+        host.settle()
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged))
+
+        // Now recover via replace(with: billing) while OFFLINE.
+        // Recovery must clear stale status.syncError and status.error and delete retainedStagedShell.
+        offline.value = true
+        host.replace(with: billing)
+        pass(host, clock: clock)
+
+        XCTAssertEqual(host.root, billing)
+        XCTAssertEqual(host.screens[billing]?.children.map(\.id), ["b1"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged), "retainedStagedShell must be deleted after recovery")
+        XCTAssertEqual(shellLeftovers(), [])
+        XCTAssertEqual(host.status.error, "")
+        XCTAssertEqual(host.status.syncError, "")
+        XCTAssertTrue(host.status.offline)
+        XCTAssertEqual(host.status.message, "Offline. Changes will send when you are back.")
+    }
+
+    func testRejectedShellReopenFailureEntersUnavailableAndCleansUpOnRecovery() throws {
+        let target = dbPath("support")
+        let billingDB = dbPath("billing")
+        try writeFile(target, text: "orig-db")
+        try writeFile(billingDB, text: "billing-db")
+
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: ["orig-row"])
+        engine.setState(for: billingDB, bootstrapped: true, cursor: 5, identity: "id-billing", rows: ["b1"])
+
+        let stagedPathBox = LockedBox<String?>(nil)
+        engine.onUse = { path, _ in
+            if path.contains(".shell.") {
+                stagedPathBox.value = path
+                // Wrong cursor (999 != 42) rejects the shell before promotion.
+                engine.setState(for: path, bootstrapped: true, cursor: 999, identity: "id-ada", rows: ["bad-shell"])
+                return .ok
+            }
+            if path == target {
+                return .fail("SQLITE_IOERR: original unreadable")
+            }
+            return .ok
+        }
+
+        let clock = ManualClock()
+        let fetched = LockedArray<String>()
+        let host = makeHost(engine: engine, clock: clock, fetched: fetched)
+        host.start()
+        pass(host, clock: clock)
+
+        let staged = try XCTUnwrap(stagedPathBox.value)
+        let expected = "Could not reopen local database after rejecting shell: SQLITE_IOERR: original unreadable"
+        XCTAssertEqual(engine.rescueAttempts, [SpyEngine.RescueAttempt(path: staged, existed: true)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged))
+        XCTAssertEqual(host.status.error, expected)
+        XCTAssertEqual(host.status.syncError, expected)
+        XCTAssertFalse(fetched.values.contains { $0.contains("/bootstrap") })
+
+        host.replace(with: billing)
+        pass(host, clock: clock)
+
+        XCTAssertEqual(host.root, billing)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged))
+        XCTAssertEqual(host.status.error, "")
+        XCTAssertEqual(host.status.syncError, "")
+    }
+
+    func testDeinitCleansUpRetainedStagedShell() throws {
+        let target = dbPath("support")
+        try writeFile(target, text: "orig-db")
+
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: [])
+
+        let stagedPathBox = LockedBox<String?>(nil)
+        engine.onUse = { path, _ in
+            if path.contains(".shell.") {
+                stagedPathBox.value = path
+                engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1"])
+                return .ok
+            }
+            if path == target {
+                return .fail("SQLITE_CANTOPEN: failed")
+            }
+            return .ok
+        }
+
+        let clock = ManualClock()
+        do {
+            let host = makeHost(engine: engine, clock: clock)
+            host.start()
+            pass(host, clock: clock)
+            let staged = try XCTUnwrap(stagedPathBox.value)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: staged))
+        }
+
+        let staged = try XCTUnwrap(stagedPathBox.value)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged), "AppHost.deinit must remove retainedStagedShell")
+    }
+}
+
+// MARK: - Test Doubles
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Bool
+
+    init(_ value: Bool) { self.storage = value }
+
+    var value: Bool {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
+}
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ value: Value) { self.storage = value }
+
+    var value: Value {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
+
+    func withLock<Result>(_ body: (inout Value) -> Result) -> Result {
+        lock.withLock { body(&storage) }
+    }
+}
+
+private final class LockedArray<Element>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Element] = []
+
+    func append(_ element: Element) { lock.withLock { storage.append(element) } }
+    var values: [Element] { lock.withLock { storage } }
+}
+
+/// Faithfully mirrors `NativeDatabase.open` in `entry_builder.rb`:
+/// opening a database closes the previously open one, attempts `use(dbPath)`,
+/// and on failure rescues by reopening `previous` from disk before returning false.
+private final class SpyEngine: Engine, @unchecked Sendable {
+    enum UseOutcome: Sendable {
+        case ok
+        case fail(String)
+    }
+
+    struct RescueAttempt: Equatable, Sendable {
+        let path: String
+        let existed: Bool
+    }
+
+    private struct DBState {
+        var bootstrapped: Bool = true
+        var cursor: Int = 7
+        var identity: String = ""
+        var rows: [String] = ["m1"]
+        var push: String = ""
+    }
+
+    private let lock = NSLock()
+    private var opened = false
+    private var currentPath: String?
+    private var states: [String: DBState] = [:]
+    private var recordedCalls: [String] = []
+    private var recordedOpenCalls: [String] = []
+    private var recordedRescues: [RescueAttempt] = []
+    private var useCount = 0
+    private var lastError = ""
+    private var exchangeHandler: (String) -> String = { _ in Transport.offline }
+    private var useHandler: ((String, Int) -> UseOutcome)?
+    private var fingerprintStorage = ""
+
+    var shellFingerprint: String {
+        get { lock.withLock { fingerprintStorage } }
+        set { lock.withLock { fingerprintStorage = newValue } }
+    }
+
+    var onUse: ((String, Int) -> UseOutcome)? {
+        get { lock.withLock { useHandler } }
+        set { lock.withLock { useHandler = newValue } }
+    }
+
+    var calls: [String] { lock.withLock { recordedCalls } }
+    var openCalls: [String] { lock.withLock { recordedOpenCalls } }
+    var rescueAttempts: [RescueAttempt] { lock.withLock { recordedRescues } }
+
+    func resetCalls() {
+        lock.withLock { recordedCalls = [] }
+    }
+
+    func setState(for path: String, bootstrapped: Bool, cursor: Int, identity: String, rows: [String], push: String = "") {
+        lock.withLock {
+            states[path] = DBState(bootstrapped: bootstrapped, cursor: cursor, identity: identity, rows: rows, push: push)
+        }
+    }
+
+    func boot(database: String) -> Bool {
+        lock.withLock {
+            opened = true
+            currentPath = database
+            lastError = ""
+            if states[database] == nil { states[database] = DBState() }
+        }
+        return true
+    }
+
+    func open(database: String) -> Bool {
+        let (wasOpened, previous, attempt, handler) = lock.withLock { () -> (Bool, String?, Int, ((String, Int) -> UseOutcome)?) in
+            recordedOpenCalls.append(database)
+            useCount += 1
+            return (opened, currentPath, useCount, useHandler)
+        }
+
+        let outcome = handler?(database, attempt) ?? .ok
+        switch outcome {
+        case .ok:
+            lock.withLock {
+                opened = true
+                currentPath = database
+                lastError = ""
+                if states[database] == nil { states[database] = DBState() }
+            }
+            return true
+        case .fail(let message):
+            if wasOpened, let previous {
+                let existed = FileManager.default.fileExists(atPath: previous)
+                lock.withLock {
+                    recordedRescues.append(RescueAttempt(path: previous, existed: existed))
+                    if existed {
+                        opened = true
+                        currentPath = previous
+                        lastError = message
+                    } else {
+                        opened = false
+                        currentPath = nil
+                        lastError = "Rescue failed: missing previous database at \(previous)"
+                    }
+                }
+            } else {
+                lock.withLock { lastError = message }
+            }
+            return false
+        }
+    }
+
+    func call(_ entry: String, _ input: String) -> String? {
+        lock.withLock { recordedCalls.append("\(entry) \(input)".trimmingCharacters(in: .whitespaces)) }
+        let (path, state, fp) = lock.withLock { () -> (String, DBState, String) in
+            let p = currentPath ?? ""
+            return (p, states[p] ?? DBState(), fingerprintStorage)
+        }
+        switch entry {
+        case "render":
+            let object = (try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? [String: Any] ?? [:]
+            let screen = object["screen"] as? String ?? "screen"
+            let items = state.rows.map {
+                "{\"kind\":\"row\",\"id\":\"\($0)\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]}"
+            }
+            return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"\(screen)\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(items.joined(separator: ","))]}"
+        case "sync_plan":
+            let fpPart = fp.isEmpty ? "" : ",\"fingerprint\":\"\(fp)\""
+            return "{\"push\":\"\(state.push)\",\"bootstrap\":\(!state.bootstrapped)\(fpPart)}"
+        case "cursor":
+            return "cursor=\(state.cursor) pending=\(state.push.isEmpty ? 0 : 1) bootstrap=\(state.bootstrapped ? "ready" : "needed") identity=\(state.identity) notices=0"
+        case "sync":
+            let handler = lock.withLock { exchangeHandler }
+            let who = state.identity.isEmpty ? "" : "&identity=\(state.identity)"
+            let req = state.bootstrapped
+                ? "GET \(input)/events?after=\(state.cursor)&window=0\(who)\n"
+                : "GET \(input)/bootstrap\n"
+            let reply = handler(req)
+            if reply.hasPrefix("2") {
+                lock.withLock {
+                    var updated = states[path] ?? DBState()
+                    updated.bootstrapped = true
+                    states[path] = updated
+                }
+            }
+            return "changed"
+        case "notices":
+            return "{\"ok\":true,\"notices\":[]}"
+        case "request":
+            return "200\n\n<p>ok</p>"
+        default:
+            return ""
+        }
+    }
+
+    func notice() -> String { "" }
+    func error() -> String { lock.withLock { lastError } }
+    func onExchange(_ answer: @escaping (String) -> String) { lock.withLock { exchangeHandler = answer } }
+}

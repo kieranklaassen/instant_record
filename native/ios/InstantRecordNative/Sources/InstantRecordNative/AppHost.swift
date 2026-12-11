@@ -133,12 +133,41 @@ public final class AppHost: ObservableObject {
     private var inFront = false
     // True while the error on show is a screen that could not be drawn.
     private var undrawn = false
+    private enum DatabaseState: Equatable, Sendable {
+        case closed
+        case open(Store)
+        case unavailable(String)
+
+        var store: Store? {
+            if case .open(let store) = self { return store }
+            return nil
+        }
+
+        var unavailableMessage: String? {
+            if case .unavailable(let message) = self { return message }
+            return nil
+        }
+    }
+
+    private enum ShellPromotion {
+        case promoted
+        case rolledBack
+        case unavailable(String)
+    }
+
     // Read and written on the engine's thread only.
-    private var open: Store?
+    private var databaseState: DatabaseState = .closed
+    private var retainedStagedShell: String?
     private var prepared: [String: String]?
     private var unanswered = false
     private var widgetsDue = false
     private var keptWidgets: Widgets?
+
+    deinit {
+        if let retainedStagedShell {
+            Self.removeSQLiteFiles(atPath: retainedStagedShell)
+        }
+    }
 
     /// `store` says where the first screen's data lives. It is asked again
     /// when a menu item puts another screen in the first one's place.
@@ -163,7 +192,7 @@ public final class AppHost: ObservableObject {
         self.download = download ?? transport.download
         self.shellFingerprint = shellFingerprint
         visible = [root]
-        lender = DatabaseLender(run: thread.run, path: { [weak self] in self?.open?.database }, open: engine.pages)
+        lender = DatabaseLender(run: thread.run, path: { [weak self] in self?.databaseState.store?.database }, open: engine.pages)
         lender.wrote = { [weak self] client in self?.lent(to: client) }
         schedule = SyncSchedule(pace: pace, clock: clock) { [weak self] in self?.pass() }
         stream = StreamClient(transport: transport, address: { [weak self] in await self?.streamAddress() }, feed: { [weak self] in await self?.feed($0, from: $1) })
@@ -180,12 +209,19 @@ public final class AppHost: ObservableObject {
         thread.run {
             // During a pass the app is answered from what was fetched for it,
             // and anything else is "offline": the network is never asked here.
-            self.engine.onExchange { request in
-                if let answer = self.prepared?[request] { return answer }
-                self.unanswered = true
+            self.engine.onExchange { [weak host = self] request in
+                guard let host else { return Transport.offline }
+                if let answer = host.prepared?[request] { return answer }
+                host.unanswered = true
                 return Transport.offline
             }
-            if self.engine.boot(database: store.database) { self.open = store } else { self.report() }
+            if self.engine.boot(database: store.database) {
+                self.databaseState = .open(store)
+                self.clearRetainedStagedShell()
+            } else {
+                self.databaseState = .closed
+                self.report()
+            }
             let (pos, first) = self.opened()
             DispatchQueue.main.async { self.fetchingFirst = first }
             self.loadNoticesIfNeeded(from: pos)
@@ -241,6 +277,10 @@ public final class AppHost: ObservableObject {
         let fieldValues = typed[route] ?? [:]
         let mergedValues = locals.values(route).merging(fieldValues) { _, typed in typed }.merging(values) { _, explicit in explicit }
         thread.run {
+            if case .unavailable(let message) = self.databaseState {
+                self.report(message)
+                return
+            }
             let performed = self.act(action, args, mergedValues, on: route)
             if performed, !self.engine.syncs { self.widgetsChanged() }
             self.draw()
@@ -249,8 +289,8 @@ public final class AppHost: ObservableObject {
             if performed, !fieldValues.isEmpty {
                 DispatchQueue.main.async { if self.typed[route] == fieldValues { self.typed[route] = nil } }
             }
+            DispatchQueue.main.async { self.schedule.request() }
         }
-        schedule.request()
     }
 
     // What `work` answers, run on the engine's thread. Not for a caller on the
@@ -292,7 +332,7 @@ public final class AppHost: ObservableObject {
     func shares(_ list: Releases.List) async -> Bool {
         guard let wanted = list.database, engine.syncs else { return false }
         return await onThread {
-            guard self.lender.able(), let plan = self.engine.call("sync_plan", "").flatMap(Self.object),
+            guard self.databaseState.store != nil, self.lender.able(), let plan = self.engine.call("sync_plan", "").flatMap(Self.object),
                   let schema = plan["fingerprint"] as? String, !schema.isEmpty else { return false }
             return wanted == "\(Releases.database)-\(schema)"
         }
@@ -337,7 +377,13 @@ public final class AppHost: ObservableObject {
     /// The pages the library draws, "VERB /path/:param" a line.
     /// Nil when the app could not say.
     func routes() async -> String? {
-        await onThread { self.engine.call("routes", "") }
+        await onThread {
+            if case .unavailable(let message) = self.databaseState {
+                self.report(message)
+                return nil
+            }
+            return self.engine.call("routes", "")
+        }
     }
 
     /// One request through the app's own router, controllers and views.
@@ -345,8 +391,12 @@ public final class AppHost: ObservableObject {
     /// known: another account's is not written to.
     func page(_ request: String, of database: String? = nil) async -> HTTPText.Reply? {
         let reading = request.hasPrefix("GET ") || request.hasPrefix("HEAD ")
-        let outcome: (text: String?, trouble: String??) = await onThread {
-            if self.left(database) { return (nil, nil) }
+        let outcome: (text: String?, trouble: String??, shouldSync: Bool) = await onThread {
+            if case .unavailable(let message) = self.databaseState {
+                self.report(message)
+                return (nil, nil, false)
+            }
+            if self.left(database) { return (nil, nil, false) }
             let text = self.engine.call("request", request)
             if text == nil { self.report() } else if !reading { self.draw() }
             #if DEBUG
@@ -358,13 +408,13 @@ public final class AppHost: ObservableObject {
                 let page = String(request.prefix { !$0.isNewline })
                 if WriteForm.shown(in: text) { self.pagesUnsettled[page] = 5 } else { self.pagesUnsettled[page] = nil }
             }
-            return (text, trouble)
+            return (text, trouble, !reading)
         }
         #if DEBUG
         if let trouble = outcome.trouble { await MainActor.run { pageTrouble = trouble } }
         #endif
         // What a form wrote goes to the server soon after, as a tap's does.
-        if !reading { await MainActor.run { schedule.request() } }
+        if outcome.shouldSync { await MainActor.run { schedule.request() } }
         return outcome.text.flatMap(HTTPText.reply)
     }
 
@@ -424,8 +474,9 @@ public final class AppHost: ObservableObject {
     private func drawDueWidgets() {
         guard widgetsDue, let widgets else { return }
         widgetsDue = false
+        guard databaseState.unavailableMessage == nil else { return }
         // A server that does not answer is not asked for each.
-        widgets.draw(owner: open?.database ?? "", steadfast: engine.syncs) { engine.call("render", $0.input()) }
+        widgets.draw(owner: databaseState.store?.database ?? "", steadfast: engine.syncs) { engine.call("render", $0.input()) }
     }
 
     /// What the device can do, for this app's screens and pages.
@@ -435,7 +486,11 @@ public final class AppHost: ObservableObject {
     // the same action: what came of it in `values`, or an "error" there.
     private func performNative(_ action: String, args: [String: String], on route: Route) {
         Task { @MainActor in
-            let before = await withCheckedContinuation { done in self.thread.run { done.resume(returning: self.open) } }
+            let before = await withCheckedContinuation { done in self.thread.run { done.resume(returning: self.databaseState) } }
+            if case .unavailable(let message) = before {
+                self.say(message)
+                return
+            }
             var values: [String: String]
             do {
                 guard let capabilities else { throw Capabilities.Failure("This app was given no capabilities") }
@@ -444,13 +499,20 @@ public final class AppHost: ObservableObject {
                 values = ["error": error.localizedDescription]
             }
             let answer = values
-            self.thread.run {
-                // Another account was opened while the person was asked.
-                guard self.open == before else { return }
-                self.act(action, args, answer, on: route)
-                self.draw()
+            let acted = await withCheckedContinuation { done in
+                self.thread.run {
+                    // Another account was opened while the person was asked.
+                    guard self.databaseState == before else { return done.resume(returning: false) }
+                    if case .unavailable(let message) = self.databaseState {
+                        self.report(message)
+                        return done.resume(returning: false)
+                    }
+                    self.act(action, args, answer, on: route)
+                    self.draw()
+                    done.resume(returning: true)
+                }
             }
-            self.schedule.request()
+            if acted { self.schedule.request() }
         }
     }
 
@@ -466,11 +528,13 @@ public final class AppHost: ObservableObject {
     public func replace(with route: Route) {
         let next = store(route)
         thread.run {
-            let leaving = self.open
+            let leaving = self.databaseState.store
             if leaving?.database == next.database || !self.engine.syncs {
                 let another = leaving?.database != next.database
-                self.open = next
-                return self.arrive(at: route, another: another)
+                let recovered = self.databaseState.unavailableMessage != nil
+                self.databaseState = .open(next)
+                self.clearRetainedStagedShell()
+                return self.arrive(at: route, another: another, recovered: recovered)
             }
             var changed = false
             let change = {
@@ -478,8 +542,12 @@ public final class AppHost: ObservableObject {
                 changed = true
                 self.lender.letGo()
                 if self.engine.open(database: next.database) {
-                    self.open = next
-                    self.arrive(at: route, another: true)
+                    let recovered = self.databaseState.unavailableMessage != nil
+                    self.databaseState = .open(next)
+                    self.clearRetainedStagedShell()
+                    self.arrive(at: route, another: true, recovered: recovered)
+                } else if let unavailable = self.databaseState.unavailableMessage {
+                    self.report(unavailable)
                 } else {
                     // The app has gone back to the database it had, so the
                     // screen stays where it was.
@@ -498,11 +566,17 @@ public final class AppHost: ObservableObject {
         guard syncsWithServer, paging[key] != .loading else { return }
         paging[key] = .loading
         thread.run {
-            guard let store = self.open else { return self.paged(key, failed: true) }
+            guard let store = self.databaseState.store else {
+                if let message = self.databaseState.unavailableMessage { self.report(message) }
+                return self.paged(key, failed: true)
+            }
             self.network.async {
                 let reply = Reply(self.exchange(Self.withHeaders("GET \(store.endpoint)/records?\(query)\n", store.headers)))
                 self.thread.run {
-                    guard reply.ok, self.open == store else { return self.paged(key, failed: true) }
+                    guard reply.ok, self.databaseState == .open(store) else {
+                        if let message = self.databaseState.unavailableMessage { self.report(message) }
+                        return self.paged(key, failed: true)
+                    }
                     let input = Self.json(["key": key, "response": reply.body])
                     let kept = self.engine.call("history", input) != nil
                     if !kept { self.report() }
@@ -540,25 +614,37 @@ public final class AppHost: ObservableObject {
     /// `done` is told on the main thread what was wrong, or nil.
     public func changeWrite(_ action: WriteAction, type: String, id: String, mutation: String = "", overrides: [String: String] = [:], done: ((String?) -> Void)? = nil) {
         thread.run {
+            let available = self.databaseState.unavailableMessage == nil
             let problem = self.change(action, type: type, id: id, mutation: mutation, overrides: overrides)
-            if let done { DispatchQueue.main.async { done(problem) } }
+            DispatchQueue.main.async {
+                if available && action.sends { self.schedule.request() }
+                done?(problem)
+            }
         }
-        if action.sends { schedule.request() }
     }
 
     /// The same from a page's form. Answers what was wrong, or nil.
     func take(_ form: WriteForm, of database: String? = nil) async -> String? {
-        let problem: String? = await onThread {
-            if self.left(database) { return "Another account was opened." }
-            return self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides)
+        let outcome: (problem: String?, shouldSync: Bool) = await onThread {
+            if case .unavailable(let message) = self.databaseState {
+                self.report(message)
+                return (message, false)
+            }
+            if self.left(database) { return ("Another account was opened.", false) }
+            let problem = self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides)
+            return (problem, form.action.sends)
         }
-        if form.action.sends { await MainActor.run { schedule.request() } }
-        return problem
+        if outcome.shouldSync { await MainActor.run { schedule.request() } }
+        return outcome.problem
     }
 
     // On the engine's thread.
     @discardableResult
     private func change(_ action: WriteAction, type: String, id: String, mutation: String, overrides: [String: String]) -> String? {
+        if case .unavailable(let message) = databaseState {
+            report(message)
+            return message
+        }
         let payload: [String: Any] = ["action": "write_" + action.rawValue, "type": type, "id": id, "mutation_id": mutation, "overrides": overrides]
         let input = Self.json(payload)
         guard let raw = engine.call("notices", input) else {
@@ -675,9 +761,15 @@ public final class AppHost: ObservableObject {
         if screens[route] == nil { locals.forget(route) }
         let args = linked == route ? ["from": "link"] : [:]
         linked = nil
-        thread.run { self.act("open", args, [:], on: route) }
-        // Opening may write, as marking a message read does.
-        schedule.request()
+        thread.run {
+            if case .unavailable(let message) = self.databaseState {
+                self.report(message)
+                return
+            }
+            self.act("open", args, [:], on: route)
+            // Opening may write, as marking a message read does.
+            DispatchQueue.main.async { self.schedule.request() }
+        }
     }
 
     private func show() {
@@ -693,7 +785,10 @@ public final class AppHost: ObservableObject {
     // The schedule starts a pass on the main thread.
     private func pass() {
         thread.run {
-            guard let store = self.open, self.engine.syncs, self.syncsWithServer else {
+            if case .unavailable(let message) = self.databaseState {
+                return self.ended(Outcome(ok: true, error: message))
+            }
+            guard let store = self.databaseState.store, self.engine.syncs, self.syncsWithServer else {
                 // Nothing can sync. Say the pass ended, or the schedule
                 // would wait for it and never start another.
                 return self.ended(Outcome(ok: !self.engine.syncs || !self.syncsWithServer))
@@ -711,8 +806,9 @@ public final class AppHost: ObservableObject {
     // the database that address belongs to.
     private func streamAddress() async -> (address: String, store: Store)? {
         await onThread {
+            guard let store = self.databaseState.store else { return nil }
             let position = self.position()
-            guard let store = self.open, let cursor = position["cursor"], position["bootstrap"] == "ready" else { return nil }
+            guard let cursor = position["cursor"], position["bootstrap"] == "ready" else { return nil }
             return ("\(store.endpoint)/events?after=\(cursor)\(Self.who(position))", store)
         }
     }
@@ -722,7 +818,7 @@ public final class AppHost: ObservableObject {
     // has since been left is not this one's and is dropped.
     func feed(_ event: String, from store: Store) async {
         await onThread {
-            guard self.open == store else { return }
+            guard self.databaseState == .open(store) else { return }
             if self.engine.call("stream", event) == nil { self.report() }
             if self.recordsChanged() { self.draw(recordsChanged: true) }
         }
@@ -732,7 +828,7 @@ public final class AppHost: ObservableObject {
 
     // Whether `database`, when it is given, is not the one now open.
     private func left(_ database: String?) -> Bool {
-        guard let database, let open else { return false }
+        guard let database, let open = databaseState.store else { return false }
         return open.database != database
     }
 
@@ -795,7 +891,7 @@ public final class AppHost: ObservableObject {
             self.thread.run {
                 // The database may have been changed for another while the
                 // answers were fetched. They are not this one's.
-                guard self.open == store else { return then(outcome) }
+                guard self.databaseState == .open(store) else { return then(outcome) }
                 self.prepared = replies
                 self.unanswered = false
                 let synced = self.engine.call("sync", store.endpoint)
@@ -816,7 +912,7 @@ public final class AppHost: ObservableObject {
         let grantRequest = "GET \(store.endpoint)/shell?fingerprint=\(fingerprint)\n"
         // On the engine's thread: no shell, so the rows are asked for.
         let bootstrap = {
-            guard self.open == store else { return then(Outcome()) }
+            guard self.databaseState == .open(store) else { return then(Outcome()) }
             self.run(store, allowShell: false, then: then)
         }
         network.async {
@@ -853,55 +949,157 @@ public final class AppHost: ObservableObject {
                     Self.removeSQLiteFiles(atPath: staged)
                     bootstrap()
                 }
-                guard self.open == store, self.position()["bootstrap"] == "needed", self.pending() == 0 else { return giveUp() }
+                guard self.databaseState == .open(store), self.position()["bootstrap"] == "needed", self.pending() == 0 else { return giveUp() }
                 // The file is about to be another.
                 self.lender.letGo()
                 guard self.engine.open(database: staged) else { return giveUp() }
                 let state = self.position()
                 let validCursor = state["bootstrap"] == "ready" && Int(state["cursor"] ?? "") == cursor
                 let validIdentity = expectedIdentity.isEmpty || state["identity"] == expectedIdentity
-                guard validCursor && validIdentity, self.promoteShell(staged: staged, to: store.database) else {
-                    _ = self.engine.open(database: store.database)
-                    return giveUp()
+                guard validCursor && validIdentity else {
+                    if self.engine.open(database: store.database) {
+                        self.clearRetainedStagedShell()
+                        return giveUp()
+                    }
+                    let message = self.unavailableMessage(
+                        context: "Could not reopen local database after rejecting shell",
+                        engineError: self.engine.error()
+                    )
+                    self.enterUnavailable(message, retainingStagedShell: staged, then: then)
+                    return
                 }
-                self.draw()
-                self.widgetsChanged()
-                DispatchQueue.main.async { self.replaced?() }
-                // Hydrated and drawn; schedule an immediate catch-up pass from the shell's cursor.
-                then(Outcome(ok: true, pending: self.pending(), outdated: true, nextRelease: self.nextRelease()))
+                switch self.promoteShell(staged: staged, to: store.database) {
+                case .promoted:
+                    self.clearRetainedStagedShell()
+                    self.draw()
+                    self.widgetsChanged()
+                    DispatchQueue.main.async { self.replaced?() }
+                    // Hydrated and drawn; schedule an immediate catch-up pass from the shell's cursor.
+                    then(Outcome(ok: true, pending: self.pending(), outdated: true, nextRelease: self.nextRelease()))
+                case .rolledBack:
+                    self.clearRetainedStagedShell()
+                    return bootstrap()
+                case .unavailable(let message):
+                    self.enterUnavailable(message, retainingStagedShell: staged, then: then)
+                }
             }
         }
     }
 
-    private func promoteShell(staged: String, to target: String) -> Bool {
+    private func promoteShell(staged: String, to target: String) -> ShellPromotion {
         let fm = FileManager.default
         let backup = target + ".shell-backup.\(UUID().uuidString).tmp"
-        let hadTarget = fm.fileExists(atPath: target)
-        do {
-            if hadTarget {
-                try fm.moveItem(atPath: target, toPath: backup)
-                for suffix in Self.companions {
-                    try? fm.removeItem(atPath: target + suffix)
+        let allSuffixes = [""] + Self.companions
+        var backedUp: [String] = []
+        var backupCompleted = false
+
+        func undoRestored(_ restored: [String]) {
+            for suffix in restored.reversed() {
+                let source = target + suffix
+                let destination = backup + suffix
+                if fm.fileExists(atPath: source) {
+                    try? fm.moveItem(atPath: source, toPath: destination)
                 }
             }
-            try fm.moveItem(atPath: staged, toPath: target)
-            #if DEBUG
-            if hadTarget { DevelopmentEngine.carry(from: backup, to: target) }
-            #endif
+        }
+
+        func restoreBackup() -> Error? {
+            if backupCompleted {
+                do {
+                    // Remove the copied target file and any newly created target companions
+                    // before putting the original database and its companions back.
+                    for suffix in allSuffixes {
+                        let path = target + suffix
+                        if fm.fileExists(atPath: path) {
+                            try fm.removeItem(atPath: path)
+                        }
+                    }
+                } catch {
+                    return error
+                }
+            }
+            var restored: [String] = []
+            do {
+                for suffix in backedUp {
+                    try fm.moveItem(atPath: backup + suffix, toPath: target + suffix)
+                    restored.append(suffix)
+                }
+                return nil
+            } catch {
+                undoRestored(restored)
+                return error
+            }
+        }
+
+        func rollback(primaryError: String) -> ShellPromotion {
+            if let restoreError = restoreBackup() {
+                return .unavailable(unavailableMessage(
+                    context: "Could not restore local database after shell promotion failed",
+                    detail: restoreError.localizedDescription,
+                    engineError: primaryError
+                ))
+            }
             guard engine.open(database: target) else {
-                try? fm.removeItem(atPath: target)
-                if hadTarget { try? fm.moveItem(atPath: backup, toPath: target) }
-                return false
+                return .unavailable(unavailableMessage(
+                    context: "Could not reopen local database after shell promotion failed",
+                    detail: primaryError,
+                    engineError: engine.error()
+                ))
             }
             Self.removeSQLiteFiles(atPath: staged)
-            if hadTarget { Self.removeSQLiteFiles(atPath: backup) }
-            return true
-        } catch {
-            if !fm.fileExists(atPath: target), hadTarget, fm.fileExists(atPath: backup) {
-                try? fm.moveItem(atPath: backup, toPath: target)
-            }
-            return false
+            return .rolledBack
         }
+
+        do {
+            for suffix in allSuffixes {
+                let source = target + suffix
+                if fm.fileExists(atPath: source) {
+                    try fm.moveItem(atPath: source, toPath: backup + suffix)
+                    backedUp.append(suffix)
+                }
+            }
+            backupCompleted = true
+            // Copy rather than move so `staged` remains on disk if `engine.open(target)`
+            // fails and `NativeDatabase.open` rescues back to the previously open path.
+            try fm.copyItem(atPath: staged, toPath: target)
+            #if DEBUG
+            if backedUp.contains("") { DevelopmentEngine.carry(from: backup, to: target) }
+            #endif
+            guard engine.open(database: target) else {
+                return rollback(primaryError: engine.error())
+            }
+            Self.removeSQLiteFiles(atPath: staged)
+            if !backedUp.isEmpty { Self.removeSQLiteFiles(atPath: backup) }
+            return .promoted
+        } catch {
+            return rollback(primaryError: error.localizedDescription)
+        }
+    }
+
+    private func enterUnavailable(_ message: String, retainingStagedShell staged: String, then: @escaping (Outcome) -> Void) {
+        lender.letGo()
+        if let previous = retainedStagedShell, previous != staged {
+            Self.removeSQLiteFiles(atPath: previous)
+        }
+        retainedStagedShell = staged
+        databaseState = .unavailable(message)
+        report(message)
+        DispatchQueue.main.async { self.stream.stop() }
+        then(Outcome(ok: true, error: message))
+    }
+
+    private func clearRetainedStagedShell() {
+        guard let staged = retainedStagedShell else { return }
+        retainedStagedShell = nil
+        Self.removeSQLiteFiles(atPath: staged)
+    }
+
+    private func unavailableMessage(context: String, detail: String? = nil, engineError: String) -> String {
+        let trimmedEngine = engineError.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedEngine.isEmpty { return "\(context): \(trimmedEngine)" }
+        let trimmedDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedDetail.isEmpty { return "\(context): \(trimmedDetail)" }
+        return "\(context)."
     }
 
     // What SQLite keeps beside a database file.
@@ -932,7 +1130,7 @@ public final class AppHost: ObservableObject {
     // from the database now open, and shown together with the change, so
     // its rows are on screen before anything is fetched. Only a database
     // that has never synced has nothing to show yet.
-    private func arrive(at route: Route, another: Bool) {
+    private func arrive(at route: Route, another: Bool, recovered: Bool = false) {
         let drawn = engine.call("render", route.input()).flatMap { try? Node(json: $0) }
         let (pos, first) = opened()
         loadNoticesIfNeeded(from: pos)
@@ -941,11 +1139,16 @@ public final class AppHost: ObservableObject {
             // What another account's widgets showed goes at once.
             widgetsDue = false
             widgets?.forget()
-            widgets?.snapshots.give(to: open?.database ?? "")
+            widgets?.snapshots.give(to: databaseState.store?.database ?? "")
             widgetsChanged()
         }
         DispatchQueue.main.async {
             let fresh = another || self.root != route
+            if recovered {
+                self.status.error = ""
+                self.status.syncError = ""
+                self.undrawn = false
+            }
             self.root = route
             self.switched?()
             // Also when its first screen could not be drawn.
@@ -972,6 +1175,10 @@ public final class AppHost: ObservableObject {
 
     @discardableResult
     private func act(_ action: String, _ args: [String: String], _ values: [String: String], on route: Route) -> Bool {
+        if case .unavailable(let message) = databaseState {
+            report(message)
+            return false
+        }
         if engine.call("action", route.input(action: action, args: args, values: values)) != nil { return true }
         report()
         return false
@@ -979,6 +1186,7 @@ public final class AppHost: ObservableObject {
 
     /// The app's own account of where it is: cursor, pending, bootstrap, identity.
     private func position() -> [String: String] {
+        guard databaseState.unavailableMessage == nil else { return [:] }
         var fields: [String: String] = [:]
         for field in (engine.call("cursor", "") ?? "").split(separator: " ") {
             let pair = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -1015,6 +1223,10 @@ public final class AppHost: ObservableObject {
     // A screen that cannot be drawn keeps the last one that could, and the
     // reason is shown.
     private func draw(recordsChanged: Bool? = nil) {
+        if case .unavailable(let message) = databaseState {
+            report(message)
+            return
+        }
         let changed = recordsChanged ?? self.recordsChanged()
         if changed { DispatchQueue.main.async { self.changed?() } }
         // An engine that keeps nothing on the phone does not say.
@@ -1052,7 +1264,10 @@ public final class AppHost: ObservableObject {
     }
 
     private func report() {
-        let message = engine.error()
+        report(engine.error())
+    }
+
+    private func report(_ message: String) {
         DispatchQueue.main.async { self.say(message) }
     }
 
@@ -1066,6 +1281,10 @@ public final class AppHost: ObservableObject {
         let payload: [String: Any] = ["action": action, "id": id, "overrides": overrides]
         let input = Self.json(payload)
         thread.run {
+            if case .unavailable(let message) = self.databaseState {
+                self.report(message)
+                return
+            }
             guard let raw = self.engine.call("notices", input) else {
                 self.report()
                 return
@@ -1077,9 +1296,9 @@ public final class AppHost: ObservableObject {
                 }
             }
             self.draw()
-        }
-        if action == "retry" || action == "fork" {
-            schedule.request()
+            if action == "retry" || action == "fork" {
+                DispatchQueue.main.async { self.schedule.request() }
+            }
         }
     }
 
