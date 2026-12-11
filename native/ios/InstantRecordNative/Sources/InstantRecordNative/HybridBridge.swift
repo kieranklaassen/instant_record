@@ -10,7 +10,17 @@ enum HybridBridge {
     static let script = #"""
     (() => {
       if (window.instantRecordHybrid) return
-      const post = message => window.webkit.messageHandlers.instantRecordHybrid.postMessage(message)
+      const post = message => window.webkit?.messageHandlers?.instantRecordHybrid?.postMessage(message)
+      const isObject = value => !!value && typeof value === "object" && !Array.isArray(value)
+      const parseURL = value => {
+        if (typeof value !== "string" || !value.trim()) return null
+        try { return new URL(value, location.href) } catch { return null }
+      }
+      const compile = pattern => {
+        if (typeof pattern !== "string" || !pattern) return null
+        try { return new RegExp(pattern) } catch { return null }
+      }
+
       // What the page's elements say, put together. A toast is said once: its
       // element goes as it is read, so a page back from the cache is silent.
       const said = () => {
@@ -18,10 +28,14 @@ enum HybridBridge {
         document.querySelectorAll("[data-native]").forEach(el => {
           let part
           try { part = JSON.parse(el.getAttribute("data-native")) } catch { return }
+          if (!isObject(part)) return
           if (part.toast) el.remove()
-          Object.assign(all, part, { badges: { ...all.badges, ...part.badges } })
+          const badges = isObject(part.badges) ? { ...all.badges, ...part.badges } : all.badges
+          Object.assign(all, part, { badges })
         })
-        if (all.navbar && !all.navbar.title && !all.navbar.buttons?.some(button => button.inTitle)) all.navbar = { ...all.navbar, title: document.title }
+        if (isObject(all.navbar) && !all.navbar.title && !(Array.isArray(all.navbar.buttons) && all.navbar.buttons.some(button => button?.inTitle))) {
+          all.navbar = { ...all.navbar, title: document.title }
+        }
         return all
       }
 
@@ -70,11 +84,18 @@ enum HybridBridge {
       window.instantRecordHybrid = {
         gather() { last = ""; gather() },
         routes(patterns, drawn) {
-          places = patterns.map(place => ({ ...place, pattern: new RegExp(place.pattern) }))
-          here = drawn.map(pattern => new RegExp(pattern))
+          places = Array.isArray(patterns) ? patterns.flatMap(place => {
+            if (!isObject(place)) return []
+            const pattern = compile(place.pattern)
+            return pattern ? [{ ...place, pattern }] : []
+          }) : []
+          here = Array.isArray(drawn) ? drawn.map(compile).filter(Boolean) : []
         },
         back(can) { canGoBack = can; mark() },
-        click(selector) { document.querySelector(selector)?.click() },
+        click(selector) {
+          if (typeof selector !== "string" || !selector) return
+          try { document.querySelector(selector)?.click() } catch {}
+        },
         visit(url, replace) {
           if (window.Turbo?.visit) window.Turbo.visit(url, { action: replace ? "replace" : "advance" })
           else if (replace) location.replace(url)
@@ -97,26 +118,32 @@ enum HybridBridge {
       // Ahead of Turbo and Inertia, which would otherwise fetch the page.
       window.addEventListener("click", event => {
         const link = event.target?.closest?.("a[href]")
-        if (!link || event.defaultPrevented || event.button > 0 || link.dataset.turboMethod || link.dataset.method || link.hasAttribute("download")) return
-        if (link.getAttribute("href").startsWith("#") || !(opensNative(new URL(link.href)) || crosses(new URL(link.href)))) return
+        if (!link || event.defaultPrevented || event.button > 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || link.dataset.turboMethod || link.dataset.method || link.hasAttribute("download")) return
+        if (link.getAttribute("href")?.startsWith("#")) return
+        const url = parseURL(link.href)
+        if (!url || !(opensNative(url) || crosses(url))) return
         event.preventDefault()
         event.stopImmediatePropagation()
-        post({ type: "visit", url: link.href })
+        post({ type: "visit", url: url.href })
       }, true)
 
       document.addEventListener("turbo:before-visit", event => {
-        const url = new URL(event.detail.url, location.href)
-        if (!crosses(url)) return
+        const url = parseURL(event.detail?.url)
+        if (!url || !(opensNative(url) || crosses(url))) return
         event.preventDefault()
         post({ type: "visit", url: url.href })
       })
       document.addEventListener("turbo:before-fetch-response", event => {
-        const to = event.detail.fetchResponse?.header("X-Instant-Record-Location")
-        if (!to) return
+        const to = event.detail?.fetchResponse?.header?.("X-Instant-Record-Location")
+        const url = parseURL(to)
+        if (!url) return
         event.preventDefault()
-        const url = new URL(to)
-        if (same(url)) window.Turbo.visit(to)
-        else post({ type: "visit", url: to })
+        if (same(url) && !opensNative(url) && !crosses(url)) {
+          if (window.Turbo?.visit) window.Turbo.visit(url.href)
+          else location.assign(url.href)
+        } else {
+          post({ type: "visit", url: url.href })
+        }
       })
 
       mark()
