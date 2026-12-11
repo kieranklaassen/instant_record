@@ -227,6 +227,10 @@ final class ElementsTests: XCTestCase {
             node("scroll", props: ["axis": "horizontal"], children: [node("text", text: "H")]),
             node("scroll", children: [node("text", text: "V")]),
             node("grid", props: ["width": "-20"], children: [node("text", text: "Cell")]),
+            node("grid", props: ["axis": "vertical", "width": "120"], children: [node("text", text: "VCell")]),
+            node("grid", props: ["axis": "horizontal", "width": "120"], children: [node("text", text: "HCell 1"), node("text", text: "HCell 2")]),
+            node("grid", props: ["axis": "horizontal", "width": "-20"], children: [node("text", text: "HMin")]),
+            node("grid", props: ["axis": "horizontal", "width": "nan"], children: [node("text", text: "HNaN")]),
             node("pages", props: ["height": "nan"], children: [node("text", text: "Page 1")]),
             node("picture", props: ["url": "file:///etc/passwd", "height": "-10", "label": "Ignored"]),
             node("share", text: "Share", props: ["url": "javascript:alert(1)"]),
@@ -255,6 +259,26 @@ final class ElementsTests: XCTestCase {
             let renderer = ImageRenderer(content: view)
             XCTAssertNotNil(renderer.cgImage, "Failed to render element kind '\(item.kind)' (\(item.text))")
         }
+
+        let gridChildren = [
+            node("text", text: "One", props: ["with": "background red"]),
+            node("text", text: "Two", props: ["with": "background blue"]),
+        ]
+        let verticalGrid = ElementView(
+            node: node("grid", props: ["width": "150"], children: gridChildren),
+            route: route,
+            host: host
+        ).frame(width: 240, height: 120)
+        let horizontalGrid = ElementView(
+            node: node("grid", props: ["width": "150", "axis": "horizontal"], children: gridChildren),
+            route: route,
+            host: host
+        ).frame(width: 240, height: 120)
+        let verticalPixels = ImageRenderer(content: verticalGrid).cgImage?.dataProvider?.data as Data?
+        let horizontalPixels = ImageRenderer(content: horizontalGrid).cgImage?.dataProvider?.data as Data?
+        XCTAssertNotNil(verticalPixels)
+        XCTAssertNotNil(horizontalPixels)
+        XCTAssertNotEqual(verticalPixels, horizontalPixels)
     }
 
     @MainActor

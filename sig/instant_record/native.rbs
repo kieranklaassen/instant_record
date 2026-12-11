@@ -90,6 +90,7 @@ module InstantRecord
       def point: (String label, String value, ?series: String) -> InstantRecord::Native::Node
       def map_view: (?height: String) -> InstantRecord::Native::Node
       def pin: (String label, latitude: String, longitude: String) -> InstantRecord::Native::Node
+      def grid: (?width: String, ?axis: String) -> InstantRecord::Native::Node
       def disclosure: (String label, ?name: String) -> InstantRecord::Native::Node
       def local_value: (String name, ?String value) -> InstantRecord::Native::Node
       def local_set: (String name, String value) -> String

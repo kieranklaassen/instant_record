@@ -158,7 +158,119 @@ final class ModifiersTests: XCTestCase {
         XCTAssertEqual(Modified.alignment("unknown"), .center)
     }
 
+    // MARK: - detents
+
+    func testDetentsParsesPresetsFractionsHeightsAndIgnoresInvalidTokens() {
+        XCTAssertEqual(Modified.detents(""), [])
+        XCTAssertEqual(Modified.detents("   "), [])
+        XCTAssertEqual(Modified.detents("medium"), [.medium])
+        XCTAssertEqual(Modified.detents("large"), [.large])
+        XCTAssertEqual(Modified.detents("medium large"), [.medium, .large])
+        XCTAssertEqual(Modified.detents("0.35"), [.fraction(0.35)])
+        XCTAssertEqual(Modified.detents("1"), [.fraction(1)])
+        XCTAssertEqual(Modified.detents("1.5"), [.height(1.5)])
+        XCTAssertEqual(Modified.detents("280"), [.height(280)])
+        XCTAssertEqual(Modified.detents("0 -0.5 -100 nan inf -inf unknown small"), [])
+        XCTAssertEqual(
+            Modified.detents("medium bad 0 -5 nan inf 0.4 300 large"),
+            [.medium, .fraction(0.4), .height(300), .large]
+        )
+    }
+
+    // MARK: - corners
+
+    func testCornersParsesFourClockwiseRadiiClampsNegativeAndRejectsInvalidForms() {
+        XCTAssertEqual(
+            Modified.corners("10 20 30 40"),
+            RectangleCornerRadii(topLeading: 10, bottomLeading: 40, bottomTrailing: 30, topTrailing: 20)
+        )
+        XCTAssertEqual(
+            Modified.corners("-4 8 0 12.5"),
+            RectangleCornerRadii(topLeading: 0, bottomLeading: 12.5, bottomTrailing: 0, topTrailing: 8)
+        )
+
+        for nonFour in ["", "12", "-5", "10 20", "10 20 30", "10 20 30 40 50", "10 nan 30 40", "10 inf 30 40", "10 -inf 30 40", "10 bad 30 40"] {
+            XCTAssertNil(Modified.corners(nonFour), "Expected nil corners for \(nonFour)")
+        }
+    }
+
+    // MARK: - maskShape
+
+    func testMaskShapeParsesCapsuleCircleRoundedAndRejectsInvalidValues() {
+        XCTAssertEqual(Modified.maskShape("capsule"), .capsule)
+        XCTAssertEqual(Modified.maskShape("circle"), .circle)
+        XCTAssertEqual(Modified.maskShape("rounded"), .rounded(12))
+        XCTAssertEqual(Modified.maskShape("rounded 16"), .rounded(16))
+        XCTAssertEqual(Modified.maskShape("rounded 0"), .rounded(0))
+        XCTAssertEqual(Modified.maskShape("rounded -5"), .rounded(0))
+        XCTAssertEqual(Modified.maskShape("rounded 8.5"), .rounded(8.5))
+
+        for bad in ["", "   ", "star", "capsule 12", "circle 12", "rounded bad", "rounded nan", "rounded inf", "rounded -inf", "rounded 12 16"] {
+            XCTAssertNil(Modified.maskShape(bad), "Expected nil maskShape for \(bad)")
+        }
+    }
+
     // MARK: - Rendering edge cases
+
+    func testModifiedBodyAppliesDetentsUnevenCornersMonospacedTextAndMasksSafely() {
+        let cases = [
+            "detents medium large",
+            "detents 0.4 300",
+            "detents invalid 0 -1 nan",
+            "corner",
+            "corner 8",
+            "corner 16 16 0 0",
+            "corner -4 8 0 12",
+            "monospaced",
+            "monospaced-text",
+            "monospaced-text true",
+            "monospaced-text false",
+            "mask capsule",
+            "mask circle",
+            "mask rounded",
+            "mask rounded 10",
+            "mask rounded -4",
+            "mask unknown",
+        ]
+
+        for raw in cases {
+            let view = Text("012345")
+                .frame(width: 120, height: 48)
+                .background(Color.blue)
+                .modifier(Modified(list: Modified.parse(raw), act: { _ in }))
+            let renderer = ImageRenderer(content: view)
+            XCTAssertNotNil(renderer.cgImage, "Expected view to render for '\(raw)'")
+        }
+
+        func pixels(for style: String) -> Data? {
+            let box = Color.blue
+                .frame(width: 64, height: 64)
+                .modifier(Modified(list: Modified.parse(style), act: { _ in }))
+            return ImageRenderer(content: box).cgImage?.dataProvider?.data as Data?
+        }
+
+        let plain = pixels(for: "")
+        XCTAssertNotNil(plain)
+        XCTAssertEqual(plain, pixels(for: "mask unknown"))
+        XCTAssertNotEqual(plain, pixels(for: "mask circle"))
+        XCTAssertNotEqual(plain, pixels(for: "corner 24 0 0 0"))
+
+        func textPixels(for style: String) -> Data? {
+            let sample = Text("iiiWWW")
+                .font(.body)
+                .frame(width: 140, height: 32, alignment: .leading)
+                .modifier(Modified(list: Modified.parse(style), act: { _ in }))
+            return ImageRenderer(content: sample).cgImage?.dataProvider?.data as Data?
+        }
+
+        let proportional = textPixels(for: "")
+        let monospacedOn = textPixels(for: "monospaced-text")
+        XCTAssertNotNil(proportional)
+        XCTAssertNotNil(monospacedOn)
+        XCTAssertNotEqual(proportional, monospacedOn)
+        XCTAssertEqual(monospacedOn, textPixels(for: "monospaced-text true"))
+        XCTAssertEqual(proportional, textPixels(for: "monospaced-text false"))
+    }
 
     func testModifiedBodyAppliesValidAndEdgeCaseModifiersWithoutCrashing() {
         let styles = Modified.parse("""

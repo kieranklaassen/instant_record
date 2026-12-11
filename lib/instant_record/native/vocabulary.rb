@@ -22,6 +22,8 @@ module InstantRecord
       EFFECTS = %w[fade scale blur top bottom leading trailing].freeze
       FRAMES = %w[scale opacity rotate x y blur].freeze
       GESTURES = %w[drag swipe hold pinch turn taps pull].freeze
+      MASK_SHAPES = %w[capsule circle rounded].freeze
+      DETENTS = %w[medium large].freeze
       # What a style is while `when` does not hold. One that is not here
       # needs an `else`.
       RESTS = {
@@ -40,6 +42,9 @@ module InstantRecord
         action: "an action's name",
         color: "a colour",
         colors: "colours with spaces between",
+        corners: "a number, or four non-negative numbers (`topLeading topTrailing bottomTrailing bottomLeading`)",
+        mask: "`capsule`, `circle`, or `rounded` with an optional corner radius",
+        detents: "one or more of `medium`, `large`, a fraction up to `1`, or a height in points",
         curve: "`default`, `#{CURVES.join("`, `")}`, then seconds, bounce and `delay` with seconds",
         effects: "one or more of `#{EFFECTS.join("`, `")}`, or `none`",
         stagger: "its place, counted from 0, then the seconds between two",
@@ -97,6 +102,9 @@ module InstantRecord
         when :action then value.match?(/\A\S.*\z/)
         when :color then color?(value)
         when :colors then value.split.any? && value.split.all? { |one| color?(one) }
+        when :corners then corners?(value)
+        when :mask then mask?(value)
+        when :detents then detents?(value)
         when :words then (style.words + [style.usual].compact).include?(value)
         when :curve then curve?(value)
         when :effects then value == "none" || (value.split.any? && (value.split - EFFECTS).empty?)
@@ -137,8 +145,28 @@ module InstantRecord
 
       # Ruby's Float takes "1_000" and " 1", which Swift's Double does not.
       def number?(text) = text.match?(/\A-?(\d+(\.\d*)?|\.\d+)(e[-+]?\d+)?\z/)
+      def finite_number?(text) = number?(text) && text.to_f.finite?
       def seconds?(text) = number?(text.to_s) && text.to_f >= 0
       def color?(text) = COLORS.include?(text) || text.match?(/\A#\h{6}\z/)
+
+      def corners?(value)
+        parts = value.split
+        return finite_number?(value) if parts.size == 1
+
+        parts.size == 4 && parts.all? { |one| finite_number?(one) && one.to_f >= 0 }
+      end
+
+      def mask?(value)
+        parts = value.split
+        return MASK_SHAPES.include?(parts.first) if parts.size == 1
+
+        parts.size == 2 && parts.first == "rounded" && finite_number?(parts[1]) && parts[1].to_f >= 0
+      end
+
+      def detents?(value)
+        parts = value.split
+        parts.any? && parts.all? { |one| DETENTS.include?(one) || (finite_number?(one) && one.to_f > 0) }
+      end
 
       def curve?(value)
         words, delay = value.split(/ ?\bdelay /, 2)
@@ -229,6 +257,7 @@ module InstantRecord
         add.call "Text", :number, "tracking line-spacing"
         add.call "Text", :words, "case", words: "upper lower"
         add.call "Text", :none, "monospaced selectable"
+        add.call "Text", :flag, "monospaced-text"
         add.call "Text", :number, "scale", says: "the smallest it may shrink to"
         add.call "Text", :words, "truncate", words: "head middle", usual: "tail"
         add.call "Text", :words, "font-width", words: "compressed condensed expanded", usual: "standard"
@@ -243,10 +272,12 @@ module InstantRecord
 
         add.call "Look", :color, "color background"
         add.call "Look", :color, "tint border", optional: true
-        add.call "Look", :number, "corner shadow blur", optional: true
+        add.call "Look", :corners, "corner", optional: true
+        add.call "Look", :number, "shadow blur", optional: true
         add.call "Look", :number, "opacity"
         add.call "Look", :none, "glass material"
         add.call "Look", :words, "clip", words: "capsule circle", optional: true
+        add.call "Look", :mask, "mask"
         add.call "Look", :number, "saturation contrast brightness"
         add.call "Look", :number, "grayscale", optional: true
         add.call "Look", :number, "hue"
@@ -308,6 +339,7 @@ module InstantRecord
         add.call "Other", :text, "draggable subtitle"
         add.call "Other", :words, "scheme", words: "dark", usual: "light"
         add.call "Other", :none, "safe redacted private"
+        add.call "Other", :detents, "detents", says: "on a sheet"
 
         GENERATED.each do |name, params|
           values = params.map { |kind, words, optional| Style.new(name: name, kind: kind, words: words.split, optional: optional).freeze }

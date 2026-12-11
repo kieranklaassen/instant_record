@@ -626,4 +626,17 @@ class NativeScreenTest < ActiveSupport::TestCase
     node = InstantRecord::Native::Node.new("text").styled("bold").styled("label", "a\nb").styled("padding", "4")
     assert_equal "bold\nlabel a b\npadding 4", node.props["with"]
   end
+
+  test "a grid keeps its default width without an axis prop, and carries axis when given" do
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        grid { text "A" }
+        grid(width: "120", axis: "horizontal") { text "B" }
+      end
+    end
+
+    vertical, horizontal = screen.new.render.children
+    assert_equal ["grid", { "width" => "150" }], [vertical.kind, vertical.props]
+    assert_equal ["grid", { "width" => "120", "axis" => "horizontal" }], [horizontal.kind, horizontal.props]
+  end
 end
