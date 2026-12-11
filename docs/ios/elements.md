@@ -172,6 +172,178 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `redacted` | no value |
 | `private` | no value |
 
+### SwiftUI
+
+| Name | Value |
+|---|---|
+| `accessibility-activation-point` | values in order, with `-` for Swift's own: `zero`, `center`, `leading`, `trailing`, `top`, `bottom`, `topLeading`, `topTrailing`, `bottomLeading`, `bottomTrailing`; then nothing, `true` or `false` |
+| `accessibility-direct-touch` | values in order, with `-` for Swift's own: nothing, `true` or `false`; then `silentOnTouch`, `requiresActivation`, or nothing |
+| `accessibility-drag-point` | values in order, with `-` for Swift's own: `zero`, `center`, `leading`, `trailing`, `top`, `bottom`, `topLeading`, `topTrailing`, `bottomLeading`, `bottomTrailing`; then words |
+| `accessibility-drop-point` | values in order, with `-` for Swift's own: `zero`, `center`, `leading`, `trailing`, `top`, `bottom`, `topLeading`, `topTrailing`, `bottomLeading`, `bottomTrailing`; then words |
+| `accessibility-heading` | `unspecified`, `h1`, `h2`, `h3`, `h4`, `h5`, `h6` |
+| `accessibility-ignores-invert-colors` | nothing, `true` or `false` |
+| `accessibility-remove-traits` | `isButton`, `isHeader`, `isSelected`, `isLink`, `isSearchField`, `isImage`, `playsSound`, `isKeyboardKey`, `isStaticText`, `isSummaryElement`, `updatesFrequently`, `startsMediaSession`, `allowsDirectInteraction`, `causesPageTurn`, `isModal`, `isToggle`, `isTabBar` |
+| `accessibility-responds-to-user-interaction` | values in order, with `-` for Swift's own: nothing, `true` or `false`; then nothing, `true` or `false` |
+| `accessibility-scroll-status` | words |
+| `accessibility-shows-large-content-viewer` | no value |
+| `accessibility-sort-priority` | a number |
+| `accessibility-text-content-type` | `plain`, `console`, `fileSystem`, `messaging`, `narrative`, `sourceCode`, `spreadsheet`, `wordProcessing` |
+| `allowed-dynamic-range` | `standard`, `constrainedHigh`, `high` |
+| `allows-tightening` | nothing, `true` or `false` |
+| `allows-window-activation-events` | nothing, `true` or `false` |
+| `arrangement-view-style` | `split`, `overlay`, `automatic` |
+| `assistive-access-navigation-icon` | words |
+| `background-extension-effect` | nothing, `true` or `false` |
+| `background-style` | a colour |
+| `badge-prominence` | `decreased`, `standard`, `increased` |
+| `baseline-offset` | a number |
+| `button-border-shape` | `automatic`, `capsule`, `roundedRectangle`, `circle` |
+| `button-repeat-behavior` | `automatic`, `enabled`, `disabled` |
+| `button-sizing` | `automatic`, `flexible`, `fitted` |
+| `color-multiply` | a colour |
+| `compositing-group` | no value |
+| `container-background` | values in order, with `-` for Swift's own: a colour; then `navigation`, `navigationSplitView` |
+| `container-corner-offset` | values in order, with `-` for Swift's own: `top`, `leading`, `bottom`, `trailing`, `all`, `horizontal`, `vertical`; then nothing, `true` or `false` |
+| `control-group-style` | `palette`, `automatic`, `navigation`, `menu`, `compactMenu` |
+| `date-picker-style` | `wheel`, `automatic`, `graphical`, `compact` |
+| `default-adaptable-tab-bar-placement` | `automatic`, `tabBar`, `sidebar`, or nothing |
+| `default-hover-effect` | `automatic`, `highlight`, `lift` |
+| `default-tab-bar-placement` | `automatic`, `tabBar`, `sidebar` |
+| `defers-system-gestures` | `top`, `leading`, `bottom`, `trailing`, `all`, `horizontal`, `vertical` |
+| `delete-disabled` | nothing, `true` or `false` |
+| `disclosure-group-style` | `automatic` |
+| `drawing-group` | values in order, with `-` for Swift's own: nothing, `true` or `false`; then `nonLinear`, `linear`, `extendedLinear`, or nothing |
+| `file-dialog-browser-options` | `enumeratePackages`, `includeHiddenFiles`, `displayFileExtensions` |
+| `file-dialog-confirmation-label` | words |
+| `file-dialog-customization-id` | words |
+| `file-dialog-imports-unresolved-aliases` | nothing, `true` or `false` |
+| `file-dialog-message` | words |
+| `file-exporter-filename-label` | words |
+| `find-disabled` | nothing, `true` or `false` |
+| `flips-for-right-to-left-layout-direction` | nothing, `true` or `false` |
+| `focus-effect-disabled` | nothing, `true` or `false` |
+| `focusable` | values in order, with `-` for Swift's own: nothing, `true` or `false`; then `activate`, `edit`, `automatic` |
+| `form-style` | `columns`, `grouped`, `automatic` |
+| `gauge-style` | `accessoryCircularCapacity`, `linearCapacity`, `accessoryLinear`, `accessoryLinearCapacity`, `automatic`, `accessoryCircular` |
+| `glass-effect-transition` | `matchedGeometry`, `materialize`, `identity` |
+| `grid-cell-anchor` | `zero`, `center`, `leading`, `trailing`, `top`, `bottom`, `topLeading`, `topTrailing`, `bottomLeading`, `bottomTrailing` |
+| `grid-cell-columns` | a whole number |
+| `grid-cell-unsized-axes` | `horizontal`, `vertical` |
+| `grid-column-alignment` | `leading`, `center`, `trailing`, `listRowSeparatorLeading`, `listRowSeparatorTrailing` |
+| `group-box-style` | `automatic` |
+| `hand-gesture-shortcut` | values in order, with `-` for Swift's own: `primaryAction`; then nothing, `true` or `false` |
+| `header-prominence` | `standard`, `increased` |
+| `hover-effect` | values in order, with `-` for Swift's own: `automatic`, `highlight`, `lift`, or nothing; then nothing, `true` or `false` |
+| `hover-effect-disabled` | nothing, `true` or `false` |
+| `image-scale` | `small`, `medium`, `large` |
+| `index-view-style` | `page` |
+| `inspector-column-width` | values in order, with `-` for Swift's own: a number, or nothing; then a number; then a number, or nothing |
+| `interactive-dismiss-disabled` | nothing, `true` or `false` |
+| `invalidatable-content` | nothing, `true` or `false` |
+| `kerning` | a number |
+| `label-icon-to-title-spacing` | a number |
+| `label-reserved-icon-width` | a number |
+| `label-style` | `automatic`, `iconOnly`, `titleAndIcon`, `titleOnly` |
+| `labeled-content-style` | `automatic` |
+| `labels-visibility` | `automatic`, `visible`, `hidden` |
+| `layout-direction-behavior` | `fixed`, `mirrors` |
+| `list-item-tint` | a colour |
+| `list-row-separator-tint` | values in order, with `-` for Swift's own: a colour; then `top`, `bottom`, `all`, or nothing |
+| `list-row-spacing` | a number |
+| `list-section-index-visibility` | `automatic`, `visible`, `hidden` |
+| `list-section-margins` | values in order, with `-` for Swift's own: `top`, `leading`, `bottom`, `trailing`, `all`, `horizontal`, `vertical`, or nothing; then a number |
+| `list-section-separator` | values in order, with `-` for Swift's own: `automatic`, `visible`, `hidden`; then `top`, `bottom`, `all`, or nothing |
+| `list-section-separator-tint` | values in order, with `-` for Swift's own: a colour; then `top`, `bottom`, `all`, or nothing |
+| `list-section-spacing` | a number |
+| `luminance-to-alpha` | no value |
+| `material-active-appearance` | `automatic`, `active`, `matchWindow` |
+| `menu-action-dismiss-behavior` | `automatic`, `enabled`, `disabled` |
+| `menu-indicator` | `automatic`, `visible`, `hidden` |
+| `menu-order` | `automatic`, `priority`, `fixed` |
+| `menu-style` | `button`, `automatic` |
+| `move-disabled` | nothing, `true` or `false` |
+| `navigation-bar-back-button-hidden` | nothing, `true` or `false` |
+| `navigation-bar-title-display-mode` | `automatic`, `inline`, `large` |
+| `navigation-link-indicator-visibility` | `automatic`, `visible`, `hidden` |
+| `navigation-split-view-column-width` | values in order, with `-` for Swift's own: a number, or nothing; then a number; then a number, or nothing |
+| `navigation-split-view-style` | `balanced`, `prominentDetail`, `automatic` |
+| `on-open-url` | nothing, `true` or `false` |
+| `overlay-arrangement-edge` | `top`, `bottom` |
+| `palette-selection-effect` | `automatic`, `custom` |
+| `persistent-system-overlays` | `automatic`, `visible`, `hidden` |
+| `position` | values in order, with `-` for Swift's own: a number, or nothing; then a number, or nothing |
+| `preferred-color-scheme` | `light`, `dark` |
+| `presentation-background` | a colour |
+| `presentation-background-interaction` | `automatic`, `enabled`, `disabled` |
+| `presentation-content-interaction` | `automatic`, `resizes`, `scrolls` |
+| `presentation-corner-radius` | a number |
+| `presentation-drag-indicator` | `automatic`, `visible`, `hidden` |
+| `presentation-placement` | `automatic`, `leading`, `center`, `trailing` |
+| `presentation-sizing` | `form`, `page`, `fitted`, `automatic` |
+| `progress-view-style` | `linear`, `circular`, `automatic` |
+| `replace-disabled` | nothing, `true` or `false` |
+| `safe-area-padding` | values in order, with `-` for Swift's own: `top`, `leading`, `bottom`, `trailing`, `all`, `horizontal`, `vertical`, or nothing; then a number, or nothing |
+| `scene-padding` | values in order, with `-` for Swift's own: `minimum`; then `top`, `leading`, `bottom`, `trailing`, `all`, `horizontal`, `vertical`, or nothing |
+| `scroll-bounce-behavior` | values in order, with `-` for Swift's own: `automatic`, `always`, `basedOnSize`; then `horizontal`, `vertical`, or nothing |
+| `scroll-clip-disabled` | nothing, `true` or `false` |
+| `scroll-content-background` | `automatic`, `visible`, `hidden` |
+| `scroll-disabled` | nothing, `true` or `false` |
+| `scroll-edge-effect-hidden` | values in order, with `-` for Swift's own: nothing, `true` or `false`; then `top`, `leading`, `bottom`, `trailing`, `all`, `horizontal`, `vertical`, or nothing |
+| `scroll-edge-effect-style` | values in order, with `-` for Swift's own: `automatic`, `hard`, `soft`; then `top`, `leading`, `bottom`, `trailing`, `all`, `horizontal`, `vertical` |
+| `scroll-indicators-flash` | nothing, `true` or `false` |
+| `search-completion` | words |
+| `search-dictation-behavior` | `automatic` |
+| `search-presentation-toolbar-behavior` | `automatic`, `avoidHidingContent` |
+| `search-suggestions` | values in order, with `-` for Swift's own: `automatic`, `visible`, `hidden`; then `menu`, `content` |
+| `search-toolbar-behavior` | `automatic`, `minimize` |
+| `section-index-label` | words |
+| `selection-disabled` | nothing, `true` or `false` |
+| `slider-thumb-visibility` | `automatic`, `visible`, `hidden` |
+| `speech-adjusted-pitch` | a number |
+| `speech-always-includes-punctuation` | nothing, `true` or `false` |
+| `speech-announcements-queued` | nothing, `true` or `false` |
+| `speech-spells-out-characters` | nothing, `true` or `false` |
+| `split-arrangement-fixed-layout-size` | values in order, with `-` for Swift's own: nothing, `true` or `false`; then nothing, `true` or `false` |
+| `split-arrangement-layout-ratio` | values in order, with `-` for Swift's own: a number, or nothing; then a number, or nothing; then a number, or nothing; then a number, or nothing; then a number, or nothing; then a number, or nothing |
+| `split-arrangement-layout-size` | values in order, with `-` for Swift's own: a number, or nothing; then a number, or nothing; then a number, or nothing; then a number, or nothing; then a number, or nothing; then a number, or nothing |
+| `spring-loading-behavior` | `automatic`, `enabled`, `disabled` |
+| `submit-scope` | nothing, `true` or `false` |
+| `swipe-actions-container` | no value |
+| `symbol-color-rendering-mode` | `flat`, `gradient` |
+| `symbol-effects-removed` | nothing, `true` or `false` |
+| `symbol-variable-value-mode` | `color`, `draw` |
+| `symbol-variant` | `none`, `circle`, `square`, `rectangle`, `fill`, `slash` |
+| `tab-bar-minimize-behavior` | `automatic`, `onScrollDown`, `onScrollUp`, `never` |
+| `tab-view-search-activation` | `automatic`, `searchTabSelection` |
+| `table-column-headers` | `automatic`, `visible`, `hidden` |
+| `table-style` | `inset`, `automatic` |
+| `text-editor-style` | `automatic`, `plain` |
+| `text-field-style` | `automatic`, `bordered`, `plain` |
+| `text-input-border-shape` | `automatic`, `capsule`, `roundedRectangle` |
+| `text-input-formatting-control-visibility` | values in order, with `-` for Swift's own: `automatic`, `visible`, `hidden`; then `contextMenu`, `inputAssistant`, `all` |
+| `text-scale` | values in order, with `-` for Swift's own: `secondary`; then nothing, `true` or `false` |
+| `text-selection-affinity` | `automatic`, `upstream`, `downstream` |
+| `toggle-style` | `button`, `automatic`, `switch` |
+| `toolbar-background` | values in order, with `-` for Swift's own: a colour; then `automatic`, `bottomBar`, `navigationBar`, `tabBar`, `statusBar` |
+| `toolbar-background-visibility` | values in order, with `-` for Swift's own: `automatic`, `visible`, `hidden`; then `automatic`, `bottomBar`, `navigationBar`, `tabBar`, `statusBar` |
+| `toolbar-color-scheme` | values in order, with `-` for Swift's own: `light`, `dark`; then `automatic`, `bottomBar`, `navigationBar`, `tabBar`, `statusBar` |
+| `toolbar-minimization-behavior` | values in order, with `-` for Swift's own: `automatic`, `onScrollDown`, `onScrollUp`, `never`; then `automatic`, `bottomBar`, `navigationBar`, `tabBar`, `statusBar` |
+| `toolbar-minimization-restoration` | values in order, with `-` for Swift's own: `automatic`, `atScrollEdge`; then `automatic`, `bottomBar`, `navigationBar`, `tabBar`, `statusBar` |
+| `toolbar-minimization-safe-area-adjustment` | values in order, with `-` for Swift's own: `automatic`, `enabled`, `disabled`; then `automatic`, `bottomBar`, `navigationBar`, `tabBar`, `statusBar` |
+| `toolbar-role` | `automatic`, `navigationStack`, `browser`, `editor` |
+| `toolbar-title-alignment` | `automatic`, `leading`, `center` |
+| `toolbar-title-display-mode` | `automatic`, `large`, `inlineLarge`, `inline` |
+| `toolbar-vertical-behavior` | `automatic`, `disabled` |
+| `toolbar-vertical-compression-behavior` | `automatic`, `prefersToolbarItems`, `prefersTabBar` |
+| `toolbar-visibility` | values in order, with `-` for Swift's own: `automatic`, `visible`, `hidden`; then `automatic`, `bottomBar`, `navigationBar`, `tabBar`, `statusBar` |
+| `type-select-equivalent` | words |
+| `typesetting-language` | values in order, with `-` for Swift's own: `automatic`; then nothing, `true` or `false` |
+| `unredacted` | no value |
+| `window-toolbar-full-screen-visibility` | `automatic` |
+| `writing-direction` | `layoutBased`, `contentBased` |
+| `writing-tools-affordance-visibility` | `automatic`, `visible`, `hidden` |
+| `writing-tools-behavior` | `automatic`, `complete`, `limited`, `disabled` |
+
 <!-- /styles -->
 
 Colours are `tint`, `ink`, `muted`, `accent`, `surface`, `page`, `fill`, a system colour by its name, or `#RRGGBB`.

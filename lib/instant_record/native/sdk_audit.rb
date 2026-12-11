@@ -31,6 +31,7 @@ module InstantRecord
       PARTS = {
         "styled" => "native/ios/InstantRecordNative/Sources/InstantRecordNative/Modifiers.swift",
         "motion" => "native/ios/InstantRecordNative/Sources/InstantRecordNative/Motion.swift",
+        "generated" => "native/ios/InstantRecordNative/Sources/InstantRecordNative/GeneratedModifiers.swift",
         "capability" => "native/ios/InstantRecordNative/Sources/InstantRecordNative/StandardCapabilities.swift",
         "page" => "app/helpers/instant_record/native_helper.rb"
       }.freeze
@@ -83,15 +84,27 @@ module InstantRecord
       module Extraction
         module_function
 
+        # The graphs of SwiftUI as an SDK's `swift-symbolgraph-extract` left them
+        # in `dir`, or those of the Xcode that is selected. nil with neither.
+        def graphs(dir = nil)
+          return read(dir) if dir
+
+          simulator = xcrun("--sdk", "iphonesimulator", "--show-sdk-path") or return
+          Dir.mktmpdir do |out|
+            %w[SwiftUI SwiftUICore].each { |name| extract(name, simulator, out) }
+            read(out)
+          end
+        end
+
+        # Apple writes them in UTF-8, whatever the shell's language is.
+        def read(dir) = Dir[File.join(dir, "*.symbols.json")].sort.map { |file| JSON.parse(File.read(file, encoding: "UTF-8")) }
+
         # nil where there is no Xcode.
         def call
           simulator = xcrun("--sdk", "iphonesimulator", "--show-sdk-path") or return
           # The device's SDK holds frameworks the simulator's lacks.
           sdks = [simulator, xcrun("--sdk", "iphoneos", "--show-sdk-path")].compact
-          graphs = Dir.mktmpdir do |dir|
-            %w[SwiftUI SwiftUICore].each { |name| extract(name, simulator, dir) }
-            Dir[File.join(dir, "*.symbols.json")].sort.map { |file| JSON.parse(File.read(file)) }
-          end
+          graphs = self.graphs
           found = Symbols.new(
             views: Graph.views(graphs), modifiers: Graph.modifiers(graphs),
             frameworks: sdks.flat_map { |sdk| frameworks(sdk) }.uniq.sort,
@@ -213,14 +226,17 @@ module InstantRecord
 
         # Where Vocabulary and the Swift differ, as sentences.
         def vocabulary
-          drawn = (styled + read(PARTS.fetch("motion"))[/static let names: Set<String> = \[(.*?)\]/m, 1].scan(/"([^"]+)"/).flatten).uniq
+          drawn = (styled + listed("motion") + listed("generated")).uniq
           (Vocabulary.names - drawn).map { |name| "styled #{name} is in vocabulary.rb, and no Swift draws it" } +
             (drawn - Vocabulary.names).map { |name| "styled #{name} is drawn, and is not in vocabulary.rb" }
         end
 
         private
 
-        def read(path) = File.read(File.join(@root, path))
+        # The names a Swift file lists as its own.
+        def listed(part) = read(PARTS.fetch(part))[/static let names: Set<String> = \[(.*?)\]/m, 1].to_s.scan(/"([^"]+)"/).flatten
+
+        def read(path) = File.read(File.join(@root, path), encoding: "UTF-8")
 
         def ruby_methods(path)
           read(path).split(/^\s+private$/).first.scan(/^\s+def ([a-z]\w*[?]?)/).flatten
@@ -234,7 +250,7 @@ module InstantRecord
         end
 
         def swift
-          @swift ||= Dir[File.join(@root, "native/ios/InstantRecordNative/Sources/InstantRecordNative/*.swift")].sort.map { |file| File.read(file).gsub(%r{^\s*//.*$}, "") }.join("\n")
+          @swift ||= Dir[File.join(@root, "native/ios/InstantRecordNative/Sources/InstantRecordNative/*.swift")].sort.map { |file| File.read(file, encoding: "UTF-8").gsub(%r{^\s*//.*$}, "") }.join("\n")
         end
       end
 
@@ -303,7 +319,7 @@ module InstantRecord
         if !check
           FileUtils.mkdir_p(File.dirname(page))
           File.write(page, text)
-        elsif !File.exist?(page) || File.read(page) != text
+        elsif !File.exist?(page) || File.read(page, encoding: "UTF-8") != text
           bad << "#{PAGE} is out of date: run rake native:audit"
         end
         bad += styles(root, check)
@@ -317,7 +333,7 @@ module InstantRecord
         page = File.join(root, STYLES_PAGE)
         return [] unless File.exist?(page)
 
-        was = File.read(page)
+        was = File.read(page, encoding: "UTF-8")
         now = was.sub(/#{Regexp.escape(STYLES_FROM)}.*#{Regexp.escape(STYLES_TO)}/m) { styles_table }
         File.write(page, now) unless check
         found = Sources.new(root).vocabulary

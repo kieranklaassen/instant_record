@@ -1,0 +1,202 @@
+require "json"
+require_relative "sdk_audit"
+
+module InstantRecord
+  module Native
+    # Writes the plain-value half of the SwiftUI mapping from the SDK's symbol
+    # graphs, so that no one types it twice:
+    #
+    #   bundle exec rake native:generate
+    #
+    # A modifier is written when one form of it needs nothing but numbers,
+    # words, colours, yes or no, and names Apple already gave (`.automatic`).
+    # What takes a closure, a binding or a view needs a Ruby shape somebody
+    # designs, and stays where coverage.yml put it.
+    #
+    # A development tool: the phone never holds this file.
+    module SdkGenerate
+      # One parameter of a form. `label` is nil for `_`, and `members` are the
+      # names a :choice takes, each with the iOS it arrived in.
+      Param = Struct.new(:label, :type, :kind, :default, :members, :protocol, keyword_init: true) do
+        def required? = default.nil?
+      end
+
+      # One modifier as it will be written: the parameters Ruby may give, in order.
+      Modifier = Struct.new(:name, :style, :params, :since, :declaration, keyword_init: true)
+
+      NUMBERS = %w[CGFloat Double Float TimeInterval].freeze
+      WORDS = %w[String Text StringProtocol].freeze
+
+      # The package's own iOS. What is newer than this is asked for at run time.
+      FLOOR = 17.0
+
+      # Reads signatures and static members out of parsed graphs.
+      class Reader
+        def initialize(graphs)
+          @symbols = SdkAudit::Graph.symbols(graphs).select { |one| %w[public open].include?(one["accessLevel"]) && !SdkAudit::Graph.gone?(one) }
+        end
+
+        # View's methods by name, every form that is not on its way out.
+        def forms
+          @forms ||= @symbols.select { |one| one.dig("kind", "identifier") == "swift.method" && one["pathComponents"].size == 2 && one["pathComponents"].first == "View" }
+            .reject { |one| one["pathComponents"].last.start_with?("_") }
+            .group_by { |one| one["pathComponents"].last[/\A[^(]+/] }
+        end
+
+        # What `.name` can mean where `type` is wanted: an enum's cases and the
+        # static properties that are of the type itself.
+        def members(type)
+          @members ||= statics
+          @members.fetch(type, {})
+        end
+
+        def since(symbol)
+          found = symbol.fetch("availability", []).find { |one| one["domain"] == "iOS" }
+          found && found["introduced"] ? "#{found['introduced']['major']}.#{found['introduced']['minor'] || 0}".to_f : 0.0
+        end
+
+        def declaration(symbol) = symbol.fetch("declarationFragments").map { |one| one["spelling"] }.join.gsub(/\s+/, " ").strip
+
+        private
+
+        def statics
+          @symbols.each_with_object(Hash.new { |all, type| all[type] = {} }) do |one, found|
+            kind = one.dig("kind", "identifier")
+            next unless %w[swift.enum.case swift.type.property].include?(kind)
+
+            *owner, name = one["pathComponents"]
+            type = owner.join(".")
+            next if name.start_with?("_") || name.include?("(") || type.empty?
+
+            if kind == "swift.type.property"
+              # `static var glass: GlassButtonStyle` on a protocol is that
+              # protocol's `.glass`; on a type it counts when it is the type.
+              of = declaration(one)[/\b#{Regexp.escape(name)}: ([\w.]+)/, 1]
+              bound = one.dig("swiftExtension", "constraints").to_a.any? { |rule| rule["lhs"] == "Self" }
+              next unless bound || [type, owner.last, "Self"].include?(of)
+            end
+            found[type][name] = since(one)
+          end
+        end
+      end
+
+      # One signature, as parameters Ruby can or cannot give.
+      class Signature
+        def initialize(reader, symbol)
+          @reader = reader
+          @symbol = symbol
+          @text = reader.declaration(symbol)
+          @generics = generics
+        end
+
+        def params
+          inside = between(@text.index("(", @text.index(/\bfunc /)), "(", ")")
+          split(inside).map { |one| param(one) }
+        end
+
+        private
+
+        def param(text)
+          names, type = text.split(":", 2)
+          type, default = split(type, "=").map(&:strip)
+          label = names.split.reject { |word| word.start_with?("@") }.first
+          built = Param.new(label: (label unless label == "_"), type: type, default: default)
+          kind_of(built)
+        end
+
+        def kind_of(param)
+          bare = param.type.sub(/\A(@\w+(\([^)]*\))? )+/, "").delete_suffix("...").delete_suffix("?")
+          return param.tap { |p| p.kind = :closure } if bare.include?("->")
+
+          wanted = bare.delete_prefix("some ").delete_prefix("any ")
+          constraint = @generics[wanted] || (wanted if bare.start_with?("some ", "any "))
+          param.kind, param.members, param.protocol =
+            if constraint then constrained(constraint)
+            elsif wanted == "Bool" then :flag
+            elsif wanted == "Int" then :whole
+            elsif NUMBERS.include?(wanted) then :number
+            elsif WORDS.include?(wanted) then :text
+            elsif wanted == "Color" then :color
+            elsif wanted == "Angle" then :degrees
+            elsif !@reader.members(wanted).empty? then [:choice, @reader.members(wanted)]
+            else :designed
+            end
+          param.type = bare
+          param
+        end
+
+        # A generic or `some` parameter, by what it must be.
+        def constrained(protocol)
+          return :text if protocol == "StringProtocol"
+          return :color if protocol == "ShapeStyle"
+
+          members = @reader.members(protocol)
+          members.empty? ? :designed : [:choice, members, true]
+        end
+
+        def generics
+          list = @text[/\bfunc \w+<(.*?)>\(/, 1].to_s
+          found = list.split(",").map(&:strip).to_h { |one| one.split(":", 2).map(&:strip).then { |name, rule| [name, rule] } }
+          @text[/ where (.*)\z/, 1].to_s.split(",").each do |rule|
+            name, protocol = rule.split(":", 2).map(&:strip)
+            found[name] = protocol if protocol && found.key?(name)
+          end
+          found
+        end
+
+        # The text between the bracket at `from` and the one that closes it.
+        def between(from, open, shut)
+          depth = 0
+          (from...@text.length).each do |at|
+            depth += 1 if @text[at] == open
+            depth -= 1 if @text[at] == shut
+            return @text[(from + 1)...at] if depth.zero?
+          end
+          ""
+        end
+
+        # At the commas (or `by`) that no bracket holds. "->" closes nothing.
+        def split(text, by = ",")
+          depth = 0
+          parts = [+""]
+          text.to_s.each_char.with_index do |char, at|
+            depth += 1 if "([<".include?(char)
+            depth -= 1 if ")]".include?(char) || (char == ">" && text[at - 1] != "-")
+            depth.zero? && char == by ? parts << +"" : parts.last << char
+          end
+          parts.map(&:strip).reject(&:empty?)
+        end
+      end
+
+      module_function
+
+      # "scrollEdgeEffectStyle" is `styled("scroll-edge-effect-style")`.
+      def style(name) = name.gsub(/([a-z\d])([A-Z])/, '\1-\2').downcase
+
+      # The richest form Ruby can give, or nil. Parameters it cannot give must
+      # have a default of Swift's, and are left to it.
+      def modifier(reader, name, forms)
+        usable = forms.filter_map do |symbol|
+          params = whole_words(Signature.new(reader, symbol).params) or next
+          given, left = params.partition { |one| !%i[closure designed].include?(one.kind) }
+          next if left.any?(&:required?) || (given.empty? && !left.empty?) || given.count(&:protocol) > 1
+
+          Modifier.new(name: name, style: style(name), params: given, since: reader.since(symbol), declaration: reader.declaration(symbol))
+        end
+        # The oldest iOS wins a tie, so that a modifier works on the most phones.
+        usable.min_by { |one| [-one.params.size, one.since, one.declaration.length] }
+      end
+
+      # Words with spaces can only come last. What follows one is left to its
+      # default, and a form that has none for it is not written.
+      def whole_words(params)
+        at = params.index { |one| one.kind == :text }
+        return params unless at
+
+        params[(at + 1)..].all? { |one| !one.required? } ? params[..at] : nil
+      end
+    end
+  end
+end
+
+require_relative "sdk_generate/writer"

@@ -58,7 +58,7 @@ class NativeSdkAuditTest < ActiveSupport::TestCase
     assert_includes File.read(File.join(ROOT, Audit::STYLES_PAGE)), Audit.styles_table, "run rake native:audit"
     in_a_copy do |root|
       FileUtils.mkdir_p(File.join(root, "docs/ios"))
-      Audit::PARTS.values_at("styled", "motion").each do |path|
+      Audit::PARTS.values_at("styled", "motion", "generated").each do |path|
         FileUtils.mkdir_p(File.join(root, File.dirname(path)))
         FileUtils.cp(File.join(ROOT, path), File.join(root, path))
       end

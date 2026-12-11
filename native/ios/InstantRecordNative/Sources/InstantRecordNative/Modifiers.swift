@@ -380,7 +380,7 @@ struct Modified: ViewModifier {
         case "keyboard": keyboard(view, value)
         case "safe": view.ignoresSafeArea()
         case "help": view.help(value)
-        default: view
+        default: GeneratedModifiers.apply(name, value, to: view, theme: theme)
         }
     }
 

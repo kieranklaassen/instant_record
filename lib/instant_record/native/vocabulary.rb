@@ -1,3 +1,5 @@
+require_relative "vocabulary_generated"
+
 module InstantRecord
   module Native
     # Every name `styled` takes and what its value may be. The tests, the
@@ -9,9 +11,10 @@ module InstantRecord
     module Vocabulary
       # `words` are those Swift looks for, and `usual` the one that stands for
       # its default. `optional` is true where the value may be left out.
-      Style = Struct.new(:name, :group, :kind, :words, :usual, :optional, :says, keyword_init: true)
+      # `values` are those of a style that takes more than one, each a Style.
+      Style = Struct.new(:name, :group, :kind, :words, :usual, :optional, :says, :values, keyword_init: true)
 
-      GROUPS = ["Text", "Room", "Look", "Behaviour", "Motion", "Lists", "Spoken", "Typing", "Other"].freeze
+      GROUPS = ["Text", "Room", "Look", "Behaviour", "Motion", "Lists", "Spoken", "Typing", "Other", "SwiftUI"].freeze
 
       COLORS = %w[tint ink primary muted secondary accent surface page fill red orange yellow green mint teal cyan blue indigo purple pink brown gray white black clear].freeze
       PLACES = %w[leading trailing top bottom topLeading topTrailing bottomLeading bottomTrailing].freeze
@@ -47,6 +50,7 @@ module InstantRecord
         when: "a local's name, its value, a style and its value, and `else` with another",
         key: "one character, pressed with Command, or `return` or `escape`",
         gesture: "written by the `on_` methods",
+        given: "values in order, with `-` for Swift's own",
         words: "one of"
       }.freeze
 
@@ -72,6 +76,8 @@ module InstantRecord
 
       # As docs/ios/elements.md says it.
       def takes(style)
+        return "#{KINDS.fetch(:given)}: #{style.values.map { |one| takes(one) }.join("; then ")}" if style.kind == :given
+
         said = style.kind == :words ? (style.words + [style.usual].compact).map { |word| "`#{word}`" }.join(", ") : KINDS.fetch(style.kind)
         style.optional && !%i[none flag].include?(style.kind) ? "#{said}, or nothing" : said
       end
@@ -101,6 +107,18 @@ module InstantRecord
         when :shown then value.match?(/\A\S+( \S.*)?\z/)
         when :gesture then gesture?(value)
         when :key then value.length == 1 || %w[return escape].include?(value)
+        when :given then given?(style.values, value)
+        end
+      end
+
+      # "soft top", each word as its place takes it. Words come last and may
+      # hold spaces.
+      def given?(values, value)
+        words = value.split(" ", values.size)
+        values.each_with_index.all? do |one, at|
+          next one.optional if words[at].nil? || words[at] == "-"
+
+          fits?(one, words[at])
         end
       end
 
@@ -290,6 +308,16 @@ module InstantRecord
         add.call "Other", :text, "draggable subtitle"
         add.call "Other", :words, "scheme", words: "dark", usual: "light"
         add.call "Other", :none, "safe redacted private"
+
+        GENERATED.each do |name, params|
+          values = params.map { |kind, words, optional| Style.new(name: name, kind: kind, words: words.split, optional: optional).freeze }
+          found[name] =
+            case values.size
+            when 0 then Style.new(name: name, group: "SwiftUI", kind: :none, words: [], optional: true).freeze
+            when 1 then Style.new(**values.first.to_h, group: "SwiftUI").freeze
+            else Style.new(name: name, group: "SwiftUI", kind: :given, words: [], optional: values.all?(&:optional), values: values).freeze
+            end
+        end
         found.freeze
       end
     end

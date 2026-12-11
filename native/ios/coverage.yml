@@ -171,269 +171,345 @@ modifiers:
   covered:
     accessibilityAction: drag_order
     accessibilityActions: gesture on_drag, gesture on_swipe_away, gesture on_hold, gesture on_turn, gesture on_taps, gesture on_pull
+    accessibilityActivationPoint: styled accessibility-activation-point
     accessibilityAddTraits: styled heading, styled tap
     accessibilityAdjustableAction: star_rating
+    accessibilityDirectTouch: styled accessibility-direct-touch
+    accessibilityDragPoint: styled accessibility-drag-point
+    accessibilityDropPoint: styled accessibility-drop-point
     accessibilityElement: row
+    accessibilityHeading: styled accessibility-heading
     accessibilityHidden: styled decorative
     accessibilityHint: styled hint
     accessibilityIdentifier: styled id
+    accessibilityIgnoresInvertColors: styled accessibility-ignores-invert-colors
     accessibilityLabel: styled label
+    accessibilityRemoveTraits: styled accessibility-remove-traits
+    accessibilityRespondsToUserInteraction: styled accessibility-responds-to-user-interaction
+    accessibilityScrollStatus: styled accessibility-scroll-status
+    accessibilityShowsLargeContentViewer: styled accessibility-shows-large-content-viewer
+    accessibilitySortPriority: styled accessibility-sort-priority
+    accessibilityTextContentType: styled accessibility-text-content-type
     accessibilityValue: styled value
     accessibilityZoomAction: gesture on_pinch
+    allowedDynamicRange: styled allowed-dynamic-range
     allowsHitTesting: styled touches
+    allowsTightening: styled allows-tightening
+    allowsWindowActivationEvents: styled allows-window-activation-events
     animation: styled animate
+    arrangementViewStyle: styled arrangement-view-style
     aspectRatio: styled ratio
+    assistiveAccessNavigationIcon: styled assistive-access-navigation-icon
     autocorrectionDisabled: styled autocorrect
     background: styled background, styled material, styled gradient
+    backgroundExtensionEffect: styled background-extension-effect
+    backgroundStyle: styled background-style
     badge: styled badge, page native_badge
+    badgeProminence: styled badge-prominence
+    baselineOffset: styled baseline-offset
     blendMode: styled blend
     blur: styled blur
     bold: styled bold
     brightness: styled brightness
+    buttonBorderShape: styled button-border-shape
+    buttonRepeatBehavior: styled button-repeat-behavior
+    buttonSizing: styled button-sizing
     buttonStyle: styled button
     clipped: styled clip
     clipShape: styled corner, styled clip
     colorInvert: styled invert
+    colorMultiply: styled color-multiply
+    compositingGroup: styled compositing-group
     confirmationDialog: confirm
+    containerBackground: styled container-background
+    containerCornerOffset: styled container-corner-offset
     containerRelativeFrame: carousel
     contentMargins: carousel
     contentShape: styled tap
     contentTransition: styled number, styled content
     contextMenu: context_menu
     contrast: styled contrast
+    controlGroupStyle: styled control-group-style
     controlSize: styled size
+    datePickerStyle: styled date-picker-style
+    defaultAdaptableTabBarPlacement: styled default-adaptable-tab-bar-placement
+    defaultHoverEffect: styled default-hover-effect
     defaultScrollAnchor: styled anchor
+    defaultTabBarPlacement: styled default-tab-bar-placement
+    defersSystemGestures: styled defers-system-gestures
+    deleteDisabled: styled delete-disabled
     disabled: styled disabled
+    disclosureGroupStyle: styled disclosure-group-style
     draggable: styled draggable
+    drawingGroup: styled drawing-group
     dynamicTypeSize: styled type-size
+    fileDialogBrowserOptions: styled file-dialog-browser-options
+    fileDialogConfirmationLabel: styled file-dialog-confirmation-label
+    fileDialogCustomizationID: styled file-dialog-customization-id
+    fileDialogImportsUnresolvedAliases: styled file-dialog-imports-unresolved-aliases
+    fileDialogMessage: styled file-dialog-message
+    fileExporterFilenameLabel: styled file-exporter-filename-label
+    findDisabled: styled find-disabled
     fixedSize: styled fixed
+    flipsForRightToLeftLayoutDirection: styled flips-for-right-to-left-layout-direction
+    focusable: styled focusable
+    focusEffectDisabled: styled focus-effect-disabled
     font: styled font, styled face
     fontDesign: styled design
     fontWeight: styled weight
     fontWidth: styled font-width
     foregroundStyle: styled color
+    formStyle: styled form-style
     frame: styled width, styled height, styled max-width, styled fill, styled fill-width, styled fill-height
+    gaugeStyle: styled gauge-style
     gesture: gesture on_drag, gesture on_swipe_away, gesture on_pinch, drag_order
     glassEffect: styled glass
     glassEffectID: styled glass-id
+    glassEffectTransition: styled glass-effect-transition
     grayscale: styled grayscale
+    gridCellAnchor: styled grid-cell-anchor
+    gridCellColumns: styled grid-cell-columns
+    gridCellUnsizedAxes: styled grid-cell-unsized-axes
+    gridColumnAlignment: styled grid-column-alignment
+    groupBoxStyle: styled group-box-style
+    handGestureShortcut: styled hand-gesture-shortcut
+    headerProminence: styled header-prominence
     help: styled help
     hidden: styled hidden
+    hoverEffect: styled hover-effect
+    hoverEffectDisabled: styled hover-effect-disabled
     hueRotation: styled hue
     ignoresSafeArea: styled safe
+    imageScale: styled image-scale
+    indexViewStyle: styled index-view-style
+    inspectorColumnWidth: styled inspector-column-width
+    interactiveDismissDisabled: styled interactive-dismiss-disabled
+    invalidatableContent: styled invalidatable-content
     italic: styled italic
+    kerning: styled kerning
     keyboardShortcut: styled shortcut
     keyboardType: styled keyboard
     keyframeAnimator: styled keyframes, styled keyframes-loop
+    labeledContentStyle: styled labeled-content-style
+    labelIconToTitleSpacing: styled label-icon-to-title-spacing
+    labelReservedIconWidth: styled label-reserved-icon-width
     labelsHidden: styled labels
+    labelStyle: styled label-style
+    labelsVisibility: styled labels-visibility
+    layoutDirectionBehavior: styled layout-direction-behavior
     layoutPriority: styled priority
     lineLimit: styled lines
     lineSpacing: styled line-spacing
+    listItemTint: styled list-item-tint
     listRowBackground: styled row-background
     listRowInsets: styled insets
     listRowSeparator: styled separator
+    listRowSeparatorTint: styled list-row-separator-tint
+    listRowSpacing: styled list-row-spacing
+    listSectionIndexVisibility: styled list-section-index-visibility
+    listSectionMargins: styled list-section-margins
+    listSectionSeparator: styled list-section-separator
+    listSectionSeparatorTint: styled list-section-separator-tint
+    listSectionSpacing: styled list-section-spacing
     listStyle: styled list
+    luminanceToAlpha: styled luminance-to-alpha
     matchedGeometryEffect: styled matched
     matchedTransitionSource: styled opens
+    materialActiveAppearance: styled material-active-appearance
+    menuActionDismissBehavior: styled menu-action-dismiss-behavior
+    menuIndicator: styled menu-indicator
+    menuOrder: styled menu-order
+    menuStyle: styled menu-style
     minimumScaleFactor: styled scale
     monospacedDigit: styled monospaced
+    moveDisabled: styled move-disabled
     multilineTextAlignment: styled align
+    navigationBarBackButtonHidden: styled navigation-bar-back-button-hidden
+    navigationBarTitleDisplayMode: styled navigation-bar-title-display-mode
     navigationDestination: row
+    navigationLinkIndicatorVisibility: styled navigation-link-indicator-visibility
+    navigationSplitViewColumnWidth: styled navigation-split-view-column-width
+    navigationSplitViewStyle: styled navigation-split-view-style
     navigationSubtitle: styled subtitle
     navigationTitle: navigation
     navigationTransition: styled opens
     offset: styled offset-x, styled offset-y
     onLongPressGesture: styled long-press, gesture on_hold
+    onOpenURL: styled on-open-url
     onSubmit: search_field
     onTapGesture: styled tap, gesture on_taps
     opacity: styled opacity
     overlay: layers, styled border
+    overlayArrangementEdge: styled overlay-arrangement-edge
     padding: styled padding, styled padding-x, styled padding-y, styled padding-top, styled padding-bottom
+    paletteSelectionEffect: styled palette-selection-effect
+    persistentSystemOverlays: styled persistent-system-overlays
     phaseAnimator: styled phases
     pickerStyle: picker
     popover: popover
+    position: styled position
+    preferredColorScheme: styled preferred-color-scheme
+    presentationBackground: styled presentation-background
+    presentationBackgroundInteraction: styled presentation-background-interaction
     presentationCompactAdaptation: popover
+    presentationContentInteraction: styled presentation-content-interaction
+    presentationCornerRadius: styled presentation-corner-radius
+    presentationDragIndicator: styled presentation-drag-indicator
+    presentationPlacement: styled presentation-placement
+    presentationSizing: styled presentation-sizing
     privacySensitive: styled private
+    progressViewStyle: styled progress-view-style
     redacted: styled redacted, skeleton
     refreshable: list, gesture on_pull
+    replaceDisabled: styled replace-disabled
     rotation3DEffect: styled rotate-3d
     rotationEffect: styled rotate
     safeAreaInset: bottom
+    safeAreaPadding: styled safe-area-padding
     saturation: styled saturation
     scaledToFill: avatar_image
     scaledToFit: picture
     scaleEffect: styled zoom
+    scenePadding: styled scene-padding
+    scrollBounceBehavior: styled scroll-bounce-behavior
+    scrollClipDisabled: styled scroll-clip-disabled
+    scrollContentBackground: styled scroll-content-background
+    scrollDisabled: styled scroll-disabled
     scrollDismissesKeyboard: styled dismiss-keyboard
+    scrollEdgeEffectHidden: styled scroll-edge-effect-hidden
+    scrollEdgeEffectStyle: styled scroll-edge-effect-style
     scrollIndicators: styled indicators
+    scrollIndicatorsFlash: styled scroll-indicators-flash
     scrollPosition: carousel
     scrollTargetBehavior: styled snap, carousel
     scrollTargetLayout: scroll, styled snap
     scrollTransition: styled scroll-effect
+    searchCompletion: styled search-completion
+    searchDictationBehavior: styled search-dictation-behavior
+    searchPresentationToolbarBehavior: styled search-presentation-toolbar-behavior
+    searchSuggestions: styled search-suggestions
+    searchToolbarBehavior: styled search-toolbar-behavior
+    sectionIndexLabel: styled section-index-label
+    selectionDisabled: styled selection-disabled
     sensoryFeedback: styled haptic
     shadow: styled shadow
     sheet: item
     simultaneousGesture: gesture on_turn
+    sliderThumbVisibility: styled slider-thumb-visibility
+    speechAdjustedPitch: styled speech-adjusted-pitch
+    speechAlwaysIncludesPunctuation: styled speech-always-includes-punctuation
+    speechAnnouncementsQueued: styled speech-announcements-queued
+    speechSpellsOutCharacters: styled speech-spells-out-characters
+    splitArrangementFixedLayoutSize: styled split-arrangement-fixed-layout-size
+    splitArrangementLayoutRatio: styled split-arrangement-layout-ratio
+    splitArrangementLayoutSize: styled split-arrangement-layout-size
+    springLoadingBehavior: styled spring-loading-behavior
     strikethrough: styled strike
     submitLabel: styled submit
+    submitScope: styled submit-scope
     swipeActions: swipe
+    swipeActionsContainer: styled swipe-actions-container
+    symbolColorRenderingMode: styled symbol-color-rendering-mode
     symbolEffect: styled symbol, styled symbol-change
+    symbolEffectsRemoved: styled symbol-effects-removed
     symbolRenderingMode: styled rendering
+    symbolVariableValueMode: styled symbol-variable-value-mode
+    symbolVariant: styled symbol-variant
+    tabBarMinimizeBehavior: styled tab-bar-minimize-behavior
+    tableColumnHeaders: styled table-column-headers
+    tableStyle: styled table-style
+    tabViewSearchActivation: styled tab-view-search-activation
     tabViewStyle: pages
     textCase: styled case
     textContentType: styled content-type
+    textEditorStyle: styled text-editor-style
+    textFieldStyle: styled text-field-style
     textInputAutocapitalization: styled keyboard
+    textInputBorderShape: styled text-input-border-shape
+    textInputFormattingControlVisibility: styled text-input-formatting-control-visibility
+    textScale: styled text-scale
     textSelection: styled selectable
+    textSelectionAffinity: styled text-selection-affinity
     tint: styled tint
+    toggleStyle: styled toggle-style
     toolbar: toolbar
+    toolbarBackground: styled toolbar-background
+    toolbarBackgroundVisibility: styled toolbar-background-visibility
+    toolbarColorScheme: styled toolbar-color-scheme
+    toolbarMinimizationBehavior: styled toolbar-minimization-behavior
+    toolbarMinimizationRestoration: styled toolbar-minimization-restoration
+    toolbarMinimizationSafeAreaAdjustment: styled toolbar-minimization-safe-area-adjustment
+    toolbarRole: styled toolbar-role
+    toolbarTitleAlignment: styled toolbar-title-alignment
+    toolbarTitleDisplayMode: styled toolbar-title-display-mode
     toolbarTitleMenu: page native_bar
+    toolbarVerticalBehavior: styled toolbar-vertical-behavior
+    toolbarVerticalCompressionBehavior: styled toolbar-vertical-compression-behavior
+    toolbarVisibility: styled toolbar-visibility
     tracking: styled tracking
     transition: styled enter, styled leave
     truncationMode: styled truncate
+    typeSelectEquivalent: styled type-select-equivalent
+    typesettingLanguage: styled typesetting-language
     underline: styled underline
+    unredacted: styled unredacted
     visualEffect: styled parallax
+    windowToolbarFullScreenVisibility: styled window-toolbar-full-screen-visibility
+    writingDirection: styled writing-direction
+    writingToolsAffordanceVisibility: styled writing-tools-affordance-visibility
+    writingToolsBehavior: styled writing-tools-behavior
     zIndex: styled z
   view:
-    accessibilityActivationPoint:
     accessibilityChartDescriptor:
     accessibilityChildren:
     accessibilityCustomContent:
     accessibilityDefaultFocus:
-    accessibilityDirectTouch:
-    accessibilityDragPoint:
-    accessibilityDropPoint:
     accessibilityFocused:
-    accessibilityHeading:
-    accessibilityIgnoresInvertColors:
     accessibilityInputLabels:
     accessibilityLinkedGroup:
-    accessibilityRemoveTraits:
     accessibilityRepresentation:
-    accessibilityRespondsToUserInteraction:
     accessibilityRotor:
     accessibilityRotorEntry:
     accessibilityScrollAction:
-    accessibilityScrollStatus:
-    accessibilityShowsLargeContentViewer:
-    accessibilitySortPriority:
-    accessibilityTextContentType:
     alert: "confirm asks with a confirmation dialog"
     alignmentGuide:
-    allowedDynamicRange:
-    allowsTightening:
-    allowsWindowActivationEvents:
-    arrangementViewStyle:
-    assistiveAccessNavigationIcon:
     asyncImageURLSession:
     attributedTextFormattingDefinition:
-    backgroundExtensionEffect:
-    backgroundStyle:
-    badgeProminence:
-    baselineOffset:
     border:
-    buttonBorderShape:
-    buttonRepeatBehavior:
-    buttonSizing:
     colorEffect:
-    colorMultiply:
-    compositingGroup:
-    containerBackground:
-    containerCornerOffset:
     containerShape:
     contentToolbar:
-    controlGroupStyle:
     coordinateSpace:
     copyable:
     cuttable:
-    datePickerStyle:
-    defaultAdaptableTabBarPlacement:
     defaultFocus:
-    defaultHoverEffect:
-    defaultTabBarPlacement:
-    defersSystemGestures:
-    deleteDisabled:
     dialogIcon:
     dialogSuppressionToggle:
-    disclosureGroupStyle:
     dismissalConfirmationDialog:
     distortionEffect:
     dragConfiguration:
     dragContainer:
     dragContainerSelection:
-    drawingGroup:
     dropConfiguration:
     dropDestination: "`styled draggable` gives, and nothing in Ruby takes"
     environment: "`styled scheme` sets the colour scheme, and nothing else can be set from Ruby"
-    fileDialogBrowserOptions:
-    fileDialogConfirmationLabel:
-    fileDialogCustomizationID:
     fileDialogDefaultDirectory:
-    fileDialogImportsUnresolvedAliases:
-    fileDialogMessage:
     fileDialogURLEnabled:
     fileExporter:
-    fileExporterFilenameLabel:
     fileImporter:
     fileMover:
-    findDisabled:
     findNavigator:
-    flipsForRightToLeftLayoutDirection:
-    focusable:
     focused:
-    focusEffectDisabled:
-    formStyle: "settings_form has one style"
     fullScreenCover: "a menu item's `sheet:` is a sheet"
-    gaugeStyle: "gauge has one style"
-    glassEffectTransition:
     glassEffectUnion:
-    gridCellAnchor:
-    gridCellColumns:
-    gridCellUnsizedAxes:
-    gridColumnAlignment:
-    groupBoxStyle:
-    handGestureShortcut:
     handlesExternalEvents:
-    headerProminence:
     highPriorityGesture:
-    hoverEffect:
-    hoverEffectDisabled:
-    imageScale: "image has one scale"
-    indexViewStyle:
     inspector:
-    inspectorColumnWidth:
-    interactiveDismissDisabled:
-    invalidatableContent:
-    kerning: "`styled tracking` is close"
-    labeledContentStyle:
-    labelIconToTitleSpacing:
-    labelReservedIconWidth:
-    labelStyle:
-    labelsVisibility:
     layerEffect:
-    layoutDirectionBehavior:
     lineHeight:
-    listItemTint:
-    listRowSeparatorTint: "the theme sets it"
-    listRowSpacing:
-    listSectionIndexVisibility:
-    listSectionMargins:
-    listSectionSeparator:
-    listSectionSeparatorTint:
-    listSectionSpacing:
-    luminanceToAlpha:
     mask:
-    materialActiveAppearance:
-    menuActionDismissBehavior:
-    menuIndicator:
-    menuOrder:
-    menuStyle:
     monospaced: "`styled design monospaced` is close"
-    moveDisabled:
-    navigationBarBackButtonHidden: "used for pages, which have a back of their own"
-    navigationBarTitleDisplayMode: "large on the first screen and inline on the others"
     navigationDocument:
-    navigationLinkIndicatorVisibility:
-    navigationSplitViewColumnWidth:
-    navigationSplitViewStyle:
     onAppear: "`more` hears of it, and `perform(\"open\")` is the screen's"
     onChange:
     onContinueUserActivity:
@@ -448,111 +524,35 @@ modifiers:
     onHover:
     onInteractiveResizeChange:
     onKeyPress:
-    onOpenURL:
     onPencilDoubleTap:
     onPencilSqueeze:
     onScrollGeometryChange:
     onScrollPhaseChange:
     onScrollTargetVisibilityChange:
     onScrollVisibilityChange:
-    overlayArrangementEdge:
-    paletteSelectionEffect:
     pasteDestination:
-    persistentSystemOverlays:
-    position:
-    preferredColorScheme: "`styled scheme` sets it for an element and what it holds, not for the window"
-    presentationBackground: "the theme sets it"
-    presentationBackgroundInteraction:
-    presentationContentInteraction:
-    presentationCornerRadius:
     presentationDetents: "the share sheet of a page has them, a Ruby screen's sheet does not"
-    presentationDragIndicator:
-    presentationPlacement:
-    presentationSizing:
-    progressViewStyle: "progress keeps the system's"
     projectionEffect:
     renameAction:
     reorderContainer:
-    replaceDisabled:
     safeAreaBar:
-    safeAreaPadding:
     sceneAccessory:
-    scenePadding:
-    scrollBounceBehavior:
-    scrollClipDisabled:
-    scrollContentBackground: "the theme sets it"
-    scrollDisabled:
-    scrollEdgeEffectHidden:
-    scrollEdgeEffectStyle:
-    scrollIndicatorsFlash:
     scrollInputBehavior:
     searchable: "search_field draws a field in the screen, not in the bar"
-    searchCompletion:
-    searchDictationBehavior:
     searchFocused:
-    searchPresentationToolbarBehavior:
     searchScopes:
     searchSelection:
-    searchSuggestions:
-    searchToolbarBehavior:
     sectionActions:
-    sectionIndexLabel:
-    selectionDisabled:
-    sliderThumbVisibility:
-    speechAdjustedPitch:
-    speechAlwaysIncludesPunctuation:
-    speechAnnouncementsQueued:
-    speechSpellsOutCharacters:
-    splitArrangementFixedLayoutSize:
-    splitArrangementLayoutRatio:
-    splitArrangementLayoutSize:
-    springLoadingBehavior:
-    submitScope:
-    swipeActionsContainer:
-    symbolColorRenderingMode:
-    symbolEffectsRemoved:
-    symbolVariableValueMode:
-    symbolVariant:
-    tabBarMinimizeBehavior:
-    tableColumnHeaders:
-    tableStyle:
     tabViewBottomAccessory:
     tabViewCustomization:
-    tabViewSearchActivation:
     tabViewSidebarBottomBar:
     tabViewSidebarFooter:
     tabViewSidebarHeader:
     task:
-    textEditorStyle:
-    textFieldStyle: "the theme sets it"
-    textInputBorderShape:
-    textInputFormattingControlVisibility:
     textRenderer:
-    textScale:
-    textSelectionAffinity:
-    toggleStyle:
-    toolbarBackground:
-    toolbarBackgroundVisibility:
-    toolbarColorScheme:
-    toolbarMinimizationBehavior:
-    toolbarMinimizationRestoration:
-    toolbarMinimizationSafeAreaAdjustment:
     toolbarOverflowMenu:
-    toolbarRole:
-    toolbarTitleAlignment:
-    toolbarTitleDisplayMode:
-    toolbarVerticalBehavior:
-    toolbarVerticalCompressionBehavior:
-    toolbarVisibility:
     transformEffect:
-    typeSelectEquivalent:
-    typesettingLanguage:
-    unredacted:
     userActivity:
-    windowToolbarFullScreenVisibility:
-    writingDirection:
-    writingToolsAffordanceVisibility:
-    writingToolsBehavior:
   internal:
     - accessibilityLabeledPair
     - anchorPreference

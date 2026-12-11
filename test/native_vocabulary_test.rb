@@ -25,10 +25,19 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     when: ["", "liked true", "liked true zoom big", "liked true zoom 1 else big", "tab 1 color tint", "liked true font", "liked true shadow 3", "liked true gesture {}"], gesture: ["{}", "not json", "[1]", '{"kind":"swipe","props":{"edge":"left"}}', '{"kind":"drag","props":{"axis":"x"}}'], key: ["", "abc"], none: ["x"]
   }.freeze
 
+  # The good and bad values of one style.
+  def values_for(style)
+    case style.kind
+    when :words then [style.words + [style.usual].compact, ["?", ""]]
+    when :given then [[style.values.map { |one| values_for(one).first.find { |value| !value.empty? } }.join(" ")], style.values.first.kind == :text ? [""] : ["?", ""]]
+    else [GOOD, BAD].map { |by| by.fetch(style.kind) }
+    end
+  end
+
   test "every kind of value has a good one and a bad one, and every style a kind" do
-    assert_equal Vocabulary::KINDS.keys.sort, (GOOD.keys + [:words]).sort
+    assert_equal Vocabulary::KINDS.keys.sort, (GOOD.keys + %i[words given]).sort
     Vocabulary.all.each do |style|
-      good, bad = style.kind == :words ? [style.words + [style.usual].compact, ["?", ""]] : [GOOD, BAD].map { |by| by.fetch(style.kind) }
+      good, bad = values_for(style)
       bad -= [""] if style.optional
       good.each { |value| assert_nil Vocabulary.problem(style.name, value), "#{style.name} #{value}" }
       bad.each { |value| assert Vocabulary.problem(style.name, value), "#{style.name} #{value.inspect}" }
@@ -49,8 +58,8 @@ class NativeVocabularyTest < ActiveSupport::TestCase
   end
 
   test "every word is one the Swift looks for" do
-    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,Motion,Gestures}.swift")].map { |path| File.read(path) }.join
-    words = Vocabulary.all.flat_map { |style| style.words.map { |word| [style.name, word] } }
+    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,GeneratedModifiers,Motion,Gestures}.swift")].map { |path| File.read(path) }.join
+    words = Vocabulary.all.flat_map { |style| [style, *style.values].flat_map { |one| one.words.map { |word| [style.name, word] } } }
     words += { "a colour" => Vocabulary::COLORS, "a curve" => Vocabulary::CURVES, "an effect" => Vocabulary::EFFECTS, "a frame" => Vocabulary::FRAMES, "a gesture" => Vocabulary::GESTURES, "when" => Vocabulary::SWAPPED }.flat_map { |name, list| list.map { |word| [name, word] } }
     assert_empty words.reject { |_, word| swift.include?("\"#{word}\"") }
     Vocabulary::RESTS.each { |name, rest| assert_includes swift, "\"#{name}\": \"#{rest}\"" }
