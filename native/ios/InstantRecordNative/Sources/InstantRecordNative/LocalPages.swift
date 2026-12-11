@@ -16,7 +16,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     nonisolated static let scheme = "instant-record"
     nonisolated static let root = URL(string: "instant-record://app/")!
 
-    private let app: AppHost?
+    private nonisolated(unsafe) let app: AppHost?
     private let mount: String
     private let prepare: (inout URLRequest) -> Void
     /// A release taken over the air, whose pages are drawn in the library's place.
@@ -30,8 +30,10 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     private let server: URL
     private let bundled: URL?
     private let copies: URL
+    private let session: URLSession
     private var cookies: [String: String] = [:]
-    private var running: Set<ObjectIdentifier> = []
+    private var cacheEpoch = 0
+    private var running: [ObjectIdentifier: WKURLSchemeTask] = [:]
     private var borrowing: [ObjectIdentifier: Borrower] = [:]
     private(set) var routes: [LocalRoute] = []
     /// Where a page is sent that this app does not draw.
@@ -39,14 +41,24 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     /// Which database a page that shares one asks for.
     nonisolated static let database = "X-Instant-Record-Database"
 
+    nonisolated static let defaultAssetSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration)
+    }()
+
     init(app: AppHost?, server: URL, mount: String = "/instant_record", prepare: @escaping (inout URLRequest) -> Void = { _ in }, bundled: URL? = Bundle.main.url(forResource: "Pages", withExtension: nil),
-         copies: URL = URL.cachesDirectory.appending(path: "instant-record-pages")) {
+         copies: URL = URL.cachesDirectory.appending(path: "instant-record-pages"), session: URLSession? = nil) {
         self.app = app
         self.mount = mount
         self.prepare = prepare
         self.server = server
         self.bundled = bundled
         self.copies = copies
+        self.session = session ?? Self.defaultAssetSession
         lender = app?.lender
     }
 
@@ -82,7 +94,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         let id = ObjectIdentifier(task)
-        running.insert(id)
+        running[id] = task
         if let url = task.request.url, url.host == "app", url.path.hasPrefix(DatabaseLender.bridge) { return lend(task, id, to: webView) }
         // A release's own sync speaks to the server, through here, so that it
         // is one origin with its pages and carries the app's token.
@@ -90,7 +102,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         Task {
             let answer = await self.answer(task.request, of: self.documents.object(forKey: webView) as String?)
             // A task that was stopped must not be answered.
-            guard self.running.remove(id) != nil, let url = answer.url,
+            guard self.running.removeValue(forKey: id) != nil, let url = answer.url,
                   let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: answer.headers) else { return }
             task.didReceive(response)
             task.didReceive(answer.body)
@@ -98,9 +110,11 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         }
     }
 
-    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { running.remove(ObjectIdentifier(task))
-        borrowing.removeValue(forKey: ObjectIdentifier(task))?.leave()
-        proxies.removeValue(forKey: ObjectIdentifier(task))?.cancel()
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
+        let id = ObjectIdentifier(task)
+        running.removeValue(forKey: id)
+        borrowing.removeValue(forKey: id)?.leave()
+        proxies.removeValue(forKey: id)?.cancel()
     }
 
     // Pages of the database, for a worker of this app's own pages alone.
@@ -113,7 +127,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
                 // A page that left as it was given the database does not keep it.
                 if !borrower.there { lender?.revoke(answer.token) }
                 if self.borrowing[id] === borrower { self.borrowing[id] = nil }
-                guard borrower.there, self.running.remove(id) != nil, let url = task.request.url,
+                guard borrower.there, let task = self.running.removeValue(forKey: id), let url = task.request.url,
                       let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/octet-stream", "Content-Length": String(answer.body.count), "Cache-Control": "no-store"]) else { return }
                 task.didReceive(response)
                 task.didReceive(answer.body)
@@ -134,14 +148,26 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         if !lender.answer(url, body: task.request.body, from: webView, wanted: { borrower.there }, reply) { reply(.init(status: 404)) }
     }
 
+    /// Strips response headers that must not cross the proxy boundary
+    /// (already unpacked by URLSession, length changed, or server cookies).
+    nonisolated static func proxyResponseHeaders(_ fields: [AnyHashable: Any]) -> [String: String] {
+        let stripped: Set<String> = ["content-encoding", "content-length", "set-cookie"]
+        var kept: [String: String] = [:]
+        for (rawName, rawValue) in fields {
+            guard let name = rawName as? String, let value = rawValue as? String else { continue }
+            if !stripped.contains(name.lowercased()) { kept[name] = value }
+        }
+        return kept
+    }
+
     private func proxy(_ task: WKURLSchemeTask, _ id: ObjectIdentifier) {
         guard Self.own(task.request), let url = task.request.url else {
-            running.remove(id)
+            running.removeValue(forKey: id)
             return task.didFailWithError(URLError(.noPermissionsToReadFile))
         }
         // A page of a database that has since been left may not speak for the one now open.
         if let database = task.request.value(forHTTPHeaderField: Self.database), database != lender?.database {
-            running.remove(id)
+            running.removeValue(forKey: id)
             return task.didFailWithError(URLError(.userAuthenticationRequired))
         }
         var request = URLRequest(url: Self.remote(url, server: server))
@@ -153,16 +179,15 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         prepare(&request)
         app?.accountHeaders.forEach { request.setValue($1, forHTTPHeaderField: $0) }
         proxies[id] = ServerStream(request, server: server, answered: { [weak self] http in
-            guard let self, self.running.contains(id) else { return }
-            var headers = http.allHeaderFields as? [String: String] ?? [:]
-            // Already unpacked, and of another length.
-            for name in ["Content-Encoding", "Content-Length", "Set-Cookie"] { headers[name] = nil }
+            guard let self, let task = self.running[id] else { return }
+            let headers = Self.proxyResponseHeaders(http.allHeaderFields)
             if let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers) { task.didReceive(answer) }
         }, came: { [weak self] data in
-            if let self, self.running.contains(id) { task.didReceive(data) }
+            if let self, let task = self.running[id] { task.didReceive(data) }
         }, ended: { [weak self] error in
-            guard let self, self.running.remove(id) != nil else { return }
+            guard let self else { return }
             self.proxies[id] = nil
+            guard let task = self.running.removeValue(forKey: id) else { return }
             if let error { task.didFailWithError(error) } else { task.didFinish() }
         })
     }
@@ -183,16 +208,24 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         var body: Data
     }
 
+    private nonisolated func fetchRoutes() async -> String? { await app?.routes() }
+    private nonisolated func fetchPage(_ request: String, of database: String?) async -> HTTPText.Reply? { await app?.page(request, of: database) }
+    private nonisolated func takeForm(_ form: WriteForm, of database: String?) async -> String? { await app?.take(form, of: database) }
+
     /// Ask the library once which pages it draws.
     func learn() async {
-        guard release == nil, let app else { return }
+        guard release == nil, app != nil else { return }
         // Those it knew stay, when the app could not say.
-        guard let text = await app.routes(), release == nil else { return }
+        guard let text = await fetchRoutes(), release == nil else { return }
         routes = LocalRoute.all(text)
     }
 
     /// Another account's session is not this one's.
-    func forget() { cookies = [:] }
+    func forget() {
+        cacheEpoch &+= 1
+        cookies = [:]
+        try? FileManager.default.removeItem(at: copies)
+    }
 
     /// Whether the library draws what is at an address.
     func has(_ url: URL, method: String = "GET") -> Bool { routes.contains { $0.matches(method, url.path) } }
@@ -238,11 +271,11 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         let turbo = request.value(forHTTPHeaderField: "X-Turbo-Request-Id") != nil
         var method = HTTPText.method(request.httpMethod ?? "GET", type: request.value(forHTTPHeaderField: "Content-Type") ?? "", text: text)
         var (body, at) = (sent, url)
-        let drawn = release == nil ? has(url, method: method) : LocalRoute.all(await app?.routes() ?? "").contains { $0.matches(method, url.path) }
+        let drawn = release == nil ? has(url, method: method) : LocalRoute.all(await fetchRoutes() ?? "").contains { $0.matches(method, url.path) }
         // How a write stands is changed by a form of the gem's, and not by a
         // route of the app's. Then back to the page it stood on.
-        if !drawn, method == "POST", let app, let form = WriteForm(path: url.path, mount: mount, body: text) {
-            if let problem = await app.take(form, of: database) {
+        if !drawn, method == "POST", app != nil, let form = WriteForm(path: url.path, mount: mount, body: text) {
+            if let problem = await takeForm(form, of: database) {
                 if turbo { return Answer(url: url, status: 422, headers: ["Content-Type": "text/vnd.turbo-stream.html; charset=utf-8"], body: Data(form.failureStream(problem).utf8)) }
                 return Answer(url: url, status: 422, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(form.failure(problem).utf8))
             }
@@ -255,7 +288,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         }
         // A redirect is followed here: a web view follows none of a scheme's.
         for _ in 0..<5 {
-            let said = await app?.page(HTTPText.request(method: method, path: Self.path(at), headers: request.allHTTPHeaderFields ?? [:], body: body, host: Self.root.host!, cookies: cookies), of: get ? nil : database)
+            let said = await fetchPage(HTTPText.request(method: method, path: Self.path(at), headers: request.allHTTPHeaderFields ?? [:], body: body, host: Self.root.host!, cookies: cookies), of: get ? nil : database)
             guard let said else { return plain(at, 500, "The app could not draw this page.") }
             keep(said.cookies)
             guard [301, 302, 303, 307, 308].contains(said.status), let to = said.headers["location"].flatMap({ URL(string: $0, relativeTo: at)?.absoluteURL }) else {
@@ -284,10 +317,19 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
 
     private func keep(_ set: [String]) {
         for cookie in set {
-            let parts = cookie.split(separator: ";")
+            let parts = cookie.split(separator: ";", omittingEmptySubsequences: false)
             guard let pair = parts.first?.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false), pair.count == 2 else { continue }
-            let gone = parts.dropFirst().contains { $0.trimmingCharacters(in: .whitespaces).lowercased() == "max-age=0" }
-            cookies[String(pair[0])] = gone ? nil : String(pair[1])
+            let name = pair[0].trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { continue }
+            let value = pair[1].trimmingCharacters(in: .whitespaces)
+            let gone = parts.dropFirst().contains { attribute in
+                let field = attribute.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                guard field.count == 2,
+                      field[0].trimmingCharacters(in: .whitespaces).lowercased() == "max-age",
+                      let seconds = Int(field[1].trimmingCharacters(in: .whitespaces)) else { return false }
+                return seconds <= 0
+            }
+            cookies[name] = gone ? nil : value
         }
     }
 
@@ -320,13 +362,28 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     }
 
     private func asset(_ url: URL) async -> Answer {
-        let copy = copies.appending(path: SHA256.hash(data: Data(Self.remote(url, server: server).absoluteString.utf8)).map { String(format: "%02x", $0) }.joined())
+        let remote = Self.remote(url, server: server)
+        let copy = copies.appending(path: SHA256.hash(data: Data(remote.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined())
         let fingerprinted = url.path.range(of: #"-[0-9a-f]{8,}\.\w+$"#, options: .regularExpression) != nil
         if fingerprinted, let data = try? Data(contentsOf: copy) { return File(data: data, type: File.type(url.path)).answer(for: url) }
-        if let (data, response) = try? await URLSession.shared.data(from: Self.remote(url, server: server)), (response as? HTTPURLResponse)?.statusCode == 200 {
-            try? FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
-            try? data.write(to: copy)
-            return File(data: data, type: File.type(url.path)).answer(for: url)
+        var request = URLRequest(url: remote)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        prepare(&request)
+        let redirect = SameOriginRedirect(server: server)
+        let epoch = cacheEpoch
+        let fetched = try? await session.data(for: request, delegate: redirect)
+        guard epoch == cacheEpoch else { return Answer(url: url, status: 404, headers: [:], body: Data()) }
+        if let (data, response) = fetched, let http = response as? HTTPURLResponse {
+            if http.statusCode == 200 {
+                try? FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
+                try? data.write(to: copy, options: .atomic)
+                return File(data: data, type: File.type(url.path)).answer(for: url)
+            }
+            if [401, 403, 404].contains(http.statusCode) || (300..<400).contains(http.statusCode) {
+                try? FileManager.default.removeItem(at: copy)
+                let status = (300..<400).contains(http.statusCode) ? 403 : http.statusCode
+                return Answer(url: url, status: status, headers: [:], body: Data())
+            }
         }
         if let data = try? Data(contentsOf: copy) { return File(data: data, type: File.type(url.path)).answer(for: url) }
         return Answer(url: url, status: 404, headers: [:], body: Data())
@@ -357,6 +414,19 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
             default: "application/octet-stream"
             }
         }
+    }
+}
+
+/// Follows only redirects that stay on the app's own server origin, so
+/// credentials added by `prepare` are never forwarded to another host.
+final class SameOriginRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let server: URL
+
+    init(server: URL) { self.server = server }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let expected = Origin(server), request.url.flatMap(Origin.init) == expected else { return completionHandler(nil) }
+        completionHandler(request)
     }
 }
 
@@ -395,41 +465,71 @@ struct LocalRoute: Equatable {
 
 /// One request to the app's server, as its answer comes. It follows no
 /// redirect to another, which would be handed the app's token.
-private final class ServerStream: NSObject, URLSessionDataDelegate {
+final class ServerStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let server: URL
-    private let answered: (HTTPURLResponse) -> Void
-    private let came: (Data) -> Void
-    private let ended: (Error?) -> Void
+    private let answered: @MainActor (HTTPURLResponse) -> Void
+    private let came: @MainActor (Data) -> Void
+    private let ended: @MainActor (Error?) -> Void
+    private let lock = NSLock()
     private var session: URLSession?
+    private var cancelled = false
 
-    init(_ request: URLRequest, server: URL, answered: @escaping (HTTPURLResponse) -> Void, came: @escaping (Data) -> Void, ended: @escaping (Error?) -> Void) {
+    init(_ request: URLRequest, server: URL, configuration: URLSessionConfiguration = .ephemeral,
+         answered: @escaping @MainActor (HTTPURLResponse) -> Void,
+         came: @escaping @MainActor (Data) -> Void,
+         ended: @escaping @MainActor (Error?) -> Void) {
         self.server = server
         self.answered = answered
         self.came = came
         self.ended = ended
         super.init()
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
-        session?.dataTask(with: request).resume()
+        let copy = (configuration.copy() as? URLSessionConfiguration) ?? .ephemeral
+        copy.httpShouldSetCookies = false
+        let created = URLSession(configuration: copy, delegate: self, delegateQueue: .main)
+        lock.withLock { session = created }
+        created.dataTask(with: request).resume()
     }
 
-    func cancel() { session?.invalidateAndCancel() }
+    private var isCancelled: Bool { lock.withLock { cancelled } }
+
+    func cancel() {
+        let active: URLSession? = lock.withLock {
+            cancelled = true
+            let current = session
+            session = nil
+            return current
+        }
+        active?.invalidateAndCancel()
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(request.url.flatMap(Origin.init) == Origin(server) ? request : nil)
+        guard !isCancelled, let expected = Origin(server), request.url.flatMap(Origin.init) == expected else { return completionHandler(nil) }
+        completionHandler(request)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        if let http = response as? HTTPURLResponse { answered(http) }
-        completionHandler(.allow)
+        guard !isCancelled else { return completionHandler(.cancel) }
+        if let http = response as? HTTPURLResponse {
+            MainActor.assumeIsolated { answered(http) }
+        }
+        completionHandler(isCancelled ? .cancel : .allow)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) { came(data) }
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !isCancelled else { return }
+        MainActor.assumeIsolated { came(data) }
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        ended(error)
+        let notify = lock.withLock {
+            let shouldNotify = !cancelled
+            if self.session === session { self.session = nil }
+            return shouldNotify
+        }
         session.finishTasksAndInvalidate()
+        if notify {
+            MainActor.assumeIsolated { ended(error) }
+        }
     }
 }
 
@@ -486,16 +586,51 @@ enum HTTPText {
     }
 
     static func reply(_ text: String) -> Reply? {
-        // By bytes: Swift takes \r\n for one character.
-        let parts = text.range(of: "\n\n")
-        let head = (parts.map { String(text[..<$0.lowerBound]) } ?? text).components(separatedBy: "\n")
-        guard let status = head.first.flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }) else { return nil }
+        // Work on UTF-8 bytes so Swift grapheme clustering never merges \r\n.
+        let utf8 = text.utf8
+        var headEnd = utf8.endIndex
+        var bodyStart: String.UTF8View.Index?
+        var i = utf8.startIndex
+        while i < utf8.endIndex {
+            let byte = utf8[i]
+            if byte == 0x0A {
+                let next = utf8.index(after: i)
+                if next < utf8.endIndex, utf8[next] == 0x0A {
+                    headEnd = i
+                    bodyStart = utf8.index(after: next)
+                    break
+                }
+            } else if byte == 0x0D {
+                let i1 = utf8.index(after: i)
+                if i1 < utf8.endIndex, utf8[i1] == 0x0A {
+                    let i2 = utf8.index(after: i1)
+                    if i2 < utf8.endIndex, utf8[i2] == 0x0D {
+                        let i3 = utf8.index(after: i2)
+                        if i3 < utf8.endIndex, utf8[i3] == 0x0A {
+                            headEnd = i
+                            bodyStart = utf8.index(after: i3)
+                            break
+                        }
+                    }
+                }
+            }
+            i = utf8.index(after: i)
+        }
+        let headBytes = utf8[..<headEnd]
+        let bodyData = bodyStart.map { Data(utf8[$0...]) } ?? Data()
+        let lines = headBytes.split(separator: 0x0A, omittingEmptySubsequences: false).map { slice -> String in
+            let trimmed = slice.last == 0x0D ? slice.dropLast() : slice
+            return String(decoding: trimmed, as: UTF8.self)
+        }
+        guard let status = lines.first.flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }) else { return nil }
         var headers: [String: String] = [:], cookies: [String] = []
-        for line in head.dropFirst() {
-            guard let colon = line.range(of: ": ") else { continue }
-            let name = line[..<colon.lowerBound].lowercased(), value = String(line[colon.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard !name.isEmpty else { continue }
+            let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
             if name == "set-cookie" { cookies.append(value) } else { headers[name] = value }
         }
-        return Reply(status: status, headers: headers, cookies: cookies, body: Data((parts.map { String(text[$0.upperBound...]) } ?? "").utf8))
+        return Reply(status: status, headers: headers, cookies: cookies, body: bodyData)
     }
 }

@@ -1,4 +1,5 @@
 @testable import InstantRecordNative
+import os
 import WebKit
 import XCTest
 
@@ -15,7 +16,7 @@ private final class PageEngine: Engine {
     func error() -> String { "" }
     func onExchange(_ answer: @escaping (String) -> String) {}
     func call(_ entry: String, _ input: String) -> String? {
-        if entry == "routes" { return "GET /orders\nPATCH /orders\nGET /orders/:id\nPOST /pay\nPOST /out" }
+        if entry == "routes" { return "GET /orders\nPATCH /orders\nGET /orders/:id\nPOST /pay\nPOST /out\nGET /cookies/set\nGET /cookies/clear-space\nGET /cookies/clear-neg\nGET /cookies/echo" }
         if entry == "notices" {
             lock.withLock { kept.append("notices " + input) }
             return input.contains("blank") ? "{\"ok\":false,\"error\":\"Title can't be blank\"}" : "{\"ok\":true,\"notices\":[]}"
@@ -29,9 +30,71 @@ private final class PageEngine: Engine {
         case "POST /pay HTTP/1.1": return "303\nLocation: https://pay.test/x\n\n"
         case "POST /out HTTP/1.1": return "303\nLocation: /account\n\n"
         case "GET /orders/1 HTTP/1.1": return "200\n\n<title>One</title><h1>order one</h1>"
+        case "GET /cookies/set HTTP/1.1": return "200\r\nSet-Cookie:  sess = a=b ; HttpOnly; Secure; Path=/\r\nSet-Cookie: keep=yes; Max-Age=abc\r\nSet-Cookie:  =ignored\r\nSet-Cookie: ; Path=/\r\n\r\nset"
+        case "GET /cookies/clear-space HTTP/1.1": return "200\r\nSet-Cookie: sess=gone; max-age = 0\r\n\r\ncleared"
+        case "GET /cookies/clear-neg HTTP/1.1": return "200\r\nSet-Cookie: keep=gone; Max-Age=-10\r\n\r\ncleared"
+        case "GET /cookies/echo HTTP/1.1": return "200\r\n\r\necho"
         default: return "404\n\nnothing"
         }
     }
+}
+
+private final class StubURLProtocol: URLProtocol {
+    enum Action {
+        case respond(HTTPURLResponse, Data, URLCache.StoragePolicy)
+        case deferred(@Sendable () -> (HTTPURLResponse, Data, URLCache.StoragePolicy))
+        case redirect(URLRequest, HTTPURLResponse)
+        case fail(Error)
+    }
+
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var handler: ((URLRequest) -> Action)?
+
+    static func use(_ block: ((URLRequest) -> (HTTPURLResponse, Data)?)?) {
+        lock.withLock {
+            handler = block.map { fn in
+                { request in
+                    if let result = fn(request) { return .respond(result.0, result.1, .notAllowed) }
+                    return .fail(URLError(.cannotConnectToHost))
+                }
+            }
+        }
+    }
+
+    static func useAction(_ block: ((URLRequest) -> Action)?) {
+        lock.withLock { handler = block }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let block = Self.lock.withLock { Self.handler }
+        guard let action = block?(request) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        switch action {
+        case let .respond(response, data, policy):
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: policy)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        case let .deferred(produce):
+            nonisolated(unsafe) let proto = self
+            DispatchQueue.global().async {
+                let (response, data, policy) = produce()
+                proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: policy)
+                proto.client?.urlProtocol(proto, didLoad: data)
+                proto.client?.urlProtocolDidFinishLoading(proto)
+            }
+        case let .redirect(next, response):
+            client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: response)
+        case let .fail(error):
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }
 
 @MainActor
@@ -44,7 +107,7 @@ final class LocalPagesTests: XCTestCase {
     private var pages: LocalPages!
     private var folder: URL!
 
-    override func setUp() {
+    override func setUp() async throws {
         folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         engine = PageEngine()
         app = AppHost(engine: engine, root: Route("mailbox"), store: { _ in AppHost.Store(database: "d", endpoint: "e") }, exchange: { _ in "0\n" }, reachability: ManualReachability())
@@ -55,6 +118,11 @@ final class LocalPagesTests: XCTestCase {
         try? Data("secret".utf8).write(to: folder.appending(path: "secret.css"))
         pages = LocalPages(app: app, server: server, bundled: folder.appending(path: "Pages"), copies: folder.appending(path: "copies"))
         site.draw(with: app, pages: pages)
+    }
+
+    override func tearDown() async throws {
+        StubURLProtocol.use(nil)
+        if let folder { try? FileManager.default.removeItem(at: folder) }
     }
 
     private func post(_ path: String, _ body: String, origin: String = "instant-record://app", turbo: Bool = false) async -> LocalPages.Answer {
@@ -253,5 +321,424 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertEqual(LocalPages.local(there).absoluteString, "instant-record://app/a%20b?c=d")
         XCTAssertEqual(LocalPages.remote(LocalPages.local(there), server: server), there)
         XCTAssertFalse(site.owns(URL(string: "instant-record://other/")!))
+    }
+
+    func testHTTPTextReplyHandlesCRLFAndLFDelimiters() throws {
+        let crlf = try XCTUnwrap(HTTPText.reply("200\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: s=1; Path=/\r\n\r\n<h1>héllo</h1>\n\nmore"))
+        XCTAssertEqual(crlf.status, 200)
+        XCTAssertEqual(crlf.headers["content-type"], "text/html; charset=utf-8")
+        XCTAssertEqual(crlf.cookies, ["s=1; Path=/"])
+        XCTAssertEqual(String(decoding: crlf.body, as: UTF8.self), "<h1>héllo</h1>\n\nmore")
+
+        let lf = try XCTUnwrap(HTTPText.reply("201\nX-One:a\n\nbody\r\n\r\nkeep"))
+        XCTAssertEqual(lf.status, 201)
+        XCTAssertEqual(lf.headers["x-one"], "a")
+        XCTAssertEqual(String(decoding: lf.body, as: UTF8.self), "body\r\n\r\nkeep")
+
+        let emptyCRLF = try XCTUnwrap(HTTPText.reply("204\r\n\r\n"))
+        XCTAssertEqual(emptyCRLF.status, 204)
+        XCTAssertTrue(emptyCRLF.body.isEmpty)
+
+        let noBody = try XCTUnwrap(HTTPText.reply("200\r\nX-A: 1\r\n: ignored"))
+        XCTAssertEqual(noBody.status, 200)
+        XCTAssertEqual(noBody.headers, ["x-a": "1"])
+        XCTAssertTrue(noBody.body.isEmpty)
+
+        XCTAssertNil(HTTPText.reply(""))
+        XCTAssertNil(HTTPText.reply("not-a-status\r\n\r\n"))
+    }
+
+    func testCookiesTrimWhitespaceAndHonorZeroOrNegativeMaxAge() async throws {
+        func get(_ path: String) async -> LocalPages.Answer {
+            await pages.answer(URLRequest(url: URL(string: "instant-record://app" + path)!))
+        }
+
+        _ = await get("/cookies/set")
+        _ = await get("/cookies/echo")
+        let first = try XCTUnwrap(engine.asked.last { $0.hasPrefix("GET /cookies/echo") })
+        XCTAssertTrue(first.contains("Cookie: keep=yes; sess=a=b\r\n"), first)
+
+        _ = await get("/cookies/clear-space")
+        _ = await get("/cookies/echo")
+        let second = try XCTUnwrap(engine.asked.last { $0.hasPrefix("GET /cookies/echo") })
+        XCTAssertTrue(second.contains("Cookie: keep=yes\r\n"), second)
+        XCTAssertFalse(second.contains("sess="), second)
+
+        _ = await get("/cookies/clear-neg")
+        _ = await get("/cookies/echo")
+        let third = try XCTUnwrap(engine.asked.last { $0.hasPrefix("GET /cookies/echo") })
+        XCTAssertFalse(third.contains("Cookie:"), third)
+    }
+
+    func testProxyResponseHeadersStripsBlockedHeadersCaseInsensitively() {
+        let fields: [AnyHashable: Any] = [
+            "content-encoding": "gzip",
+            "Content-Length": "42",
+            "SET-COOKIE": "sid=secret; HttpOnly",
+            "Content-Type": "application/json",
+            "x-request-id": "req-1",
+            123: "ignored",
+        ]
+        let filtered = LocalPages.proxyResponseHeaders(fields)
+        XCTAssertEqual(filtered, ["Content-Type": "application/json", "x-request-id": "req-1"])
+    }
+
+    func testAssetFetchRunsPrepareWritesCacheAndFallsBackWhenOffline() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        let state = OSAllocatedUnfairLock(initialState: (seenAuth: [String](), mode: "ok"))
+        StubURLProtocol.use { request in
+            let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+            let mode = state.withLock { current -> String in
+                current.seenAuth.append(auth)
+                return current.mode
+            }
+            if mode == "offline" { return nil }
+            if mode == "500" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("err".utf8))
+            }
+            if mode == "401" || auth != "Bearer tok" {
+                return (HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!, Data())
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("h1{color:red}".utf8))
+        }
+
+        let copies = folder.appending(path: "auth-copies")
+        let authed = LocalPages(app: app, server: server, prepare: { $0.setValue("Bearer tok", forHTTPHeaderField: "Authorization") }, bundled: nil, copies: copies, session: session)
+
+        let fingerprinted = URLRequest(url: URL(string: "instant-record://app/assets/app-1234abcd.css")!)
+        let first = await authed.answer(fingerprinted)
+        XCTAssertEqual(first.status, 200)
+        XCTAssertEqual(String(decoding: first.body, as: UTF8.self), "h1{color:red}")
+
+        let cached = await authed.answer(fingerprinted)
+        XCTAssertEqual(cached.status, 200)
+        XCTAssertEqual(String(decoding: cached.body, as: UTF8.self), "h1{color:red}")
+        XCTAssertEqual(state.withLock { $0.seenAuth }, ["Bearer tok"], "fingerprinted cache hit skips a second fetch")
+
+        let plain = URLRequest(url: URL(string: "instant-record://app/assets/plain.css")!)
+        let fetched = await authed.answer(plain)
+        XCTAssertEqual(fetched.status, 200)
+
+        state.withLock { $0.mode = "offline" }
+        let offline = await authed.answer(plain)
+        XCTAssertEqual(offline.status, 200)
+        XCTAssertEqual(String(decoding: offline.body, as: UTF8.self), "h1{color:red}")
+
+        state.withLock { $0.mode = "500" }
+        let serverError = await authed.answer(plain)
+        XCTAssertEqual(serverError.status, 200)
+        XCTAssertEqual(String(decoding: serverError.body, as: UTF8.self), "h1{color:red}")
+
+        state.withLock { $0.mode = "401" }
+        let denied = await authed.answer(plain)
+        XCTAssertEqual(denied.status, 401, "auth denial must not fall back to stale cached asset")
+        XCTAssertTrue(denied.body.isEmpty)
+
+        state.withLock { $0.mode = "offline" }
+        let afterDenial = await authed.answer(plain)
+        XCTAssertEqual(afterDenial.status, 404, "stale cached asset must be removed after 401")
+
+        authed.forget()
+        let afterForget = await authed.answer(fingerprinted)
+        XCTAssertEqual(afterForget.status, 404, "forget must clear cached copies across account switches")
+
+        let missing = await authed.answer(URLRequest(url: URL(string: "instant-record://app/assets/never.css")!))
+        XCTAssertEqual(missing.status, 404)
+    }
+
+    func testServerStreamCompletesAndReleasesSessionAndSuppressesCallbacksAfterCancel() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        StubURLProtocol.use { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!, Data("ok".utf8))
+        }
+
+        var status = 0
+        var received = Data()
+        var done = false
+        weak var completedStream: ServerStream?
+        do {
+            let stream = ServerStream(URLRequest(url: server.appending(path: "sync")), server: server, configuration: configuration, answered: { http in
+                status = http.statusCode
+            }, came: { data in
+                received.append(data)
+            }, ended: { error in
+                XCTAssertNil(error)
+                done = true
+            })
+            completedStream = stream
+            try await wait("stream finishes") { done }
+        }
+        XCTAssertEqual(status, 200)
+        XCTAssertEqual(String(decoding: received, as: UTF8.self), "ok")
+        try await wait("completed stream deallocates after session invalidation") { completedStream == nil }
+
+        var lateCallbacks = 0
+        weak var cancelledStream: ServerStream?
+        var disposition: URLSession.ResponseDisposition?
+        var sameOriginRedirect: URLRequest?
+        var crossOriginRedirect: URLRequest?
+        var cancelledRedirect: URLRequest?
+        var reentrantDisposition: URLSession.ResponseDisposition?
+        var reentrantAfterCancel = 0
+        do {
+            let dummySession = URLSession(configuration: .ephemeral)
+            defer { dummySession.invalidateAndCancel() }
+            let dummyTask = dummySession.dataTask(with: server)
+            let response = HTTPURLResponse(url: server, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let redirectResponse = HTTPURLResponse(url: server, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)!
+
+            var reentrantStream: ServerStream?
+            let active = ServerStream(URLRequest(url: server.appending(path: "sync")), server: server, configuration: configuration, answered: { _ in
+                reentrantStream?.cancel()
+            }, came: { _ in
+                reentrantAfterCancel += 1
+            }, ended: { _ in
+                reentrantAfterCancel += 1
+            })
+            reentrantStream = active
+            active.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: redirectResponse, newRequest: URLRequest(url: server.appending(path: "next"))) { sameOriginRedirect = $0 }
+            active.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: redirectResponse, newRequest: URLRequest(url: URL(string: "https://evil.test/steal")!)) { crossOriginRedirect = $0 }
+            active.urlSession(dummySession, dataTask: dummyTask, didReceive: response) { reentrantDisposition = $0 }
+            active.urlSession(dummySession, dataTask: dummyTask, didReceive: Data("after".utf8))
+            active.urlSession(dummySession, task: dummyTask, didCompleteWithError: nil)
+            reentrantStream = nil
+
+            let cancelled = ServerStream(URLRequest(url: server.appending(path: "sync")), server: server, configuration: configuration, answered: { _ in
+                lateCallbacks += 1
+            }, came: { _ in
+                lateCallbacks += 1
+            }, ended: { _ in
+                lateCallbacks += 1
+            })
+            cancelledStream = cancelled
+            cancelled.cancel()
+
+            cancelled.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: redirectResponse, newRequest: URLRequest(url: server.appending(path: "next"))) { cancelledRedirect = $0 }
+            cancelled.urlSession(dummySession, dataTask: dummyTask, didReceive: response) { disposition = $0 }
+            cancelled.urlSession(dummySession, dataTask: dummyTask, didReceive: Data("late".utf8))
+            cancelled.urlSession(dummySession, task: dummyTask, didCompleteWithError: URLError(.cancelled))
+        }
+        try await wait("cancelled stream deallocates after session invalidation") { cancelledStream == nil }
+
+        XCTAssertEqual(sameOriginRedirect?.url, server.appending(path: "next"))
+        XCTAssertNil(crossOriginRedirect)
+        XCTAssertNil(cancelledRedirect)
+        XCTAssertEqual(reentrantDisposition, .cancel)
+        XCTAssertEqual(reentrantAfterCancel, 0)
+        XCTAssertEqual(disposition, .cancel)
+        XCTAssertEqual(lateCallbacks, 0, "cancelled stream must not fire answered, came, or ended")
+    }
+
+    func testDefaultAssetSessionDisablesURLCacheAndAssetFetchIgnoresInMemoryCache() async {
+        XCTAssertNil(LocalPages.defaultAssetSession.configuration.urlCache)
+        XCTAssertEqual(LocalPages.defaultAssetSession.configuration.requestCachePolicy, .reloadIgnoringLocalCacheData)
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = URLCache(memoryCapacity: 1024 * 1024, diskCapacity: 0)
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let state = OSAllocatedUnfairLock(initialState: (calls: 0, mode: "accountA"))
+        StubURLProtocol.useAction { request in
+            let mode = state.withLock { current -> String in
+                current.calls += 1
+                return current.mode
+            }
+            if mode == "401" {
+                return .respond(HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!, Data(), .notAllowed)
+            }
+            let body = mode == "accountA" ? "body{color:blue}" : "body{color:green}"
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Cache-Control": "private, max-age=300"])!
+            return .respond(response, Data(body.utf8), .allowedInMemoryOnly)
+        }
+
+        let copies = folder.appending(path: "memcache-copies")
+        let pages = LocalPages(app: app, server: server, bundled: nil, copies: copies, session: session)
+        let request = URLRequest(url: URL(string: "instant-record://app/assets/avatar.png")!)
+
+        let first = await pages.answer(request)
+        XCTAssertEqual(first.status, 200)
+        XCTAssertEqual(String(decoding: first.body, as: UTF8.self), "body{color:blue}")
+
+        pages.forget()
+        state.withLock { $0.mode = "accountB" }
+        let second = await pages.answer(request)
+        XCTAssertEqual(second.status, 200)
+        XCTAssertEqual(String(decoding: second.body, as: UTF8.self), "body{color:green}", "forget() must not serve prior account response from URLCache")
+
+        state.withLock { $0.mode = "401" }
+        let denied = await pages.answer(request)
+        XCTAssertEqual(denied.status, 401, "401 must bypass URLCache and fail closed")
+        XCTAssertEqual(state.withLock { $0.calls }, 3)
+    }
+
+    func testInFlightAssetFetchRacingForgetDoesNotRepopulateOrEvictNextAccountsCache() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let releaseLate401 = DispatchSemaphore(value: 0)
+        let state = OSAllocatedUnfairLock(initialState: (step: 0, enteredFirst: false, enteredLate401: false))
+        StubURLProtocol.useAction { request in
+            let step = state.withLock { current -> Int in
+                current.step += 1
+                if current.step == 1 { current.enteredFirst = true }
+                if current.step == 3 { current.enteredLate401 = true }
+                return current.step
+            }
+            if step == 1 {
+                let url = request.url!
+                return .deferred {
+                    _ = releaseFirst.wait(timeout: .now() + 5)
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("account-a".utf8), .notAllowed)
+                }
+            }
+            if step == 2 {
+                return .respond(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("account-b".utf8), .notAllowed)
+            }
+            if step == 3 {
+                let url = request.url!
+                return .deferred {
+                    _ = releaseLate401.wait(timeout: .now() + 5)
+                    return (HTTPURLResponse(url: url, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!, Data(), .notAllowed)
+                }
+            }
+            if step == 4 {
+                return .respond(HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("account-c".utf8), .notAllowed)
+            }
+            return .fail(URLError(.cannotConnectToHost))
+        }
+
+        let copies = folder.appending(path: "race-copies")
+        let pages = LocalPages(app: app, server: server, bundled: nil, copies: copies, session: session)
+        let fingerprinted = URLRequest(url: URL(string: "instant-record://app/assets/theme-1234abcd.css")!)
+
+        let staleTask = Task { await pages.answer(fingerprinted) }
+        try await wait("first request enters network") { state.withLock { $0.enteredFirst } }
+        pages.forget()
+        releaseFirst.signal()
+
+        let staleAnswer = await staleTask.value
+        XCTAssertEqual(staleAnswer.status, 404, "in-flight fetch from prior epoch must not return or cache old bytes")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path), "prior epoch response must not recreate copies folder")
+
+        let accountB = await pages.answer(fingerprinted)
+        XCTAssertEqual(accountB.status, 200)
+        XCTAssertEqual(String(decoding: accountB.body, as: UTF8.self), "account-b")
+
+        // A late 401 from an earlier epoch must not evict the next account's freshly cached asset.
+        let plain = URLRequest(url: URL(string: "instant-record://app/assets/shared.css")!)
+        let late401Task = Task { await pages.answer(plain) }
+        try await wait("late 401 request enters network") { state.withLock { $0.enteredLate401 } }
+        pages.forget()
+        let accountC = await pages.answer(plain)
+        XCTAssertEqual(accountC.status, 200)
+        XCTAssertEqual(String(decoding: accountC.body, as: UTF8.self), "account-c")
+        releaseLate401.signal()
+
+        let late401Answer = await late401Task.value
+        XCTAssertEqual(late401Answer.status, 404)
+
+        let offline = await pages.answer(plain)
+        XCTAssertEqual(offline.status, 200, "late 401 from prior epoch must not delete the next account's cached file")
+        XCTAssertEqual(String(decoding: offline.body, as: UTF8.self), "account-c")
+    }
+
+    func testAssetFetchBlocksCrossOriginRedirectWithoutStaleFallbackAndFollowsSameOriginRedirect() async {
+        // Verify SameOriginRedirect accepts same-origin and blocks cross-origin redirects.
+        let dummySession = URLSession(configuration: .ephemeral)
+        defer { dummySession.invalidateAndCancel() }
+        let sameTarget = URLRequest(url: server.appending(path: "assets/final.css"))
+        let crossTarget = URLRequest(url: URL(string: "https://evil.test/login")!)
+        let dummyTask = dummySession.dataTask(with: sameTarget)
+        let redirectHTTP = HTTPURLResponse(url: server, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)!
+        let guardDelegate = SameOriginRedirect(server: server)
+        var allowedSame: URLRequest?
+        var allowedCross: URLRequest? = crossTarget
+        guardDelegate.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: redirectHTTP, newRequest: sameTarget) { allowedSame = $0 }
+        guardDelegate.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: redirectHTTP, newRequest: crossTarget) { allowedCross = $0 }
+        XCTAssertEqual(allowedSame?.url, sameTarget.url)
+        XCTAssertNil(allowedCross)
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let state = OSAllocatedUnfairLock(initialState: (mode: "ok", hosts: [String]()))
+        StubURLProtocol.useAction { request in
+            let url = request.url!
+            let mode = state.withLock { current -> String in
+                current.hosts.append(url.host ?? "")
+                return current.mode
+            }
+            if mode == "ok" {
+                return .respond(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("cached-secret".utf8), .notAllowed)
+            }
+            if mode == "refused302" {
+                let response = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": "https://evil.test/login"])!
+                return .respond(response, Data(), .notAllowed)
+            }
+            if mode == "same", url.path == "/assets/moved.css" {
+                let target = url.deletingLastPathComponent().appending(path: "final.css")
+                let response = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": target.absoluteString])!
+                return .redirect(URLRequest(url: target), response)
+            }
+            if mode == "same", url.path == "/assets/final.css" {
+                return .respond(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("redirected-ok".utf8), .notAllowed)
+            }
+            return .fail(URLError(.cannotConnectToHost))
+        }
+
+        let copies = folder.appending(path: "redirect-copies")
+        let pages = LocalPages(app: app, server: server, prepare: { $0.setValue("Bearer secret", forHTTPHeaderField: "Authorization") }, bundled: nil, copies: copies, session: session)
+        let plain = URLRequest(url: URL(string: "instant-record://app/assets/plain.css")!)
+
+        let seeded = await pages.answer(plain)
+        XCTAssertEqual(seeded.status, 200)
+
+        state.withLock { $0.mode = "refused302" }
+        let blocked = await pages.answer(plain)
+        XCTAssertEqual(blocked.status, 403, "blocked cross-origin redirect must fail closed instead of falling back to stale cache")
+        XCTAssertTrue(blocked.body.isEmpty)
+        XCTAssertFalse(state.withLock { $0.hosts.contains("evil.test") }, "cross-origin redirect target must never be requested")
+
+        state.withLock { $0.mode = "offline" }
+        let afterBlocked = await pages.answer(plain)
+        XCTAssertEqual(afterBlocked.status, 404, "stale cached asset must be evicted after refused redirect")
+
+        state.withLock { $0.mode = "same" }
+        let followed = await pages.answer(URLRequest(url: URL(string: "instant-record://app/assets/moved.css")!))
+        XCTAssertEqual(followed.status, 200)
+        XCTAssertEqual(String(decoding: followed.body, as: UTF8.self), "redirected-ok")
+    }
+
+    func testRedirectGuardsRejectNonHTTPOriginsWhenServerOriginIsNil() {
+        let nonHTTP = URL(string: "file:///tmp")!
+        let target = URLRequest(url: URL(string: "file:///etc/passwd")!)
+        let response = HTTPURLResponse(url: nonHTTP, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)!
+        let dummySession = URLSession(configuration: .ephemeral)
+        defer { dummySession.invalidateAndCancel() }
+        let dummyTask = dummySession.dataTask(with: target)
+
+        let redirect = SameOriginRedirect(server: nonHTTP)
+        var allowedAsset: URLRequest? = target
+        redirect.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: response, newRequest: target) { allowedAsset = $0 }
+        XCTAssertNil(allowedAsset, "SameOriginRedirect must not treat nil == nil Origin as a match")
+
+        let stream = ServerStream(URLRequest(url: server), server: nonHTTP, answered: { _ in }, came: { _ in }, ended: { _ in })
+        defer { stream.cancel() }
+        var allowedStream: URLRequest? = target
+        stream.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: response, newRequest: target) { allowedStream = $0 }
+        XCTAssertNil(allowedStream, "ServerStream must not treat nil == nil Origin as a match")
     }
 }
