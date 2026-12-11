@@ -4,12 +4,14 @@ import Foundation
 /// a `sync_file` record's bytes.
 public enum FileStoreError: Error, Equatable, LocalizedError {
     case emptyFile
+    case invalidRecord(type: String, id: String)
     case alreadyAttached(type: String, id: String)
     case invalidChunkSize(Int)
     case fileMissing(type: String, id: String)
     case noRoom(needed: Int64)
     case httpError(status: Int, message: String?)
     case unexpectedPieceSize(expected: Int, actual: Int)
+    case invalidUploadOffset(offset: Int64, size: Int64)
     case uploadStalled
     case invalidURL
 
@@ -17,6 +19,8 @@ public enum FileStoreError: Error, Equatable, LocalizedError {
         switch self {
         case .emptyFile:
             return "A file needs bytes"
+        case .invalidRecord:
+            return "Record type and id must not be empty"
         case let .alreadyAttached(type, id):
             return "\(type) \(id) already has a file. A new file is a new record."
         case let .invalidChunkSize(size):
@@ -29,6 +33,8 @@ public enum FileStoreError: Error, Equatable, LocalizedError {
             return message ?? "The server answered \(status)"
         case let .unexpectedPieceSize(expected, actual):
             return "A piece arrived the wrong size (expected \(expected), got \(actual))"
+        case let .invalidUploadOffset(offset, size):
+            return "The server returned an invalid upload offset (\(offset) for \(size) bytes)"
         case .uploadStalled:
             return "The upload is not moving"
         case .invalidURL:
@@ -170,8 +176,13 @@ public actor FileStore {
     private let now: @Sendable () -> Date
     private let fileManager = FileManager.default
 
+    private struct ActiveDownload {
+        let token: UUID
+        let task: Task<URL, Error>
+    }
+
     private var listeners: [UUID: @Sendable (FileEvent) -> Void] = [:]
-    private var downloads: [String: Task<URL, Error>] = [:]
+    private var downloads: [String: ActiveDownload] = [:]
     private var syncTask: Task<FileSyncResult, Never>?
     private var syncAgain = false
     private var lockedKeys: Set<String> = []
@@ -253,8 +264,8 @@ public actor FileStore {
     ) throws {
         guard chunkSize > 0 else { throw FileStoreError.invalidChunkSize(chunkSize) }
         var base = directory.appendingPathComponent(Self.rootFolderName, isDirectory: true)
-        if let name, !name.isEmpty {
-            base = base.appendingPathComponent("name-\(Self.safe(name))", isDirectory: true)
+        if let name, let safeName = Self.safe(name) {
+            base = base.appendingPathComponent("name-\(safeName)", isDirectory: true)
         }
         self.root = base
         self.endpoint = endpoint.hasSuffix("/") ? String(endpoint.dropLast()) : endpoint
@@ -279,6 +290,7 @@ public actor FileStore {
         contentType: String = "application/octet-stream",
         pinned: Bool = false
     ) async throws -> AttachedFile {
+        try Self.requireValidKey(type: type, id: id)
         guard !data.isEmpty else { throw FileStoreError.emptyFile }
         let size = Int64(data.count)
         return try await attachStream(
@@ -290,6 +302,7 @@ public actor FileStore {
             pinned: pinned
         ) { partialURL in
             try data.write(to: partialURL, options: .atomic)
+            return size
         }
     }
 
@@ -304,11 +317,11 @@ public actor FileStore {
         contentType: String = "application/octet-stream",
         pinned: Bool = false
     ) async throws -> AttachedFile {
+        try Self.requireValidKey(type: type, id: id)
         let attributes = try fileManager.attributesOfItem(atPath: sourceURL.path)
         let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
         guard size > 0 else { throw FileStoreError.emptyFile }
         let resolvedName = filename ?? sourceURL.lastPathComponent
-        let step = chunkSize
         return try await attachStream(
             type: type,
             id: id,
@@ -317,32 +330,41 @@ public actor FileStore {
             contentType: contentType,
             pinned: pinned
         ) { partialURL in
-            fileManager.createFile(atPath: partialURL.path, contents: nil)
-            let reader = try FileHandle(forReadingFrom: sourceURL)
-            let writer = try FileHandle(forWritingTo: partialURL)
-            defer {
-                try? reader.close()
-                try? writer.close()
-            }
-            while true {
-                let chunk = try reader.read(upToCount: step) ?? Data()
-                if chunk.isEmpty { break }
-                try writer.write(contentsOf: chunk)
-            }
-            try writer.synchronize()
+            try self.streamFile(from: sourceURL, to: partialURL)
         }
     }
 
-    private func attachStream(
+    internal nonisolated func streamFile(from sourceURL: URL, to partialURL: URL) throws -> Int64 {
+        FileManager.default.createFile(atPath: partialURL.path, contents: nil)
+        let reader = try FileHandle(forReadingFrom: sourceURL)
+        let writer = try FileHandle(forWritingTo: partialURL)
+        defer {
+            try? reader.close()
+            try? writer.close()
+        }
+        var written: Int64 = 0
+        while true {
+            let chunk = try reader.read(upToCount: chunkSize) ?? Data()
+            if chunk.isEmpty { break }
+            try writer.write(contentsOf: chunk)
+            written += Int64(chunk.count)
+        }
+        try writer.synchronize()
+        return written
+    }
+
+    internal func attachStream(
         type: String,
         id: String,
         size: Int64,
         filename: String,
         contentType: String,
         pinned: Bool,
-        writePartial: (URL) throws -> Void
+        writePartial: (URL) throws -> Int64
     ) async throws -> AttachedFile {
-        let key = Self.recordKey(type, id)
+        guard let key = Self.recordKey(type, id) else {
+            throw FileStoreError.invalidRecord(type: type, id: id)
+        }
         let timestamp = now().timeIntervalSince1970
         var meta = StoredMeta(
             type: type,
@@ -361,7 +383,7 @@ public actor FileStore {
             usedAt: timestamp
         )
 
-        let localURL = try await withRecordLock(key) { () async throws -> URL in
+        let attached = try await withRecordLock(key) { () async throws -> AttachedFile in
             if readMeta(type: type, id: id) != nil {
                 throw FileStoreError.alreadyAttached(type: type, id: id)
             }
@@ -371,12 +393,27 @@ public actor FileStore {
                 let folder = try createRecordFolder(type: type, id: id)
                 try writeMeta(meta, in: folder)
                 let partialURL = folder.appendingPathComponent(Self.partialFileName)
-                try writePartial(partialURL)
+                let written = try writePartial(partialURL)
+                guard written > 0 else {
+                    throw FileStoreError.emptyFile
+                }
+                if written != meta.size {
+                    let initialSize = meta.size
+                    meta.size = written
+                    if written > initialSize {
+                        try ensureRoom(for: meta, bytesToWrite: written)
+                    }
+                }
                 let contentURL = try keepPartial(partialURL, in: folder)
-                meta.received = size
+                meta.received = written
                 meta.complete = true
                 try writeMeta(meta, in: folder)
-                return contentURL
+                return AttachedFile(
+                    filename: meta.name,
+                    contentType: meta.contentType,
+                    byteSize: meta.size,
+                    localURL: contentURL
+                )
             } catch {
                 dropRecord(type: type, id: id)
                 throw error
@@ -387,12 +424,7 @@ public actor FileStore {
         if autoSync {
             Task { _ = await self.sync() }
         }
-        return AttachedFile(
-            filename: meta.name,
-            contentType: meta.contentType,
-            byteSize: meta.size,
-            localURL: localURL
-        )
+        return attached
     }
 
     // MARK: - Reading
@@ -400,8 +432,9 @@ public actor FileStore {
     /// Returns the local file URL if the complete file is cached on disk, else nil.
     /// Never touches the network.
     public func fileURL(forType type: String, id: String, touch: Bool = true) -> URL? {
-        guard var meta = readMeta(type: type, id: id), meta.complete else { return nil }
-        let folder = recordFolderURL(type: type, id: id)
+        guard let folder = recordFolderURL(type: type, id: id),
+              var meta = readMeta(in: folder, includeTorn: false),
+              meta.complete else { return nil }
         let contentURL = folder.appendingPathComponent(Self.contentFileName)
         guard fileManager.fileExists(atPath: contentURL.path) else { return nil }
         if touch {
@@ -429,6 +462,7 @@ public actor FileStore {
         id: String,
         onProgress: (@Sendable (TransferProgress) -> Void)? = nil
     ) async throws -> Data {
+        try Self.requireValidKey(type: type, id: id)
         if let local = try get(type: type, id: id) {
             return local
         }
@@ -448,19 +482,38 @@ public actor FileStore {
         id: String,
         onProgress: (@Sendable (TransferProgress) -> Void)? = nil
     ) async throws -> URL {
+        guard let key = Self.recordKey(type, id) else {
+            throw FileStoreError.invalidRecord(type: type, id: id)
+        }
         if let local = fileURL(forType: type, id: id) {
             return local
         }
-        let key = Self.recordKey(type, id)
         if let existing = downloads[key] {
-            return try await existing.value
+            return try await existing.task.value
         }
+        let token = UUID()
         let task = Task<URL, Error> {
-            try await self.performDownload(type: type, id: id, onProgress: onProgress)
+            try await self.runDownload(key: key, token: token, type: type, id: id, onProgress: onProgress)
         }
-        downloads[key] = task
-        defer { downloads.removeValue(forKey: key) }
+        downloads[key] = ActiveDownload(token: token, task: task)
         return try await task.value
+    }
+
+    private func runDownload(
+        key: String,
+        token: UUID,
+        type: String,
+        id: String,
+        onProgress: (@Sendable (TransferProgress) -> Void)?
+    ) async throws -> URL {
+        defer { finishDownload(key: key, token: token) }
+        return try await performDownload(type: type, id: id, onProgress: onProgress)
+    }
+
+    private func finishDownload(key: String, token: UUID) {
+        if downloads[key]?.token == token {
+            downloads.removeValue(forKey: key)
+        }
     }
 
     // MARK: - Introspection
@@ -498,7 +551,7 @@ public actor FileStore {
     }
 
     public func remove(type: String, id: String) async {
-        let key = Self.recordKey(type, id)
+        guard let key = Self.recordKey(type, id) else { return }
         await withRecordLock(key) {
             dropRecord(type: type, id: id)
         }
@@ -536,8 +589,8 @@ public actor FileStore {
         let dead = allMetas(includeTorn: true).filter(\.torn)
         var removed = 0
         for meta in dead {
-            let key = Self.recordKey(meta.type, meta.id)
-            guard tryLockRecord(key) else { continue }
+            guard let key = Self.recordKey(meta.type, meta.id),
+                  tryLockRecord(key) else { continue }
             defer { unlockRecord(key) }
             if let current = readMeta(type: meta.type, id: meta.id, includeTorn: true),
                current.torn {
@@ -559,20 +612,23 @@ public actor FileStore {
             return await existing.value
         }
         let task = Task<FileSyncResult, Never> {
-            var totalSent = 0
-            var lastWaiting = 0
-            repeat {
-                self.syncAgain = false
-                let pass = await self.drain()
-                totalSent += pass.sent
-                lastWaiting = pass.waiting
-            } while self.syncAgain
-            return FileSyncResult(sent: totalSent, waiting: lastWaiting)
+            await self.runSyncLoop()
         }
         syncTask = task
-        let result = await task.value
+        return await task.value
+    }
+
+    private func runSyncLoop() async -> FileSyncResult {
+        var totalSent = 0
+        var lastWaiting = 0
+        repeat {
+            syncAgain = false
+            let pass = await drain()
+            totalSent += pass.sent
+            lastWaiting = pass.waiting
+        } while syncAgain
         syncTask = nil
-        return result
+        return FileSyncResult(sent: totalSent, waiting: lastWaiting)
     }
 
     // MARK: - Events & URLs
@@ -589,6 +645,7 @@ public actor FileStore {
     }
 
     public func serverURL(type: String, id: String, query: [(String, String)] = [], suffix: String = "") -> URL? {
+        guard Self.hasValidKey(type: type, id: id) else { return nil }
         let base = "\(endpoint)/files/\(Self.urlSegment(type))/\(Self.urlSegment(id))\(suffix)"
         guard var components = URLComponents(string: base) else { return nil }
         var items: [URLQueryItem] = []
@@ -611,15 +668,21 @@ public actor FileStore {
         id: String,
         onProgress: (@Sendable (TransferProgress) -> Void)?
     ) async throws -> URL {
-        let key = Self.recordKey(type, id)
+        guard let key = Self.recordKey(type, id) else {
+            throw FileStoreError.invalidRecord(type: type, id: id)
+        }
         let localURL = try await withRecordLock(key) { () async throws -> URL in
             if let existing = fileURL(forType: type, id: id) {
                 return existing
             }
 
             var meta: StoredMeta
-            if let existing = readMeta(type: type, id: id), existing.uploaded && !existing.complete {
+            if let existing = readMeta(type: type, id: id),
+               existing.uploaded && !existing.complete && existing.size > 0 {
                 meta = existing
+                if meta.piece <= 0 {
+                    meta.piece = chunkSize
+                }
             } else {
                 let headRequest = try request("HEAD", type: type, id: id)
                 let (_, headResponse) = try await client.send(headRequest)
@@ -654,7 +717,7 @@ public actor FileStore {
             let partialURL = folder.appendingPathComponent(Self.partialFileName)
 
             let diskSize = fileSize(at: partialURL)
-            let committed = min(meta.received, diskSize)
+            let committed = max(0, min(meta.received, min(diskSize, meta.size)))
             meta.received = committed
 
             do {
@@ -675,9 +738,10 @@ public actor FileStore {
             }
 
             while meta.received < meta.size {
+                let step = meta.piece > 0 ? meta.piece : chunkSize
                 let from = meta.received
-                let to = min(from + Int64(meta.piece), meta.size) - 1
-                let expected = Int(to - from + 1)
+                let expected = Int(min(Int64(step), meta.size - from))
+                let to = from + Int64(expected) - 1
 
                 var getRequest = try request("GET", type: type, id: id)
                 getRequest.setValue("bytes=\(from)-\(to)", forHTTPHeaderField: "Range")
@@ -719,6 +783,7 @@ public actor FileStore {
     }
 
     private func fetchWholeUncached(type: String, id: String) async throws -> Data {
+        try Self.requireValidKey(type: type, id: id)
         let (data, response) = try await client.send(request("GET", type: type, id: id))
         try requireFile(response, type: type, id: id)
         return data
@@ -789,6 +854,9 @@ public actor FileStore {
               let uploadToken = meta.upload else {
             return false
         }
+        guard meta.size > 0 else {
+            throw FileStoreError.emptyFile
+        }
         let standingRequest = try request(
             "GET",
             type: meta.type,
@@ -802,6 +870,7 @@ public actor FileStore {
         }
         try requireSuccess(standingResponse)
         let initial = try JSONDecoder().decode(UploadStanding.self, from: standingData)
+        try Self.validateUploadOffset(initial.offset, fileSize: meta.size, complete: initial.complete)
         var complete = initial.complete
         var offset = initial.offset
         var step = Self.narrowed(chunkSize, to: initial.chunkSize)
@@ -844,12 +913,14 @@ public actor FileStore {
                 return false
             case 409, 200..<300:
                 let standing = try JSONDecoder().decode(UploadStanding.self, from: replyData)
+                let nextComplete = replyResponse.statusCode == 409 ? false : standing.complete
+                try Self.validateUploadOffset(standing.offset, fileSize: meta.size, complete: nextComplete)
                 offset = standing.offset
                 step = Self.narrowed(step, to: standing.chunkSize)
                 if replyResponse.statusCode == 409 { continue }
-                complete = standing.complete
+                complete = nextComplete
                 if isCurrent(meta) {
-                    emit(.progress(type: meta.type, id: meta.id, transferred: offset, size: meta.size))
+                    emit(.progress(type: meta.type, id: meta.id, transferred: min(offset, meta.size), size: meta.size))
                 }
             default:
                 throw FileStoreError.httpError(status: replyResponse.statusCode, message: nil)
@@ -894,7 +965,7 @@ public actor FileStore {
         var freed: Int64 = 0
         for meta in droppable {
             if freed >= bytes { break }
-            let key = Self.recordKey(meta.type, meta.id)
+            guard let key = Self.recordKey(meta.type, meta.id) else { continue }
             if downloads[key] != nil { continue }
             guard tryLockRecord(key) else { continue }
             dropRecord(type: meta.type, id: meta.id)
@@ -919,24 +990,32 @@ public actor FileStore {
         upload: String? = nil,
         mutate: (inout StoredMeta) -> Void
     ) async throws -> Bool {
-        let key = Self.recordKey(type, id)
+        guard let key = Self.recordKey(type, id),
+              let folder = recordFolderURL(type: type, id: id) else {
+            return false
+        }
         return try await withRecordLock(key) {
-            guard var meta = readMeta(type: type, id: id),
+            guard var meta = readMeta(in: folder, includeTorn: false),
                   upload == nil || meta.upload == upload else { return false }
             mutate(&meta)
-            try writeMeta(meta, in: recordFolderURL(type: type, id: id))
+            try writeMeta(meta, in: folder)
             return true
         }
     }
 
-    private func recordFolderURL(type: String, id: String) -> URL {
-        root
-            .appendingPathComponent("type-\(Self.safe(type))", isDirectory: true)
-            .appendingPathComponent(Self.safe(id), isDirectory: true)
+    private func recordFolderURL(type: String, id: String) -> URL? {
+        guard let safeType = Self.safe(type), let safeID = Self.safe(id) else {
+            return nil
+        }
+        return root
+            .appendingPathComponent("type-\(safeType)", isDirectory: true)
+            .appendingPathComponent(safeID, isDirectory: true)
     }
 
     private func createRecordFolder(type: String, id: String) throws -> URL {
-        let folder = recordFolderURL(type: type, id: id)
+        guard let folder = recordFolderURL(type: type, id: id) else {
+            throw FileStoreError.invalidRecord(type: type, id: id)
+        }
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder
     }
@@ -957,13 +1036,15 @@ public actor FileStore {
     }
 
     private func readMeta(type: String, id: String, includeTorn: Bool = false) -> StoredMeta? {
-        readMeta(in: recordFolderURL(type: type, id: id), includeTorn: includeTorn)
+        guard let folder = recordFolderURL(type: type, id: id) else { return nil }
+        return readMeta(in: folder, includeTorn: includeTorn)
     }
 
     private func readMeta(in folder: URL, includeTorn: Bool) -> StoredMeta? {
         let metaURL = folder.appendingPathComponent(Self.metaFileName)
         guard let data = try? Data(contentsOf: metaURL),
-              let meta = try? JSONDecoder().decode(StoredMeta.self, from: data) else {
+              let meta = try? JSONDecoder().decode(StoredMeta.self, from: data),
+              Self.hasValidKey(type: meta.type, id: meta.id) else {
             return nil
         }
         return (includeTorn || !meta.torn) ? meta : nil
@@ -971,7 +1052,7 @@ public actor FileStore {
 
     private func allMetas(includeTorn: Bool = false) -> [StoredMeta] {
         visibleContents(of: root)
-            .filter { $0.lastPathComponent.hasPrefix("type-") }
+            .filter { $0.lastPathComponent.hasPrefix("type-") && $0.lastPathComponent.count > "type-".count }
             .flatMap(visibleContents)
             .compactMap { readMeta(in: $0, includeTorn: includeTorn) }
     }
@@ -986,7 +1067,7 @@ public actor FileStore {
     }
 
     private func dropRecord(type: String, id: String) {
-        let folder = recordFolderURL(type: type, id: id)
+        guard let folder = recordFolderURL(type: type, id: id) else { return }
         try? fileManager.removeItem(at: folder)
     }
 
@@ -999,6 +1080,9 @@ public actor FileStore {
     }
 
     private func readSlice(from url: URL, offset: Int64, length: Int) throws -> Data {
+        guard offset >= 0, length > 0 else {
+            throw FileStoreError.invalidUploadOffset(offset: offset, size: fileSize(at: url))
+        }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         try handle.seek(toOffset: UInt64(offset))
@@ -1045,20 +1129,47 @@ public actor FileStore {
         }
     }
 
-    // MARK: - Encoding
+    // MARK: - Encoding & Validation
 
     private static let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
 
-    private static func recordKey(_ type: String, _ id: String) -> String {
-        "\(type)/\(id)"
+    private static func hasValidKey(type: String, id: String) -> Bool {
+        safe(type) != nil && safe(id) != nil
+    }
+
+    private static func requireValidKey(type: String, id: String) throws {
+        guard hasValidKey(type: type, id: id) else {
+            throw FileStoreError.invalidRecord(type: type, id: id)
+        }
+    }
+
+    internal static func validateUploadOffset(_ offset: Int64, fileSize: Int64, complete: Bool) throws {
+        if complete {
+            guard offset >= 0 else {
+                throw FileStoreError.invalidUploadOffset(offset: offset, size: fileSize)
+            }
+            return
+        }
+        guard offset >= 0 && offset < fileSize else {
+            throw FileStoreError.invalidUploadOffset(offset: offset, size: fileSize)
+        }
+    }
+
+    internal static func recordKey(_ type: String, _ id: String) -> String? {
+        guard let safeType = safe(type), let safeID = safe(id) else {
+            return nil
+        }
+        return "\(safeType)/\(safeID)"
     }
 
     private static func urlSegment(_ value: String) -> String {
         value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? value
     }
 
-    private static func safe(_ value: String) -> String {
+    private static func safe(_ value: String) -> String? {
+        guard !value.isEmpty else { return nil }
         let encoded = urlSegment(value)
+        guard !encoded.isEmpty else { return nil }
         return encoded.hasPrefix(".") ? "%2E" + encoded.dropFirst() : encoded
     }
 

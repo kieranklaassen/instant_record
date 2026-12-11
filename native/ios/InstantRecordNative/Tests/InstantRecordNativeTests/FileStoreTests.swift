@@ -726,6 +726,720 @@ final class FileStoreTests: XCTestCase {
         XCTAssertNil(weakClient)
         await fulfillment(of: [invalidated], timeout: 2)
     }
+
+    func testEmptyTypeOrIdIsRejectedWithoutDeletingSiblingRecords() async throws {
+        let server = FakeFilesServer()
+        let store = try makeStore(server: server)
+
+        try await store.attach(type: "Attachment", id: "one", data: Data("first".utf8))
+        try await store.attach(type: "Attachment", id: "two", data: Data("second".utf8))
+        try await store.attach(type: "Other", id: "one", data: Data("other".utf8))
+
+        let recorder = EventRecorder()
+        _ = await store.subscribe { recorder.record($0) }
+
+        let sourceURL = root.appendingPathComponent("valid-source.bin")
+        try Data("source bytes".utf8).write(to: sourceURL)
+
+        let invalidPairs: [(String, String)] = [
+            ("Attachment", ""),
+            ("", "one"),
+            ("", ""),
+        ]
+
+        for (type, id) in invalidPairs {
+            XCTAssertNil(FileStore.recordKey(type, id))
+
+            let fileURL = await store.fileURL(forType: type, id: id)
+            XCTAssertNil(fileURL)
+
+            let bytes = try await store.get(type: type, id: id)
+            XCTAssertNil(bytes)
+
+            let metadata = await store.stat(type: type, id: id)
+            XCTAssertNil(metadata)
+
+            let remoteURL = await store.serverURL(type: type, id: id)
+            XCTAssertNil(remoteURL)
+
+            let pinned = try await store.pin(type: type, id: id)
+            XCTAssertFalse(pinned)
+
+            let unpinned = try await store.unpin(type: type, id: id)
+            XCTAssertFalse(unpinned)
+
+            await store.remove(type: type, id: id)
+
+            do {
+                _ = try await store.attach(type: type, id: id, data: Data("payload".utf8))
+                XCTFail("Expected invalidRecord for attach(data:) with (\(type), \(id))")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .invalidRecord(type: type, id: id))
+            }
+
+            do {
+                _ = try await store.attach(type: type, id: id, fileURL: sourceURL)
+                XCTFail("Expected invalidRecord for attach(fileURL:) with (\(type), \(id))")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .invalidRecord(type: type, id: id))
+            }
+
+            do {
+                _ = try await store.open(type: type, id: id)
+                XCTFail("Expected invalidRecord for open with (\(type), \(id))")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .invalidRecord(type: type, id: id))
+            }
+
+            do {
+                _ = try await store.download(type: type, id: id)
+                XCTFail("Expected invalidRecord for download with (\(type), \(id))")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .invalidRecord(type: type, id: id))
+            }
+        }
+
+        // Sibling records must remain untouched and no removal events emitted.
+        let oneBytes = try await store.get(type: "Attachment", id: "one")
+        let twoBytes = try await store.get(type: "Attachment", id: "two")
+        let otherBytes = try await store.get(type: "Other", id: "one")
+        XCTAssertEqual(oneBytes, Data("first".utf8))
+        XCTAssertEqual(twoBytes, Data("second".utf8))
+        XCTAssertEqual(otherBytes, Data("other".utf8))
+        XCTAssertTrue(recorder.events.isEmpty)
+        XCTAssertTrue(server.requests.isEmpty)
+
+        // Empty store name must not append a trailing empty name- component.
+        let emptyNameStore = try makeStore(server: server, name: "")
+        XCTAssertEqual(emptyNameStore.root.lastPathComponent, "instant-record-files")
+    }
+
+    func testSyncCoalescingDoesNotLosePassAtFinishingBoundary() async throws {
+        // Part 1: concurrent sync during an in-flight upload sends the newly attached file too.
+        let server = FakeFilesServer(records: ["Clip/first", "Clip/second"])
+        let gate = AsyncGate()
+        let firstPutPaused = LockedFlag()
+        let client = ScriptedFileHTTPClient { request in
+            if request.httpMethod == "PUT",
+               request.url?.path.contains("/Clip/first") == true,
+               firstPutPaused.testAndSet() {
+                await gate.enterAndWait()
+            }
+            return try await server.send(request)
+        }
+        let store = try FileStore(
+            directory: root.appendingPathComponent("sync-midpass"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: client
+        )
+
+        try await store.attach(type: "Clip", id: "first", data: Data("1234".utf8))
+        let firstSync = Task { await store.sync() }
+        await gate.waitUntilEntered()
+
+        try await store.attach(type: "Clip", id: "second", data: Data("5678".utf8))
+        let secondSync = Task { await store.sync() }
+        await gate.release()
+
+        _ = await firstSync.value
+        _ = await secondSync.value
+
+        XCTAssertEqual(server.fileData(for: "Clip/first"), Data("1234".utf8))
+        XCTAssertEqual(server.fileData(for: "Clip/second"), Data("5678".utf8))
+
+        // Part 2: triggering attach + sync right from the `.uploaded` event at the
+        // end of a pass must never lose the follow-up pass across the loop exit boundary.
+        let boundaryServer = FakeFilesServer()
+        let boundaryStore = try FileStore(
+            directory: root.appendingPathComponent("sync-boundary"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: boundaryServer
+        )
+
+        for iteration in 0..<40 {
+            let firstID = "a-\(iteration)"
+            let secondID = "b-\(iteration)"
+            boundaryServer.records.insert("Clip/\(firstID)")
+            boundaryServer.records.insert("Clip/\(secondID)")
+
+            let followUpStarted = AsyncGate()
+            let followUpTask = LockedBox<Task<FileSyncResult, Error>?>(nil)
+            let token = await boundaryStore.subscribe { event in
+                if event == .uploaded(type: "Clip", id: firstID) {
+                    let task = Task<FileSyncResult, Error> {
+                        try await boundaryStore.attach(type: "Clip", id: secondID, data: Data("next".utf8))
+                        return await boundaryStore.sync()
+                    }
+                    followUpTask.set(task)
+                    Task { await followUpStarted.release() }
+                }
+            }
+
+            try await boundaryStore.attach(type: "Clip", id: firstID, data: Data("init".utf8))
+            _ = await boundaryStore.sync()
+            await followUpStarted.enterAndWait()
+            if let task = followUpTask.get() {
+                _ = try await task.value
+            }
+            await boundaryStore.unsubscribe(token)
+
+            let secondStat = await boundaryStore.stat(type: "Clip", id: secondID)
+            XCTAssertEqual(secondStat?.uploaded, true, "Iteration \(iteration) lost follow-up sync pass")
+            XCTAssertEqual(boundaryServer.fileData(for: "Clip/\(secondID)"), Data("next".utf8), "Iteration \(iteration)")
+        }
+    }
+
+    func testDownloadDoesNotReuseStaleFailedTaskAndCleansUpOnCancellation() async throws {
+        let payload = Data("recovered bytes".utf8)
+        let headAttempts = LockedCounter()
+        let firstAttemptGate = AsyncGate()
+
+        let client = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                let attempt = headAttempts.increment()
+                if attempt == 1 {
+                    await firstAttemptGate.enterAndWait()
+                    throw URLError(.notConnectedToInternet)
+                }
+                if attempt == 2 {
+                    throw URLError(.timedOut)
+                }
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+
+            return rangeResponse(url: url, request: request, payload: payload)
+        }
+
+        let store = try FileStore(
+            directory: root.appendingPathComponent("download-reentrancy"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 8,
+            client: client
+        )
+
+        // Attempt 1: caller cancels while HEAD is in flight, then HEAD fails.
+        let cancelledCaller = Task {
+            try await store.download(type: "Clip", id: "retry")
+        }
+        await firstAttemptGate.waitUntilEntered()
+        cancelledCaller.cancel()
+        await firstAttemptGate.release()
+        do {
+            _ = try await cancelledCaller.value
+            XCTFail("Expected attempt 1 to fail")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .notConnectedToInternet)
+        }
+
+        // Attempt 2: immediate subsequent caller must start a fresh download (not reuse attempt 1).
+        do {
+            _ = try await store.download(type: "Clip", id: "retry")
+            XCTFail("Expected attempt 2 to fail with timedOut")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .timedOut)
+        }
+        XCTAssertEqual(headAttempts.value, 2)
+
+        // Attempt 3: succeeds immediately and caches cleanly; downloads entry is not leaked.
+        let localURL = try await store.download(type: "Clip", id: "retry")
+        XCTAssertEqual(try Data(contentsOf: localURL), payload)
+        XCTAssertEqual(headAttempts.value, 3)
+
+        let freed = await store.free(bytes: 1)
+        XCTAssertEqual(freed, Int64(payload.count))
+    }
+
+    func testSendFileRejectsNegativeOutOfBoundsAndStalledServerOffsets() async throws {
+        // Direct validation helper checks.
+        XCTAssertThrowsError(try FileStore.validateUploadOffset(-1, fileSize: 10, complete: false)) { error in
+            XCTAssertEqual(error as? FileStoreError, .invalidUploadOffset(offset: -1, size: 10))
+        }
+        XCTAssertThrowsError(try FileStore.validateUploadOffset(-1, fileSize: 10, complete: true)) { error in
+            XCTAssertEqual(error as? FileStoreError, .invalidUploadOffset(offset: -1, size: 10))
+        }
+        XCTAssertThrowsError(try FileStore.validateUploadOffset(11, fileSize: 10, complete: false)) { error in
+            XCTAssertEqual(error as? FileStoreError, .invalidUploadOffset(offset: 11, size: 10))
+        }
+        XCTAssertNoThrow(try FileStore.validateUploadOffset(11, fileSize: 10, complete: true))
+        XCTAssertThrowsError(try FileStore.validateUploadOffset(10, fileSize: 10, complete: false)) { error in
+            XCTAssertEqual(error as? FileStoreError, .invalidUploadOffset(offset: 10, size: 10))
+        }
+        XCTAssertNoThrow(try FileStore.validateUploadOffset(10, fileSize: 10, complete: true))
+        XCTAssertNoThrow(try FileStore.validateUploadOffset(0, fileSize: 10, complete: false))
+
+        struct MalformedCase {
+            let label: String
+            let phase: String // "GET" or "PUT"
+            let status: Int
+            let complete: Bool
+            let offset: Int64
+            let expectedPuts: Int
+        }
+
+        let cases: [MalformedCase] = [
+            MalformedCase(label: "get-negative", phase: "GET", status: 200, complete: false, offset: -5, expectedPuts: 0),
+            MalformedCase(label: "get-past-end", phase: "GET", status: 200, complete: false, offset: 25, expectedPuts: 0),
+            MalformedCase(label: "get-at-end-incomplete", phase: "GET", status: 200, complete: false, offset: 10, expectedPuts: 0),
+            MalformedCase(label: "put-200-negative", phase: "PUT", status: 200, complete: false, offset: -1, expectedPuts: 1),
+            MalformedCase(label: "put-200-past-end", phase: "PUT", status: 200, complete: false, offset: 25, expectedPuts: 1),
+            MalformedCase(label: "put-200-at-end-incomplete", phase: "PUT", status: 200, complete: false, offset: 10, expectedPuts: 1),
+            MalformedCase(label: "put-409-negative", phase: "PUT", status: 409, complete: false, offset: -1, expectedPuts: 1),
+            MalformedCase(label: "put-409-past-end", phase: "PUT", status: 409, complete: false, offset: 25, expectedPuts: 1),
+            MalformedCase(label: "put-409-at-end-incomplete", phase: "PUT", status: 409, complete: false, offset: 10, expectedPuts: 1),
+            MalformedCase(label: "put-409-at-end-complete-flag", phase: "PUT", status: 409, complete: true, offset: 10, expectedPuts: 1),
+        ]
+
+        for testCase in cases {
+            let putCount = LockedCounter()
+            let client = ScriptedFileHTTPClient { request in
+                let url = request.url!
+                let isGet = request.httpMethod == "GET"
+                if !isGet {
+                    _ = putCount.increment()
+                }
+                let payload: [String: Any]
+                let status: Int
+                if (isGet && testCase.phase == "GET") || (!isGet && testCase.phase == "PUT") {
+                    status = testCase.status
+                    payload = ["complete": testCase.complete, "offset": testCase.offset]
+                } else {
+                    status = 200
+                    payload = ["complete": false, "offset": 0]
+                }
+                let body = try JSONSerialization.data(withJSONObject: payload)
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: status,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (body, http)
+            }
+
+            let store = try FileStore(
+                directory: root.appendingPathComponent("bad-offset-\(testCase.label)"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+            let recorder = EventRecorder()
+            _ = await store.subscribe { recorder.record($0) }
+
+            try await store.attach(type: "Clip", id: "one", data: Data("0123456789".utf8))
+            let result = await store.sync()
+
+            XCTAssertEqual(result, FileSyncResult(sent: 0, waiting: 1), testCase.label)
+            XCTAssertEqual(putCount.value, testCase.expectedPuts, testCase.label)
+            let stat = await store.stat(type: "Clip", id: "one")
+            XCTAssertEqual(stat?.uploaded, false, testCase.label)
+            XCTAssertNil(stat?.failed, testCase.label)
+            XCTAssertFalse(
+                recorder.events.contains {
+                    if case .progress = $0 { return true }
+                    return false
+                },
+                "Invalid offset must not emit progress for \(testCase.label)"
+            )
+        }
+
+        // When the server already holds a larger completed file for a record (complete: true, offset > meta.size),
+        // sync() must mark it uploaded without wedging subsequent uploads and clamp progress transferred to meta.size.
+        for phase in ["GET", "PUT"] {
+            let client = ScriptedFileHTTPClient { request in
+                let url = request.url!
+                let isGet = request.httpMethod == "GET"
+                let isFirst = url.path.contains("/one")
+                let payload: [String: Any]
+                if isFirst && ((phase == "GET" && isGet) || (phase == "PUT" && !isGet)) {
+                    payload = ["complete": true, "offset": 25]
+                } else if isFirst {
+                    payload = ["complete": false, "offset": 0]
+                } else if isGet {
+                    payload = ["complete": false, "offset": 0]
+                } else {
+                    payload = ["complete": true, "offset": 4]
+                }
+                let body = try JSONSerialization.data(withJSONObject: payload)
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (body, http)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("complete-larger-\(phase)"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 10,
+                client: client
+            )
+            let recorder = EventRecorder()
+            _ = await store.subscribe { recorder.record($0) }
+
+            try await store.attach(type: "Clip", id: "one", data: Data("0123456789".utf8))
+            try await store.attach(type: "Clip", id: "two", data: Data("next".utf8))
+            let result = await store.sync()
+
+            XCTAssertEqual(result, FileSyncResult(sent: 2, waiting: 0), phase)
+            let firstStat = await store.stat(type: "Clip", id: "one")
+            let secondStat = await store.stat(type: "Clip", id: "two")
+            XCTAssertEqual(firstStat?.uploaded, true, phase)
+            XCTAssertEqual(secondStat?.uploaded, true, phase)
+            if phase == "PUT" {
+                XCTAssertTrue(
+                    recorder.events.contains(.progress(type: "Clip", id: "one", transferred: 10, size: 10)),
+                    "Progress transferred should clamp to meta.size when server reports a larger completed file"
+                )
+            }
+        }
+    }
+
+    func testRecordKeyAvoidsSlashCollisionInDownloadsAndLocks() async throws {
+        XCTAssertEqual(FileStore.recordKey("a", "b/c"), "a/b%2Fc")
+        XCTAssertEqual(FileStore.recordKey("a/b", "c"), "a%2Fb/c")
+        XCTAssertNotEqual(FileStore.recordKey("a", "b/c"), FileStore.recordKey("a/b", "c"))
+
+        let firstPayload = Data("first-slash-record".utf8)
+        let secondPayload = Data("second-slash-record".utf8)
+        let firstDownloadGate = AsyncGate()
+        let firstPaused = LockedFlag()
+
+        let client = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let rawPath = comps?.percentEncodedPath ?? url.path
+            let filesRange = rawPath.range(of: "/files/")!
+            let segments = rawPath[filesRange.upperBound...].split(separator: "/").map(String.init)
+            let route = "\(segments[0])/\(segments[1])"
+
+            let data: Data
+            if route == "a/b%2Fc" {
+                data = firstPayload
+                if request.httpMethod == "GET", firstPaused.testAndSet() {
+                    await firstDownloadGate.enterAndWait()
+                }
+            } else if route == "a%2Fb/c" {
+                data = secondPayload
+            } else {
+                let http = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (Data(), http)
+            }
+
+            if request.httpMethod == "HEAD" {
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(data.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+
+            return rangeResponse(url: url, request: request, payload: data)
+        }
+
+        let store = try FileStore(
+            directory: root.appendingPathComponent("slash-keys"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 8,
+            client: client
+        )
+
+        let firstTask = Task { try await store.open(type: "a", id: "b/c") }
+        await firstDownloadGate.waitUntilEntered()
+
+        // Must complete without waiting on ("a", "b/c")'s download entry or record lock.
+        let secondData = try await store.open(type: "a/b", id: "c")
+        XCTAssertEqual(secondData, secondPayload)
+
+        await firstDownloadGate.release()
+        let firstData = try await firstTask.value
+        XCTAssertEqual(firstData, firstPayload)
+
+        // Removing one must not affect the other.
+        await store.remove(type: "a", id: "b/c")
+        let firstAfter = try await store.get(type: "a", id: "b/c")
+        let secondAfter = try await store.get(type: "a/b", id: "c")
+        XCTAssertNil(firstAfter)
+        XCTAssertEqual(secondAfter, secondPayload)
+    }
+
+    func testResumedDownloadRecoversFromNonPositivePersistedPieceSizeAndNegativeReceived() async throws {
+        let server = FakeFilesServer()
+        let payload = Data("0123456789ab".utf8)
+        server.hold(type: "Clip", id: "zero-piece", data: payload)
+        server.hold(type: "Clip", id: "neg-piece", data: payload)
+        server.hold(type: "Clip", id: "neg-received", data: payload)
+        server.hold(type: "Clip", id: "max-piece", data: payload)
+
+        let store = try makeStore(server: server, chunkSize: 4)
+
+        for (id, piece, received, partialPrefix) in [
+            ("zero-piece", 0, 4, "0123"),
+            ("neg-piece", -8, 4, "0123"),
+            ("neg-received", 0, -5, "0123"),
+            ("max-piece", Int.max, 4, "0123"),
+        ] {
+            let folder = store.root.appendingPathComponent("type-Clip/\(id)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let metaJSON = """
+            {"type":"Clip","id":"\(id)","name":"","contentType":"audio/wav","size":\(payload.count),"piece":\(piece),"received":\(received),"complete":false,"uploaded":true,"pinned":false,"addedAt":1,"usedAt":1}
+            """
+            try Data(metaJSON.utf8).write(to: folder.appendingPathComponent("meta.json"))
+            try Data(partialPrefix.utf8).write(to: folder.appendingPathComponent("partial"))
+        }
+
+        let zeroBytes = try await store.open(type: "Clip", id: "zero-piece")
+        XCTAssertEqual(zeroBytes, payload)
+
+        let negBytes = try await store.open(type: "Clip", id: "neg-piece")
+        XCTAssertEqual(negBytes, payload)
+
+        let maxPieceBytes = try await store.open(type: "Clip", id: "max-piece")
+        XCTAssertEqual(maxPieceBytes, payload)
+
+        let negReceivedBytes = try await store.open(type: "Clip", id: "neg-received")
+        XCTAssertEqual(negReceivedBytes, payload)
+
+        let ranges = server.asked("GET").compactMap(\.range)
+        XCTAssertEqual(ranges, [
+            "bytes=4-7", "bytes=8-11",
+            "bytes=4-7", "bytes=8-11",
+            "bytes=4-11",
+            "bytes=0-3", "bytes=4-7", "bytes=8-11",
+        ])
+    }
+
+    func testAttachFileURLTracksActualStreamedByteCount() async throws {
+        let server = FakeFilesServer(records: ["Clip/shrank", "Clip/old", "Clip/grew-fits"])
+        let store = try makeStore(server: server, chunkSize: 4, budget: 14)
+
+        // Empty 0-byte file on disk is rejected upfront.
+        let emptyFile = root.appendingPathComponent("empty.bin")
+        try Data().write(to: emptyFile)
+        do {
+            _ = try await store.attach(type: "Clip", id: "empty", fileURL: emptyFile)
+            XCTFail("Expected emptyFile error")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .emptyFile)
+        }
+        let emptyStat = await store.stat(type: "Clip", id: "empty")
+        XCTAssertNil(emptyStat)
+
+        // File truncated to 0 bytes after initial stat fails with emptyFile and cleans up.
+        let truncatedSource = root.appendingPathComponent("truncated.bin")
+        try Data("will-vanish".utf8).write(to: truncatedSource)
+        do {
+            _ = try await store.attachStream(
+                type: "Clip",
+                id: "truncated",
+                size: 11,
+                filename: "truncated.bin",
+                contentType: "application/octet-stream",
+                pinned: false
+            ) { partialURL in
+                try Data().write(to: truncatedSource)
+                return try store.streamFile(from: truncatedSource, to: partialURL)
+            }
+            XCTFail("Expected emptyFile when source truncated before copy")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .emptyFile)
+        }
+        let truncatedStat = await store.stat(type: "Clip", id: "truncated")
+        XCTAssertNil(truncatedStat)
+
+        // File shrinks before streaming: metadata, usage, and upload reflect actual 5 bytes.
+        let shrankSource = root.appendingPathComponent("shrank.bin")
+        try Data("0123456789ab".utf8).write(to: shrankSource)
+        let shrank = try await store.attachStream(
+            type: "Clip",
+            id: "shrank",
+            size: 12,
+            filename: "shrank.bin",
+            contentType: "application/octet-stream",
+            pinned: false
+        ) { partialURL in
+            try Data("short".utf8).write(to: shrankSource)
+            return try store.streamFile(from: shrankSource, to: partialURL)
+        }
+        XCTAssertEqual(shrank.byteSize, 5)
+        let shrankStat = await store.stat(type: "Clip", id: "shrank")
+        XCTAssertEqual(shrankStat?.size, 5)
+        let shrankBytes = try await store.get(type: "Clip", id: "shrank")
+        XCTAssertEqual(shrankBytes, Data("short".utf8))
+        let shrankSync = await store.sync()
+        XCTAssertEqual(shrankSync, FileSyncResult(sent: 1, waiting: 0))
+        XCTAssertEqual(server.fileData(for: "Clip/shrank"), Data("short".utf8))
+        await store.remove(type: "Clip", id: "shrank")
+
+        // File grows before streaming: fits in budget by evicting an uploaded unpinned file.
+        try await store.attach(type: "Clip", id: "old", data: Data("0123456789".utf8))
+        _ = await store.sync()
+
+        let grewSource = root.appendingPathComponent("grew.bin")
+        try Data("tiny".utf8).write(to: grewSource)
+        let grew = try await store.attachStream(
+            type: "Clip",
+            id: "grew-fits",
+            size: 4,
+            filename: "grew.bin",
+            contentType: "application/octet-stream",
+            pinned: false
+        ) { partialURL in
+            try Data("twelve bytes".utf8).write(to: grewSource)
+            return try store.streamFile(from: grewSource, to: partialURL)
+        }
+        XCTAssertEqual(grew.byteSize, 12)
+        let oldAfterEviction = try await store.get(type: "Clip", id: "old")
+        XCTAssertNil(oldAfterEviction)
+        let grewStat = await store.stat(type: "Clip", id: "grew-fits")
+        XCTAssertEqual(grewStat?.size, 12)
+        let grewBytes = try await store.get(type: "Clip", id: "grew-fits")
+        XCTAssertEqual(grewBytes, Data("twelve bytes".utf8))
+
+        // File grows before streaming beyond budget with nothing droppable: throws noRoom and cleans up.
+        _ = await store.sync()
+        _ = try await store.pin(type: "Clip", id: "grew-fits")
+        do {
+            _ = try await store.attachStream(
+                type: "Clip",
+                id: "grew-too-big",
+                size: 2,
+                filename: "grew.bin",
+                contentType: "application/octet-stream",
+                pinned: false
+            ) { partialURL in
+                try Data("too big for budget".utf8).write(to: grewSource)
+                return try store.streamFile(from: grewSource, to: partialURL)
+            }
+            XCTFail("Expected noRoom when grown file exceeds budget")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .noRoom(needed: 18))
+        }
+        let tooBigStat = await store.stat(type: "Clip", id: "grew-too-big")
+        XCTAssertNil(tooBigStat)
+        let pinnedStillThere = try await store.get(type: "Clip", id: "grew-fits")
+        XCTAssertEqual(pinnedStillThere, Data("twelve bytes".utf8))
+    }
+}
+
+private func rangeResponse(url: URL, request: URLRequest, payload: Data) -> (Data, HTTPURLResponse) {
+    let range = request.value(forHTTPHeaderField: "Range") ?? ""
+    let bounds = range.dropFirst("bytes=".count).split(separator: "-")
+    let from = Int(bounds[0]) ?? 0
+    let to = min(Int(bounds[1]) ?? (payload.count - 1), payload.count - 1)
+    let slice = payload.subdata(in: from..<(to + 1))
+    let http = HTTPURLResponse(
+        url: url,
+        statusCode: 206,
+        httpVersion: "HTTP/1.1",
+        headerFields: [
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(slice.count),
+            "Content-Range": "bytes \(from)-\(to)/\(payload.count)",
+        ]
+    )!
+    return (slice, http)
+}
+
+private struct ScriptedFileHTTPClient: FileHTTPClient {
+    let handler: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await handler(request)
+    }
+}
+
+private actor AsyncGate {
+    private var entered = false
+    private var released = false
+    private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        entered = true
+        for waiter in enterWaiters { waiter.resume() }
+        enterWaiters.removeAll()
+        if released { return }
+        await withCheckedContinuation { continuation in
+            releaseWaiters.append(continuation)
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { continuation in
+            enterWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        released = true
+        for waiter in releaseWaiters { waiter.resume() }
+        releaseWaiters.removeAll()
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func testAndSet() -> Bool {
+        lock.withLock {
+            if flag { return false }
+            flag = true
+            return true
+        }
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() -> Int {
+        lock.withLock {
+            count += 1
+            return count
+        }
+    }
+
+    var value: Int {
+        lock.withLock { count }
+    }
+}
+
+private final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: T
+
+    init(_ value: T) {
+        self.storage = value
+    }
+
+    func set(_ value: T) {
+        lock.withLock { storage = value }
+    }
+
+    func get() -> T {
+        lock.withLock { storage }
+    }
 }
 
 private final class LockedRequest: @unchecked Sendable {
