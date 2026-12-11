@@ -1,0 +1,439 @@
+require "test_helper"
+require "rails"
+require "rails/generators/test_case"
+require "tmpdir"
+require "generators/instant_record/ios/ios_generator"
+
+class IosGeneratorTest < Rails::Generators::TestCase
+  tests InstantRecord::Generators::IosGenerator
+
+  setup { self.destination_root = Dir.mktmpdir("ios-generator") }
+  teardown { FileUtils.remove_entry(destination_root) if destination_root && Dir.exist?(destination_root) }
+
+  test "compiled app writes Swift app, Info.plist, engine, bridging header, and Xcode project without hybrid or widget files" do
+    output = run_generator %w[Shop --screen catalog]
+
+    assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
+      assert_includes content, "struct ShopApp: App"
+      assert_includes content, 'let server = defaults.string(forKey: "server") ?? "http://localhost:3000"'
+      assert_includes content, 'root: Route("catalog")'
+      assert_includes content, 'server + "/instant_record"'
+      refute_includes content, "syncs: false"
+      refute_includes content, "host.widgets = appWidgets"
+    end
+
+    assert_file "native/ios/Shop/Shop/Info.plist" do |content|
+      assert_includes content, "<key>NSAllowsLocalNetworking</key>"
+      refute_includes content, "CFBundleURLTypes"
+    end
+
+    assert_file "native/ios/Shop/Shop/LibraryEngine.swift",
+      File.read(File.expand_path("../lib/generators/instant_record/ios/templates/LibraryEngine.swift", __dir__))
+    assert_file "native/ios/Shop/Shop/Shop-Bridging-Header.h", %(#include "instant_record_native.h"\n)
+
+    assert_file "native/ios/Shop/Shop.xcodeproj/project.pbxproj" do |content|
+      assert_includes content, 'PRODUCT_BUNDLE_IDENTIFIER = "com.example.Shop";'
+      assert_includes content, "ShopApp.swift"
+      assert_includes content, "LibraryEngine.swift"
+      assert_includes content, "Shop-Bridging-Header.h"
+      assert_includes content, "HEADER_SEARCH_PATHS"
+      assert_includes content, "LIBRARY_SEARCH_PATHS"
+      refute_includes content, "ShopWidgets"
+    end
+
+    assert_file "native/ios/Shop/Shop.xcodeproj/xcshareddata/xcschemes/Shop.xcscheme" do |content|
+      assert_includes content, 'BuildableName = "Shop.app"'
+    end
+
+    assert_no_file "native/ios/Shop/Shop/RubyScreens.swift"
+    assert_no_file "config/native.yml"
+    assert_no_file "native/ios/Shop/Shop/AppWidgets.swift"
+    assert_no_file "native/ios/Shop/Shop/WidgetLinks.swift"
+    assert_no_file "native/ios/Shop/Shop/Shop.entitlements"
+    assert_no_file "native/ios/Shop/ShopWidgets/ShopWidgets.swift"
+
+    assert_includes output, 'bin/rails "instant_record:native[iphonesimulator]"'
+    assert_includes output, "xcodebuild -project native/ios/Shop/Shop.xcodeproj -scheme Shop"
+  end
+
+  test "standalone app emits syncs: false in ShopApp.swift" do
+    run_generator %w[Shop --screen catalog --standalone]
+
+    assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
+      assert_includes content, ", syncs: false)"
+    end
+    assert_no_file "config/native.yml"
+    assert_no_file "native/ios/Shop/Shop/RubyScreens.swift"
+  end
+
+  test "hybrid-only app writes HybridApp.swift, Info.plist, config/native.yml, and project without compiled library files" do
+    output = run_generator %w[Shop --hybrid]
+
+    assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
+      assert_includes content, "struct ShopApp: App"
+      assert_includes content, "@StateObject private var host: HybridHost"
+      assert_includes content, 'HybridHost(server: server, mount: "/instant_record", views: views, capabilities: capabilities, releases: releases)'
+      assert_includes content, "HybridView(host: host)"
+      refute_includes content, "LibraryEngine"
+      refute_includes content, "AppHost"
+    end
+
+    assert_file "native/ios/Shop/Shop/Info.plist"
+    assert_file "config/native.yml" do |content|
+      assert_includes content, 'tint: "#2F6CA3"'
+      assert_includes content, "tabs:"
+    end
+
+    assert_file "native/ios/Shop/Shop.xcodeproj/project.pbxproj" do |content|
+      assert_includes content, "ShopApp.swift"
+      refute_includes content, "LibraryEngine.swift"
+      refute_includes content, "Bridging-Header"
+      refute_includes content, "HEADER_SEARCH_PATHS"
+      refute_includes content, "Pages in Resources"
+    end
+
+    assert_no_file "native/ios/Shop/Shop/LibraryEngine.swift"
+    assert_no_file "native/ios/Shop/Shop/Shop-Bridging-Header.h"
+    assert_no_file "native/ios/Shop/Shop/RubyScreens.swift"
+    refute Dir.exist?(File.join(destination_root, "tmp/instant_record/compiled/.build-native/Pages"))
+
+    assert_includes output, "List your tabs in config/native.yml."
+    refute_includes output, "instant_record:native[iphonesimulator]"
+  end
+
+  test "hybrid and compiled app writes RubyScreens.swift from destination_root, Pages dir, library files, and config/native.yml" do
+    write_dest("app/screens/orders_screen.rb", "class OrdersScreen < InstantRecord::Native::Screen; end\n")
+    write_dest("app/screens/about_screen.rb", "class AboutScreen < InstantRecord::Native::Screen; end\n")
+    write_dest("app/screens/stock_widget_screen.rb", "class StockWidgetScreen < InstantRecord::Native::Widget; end\n")
+
+    with_rails_root(nil) do
+      run_generator %w[Shop --hybrid --screen catalog]
+    end
+
+    assert_file "native/ios/Shop/Shop/RubyScreens.swift" do |content|
+      assert_includes content, 'let rubyScreens: Set<String> = ["about", "catalog", "orders"]'
+      refute_includes content, "stock_widget"
+    end
+
+    assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
+      assert_includes content, 'let app = AppHost(engine: engine, root: Route("catalog")'
+      assert_includes content, "screens: rubyScreens"
+    end
+
+    assert_file "native/ios/Shop/Shop/LibraryEngine.swift"
+    assert_file "native/ios/Shop/Shop/Shop-Bridging-Header.h"
+    assert_file "config/native.yml"
+    assert Dir.exist?(File.join(destination_root, "tmp/instant_record/compiled/.build-native/Pages"))
+
+    assert_file "native/ios/Shop/Shop.xcodeproj/project.pbxproj" do |content|
+      assert_includes content, "RubyScreens.swift"
+      assert_includes content, "Pages in Resources"
+      assert_includes content, "HEADER_SEARCH_PATHS"
+    end
+  end
+
+  test "widgets write extension target, entitlements, links, URL scheme, RubyScreens, and accurate widget_steps from destination_root" do
+    write_dest("app/screens/stock_widget_screen.rb", "class StockWidgetScreen < InstantRecord::Native::Widget; end\n")
+
+    output = Dir.mktmpdir("other-rails-root") do |other_root|
+      FileUtils.mkdir_p(File.join(other_root, "app/screens"))
+      File.write(File.join(other_root, "app/screens/wrong_screen.rb"), "")
+      File.write(File.join(other_root, "app/screens/orders_widget_screen.rb"), "")
+
+      with_rails_root(Pathname(other_root)) do
+        run_generator %w[Shop --screen catalog --widgets stock,orders:small+accessoryCircular]
+      end
+    end
+
+    assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
+      assert_includes content, "host.widgets = appWidgets"
+    end
+
+    assert_file "native/ios/Shop/Shop/AppWidgets.swift" do |content|
+      assert_includes content, 'let appWidgets = Widgets(group: "group.com.example.Shop", scheme: "com.example.shop", kinds: ['
+      assert_includes content, '"stock": [.small, .medium, .large],'
+      assert_includes content, '"orders": [.small, .accessoryCircular],'
+    end
+
+    assert_file "native/ios/Shop/ShopWidgets/ShopWidgets.swift" do |content|
+      assert_includes content, "struct ShopWidgets: WidgetBundle"
+      assert_includes content, 'widget("stock", "Stock", [.small, .medium, .large])'
+      assert_includes content, 'widget("orders", "Orders", [.small, .accessoryCircular])'
+      assert_includes content, 'group: "group.com.example.Shop", scheme: "com.example.shop"'
+    end
+
+    assert_file "native/ios/Shop/ShopWidgets/Info.plist" do |content|
+      assert_includes content, "com.apple.widgetkit-extension"
+    end
+
+    %w[native/ios/Shop/Shop/Shop.entitlements native/ios/Shop/ShopWidgets/ShopWidgets.entitlements].each do |path|
+      assert_file path do |content|
+        assert_includes content, "<string>group.com.example.Shop</string>"
+      end
+    end
+
+    assert_file "native/ios/Shop/Shop/WidgetLinks.swift" do |content|
+      assert_includes content, "let widgetLinks: Set<String> = []"
+    end
+
+    assert_file "native/ios/Shop/Shop/Info.plist" do |content|
+      assert_includes content, "<key>CFBundleURLTypes</key>"
+      assert_includes content, "<string>com.example.Shop</string>"
+      assert_includes content, "<string>com.example.shop</string>"
+    end
+
+    assert_file "native/ios/Shop/Shop/RubyScreens.swift" do |content|
+      assert_includes content, 'let rubyScreens: Set<String> = ["catalog"]'
+    end
+
+    assert_file "native/ios/Shop/Shop.xcodeproj/project.pbxproj" do |content|
+      assert_includes content, "com.apple.product-type.app-extension"
+      assert_includes content, 'PRODUCT_BUNDLE_IDENTIFIER = "com.example.Shop.widgets";'
+    end
+
+    assert_includes output, "Write app/screens/orders_widget_screen.rb: a class under InstantRecord::Native::Widget."
+    refute_includes output, "stock_widget_screen.rb"
+    refute_includes output, "ShopApp.swift is yours and has no widgets yet"
+    refute_includes output, "Nothing draws the widgets"
+    assert_includes output, "App Group group.com.example.Shop."
+  end
+
+  test "widgets accept whitespace around sizes and warn on existing ShopApp without appWidgets or hybrid-only widgets" do
+    write_dest("native/ios/Shop/Shop/ShopApp.swift", "// custom app without widgets\n")
+
+    output = run_generator ["Shop", "--screen", "catalog", "--widgets", "stock: small + large, orders: medium", "--force"]
+
+    assert_file "native/ios/Shop/Shop/AppWidgets.swift" do |content|
+      assert_includes content, '"stock": [.small, .large],'
+      assert_includes content, '"orders": [.medium],'
+    end
+    assert_includes output, "ShopApp.swift is yours and has no widgets yet: give its host `widgets = appWidgets` before it starts."
+
+    hybrid_output = run_generator %w[HybridShop --hybrid --widgets stock]
+    assert_file "native/ios/HybridShop/HybridShop/HybridShopApp.swift" do |content|
+      assert_includes content, "host.widgets = appWidgets"
+    end
+    assert_includes hybrid_output, "Nothing draws the widgets of an app with no Ruby screens: give --screen too."
+  end
+
+  test "re-run with --force preserves user-owned files while refreshing generated files" do
+    run_generator %w[Shop --hybrid --screen catalog --widgets stock]
+
+    user_owned = {
+      "native/ios/Shop/Shop/ShopApp.swift" => "// custom ShopApp with appWidgets\n",
+      "native/ios/Shop/Shop/Shop.entitlements" => "<!-- custom app entitlements -->\n",
+      "native/ios/Shop/ShopWidgets/ShopWidgets.entitlements" => "<!-- custom widget entitlements -->\n",
+      "native/ios/Shop/Shop/WidgetLinks.swift" => "let widgetLinks: Set<String> = [\"cart\"]\n",
+      "config/native.yml" => "tint: \"#111111\"\n"
+    }
+    user_owned.each { |path, body| write_dest(path, body) }
+
+    write_dest("app/screens/cart_screen.rb", "class CartScreen < InstantRecord::Native::Screen; end\n")
+    write_dest("native/ios/Shop/Shop/CartView.swift", "import SwiftUI\n")
+
+    run_generator %w[Shop --hybrid --screen catalog --widgets stock,orders:small --bundle-id com.acme.Shop --force]
+
+    user_owned.each do |path, body|
+      assert_file path, body
+    end
+
+    assert_file "native/ios/Shop/Shop/Info.plist" do |content|
+      assert_includes content, "<string>com.acme.Shop</string>"
+      assert_includes content, "<string>com.acme.shop</string>"
+    end
+    assert_file "native/ios/Shop/Shop/RubyScreens.swift" do |content|
+      assert_includes content, 'let rubyScreens: Set<String> = ["cart", "catalog"]'
+    end
+    assert_file "native/ios/Shop/Shop/AppWidgets.swift" do |content|
+      assert_includes content, 'group: "group.com.acme.Shop"'
+      assert_includes content, '"orders": [.small],'
+    end
+    assert_file "native/ios/Shop/ShopWidgets/ShopWidgets.swift" do |content|
+      assert_includes content, 'widget("orders", "Orders", [.small])'
+    end
+    assert_file "native/ios/Shop/Shop.xcodeproj/project.pbxproj" do |content|
+      assert_includes content, "CartView.swift"
+      assert_includes content, 'PRODUCT_BUNDLE_IDENTIFIER = "com.acme.Shop";'
+    end
+  end
+
+  test "--pretend writes no files or Xcode project" do
+    run_generator %w[Shop --hybrid --screen catalog --widgets stock --pretend]
+
+    assert_no_file "native/ios/Shop/Shop/ShopApp.swift"
+    assert_no_file "native/ios/Shop/Shop.xcodeproj/project.pbxproj"
+    assert_no_file "native/ios/Shop/Shop.xcodeproj/xcshareddata/xcschemes/Shop.xcscheme"
+    assert_no_file "config/native.yml"
+    refute Dir.exist?(File.join(destination_root, "native"))
+    refute Dir.exist?(File.join(destination_root, "tmp"))
+  end
+
+  test "custom --bundle-id, --server, and configured mount_path propagate cleanly and fall back when Rails.application is absent" do
+    with_rails_application(nil) do
+      run_generator %w[Shop --screen catalog --bundle-id com.acme.My-Shop --server https://shop.example.com:8443]
+    end
+
+    assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
+      assert_includes content, 'let server = defaults.string(forKey: "server") ?? "https://shop.example.com:8443"'
+      assert_includes content, 'server + "/instant_record"'
+    end
+    assert_file "native/ios/Shop/Shop.xcodeproj/project.pbxproj" do |content|
+      assert_includes content, 'PRODUCT_BUNDLE_IDENTIFIER = "com.acme.My-Shop";'
+    end
+
+    bare_app = Struct.new(:config).new(Object.new)
+    with_rails_application(bare_app) do
+      run_generator %w[BareShop --hybrid]
+    end
+    assert_file "native/ios/BareShop/BareShop/BareShopApp.swift" do |content|
+      assert_includes content, 'mount: "/instant_record"'
+    end
+
+    custom_ir = Struct.new(:mount_path).new("/custom_sync")
+    custom_app = Struct.new(:config).new(Struct.new(:instant_record).new(custom_ir))
+    with_rails_application(custom_app) do
+      run_generator %w[CustomShop --hybrid --screen catalog]
+    end
+    assert_file "native/ios/CustomShop/CustomShop/CustomShopApp.swift" do |content|
+      assert_includes content, 'address + "/custom_sync"'
+      assert_includes content, 'mount: "/custom_sync"'
+    end
+  end
+
+  test "rejects invalid app names and mode combinations with Thor::Error" do
+    %w[shop 1Shop My-Shop].push("My Shop", "Shop\nEvil", "").each do |bad_name|
+      error = assert_raises(Thor::Error, "expected #{bad_name.inspect} to fail") do
+        run_generator [bad_name, "--screen", "catalog"]
+      end
+      assert_match(/starting with a capital/i, error.message)
+    end
+
+    error = assert_raises(Thor::Error) { run_generator %w[Shop] }
+    assert_includes error.message, "--screen"
+    assert_includes error.message, "--hybrid"
+
+    [
+      %w[Shop --standalone],
+      %w[Shop --standalone --hybrid]
+    ].each do |args|
+      error = assert_raises(Thor::Error) { run_generator args }
+      assert_includes error.message, "--standalone"
+      assert_includes error.message, "--screen"
+    end
+
+    error = assert_raises(Thor::Error) { run_generator %w[Shop --standalone --hybrid --screen catalog] }
+    assert_includes error.message, "--standalone"
+    assert_includes error.message, "--hybrid"
+  end
+
+  test "validates --bundle-id both with and without --widgets" do
+    invalid_ids = ["", "123.shop", "com.example.Shop!", 'com.example.Shop"', "com.example.Shop\nfoo", "com.example..Shop", "com.example.", ".com.example.Shop", "com example"]
+
+    invalid_ids.each do |bad_id|
+      error = assert_raises(Thor::Error, "expected #{bad_id.inspect} to fail without --widgets") do
+        run_generator ["Shop", "--screen", "catalog", "--bundle-id", bad_id]
+      end
+      assert_match(/bundle identifier/i, error.message)
+    end
+
+    error = assert_raises(Thor::Error) do
+      run_generator ["Shop", "--screen", "catalog", "--widgets", "stock", "--bundle-id", "bad id!"]
+    end
+    assert_match(/bundle identifier/i, error.message)
+  end
+
+  test "validates --screen against native screen naming rules" do
+    invalid_screens = ["", "   ", "Catalog", "two-words", "a__b", "a_1", "_catalog", 'catalog")', "catalog\nfoo"]
+
+    invalid_screens.each do |bad_screen|
+      error = assert_raises(Thor::Error, "expected #{bad_screen.inspect} to fail") do
+        run_generator ["Shop", "--screen", bad_screen]
+      end
+      assert_match(/screen/i, error.message)
+    end
+
+    error = assert_raises(Thor::Error) do
+      run_generator ["Shop", "--hybrid", "--screen", ""]
+    end
+    assert_match(/screen/i, error.message)
+  end
+
+  test "validates --server as an http or https URL safe for Swift string literals" do
+    invalid_servers = [
+      "",
+      "   ",
+      "localhost:3000",
+      "ftp://example.com",
+      "javascript:alert(1)",
+      "http://",
+      "https:///path",
+      "http://:3000",
+      "http://localhost:notaport",
+      "http://[::1",
+      'http://localhost:3000"',
+      'http://localhost:3000\\(evil)',
+      "http://localhost:3000\n// injected",
+      "http://localhost:3000 with space"
+    ]
+
+    invalid_servers.each do |bad_server|
+      error = assert_raises(Thor::Error, "expected #{bad_server.inspect} to fail") do
+        run_generator ["Shop", "--screen", "catalog", "--server", bad_server]
+      end
+      assert_match(/server/i, error.message)
+    end
+  end
+
+  test "validates --widgets names, counts, duplicates, and sizes" do
+    [
+      ["", /widget/i],
+      ["   ", /widget/i],
+      ["Stock", /widget/i],
+      ["my-widget", /widget/i],
+      ["stock,", /widget/i],
+      [",stock", /widget/i],
+      ["stock,,orders", /widget/i],
+      [":small", /widget/i],
+      ["a" * 65, /widget/i],
+      ["stock,stock", /once/i],
+      [(1..81).map { |n| "w#{n}" }.join(","), /80 widgets/i],
+      ["stock:", /Give stock a size/i],
+      ["stock:   ", /Give stock a size/i],
+      ["stock:huge", /No widget is "huge"/i],
+      ["stock:small+", /No widget is ""/i],
+      ["stock:+small", /No widget is ""/i],
+      ["stock:small++medium", /No widget is ""/i],
+      ["stock:small+small", /size once/i]
+    ].each do |spec, pattern|
+      error = assert_raises(Thor::Error, "expected --widgets #{spec.inspect} to fail") do
+        run_generator ["Shop", "--screen", "catalog", "--widgets", spec]
+      end
+      assert_match pattern, error.message
+    end
+  end
+
+  private
+
+  def run_generator(args = default_arguments, config = {})
+    super(args, config.reverse_merge(debug: true))
+  end
+
+  def write_dest(relative_path, content)
+    full = File.join(destination_root, relative_path)
+    FileUtils.mkdir_p(File.dirname(full))
+    File.write(full, content)
+  end
+
+  def with_rails_root(root)
+    had_root = Rails.singleton_class.method_defined?(:root, false)
+    Rails.singleton_class.alias_method(:_original_ios_generator_test_root, :root) if had_root
+    Rails.define_singleton_method(:root) { root }
+    yield
+  ensure
+    Rails.singleton_class.remove_method(:root) if Rails.singleton_class.method_defined?(:root, false)
+    if had_root
+      Rails.singleton_class.alias_method(:root, :_original_ios_generator_test_root)
+      Rails.singleton_class.remove_method(:_original_ios_generator_test_root)
+    end
+  end
+end
