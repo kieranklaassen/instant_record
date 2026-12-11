@@ -591,7 +591,7 @@ module InstantRecord
         inside(node) { yield }
       end
 
-      # "rectangle", "rounded", "circle", "capsule" or "ellipse".
+      # "rectangle", "rounded", "circle", "capsule", "ellipse" or "container".
       def shape_view(style = "rectangle", color: "tint", width: "", height: "")
         node = add("shape")
         node.set("style", style)

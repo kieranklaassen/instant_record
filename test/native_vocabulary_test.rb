@@ -15,6 +15,9 @@ class NativeVocabularyTest < ActiveSupport::TestCase
   GOOD = {
     flag: ["", "true", "false"], number: %w[12 -3 0.5 .5 1.0e-05], whole: %w[0 3], text: ["two words"], action: ["archive"], color: ["tint", "#A1b2C3"], colors: ["red #000000"],
     corners: ["12", "-3", "0", "16 16 0 0", "0 8 12.5 4"], mask: ["capsule", "circle", "rounded", "rounded 12", "rounded 0", "rounded 8.5"],
+    container_shape: ["capsule", "circle", "rectangle", "rounded", "rounded 12", "rounded 0", "rounded 8.5"],
+    border: ["tint", "#A1b2C3", "red 2", "tint 0", "rectangle", "rectangle red", "rectangle #112233 1.5"],
+    line_height: ["normal", "tight", "loose", "variable", "multiple 1.4", "exact 24", "leading 4", "leading 0"],
     detents: ["medium", "large", "medium large", "0.4", "1", "240", "0.5 medium 300 large"],
     curve: ["spring", "spring 0.4 0.2 delay 0.1", "ease-in 1", "default", "delay 1"], effects: ["fade", "fade bottom", "none"], stagger: ["3", "3 0.08"], matched: ["hero", "hero follow"],
     phases: ["scale 1; scale 1.1 opacity 0.8"], frames: ["0.1 scale 1.3; 0.2 scale 1"], shown: ["open", "tab 2", "tab !2"],
@@ -23,7 +26,10 @@ class NativeVocabularyTest < ActiveSupport::TestCase
   BAD = {
     flag: ["yes"], number: ["", "12pt", "1_000", "nan", "."], whole: ["-1", "1.5"], text: [""], action: [""], color: ["", "reddish", "#12345"], colors: ["", "red reddish"],
     corners: ["", "12pt", "12 12", "12 12 12", "12 12 12 12 12", "-1 0 0 0", "12 nan 0 0"],
-    mask: ["", "star", "capsule 12", "circle 12", "rounded -4", "rounded big", "rounded 12 16"],
+    mask: ["", "star", "rectangle", "capsule 12", "circle 12", "rounded -4", "rounded big", "rounded 12 16"],
+    container_shape: ["", "star", "capsule 12", "circle 12", "rectangle 12", "rounded -4", "rounded big", "rounded 12 16"],
+    border: ["", "reddish", "#12345", "red -1", "red nan", "red 1 2", "rectangle reddish", "rectangle 2", "rectangle red -2", "rectangle red 2 extra"],
+    line_height: ["", "wide", "normal 2", "multiple 0", "multiple -1", "exact 0", "leading -2", "multiple nan", "exact 12 14"],
     detents: ["", "0", "-0.5", "small", "medium small", "nan"],
     curve: ["wobble", "spring fast", "spring 1 2 3", "spring delay", "spring delay -1"], effects: ["spin", "fade none"], stagger: ["x", "-1", "1 2 3"], matched: ["", "hero leads"],
     phases: ["scale 1", "scale; scale 1", "size 1; size 2"], frames: ["scale 1", "0.1", "-1 scale 2"], shown: [""],
@@ -86,6 +92,44 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert Vocabulary.problem("mask", "star")
   end
 
+  test "copyable, container-shape, border width/rectangle and line-height are checked by the vocabulary" do
+    assert_nil Vocabulary.problem("copyable", "Order #42")
+    assert Vocabulary.problem("copyable", "")
+
+    assert_nil Vocabulary.problem("container-shape", "capsule")
+    assert_nil Vocabulary.problem("container-shape", "circle")
+    assert_nil Vocabulary.problem("container-shape", "rectangle")
+    assert_nil Vocabulary.problem("container-shape", "rounded")
+    assert_nil Vocabulary.problem("container-shape", "rounded 16")
+    assert Vocabulary.problem("container-shape", "")
+    assert Vocabulary.problem("container-shape", "rounded -1")
+    assert Vocabulary.problem("container-shape", "rectangle 8")
+
+    assert_nil Vocabulary.problem("border", "")
+    assert_nil Vocabulary.problem("border", "red")
+    assert_nil Vocabulary.problem("border", "red 2")
+    assert_nil Vocabulary.problem("border", "rectangle")
+    assert_nil Vocabulary.problem("border", "rectangle red")
+    assert_nil Vocabulary.problem("border", "rectangle #112233 1.5")
+    assert_nil Vocabulary.problem("when", "active true border red 2 else rectangle muted 1")
+    assert Vocabulary.problem("border", "red -1")
+    assert Vocabulary.problem("border", "rectangle 2")
+    assert Vocabulary.problem("border", "rectangle red 2 extra")
+
+    assert_nil Vocabulary.problem("line-height", "normal")
+    assert_nil Vocabulary.problem("line-height", "tight")
+    assert_nil Vocabulary.problem("line-height", "loose")
+    assert_nil Vocabulary.problem("line-height", "variable")
+    assert_nil Vocabulary.problem("line-height", "multiple 1.4")
+    assert_nil Vocabulary.problem("line-height", "exact 24")
+    assert_nil Vocabulary.problem("line-height", "leading 4")
+    assert_nil Vocabulary.problem("line-height", "leading 0")
+    assert Vocabulary.problem("line-height", "")
+    assert Vocabulary.problem("line-height", "multiple 0")
+    assert Vocabulary.problem("line-height", "exact -4")
+    assert Vocabulary.problem("line-height", "leading -1")
+  end
+
   test "the table and the Swift hold the same names" do
     assert_empty InstantRecord::Native::SdkAudit::Sources.new(ROOT).vocabulary
   end
@@ -93,7 +137,17 @@ class NativeVocabularyTest < ActiveSupport::TestCase
   test "every word is one the Swift looks for" do
     swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,GeneratedModifiers,Motion,Gestures}.swift")].map { |path| File.read(path) }.join
     words = Vocabulary.all.flat_map { |style| [style, *style.values].flat_map { |one| one.words.map { |word| [style.name, word] } } }
-    words += { "a colour" => Vocabulary::COLORS, "a curve" => Vocabulary::CURVES, "an effect" => Vocabulary::EFFECTS, "a frame" => Vocabulary::FRAMES, "a gesture" => Vocabulary::GESTURES, "when" => Vocabulary::SWAPPED }.flat_map { |name, list| list.map { |word| [name, word] } }
+    words += {
+      "a colour" => Vocabulary::COLORS,
+      "a curve" => Vocabulary::CURVES,
+      "an effect" => Vocabulary::EFFECTS,
+      "a frame" => Vocabulary::FRAMES,
+      "a gesture" => Vocabulary::GESTURES,
+      "a container shape" => Vocabulary::CONTAINER_SHAPES,
+      "a line height" => Vocabulary::LINE_HEIGHT_PRESETS + %w[multiple exact leading],
+      "a border" => %w[rectangle],
+      "when" => Vocabulary::SWAPPED
+    }.flat_map { |name, list| list.map { |word| [name, word] } }
     assert_empty words.reject { |_, word| swift.include?("\"#{word}\"") }
     Vocabulary::RESTS.each { |name, rest| assert_includes swift, "\"#{name}\": \"#{rest}\"" }
   end

@@ -187,23 +187,101 @@ struct Modified: ViewModifier {
     }
 
     nonisolated static func maskShape(_ text: String) -> MaskShape? {
-        switch text {
-        case "capsule": return .capsule
-        case "circle": return .circle
-        case "rounded": return .rounded(12)
-        default: break
+        switch containerShape(text) {
+        case .capsule: .capsule
+        case .circle: .circle
+        case .rounded(let radius): .rounded(radius)
+        case .rectangle, nil: nil
         }
+    }
+
+    enum ContainerShapeKind: Equatable, Sendable {
+        case capsule
+        case circle
+        case rectangle
+        case rounded(CGFloat)
+    }
+
+    nonisolated static func containerShape(_ text: String) -> ContainerShapeKind? {
+        guard !text.isEmpty else { return nil }
         let parts = text.split(whereSeparator: \.isWhitespace)
         switch parts.first {
         case "capsule" where parts.count == 1:
             return .capsule
         case "circle" where parts.count == 1:
             return .circle
+        case "rectangle" where parts.count == 1:
+            return .rectangle
         case "rounded" where parts.count == 1:
             return .rounded(12)
         case "rounded" where parts.count == 2:
             guard let n = Self.number(parts[1]) else { return nil }
             return .rounded(max(0, n))
+        default:
+            return nil
+        }
+    }
+
+    struct BorderSpec: Equatable, Sendable {
+        let color: Color?
+        let width: CGFloat
+        let rectangular: Bool
+    }
+
+    static func borderSpec(_ text: String, theme: Theme) -> BorderSpec {
+        guard !text.isEmpty else {
+            return BorderSpec(color: nil, width: 1, rectangular: false)
+        }
+        var parts = text.split(whereSeparator: \.isWhitespace)[...]
+        var rectangular = false
+        if parts.first == "rectangle" {
+            rectangular = true
+            parts = parts.dropFirst()
+        }
+        guard let colorToken = parts.first else {
+            return BorderSpec(color: nil, width: 1, rectangular: rectangular)
+        }
+        let parsedColor = Self.color(String(colorToken), theme: theme)
+        let width: CGFloat
+        if parts.count == 2, let n = Self.number(parts[parts.index(after: parts.startIndex)]) {
+            width = max(0, n)
+        } else {
+            width = 1
+        }
+        return BorderSpec(color: parsedColor, width: width, rectangular: rectangular)
+    }
+
+    enum LineHeightSpec: Equatable, Sendable {
+        case normal
+        case tight
+        case loose
+        case variable
+        case multiple(CGFloat)
+        case exact(CGFloat)
+        case leading(CGFloat)
+    }
+
+    nonisolated static func lineHeight(_ text: String) -> LineHeightSpec? {
+        guard !text.isEmpty else { return nil }
+        let parts = text.split(whereSeparator: \.isWhitespace)
+        switch parts.first {
+        case "normal" where parts.count == 1:
+            return .normal
+        case "tight" where parts.count == 1:
+            return .tight
+        case "loose" where parts.count == 1:
+            return .loose
+        case "variable" where parts.count == 1:
+            return .variable
+        case "multiple" where parts.count == 2:
+            guard let n = Self.number(parts[1]), n > 0 else { return nil }
+            return .multiple(n)
+        case "exact" where parts.count == 2:
+            guard let n = Self.number(parts[1]), n > 0 else { return nil }
+            return .exact(n)
+        case "leading" where parts.count == 2:
+            guard let n = Self.number(parts[1]), n >= 0 else { return nil }
+            return .leading(n)
         default:
             return nil
         }
@@ -314,13 +392,13 @@ struct Modified: ViewModifier {
     @ViewBuilder private func apply(_ name: String, _ value: String, to view: AnyView) -> some View {
         switch name {
         // Text
-        case "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "monospaced-text", "selectable", "scale", "truncate", "line-spacing", "font-width", "type-size", "face":
+        case "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "monospaced-text", "selectable", "scale", "truncate", "line-spacing", "line-height", "font-width", "type-size", "face":
             text(name, value, view)
         // Room
         case "padding", "padding-x", "padding-y", "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-width", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z":
             room(name, value, view)
         // Look
-        case "color", "background", "tint", "corner", "border", "shadow", "opacity", "blur", "glass", "material", "clip", "mask", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient":
+        case "color", "background", "tint", "corner", "border", "shadow", "opacity", "blur", "glass", "material", "clip", "mask", "container-shape", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient":
             look(name, value, view)
         default: behave(name, value, view)
         }
@@ -344,6 +422,7 @@ struct Modified: ViewModifier {
         case "monospaced-text": view.monospaced(value != "false")
         case "selectable": view.textSelection(.enabled)
         case "line-spacing": view.lineSpacing(max(0, number(value) ?? 0))
+        case "line-height": lineHeight(view, value)
         case "font-width": view.fontWidth(fontWidth(value))
         case "type-size": if let size = Self.typeSize(value) { view.dynamicTypeSize(...size) } else { view }
         case "scale": view.minimumScaleFactor(min(max(number(value) ?? 1, 0.1), 1))
@@ -382,7 +461,12 @@ struct Modified: ViewModifier {
             let radius = max(0, number(value) ?? 12)
             let radii = Self.corners(value) ?? RectangleCornerRadii(topLeading: radius, bottomLeading: radius, bottomTrailing: radius, topTrailing: radius)
             view.clipShape(UnevenRoundedRectangle(cornerRadii: radii, style: .continuous))
-        case "border": view.overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(color(value) ?? theme.hairline ?? .gray.opacity(0.3)))
+        case "border":
+            let spec = Self.borderSpec(value, theme: theme)
+            let stroke = spec.color ?? theme.hairline ?? .gray.opacity(0.3)
+            view
+                .border(spec.rectangular ? stroke : .clear, width: spec.rectangular ? spec.width : 0)
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(spec.rectangular ? .clear : stroke, lineWidth: spec.rectangular ? 0 : spec.width))
         case "shadow": view.shadow(color: .black.opacity(0.18), radius: max(0, number(value) ?? 6), y: 2)
         case "opacity": view.opacity(Double(min(max(number(value) ?? 1, 0), 1)))
         case "blur": view.blur(radius: max(0, number(value) ?? 0))
@@ -394,6 +478,14 @@ struct Modified: ViewModifier {
             case .capsule: view.mask { Capsule() }
             case .circle: view.mask { Circle() }
             case .rounded(let radius): view.mask { RoundedRectangle(cornerRadius: radius, style: .continuous) }
+            case nil: view
+            }
+        case "container-shape":
+            switch Self.containerShape(value) {
+            case .capsule: view.containerShape(Capsule())
+            case .circle: view.containerShape(Circle())
+            case .rectangle: view.containerShape(Rectangle())
+            case .rounded(let radius): view.containerShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             case nil: view
             }
         case "saturation": view.saturation(Double(number(value) ?? 1))
@@ -410,6 +502,22 @@ struct Modified: ViewModifier {
 
     @ViewBuilder private func glass(_ view: AnyView) -> some View {
         if #available(iOS 26, macOS 26, *) { view.glassEffect() } else { view.background(.ultraThinMaterial, in: Capsule()) }
+    }
+
+    @ViewBuilder private func lineHeight(_ view: AnyView, _ value: String) -> some View {
+        if #available(iOS 26, macOS 26, *), let spec = Self.lineHeight(value) {
+            switch spec {
+            case .normal: view.lineHeight(.normal)
+            case .tight: view.lineHeight(.tight)
+            case .loose: view.lineHeight(.loose)
+            case .variable: view.lineHeight(.variable)
+            case .multiple(let factor): view.lineHeight(.multiple(factor: factor))
+            case .exact(let points): view.lineHeight(.exact(points: points))
+            case .leading(let increase): view.lineHeight(.leading(increase: increase))
+            }
+        } else {
+            view
+        }
     }
 
     @ViewBuilder private func behave(_ name: String, _ value: String, _ view: AnyView) -> some View {
@@ -449,6 +557,12 @@ struct Modified: ViewModifier {
         case "submit": view.submitLabel(submitLabelValue(value))
         case "content-type": contentType(view, value)
         case "shortcut": shortcut(view, value)
+        case "copyable":
+            if #available(iOS 27, macOS 13, *), !value.isEmpty {
+                view.copyable([value])
+            } else {
+                view
+            }
         case "draggable": view.draggable(value)
         case "subtitle": if #available(iOS 26, macOS 11, *) { view.navigationSubtitle(value) } else { view }
         case "scheme": view.environment(\.colorScheme, value == "dark" ? .dark : .light)

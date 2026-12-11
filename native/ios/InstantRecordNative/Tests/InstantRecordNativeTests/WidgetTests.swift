@@ -368,4 +368,32 @@ final class WidgetTests: XCTestCase {
         let renderer = ImageRenderer(content: WidgetNodeView(node: widget, size: .medium, scheme: "s").frame(width: 240, height: 120))
         XCTAssertNotNil(renderer.cgImage)
     }
+
+    @MainActor func testContainerShapeContainerRelativeShapeBorderAndLineHeightDrawInWidget() throws {
+        let shape = node("shape", props: #"{"style":"container","color":"tint","width":"40","height":"40","with":"border rectangle red 2"}"#)
+        let text = node("text", text: "Line one\\nLine two", props: #"{"with":"line-height loose"}"#)
+        let stack = node("stack", props: #"{"with":"container-shape rounded 12"}"#, children: [shape, text])
+        let widget = try Node(json: node("screen", children: [stack]))
+        let renderer = ImageRenderer(content: WidgetNodeView(node: widget, size: .medium, scheme: "s").frame(width: 240, height: 120))
+        XCTAssertNotNil(renderer.cgImage)
+
+        func widgetShapePixels(style: String) throws -> Data? {
+            let box = node("shape", props: "{\"style\":\"\(style)\",\"color\":\"blue\",\"width\":\"64\",\"height\":\"64\"}")
+            let container = node("stack", props: #"{"with":"container-shape circle"}"#, children: [box])
+            let tree = try Node(json: node("screen", children: [container]))
+            return ImageRenderer(content: WidgetNodeView(node: tree, size: .small, scheme: "s").frame(width: 64, height: 64))
+                .cgImage?.dataProvider?.data as Data?
+        }
+
+        let rectPixels = try widgetShapePixels(style: "rectangle")
+        let containerPixels = try widgetShapePixels(style: "container")
+        XCTAssertNotNil(rectPixels)
+        XCTAssertNotNil(containerPixels)
+        XCTAssertNotEqual(rectPixels, containerPixels)
+
+        XCTAssertTrue(WidgetNodeView.modifiers.contains("container-shape"))
+        XCTAssertTrue(WidgetNodeView.modifiers.contains("border"))
+        XCTAssertTrue(WidgetNodeView.modifiers.contains("line-height"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("copyable"))
+    }
 }

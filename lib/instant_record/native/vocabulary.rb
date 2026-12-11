@@ -23,6 +23,8 @@ module InstantRecord
       FRAMES = %w[scale opacity rotate x y blur].freeze
       GESTURES = %w[drag swipe hold pinch turn taps pull].freeze
       MASK_SHAPES = %w[capsule circle rounded].freeze
+      CONTAINER_SHAPES = %w[capsule circle rectangle rounded].freeze
+      LINE_HEIGHT_PRESETS = %w[normal tight loose variable].freeze
       DETENTS = %w[medium large].freeze
       # What a style is while `when` does not hold. One that is not here
       # needs an `else`.
@@ -44,6 +46,9 @@ module InstantRecord
         colors: "colours with spaces between",
         corners: "a number, or four non-negative numbers (`topLeading topTrailing bottomTrailing bottomLeading`)",
         mask: "`capsule`, `circle`, or `rounded` with an optional corner radius",
+        container_shape: "`capsule`, `circle`, `rectangle`, or `rounded` with an optional corner radius",
+        border: "a colour with an optional width, or `rectangle` with an optional colour and width",
+        line_height: "`normal`, `tight`, `loose`, `variable`, `multiple` with a positive factor, `exact` with positive points, or `leading` with a non-negative increase",
         detents: "one or more of `medium`, `large`, a fraction up to `1`, or a height in points",
         curve: "`default`, `#{CURVES.join("`, `")}`, then seconds, bounce and `delay` with seconds",
         effects: "one or more of `#{EFFECTS.join("`, `")}`, or `none`",
@@ -103,7 +108,10 @@ module InstantRecord
         when :color then color?(value)
         when :colors then value.split.any? && value.split.all? { |one| color?(one) }
         when :corners then corners?(value)
-        when :mask then mask?(value)
+        when :mask then shape?(value, MASK_SHAPES)
+        when :container_shape then shape?(value, CONTAINER_SHAPES)
+        when :border then border?(value)
+        when :line_height then line_height?(value)
         when :detents then detents?(value)
         when :words then (style.words + [style.usual].compact).include?(value)
         when :curve then curve?(value)
@@ -156,11 +164,40 @@ module InstantRecord
         parts.size == 4 && parts.all? { |one| finite_number?(one) && one.to_f >= 0 }
       end
 
-      def mask?(value)
+      def shape?(value, shapes)
         parts = value.split
-        return MASK_SHAPES.include?(parts.first) if parts.size == 1
+        return shapes.include?(parts.first) if parts.size == 1
 
         parts.size == 2 && parts.first == "rounded" && finite_number?(parts[1]) && parts[1].to_f >= 0
+      end
+
+      def border?(value)
+        parts = value.split
+        return false if parts.empty?
+
+        if parts.first == "rectangle"
+          parts = parts.drop(1)
+          return true if parts.empty?
+        end
+
+        case parts.size
+        when 1 then color?(parts[0])
+        when 2 then color?(parts[0]) && finite_number?(parts[1]) && parts[1].to_f >= 0
+        else false
+        end
+      end
+
+      def line_height?(value)
+        parts = value.split
+        return LINE_HEIGHT_PRESETS.include?(parts.first) if parts.size == 1
+        return false unless parts.size == 2 && finite_number?(parts[1])
+
+        amount = parts[1].to_f
+        case parts.first
+        when "multiple", "exact" then amount > 0
+        when "leading" then amount >= 0
+        else false
+        end
       end
 
       def detents?(value)
@@ -255,6 +292,7 @@ module InstantRecord
         add.call "Text", :whole, "lines", says: "at most so many"
         add.call "Text", :words, "align", words: "leading trailing", usual: "center"
         add.call "Text", :number, "tracking line-spacing"
+        add.call "Text", :line_height, "line-height"
         add.call "Text", :words, "case", words: "upper lower"
         add.call "Text", :none, "monospaced selectable"
         add.call "Text", :flag, "monospaced-text"
@@ -271,13 +309,15 @@ module InstantRecord
         add.call "Room", :number, "ratio offset-x offset-y priority z"
 
         add.call "Look", :color, "color background"
-        add.call "Look", :color, "tint border", optional: true
+        add.call "Look", :color, "tint", optional: true
+        add.call "Look", :border, "border", optional: true
         add.call "Look", :corners, "corner", optional: true
         add.call "Look", :number, "shadow blur", optional: true
         add.call "Look", :number, "opacity"
         add.call "Look", :none, "glass material"
         add.call "Look", :words, "clip", words: "capsule circle", optional: true
         add.call "Look", :mask, "mask"
+        add.call "Look", :container_shape, "container-shape"
         add.call "Look", :number, "saturation contrast brightness"
         add.call "Look", :number, "grayscale", optional: true
         add.call "Look", :number, "hue"
@@ -336,7 +376,7 @@ module InstantRecord
         add.call "Typing", :key, "shortcut"
 
         add.call "Other", :words, "anchor", words: "top bottom leading trailing", usual: "center"
-        add.call "Other", :text, "draggable subtitle"
+        add.call "Other", :text, "copyable draggable subtitle"
         add.call "Other", :words, "scheme", words: "dark", usual: "light"
         add.call "Other", :none, "safe redacted private"
         add.call "Other", :detents, "detents", says: "on a sheet"

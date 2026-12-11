@@ -347,6 +347,7 @@ final class MoreElementsTests: XCTestCase {
             node("shape", props: ["style": "capsule", "color": "blue", "width": "nan", "height": "-5"]),
             node("shape", props: ["style": "ellipse", "color": "green"]),
             node("shape", props: ["style": "rounded", "color": "#112233"]),
+            node("shape", props: ["style": "container", "color": "tint", "width": "48", "height": "48"]),
             node("shape", props: ["style": "rectangle"]),
             node("gradient", props: ["colors": "", "style": "linear", "height": "40"]),
             node("gradient", props: ["colors": "red blue", "style": "radial", "height": "40"]),
@@ -401,6 +402,19 @@ final class MoreElementsTests: XCTestCase {
             let renderer = ImageRenderer(content: view)
             XCTAssertNotNil(renderer.cgImage, "Failed to render more-element kind '\(item.kind)' (\(item.text))")
         }
+
+        func shapePixels(style: String) -> Data? {
+            let item = node("shape", props: ["style": style, "color": "blue", "width": "64", "height": "64"])
+            let view = MoreElementView(node: item, route: route, host: host)
+                .containerShape(Circle())
+            return ImageRenderer(content: view).cgImage?.dataProvider?.data as Data?
+        }
+
+        let rectPixels = shapePixels(style: "rectangle")
+        let containerPixels = shapePixels(style: "container")
+        XCTAssertNotNil(rectPixels)
+        XCTAssertNotNil(containerPixels)
+        XCTAssertNotEqual(rectPixels, containerPixels)
     }
 
     // MARK: - Helpers
