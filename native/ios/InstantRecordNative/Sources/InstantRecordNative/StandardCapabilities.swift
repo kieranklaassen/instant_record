@@ -41,24 +41,26 @@ extension Capabilities {
             #endif
             return [:]
         }
+        let sound = self.sound
         add("speech.speak") { arguments in
-            Sound.shared.speak(arguments["text"] ?? "", language: arguments["language"])
+            sound.speak(arguments["text"] ?? "", language: arguments["language"])
             return [:]
         }
-        add("speech.stop") { _ in Sound.shared.hush(); return [:] }
+        add("speech.stop") { _ in sound.hush(); return [:] }
         add("audio.play") { arguments in
-            guard let url = URL(string: arguments["url"] ?? ""), ["https", "http"].contains(url.scheme ?? "") else { throw Failure("audio.play needs a url") }
-            Sound.shared.play(url, loop: arguments["loop"] == "true")
+            guard let url = URL.web(arguments["url"] ?? "") else { throw Failure("audio.play needs a url") }
+            sound.play(url, loop: arguments["loop"] == "true")
             return [:]
         }
-        add("audio.pause") { _ in Sound.shared.player?.pause(); return [:] }
-        add("audio.resume") { _ in Sound.shared.player?.play(); return [:] }
-        add("audio.stop") { _ in Sound.shared.stop(); return [:] }
+        add("audio.pause") { _ in sound.pause(); return [:] }
+        add("audio.resume") { _ in sound.resume(); return [:] }
+        add("audio.stop") { _ in sound.stop(); return [:] }
         add("audio.seek") { arguments in
-            await Sound.shared.player?.seek(to: CMTime(seconds: Double(arguments["seconds"] ?? "") ?? 0, preferredTimescale: 600))
+            let time = CMTime(seconds: Self.seekSeconds(arguments["seconds"]), preferredTimescale: 600)
+            await sound.seek(to: time)
             return [:]
         }
-        add("audio.status") { _ in Sound.shared.status }
+        add("audio.status") { _ in sound.status }
         #if os(iOS)
         add("battery.status") { _ in
             UIDevice.current.isBatteryMonitoringEnabled = true
@@ -117,7 +119,7 @@ extension Capabilities {
                 content.title = arguments["title"] ?? ""
                 content.body = arguments["body"] ?? ""
                 content.sound = .default
-                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, Double(arguments["seconds"] ?? "") ?? 1), repeats: false)
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: Self.notificationDelay(arguments["seconds"]), repeats: false)
                 let id = arguments["id"] ?? UUID().uuidString
                 try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
                 return ["id": id]
@@ -127,12 +129,24 @@ extension Capabilities {
                 return [:]
             }
         case .recording:
-            add("audio.record") { _ in try await Sound.shared.record(); return [:] }
+            let sound = self.sound
+            add("audio.record") { _ in try await sound.record(); return [:] }
             add("audio.finish") { _ in
-                guard let file = Sound.shared.finish() else { throw Failure("Nothing is being recorded") }
+                guard let file = sound.finish() else { throw Failure("Nothing is being recorded") }
+                defer { try? FileManager.default.removeItem(at: file) }
                 return ["data": try Data(contentsOf: file).base64EncodedString(), "type": "audio/mp4"]
             }
         }
+    }
+
+    static func seekSeconds(_ raw: String?) -> Double {
+        guard let value = Double(raw ?? ""), value.isFinite, value >= 0 else { return 0 }
+        return value
+    }
+
+    static func notificationDelay(_ raw: String?) -> TimeInterval {
+        guard let value = Double(raw ?? ""), value.isFinite else { return 1 }
+        return max(1, value)
     }
 
     private static func named(_ arguments: Arguments) throws -> String {
@@ -170,12 +184,81 @@ private enum Network {
 
 /// What the app plays, says and records.
 @MainActor
-private final class Sound {
+final class Sound {
+    @MainActor
+    protocol Player: AnyObject {
+        var status: [String: Any] { get }
+        func play()
+        func pause()
+        func seek(to time: CMTime) async
+    }
+
+    @MainActor
+    protocol Recorder: AnyObject {
+        var url: URL { get }
+        func record() -> Bool
+        func stop()
+    }
+
+    private final class QueuePlayer: Player {
+        private let player: AVQueuePlayer
+        private var looper: AVPlayerLooper?
+
+        init(url: URL, loop: Bool) {
+            let item = AVPlayerItem(url: url)
+            let player = loop ? AVQueuePlayer() : AVQueuePlayer(playerItem: item)
+            if loop { looper = AVPlayerLooper(player: player, templateItem: item) }
+            self.player = player
+        }
+
+        var status: [String: Any] {
+            let seconds = player.currentTime().seconds
+            let length = player.currentItem?.duration.seconds ?? 0
+            return [
+                "playing": player.timeControlStatus == .playing,
+                "seconds": seconds.isFinite ? seconds : 0,
+                "length": length.isFinite ? length : 0,
+            ]
+        }
+
+        func play() { player.play() }
+        func pause() { player.pause() }
+        func seek(to time: CMTime) async { await player.seek(to: time) }
+    }
+
+    private final class FileRecorder: Recorder {
+        private let recorder: AVAudioRecorder
+
+        init(url: URL, settings: [String: Any]) throws {
+            recorder = try AVAudioRecorder(url: url, settings: settings)
+        }
+
+        var url: URL { recorder.url }
+        func record() -> Bool { recorder.record() }
+        func stop() { recorder.stop() }
+    }
+
     static let shared = Sound()
-    private(set) var player: AVQueuePlayer?
-    private var looper: AVPlayerLooper?
+    private(set) var player: (any Player)?
     private let voice = AVSpeechSynthesizer()
-    private var recorder: AVAudioRecorder?
+    private var recorder: (any Recorder)?
+
+    private let makePlayer: @MainActor (URL, Bool) -> any Player
+    private let requestAudioAccess: @MainActor () async -> Bool
+    private let makeRecorder: @MainActor (URL, [String: Any]) throws -> any Recorder
+    private let temporaryDirectory: @MainActor () -> URL
+
+    init(
+        makePlayer: @escaping @MainActor (URL, Bool) -> any Player = { QueuePlayer(url: $0, loop: $1) },
+        requestAudioAccess: @escaping @MainActor () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) },
+        makeRecorder: @escaping @MainActor (URL, [String: Any]) throws -> any Recorder = { try FileRecorder(url: $0, settings: $1) },
+        temporaryDirectory: @escaping @MainActor () -> URL = { FileManager.default.temporaryDirectory }
+    ) {
+        self.makePlayer = makePlayer
+        self.requestAudioAccess = requestAudioAccess
+        self.makeRecorder = makeRecorder
+        self.temporaryDirectory = temporaryDirectory
+    }
 
     func play(_ url: URL, loop: Bool) {
         stop()
@@ -183,22 +266,30 @@ private final class Sound {
         try? AVAudioSession.sharedInstance().setCategory(.playback)
         try? AVAudioSession.sharedInstance().setActive(true)
         #endif
-        let item = AVPlayerItem(url: url)
-        let player = loop ? AVQueuePlayer() : AVQueuePlayer(playerItem: item)
-        if loop { looper = AVPlayerLooper(player: player, templateItem: item) }
+        let player = makePlayer(url, loop)
         self.player = player
         player.play()
     }
 
+    func pause() {
+        player?.pause()
+    }
+
+    func resume() {
+        player?.play()
+    }
+
     func stop() {
         player?.pause()
-        looper = nil
         player = nil
     }
 
+    func seek(to time: CMTime) async {
+        await player?.seek(to: time)
+    }
+
     var status: [String: Any] {
-        let seconds = player?.currentTime().seconds ?? 0, length = player?.currentItem?.duration.seconds ?? 0
-        return ["playing": player?.timeControlStatus == .playing, "seconds": seconds.isFinite ? seconds : 0, "length": length.isFinite ? length : 0]
+        player?.status ?? ["playing": false, "seconds": 0.0, "length": 0.0]
     }
 
     func speak(_ text: String, language: String?) {
@@ -210,14 +301,18 @@ private final class Sound {
     func hush() { voice.stopSpeaking(at: .immediate) }
 
     func record() async throws {
-        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw Capabilities.Failure("The microphone is not allowed") }
+        guard await requestAudioAccess() else { throw Capabilities.Failure("The microphone is not allowed") }
+        discardRecording()
         #if os(iOS)
         try AVAudioSession.sharedInstance().setCategory(.playAndRecord, options: .defaultToSpeaker)
         try AVAudioSession.sharedInstance().setActive(true)
         #endif
-        let file = FileManager.default.temporaryDirectory.appending(path: "recording-\(UUID().uuidString).m4a")
-        let recorder = try AVAudioRecorder(url: file, settings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44_100, AVNumberOfChannelsKey: 1])
+        let file = temporaryDirectory().appending(path: "recording-\(UUID().uuidString).m4a")
+        var started = false
+        defer { if !started { try? FileManager.default.removeItem(at: file) } }
+        let recorder = try makeRecorder(file, [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44_100, AVNumberOfChannelsKey: 1])
         guard recorder.record() else { throw Capabilities.Failure("Could not record") }
+        started = true
         self.recorder = recorder
     }
 
@@ -225,6 +320,13 @@ private final class Sound {
         defer { recorder = nil }
         recorder?.stop()
         return recorder?.url
+    }
+
+    private func discardRecording() {
+        guard let existing = recorder else { return }
+        recorder = nil
+        existing.stop()
+        try? FileManager.default.removeItem(at: existing.url)
     }
 }
 

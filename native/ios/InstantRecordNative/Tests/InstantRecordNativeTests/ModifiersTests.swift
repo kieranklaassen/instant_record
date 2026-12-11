@@ -2,6 +2,7 @@ import SwiftUI
 import XCTest
 @testable import InstantRecordNative
 
+@MainActor
 final class ModifiersTests: XCTestCase {
     // MARK: - parse
 
@@ -141,9 +142,24 @@ final class ModifiersTests: XCTestCase {
         }
     }
 
+    // MARK: - alignment
+
+    func testAlignmentResolvesAllDirectionsAndDefaultsToCenter() {
+        XCTAssertEqual(Modified.alignment("leading"), .leading)
+        XCTAssertEqual(Modified.alignment("trailing"), .trailing)
+        XCTAssertEqual(Modified.alignment("top"), .top)
+        XCTAssertEqual(Modified.alignment("bottom"), .bottom)
+        XCTAssertEqual(Modified.alignment("topLeading"), .topLeading)
+        XCTAssertEqual(Modified.alignment("topTrailing"), .topTrailing)
+        XCTAssertEqual(Modified.alignment("bottomLeading"), .bottomLeading)
+        XCTAssertEqual(Modified.alignment("bottomTrailing"), .bottomTrailing)
+        XCTAssertEqual(Modified.alignment("center"), .center)
+        XCTAssertEqual(Modified.alignment(""), .center)
+        XCTAssertEqual(Modified.alignment("unknown"), .center)
+    }
+
     // MARK: - Rendering edge cases
 
-    @MainActor
     func testModifiedBodyAppliesValidAndEdgeCaseModifiersWithoutCrashing() {
         let styles = Modified.parse("""
         face title

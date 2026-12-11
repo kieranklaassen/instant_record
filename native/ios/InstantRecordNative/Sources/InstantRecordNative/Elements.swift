@@ -99,7 +99,7 @@ struct ElementView: View {
         )
     }
     private var url: URL? {
-        URL(string: node.prop("url"), relativeTo: host.site?.server)?.absoluteURL.web
+        URL.web(node.prop("url"), relativeTo: host.site?.server)
     }
 
     static func written(_ number: Double) -> String { number == number.rounded() && abs(number) < 1e15 ? String(Int(number)) : String(number) }
@@ -110,7 +110,7 @@ struct ElementView: View {
     private var options: [Node] { node.children(of: "option") }
 
     @ViewBuilder private var picker: some View {
-        let chosen = Picker(node.text, selection: Binding(get: { value }, set: put)) {
+        let chosen = Picker(node.text, selection: Binding(get: { value }, set: { put($0) })) {
             ForEach(Array(options.enumerated()), id: \.offset) { Text($1.text).tag($1.prop("value")) }
         }
         switch node.prop("style") {
@@ -274,6 +274,13 @@ struct Model: View {
 extension URL {
     /// Itself when it is the web's. A screen names no file of the phone's.
     var web: URL? { ["http", "https"].contains(scheme?.lowercased() ?? "") ? self : nil }
+
+    /// Resolves a trimmed string (optionally against `base`) and accepts only http/https URLs.
+    static func web(_ raw: String, relativeTo base: URL? = nil) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return URL(string: trimmed, relativeTo: base)?.absoluteURL.web
+    }
 }
 
 extension Color {
