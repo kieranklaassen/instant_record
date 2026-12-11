@@ -26,9 +26,17 @@ final class LocalState {
     /// "name value" a line, as Screen#local_value writes them. A value that
     /// is another than it was last time is Ruby's word, and wins.
     func declare(_ text: String) {
-        let now = Dictionary(Modified.parse(text).map { ($0.name, $0.value) }) { $1 }
+        let now = Dictionary(Self.parse(text).map { ($0.name, $0.value) }) { $1 }
         for (name, value) in now where declared[name] != value { box(name).value = value }
         declared = now
+    }
+
+    private static func parse(_ text: String) -> [(name: String, value: String)] {
+        guard !text.isEmpty else { return [] }
+        return text.split(separator: "\n").compactMap { line in
+            let parts = line.split(separator: " ", maxSplits: 1)
+            return parts.first.map { (String($0), parts.count > 1 ? String(parts[1]) : "") }
+        }
     }
 
     func write(_ value: String, to name: String) {
@@ -60,12 +68,15 @@ final class Locals {
     func values(_ route: Route) -> [String: String] { states[route]?.values ?? [:] }
     func declares(_ name: String, on route: Route) -> Bool { states[route]?.declares(name) ?? false }
     func forget(_ route: Route) { states[route] = nil }
-    func forget(except routes: [Route]) { states = states.filter { routes.contains($0.key) } }
+    func forget(except routes: [Route]) {
+        let keep = Set(routes)
+        states = states.filter { keep.contains($0.key) }
+    }
 }
 
 /// An action that writes a local: "local:set tab 2", "local:toggle open",
 /// "local:step page 1 0 4".
-enum LocalWrite: Equatable {
+enum LocalWrite: Equatable, Sendable {
     case set(String, String), toggle(String), step(String, Double, ClosedRange<Double>)
 
     init?(_ action: String) {
@@ -76,8 +87,9 @@ enum LocalWrite: Equatable {
         case "set": self = .set(parts[1], parts.count > 2 ? parts[2] : "")
         case "toggle": self = .toggle(parts[1])
         case "step":
-            let amounts = (parts.count > 2 ? parts[2] : "").split(separator: " ").compactMap { Motion.number(String($0)) }
-            guard amounts.count == 3, amounts[1] <= amounts[2] else { return nil }
+            let tokens = (parts.count > 2 ? parts[2] : "").split(separator: " ")
+            let amounts = tokens.compactMap { Motion.number(String($0)) }
+            guard tokens.count == 3, amounts.count == 3, amounts[1] <= amounts[2] else { return nil }
             self = .step(parts[1], amounts[0], amounts[1]...amounts[2])
         default: return nil
         }
@@ -93,8 +105,12 @@ enum LocalWrite: Equatable {
         switch self {
         case .set(_, let value): value
         case .toggle: now == "true" ? "false" : "true"
-        case .step(_, let by, let range): ElementView.written(min(max((Double(now) ?? range.lowerBound) + by, range.lowerBound), range.upperBound))
+        case .step(_, let by, let range): Self.written(min(max((Motion.number(now) ?? range.lowerBound) + by, range.lowerBound), range.upperBound))
         }
+    }
+
+    private static func written(_ number: Double) -> String {
+        number == number.rounded() && abs(number) < 1e15 ? String(Int(number)) : String(number)
     }
 }
 
@@ -160,12 +176,19 @@ struct LocalElementView: View {
         }
     }
 
-    static func said(_ node: Node, _ value: String) -> String {
+    nonisolated static func said(_ node: Node, _ value: String) -> String {
         switch node.prop("shows") {
         case "length": String(value.count)
         case "left": String((Int(node.prop("limit")) ?? 0) - value.count)
         default: value
         }
+    }
+
+    nonisolated static func dotsValue(page: Int, count: Int) -> String {
+        let total = min(50, max(0, count))
+        guard total > 0 else { return "0 of 0" }
+        let current = min(max(page, 0), total - 1)
+        return "\(current + 1) of \(total)"
     }
 
     private var count: Int { min(50, max(0, Int(node.prop("count")) ?? 0)) }
@@ -181,7 +204,7 @@ struct LocalElementView: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(node.text)
-        .accessibilityValue("\(page + 1) of \(count)")
+        .accessibilityValue(Self.dotsValue(page: page, count: count))
         .accessibilityAdjustableAction { go(page + ($0 == .increment ? 1 : -1)) }
     }
 }
@@ -199,17 +222,25 @@ struct Carousel: View {
     let route: Route
     @ObservedObject var host: AppHost
 
-    struct Place: Equatable { let page: Int?, keys: [String] }
+    struct Place: Equatable, Sendable { let page: Int?, keys: [String] }
 
-    static func page(_ was: Place, _ now: Place) -> Int? {
+    nonisolated static func page(_ was: Place, _ now: Place) -> Int? {
         guard let page = now.page, page == was.page, was.keys.indices.contains(page), !now.keys.isEmpty else { return now.page }
         return now.keys.firstIndex(of: was.keys[page]) ?? min(page, now.keys.count - 1)
+    }
+
+    nonisolated static func peek(_ raw: String) -> CGFloat {
+        Motion.number(raw).map { CGFloat(max(0, $0)) } ?? 0
+    }
+
+    nonisolated static func height(_ raw: String) -> CGFloat? {
+        Motion.number(raw).flatMap { $0 > 0 ? CGFloat($0) : nil }
     }
 
     var body: some View {
         let pages = node.keyed
         let name = node.prop("name")
-        let peek = max(0, Double(node.prop("peek")) ?? 0)
+        let peek = Self.peek(node.prop("peek"))
         ScrollView(.horizontal) {
             LazyHStack(spacing: 12) {
                 ForEach(pages) { NodeView(node: $0.node, route: route, host: host).containerRelativeFrame(.horizontal) }
@@ -228,6 +259,6 @@ struct Carousel: View {
             guard let page = Self.page(was, now), page != now.page else { return }
             host.write(String(page), to: name, on: route, moving: false)
         }
-        .frame(height: Double(node.prop("height")).flatMap { $0.isFinite && $0 > 0 ? $0 : nil })
+        .frame(height: Self.height(node.prop("height")))
     }
 }

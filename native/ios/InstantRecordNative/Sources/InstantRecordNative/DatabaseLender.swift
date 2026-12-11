@@ -18,7 +18,7 @@ public protocol EnginePages: AnyObject {
 /// what the worker asks, so nothing of the library's runs beside it. A lease
 /// that is not used is taken back, and what it had written is not kept.
 final class DatabaseLender: @unchecked Sendable {
-    struct Answer: Equatable {
+    struct Answer: Equatable, Sendable {
         var status: Int
         var body = Data()
         /// Of the lease it gives.
@@ -57,8 +57,9 @@ final class DatabaseLender: @unchecked Sendable {
         self.run = run
         self.path = path
         self.open = open
-        self.idle = idle
-        self.most = most
+        let safeMost = most.isFinite && most > 0 ? most : 15
+        self.idle = min(idle.isFinite && idle > 0 ? idle : 3, safeMost)
+        self.most = safeMost
     }
 
     /// The database on loan now. A page that says another is not answered.
@@ -107,6 +108,7 @@ final class DatabaseLender: @unchecked Sendable {
         lock.withLock {
             guard holder === client else { return }
             token = nil
+            holder = nil
             lock.signal()
         }
     }
@@ -115,6 +117,7 @@ final class DatabaseLender: @unchecked Sendable {
         lock.withLock {
             guard token != nil, token == self.token else { return }
             self.token = nil
+            holder = nil
             lock.signal()
         }
     }
@@ -173,9 +176,15 @@ final class DatabaseLender: @unchecked Sendable {
             lock.unlock()
             switch ask {
             case let .read(first, count):
-                reply((1...Int(UInt32.max)).contains(first) && (1...256).contains(count) ? pages.read(first: first, count: count).map { Answer(status: 200, body: $0) } ?? .refused : .wrong)
+                reply(Self.validRead(first: first, count: count) ? pages.read(first: first, count: count).map { Answer(status: 200, body: $0) } ?? .refused : .wrong)
             case let .commit(numbers, data, count):
-                let whole = data.count == numbers.count * state.size
+                let expected = numbers.count.multipliedReportingOverflow(by: state.size)
+                let whole = state.size > 0
+                    && !numbers.isEmpty
+                    && (1...Int(UInt32.max)).contains(count)
+                    && numbers.count <= Int(UInt32.max)
+                    && !expected.overflow
+                    && data.count == expected.partialValue
                 let done = whole && pages.commit(numbers, data, count: count)
                 if !done { pages.rollback() } else { generation += 1 }
                 let version = "\(state.version).\(generation)"
@@ -196,6 +205,7 @@ final class DatabaseLender: @unchecked Sendable {
     // Holds the lock, and lets it go.
     private func finish() {
         token = nil
+        holder = nil
         let left = asked
         asked = []
         lock.unlock()
@@ -215,28 +225,36 @@ extension DatabaseLender {
         return body.withUnsafeBytes { raw -> (numbers: [UInt32], data: Data, count: Int)? in
             func word(_ at: Int) -> UInt32 { UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt32.self)) }
             let count = Int(word(0)), written = Int(word(4))
-            guard written > 0, (body.count - 8) % written == 0 else { return nil }
+            guard count > 0, written > 0, (body.count - 8) % written == 0 else { return nil }
             let step = (body.count - 8) / written
             guard step > 4 else { return nil }
             var numbers: [UInt32] = [], data = Data(capacity: written * (step - 4))
             numbers.reserveCapacity(written)
             for at in stride(from: 8, to: body.count, by: step) {
-                numbers.append(word(at))
+                let number = word(at)
+                guard number >= 1, Int(number) <= count else { return nil }
+                numbers.append(number)
                 data.append(contentsOf: raw[(at + 4)..<(at + step)])
             }
             return (numbers, data, count)
         }
     }
 
+    private static func validRead(first: Int, count: Int) -> Bool {
+        (1...Int(UInt32.max)).contains(first) && (1...256).contains(count) && first <= Int(UInt32.max) - count + 1
+    }
+
     /// False when it is nothing of the lender's.
     func answer(_ url: URL, body: Data, from client: AnyObject?, wanted: @escaping () -> Bool, _ reply: @escaping Reply) -> Bool {
+        guard url.path.hasPrefix(Self.bridge) else { return false }
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         func value(_ name: String) -> String { query.first { $0.name == name }?.value ?? "" }
         switch String(url.path.dropFirst(Self.bridge.count)) {
         case "open": open(reply)
         case "lease": lease(value("database"), for: client, wanted: wanted, reply)
         case "read":
-            guard let first = Int(value("first")), let count = Int(value("count")) else { reply(.wrong); break }
+            guard let first = Int(value("first")), let count = Int(value("count")),
+                  Self.validRead(first: first, count: count) else { reply(.wrong); break }
             ask(value("token"), .read(first: first, count: count), reply)
         case "commit":
             // What cannot be read is no commit, and the lease is over.

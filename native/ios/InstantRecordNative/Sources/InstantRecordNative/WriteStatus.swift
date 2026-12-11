@@ -4,8 +4,8 @@ import SwiftUI
 /// How a record's last local write stands, as `WriteStatus#facts` says it in
 /// Ruby. "settled" means the server accepted the write, and not that another
 /// device has seen it.
-public struct WriteStatus: Equatable {
-    public enum State: String { case none, held, waiting, settled, returned }
+public struct WriteStatus: Equatable, Sendable {
+    public enum State: String, Sendable { case none, held, waiting, settled, returned }
 
     public let state: State
     /// One sentence for a person.
@@ -34,10 +34,36 @@ public struct WriteStatus: Equatable {
         at = facts["at"].flatMap(Moment.date)
         releaseAt = facts["release_at"].flatMap(Moment.date)
         reason = facts["reason"] ?? ""
-        returned = Int(facts["returned"] ?? "") ?? 0
+        returned = max(0, Int(facts["returned"] ?? "") ?? 0)
         actions = Set((facts["actions"] ?? "").split(separator: " ").map(String.init))
         let prefix = "wrote:"
         wrote = Dictionary(uniqueKeysWithValues: facts.filter { $0.key.hasPrefix(prefix) }.map { (String($0.key.dropFirst(prefix.count)), $0.value) })
+    }
+
+    private init(
+        state: State,
+        label: String,
+        recordType: String,
+        recordId: String,
+        mutation: String,
+        at: Date?,
+        releaseAt: Date?,
+        reason: String,
+        returned: Int,
+        actions: Set<String>,
+        wrote: [String: String]
+    ) {
+        self.state = state
+        self.label = label
+        self.recordType = recordType
+        self.recordId = recordId
+        self.mutation = mutation
+        self.at = at
+        self.releaseAt = releaseAt
+        self.reason = reason
+        self.returned = returned
+        self.actions = actions
+        self.wrote = wrote
     }
 
     /// Still to be answered by the server.
@@ -46,15 +72,25 @@ public struct WriteStatus: Equatable {
     /// The same, once a hold has run out by the clock alone.
     func after(_ moment: Date) -> WriteStatus {
         guard state == .held, let releaseAt, releaseAt <= moment else { return self }
-        var facts = ["state": "waiting", "label": "Saved on this device. Waiting for the server.", "type": recordType, "id": recordId, "mutation": mutation, "returned": String(returned)]
         // It may be on its way, so it is not changed from here before it is read again.
-        for (name, value) in wrote { facts["wrote:" + name] = value }
-        return WriteStatus(facts)
+        return WriteStatus(
+            state: .waiting,
+            label: "Saved on this device. Waiting for the server.",
+            recordType: recordType,
+            recordId: recordId,
+            mutation: mutation,
+            at: at,
+            releaseAt: nil,
+            reason: "",
+            returned: returned,
+            actions: [],
+            wrote: wrote
+        )
     }
 }
 
 /// What a person can do about a write.
-public enum WriteAction: String {
+public enum WriteAction: String, Sendable {
     case amend, retry
     case letGo = "let_go"
 
@@ -63,7 +99,7 @@ public enum WriteAction: String {
 
 /// A form of a page the library drew (instant_record_write_status), which its
 /// own router has no route for: the gem's engine is not compiled.
-struct WriteForm: Equatable {
+struct WriteForm: Equatable, Sendable {
     let action: WriteAction
     let type: String
     let id: String
@@ -80,39 +116,65 @@ struct WriteForm: Equatable {
         var overrides: [String: String] = [:]
         for item in parts.queryItems ?? [] {
             if item.name.hasPrefix("overrides["), item.name.hasSuffix("]") {
-                overrides[String(item.name.dropFirst("overrides[".count).dropLast())] = item.value ?? ""
+                let key = String(item.name.dropFirst("overrides[".count).dropLast())
+                if !key.isEmpty { overrides[key] = item.value ?? "" }
             } else {
                 fields[item.name] = item.value ?? ""
             }
         }
-        guard let type = fields["record_type"], let id = fields["record_id"] else { return nil }
+        guard let type = fields["record_type"], !type.isEmpty, let id = fields["record_id"], !id.isEmpty else { return nil }
         self.action = action
         self.type = type
         self.id = id
         mutation = fields["mutation_id"] ?? ""
         self.overrides = overrides
-        let back = fields["return_to"] ?? "/"
-        returnTo = back.hasPrefix("/") && !back.hasPrefix("//") && !back.contains("\\") ? back : "/"
+        returnTo = Self.safeReturnTo(fields["return_to"] ?? "/")
+    }
+
+    private static func safeReturnTo(_ back: String) -> String {
+        guard back.hasPrefix("/"), !back.hasPrefix("//"), !back.contains("\\"),
+              !back.unicodeScalars.contains(where: { $0.value < 33 || $0.value == 127 || (0x80...0x9F).contains($0.value) || CharacterSet.whitespacesAndNewlines.contains($0) }) else {
+            return "/"
+        }
+        return back
+    }
+
+    private static func escapeHTML(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    private static func escapeCSSString(_ text: String) -> String {
+        var out = "\""
+        out.reserveCapacity(text.count + 2)
+        for scalar in text.unicodeScalars {
+            switch scalar {
+            case "\\": out += "\\\\"
+            case "\"": out += "\\\""
+            case "\0": out += "\\fffd "
+            case _ where scalar.value <= 0x1F || scalar.value == 0x7F:
+                out += "\\" + String(scalar.value, radix: 16) + " "
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        out += "\""
+        return out
     }
 
     /// What the page shows when the write could not be changed. HTML, which is
     /// all Turbo takes for a form's answer.
     func failure(_ problem: String) -> String {
-        func safe(_ text: String) -> String {
-            text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: "\"", with: "&quot;")
-        }
-        return "<!doctype html><title>Not changed</title><p role=\"alert\">\(safe(problem))</p><p><a href=\"\(safe(returnTo))\">Back</a></p>"
+        "<!doctype html><title>Not changed</title><p role=\"alert\">\(Self.escapeHTML(problem))</p><p><a href=\"\(Self.escapeHTML(returnTo))\">Back</a></p>"
     }
 
     /// The same for Turbo, beside the form, which keeps what was typed.
     func failureStream(_ problem: String) -> String {
-        func safe(_ text: String) -> String {
-            text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "'", with: "&#39;")
-        }
-        func quoted(_ text: String) -> String { "\"" + text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
-        let form = "[data-write-type=\(quoted(type))][data-write-id=\(quoted(id))] form[data-write-action=\(quoted(action.rawValue))]"
-        return "<turbo-stream action=\"remove\" targets=\"\(safe(form)) [data-write-failure]\"></turbo-stream>"
-            + "<turbo-stream action=\"prepend\" targets=\"\(safe(form))\"><template><p role=\"alert\" data-write-failure>\(safe(problem))</p></template></turbo-stream>"
+        let form = "[data-write-type=\(Self.escapeCSSString(type))][data-write-id=\(Self.escapeCSSString(id))] form[data-write-action=\(Self.escapeCSSString(action.rawValue))]"
+        return "<turbo-stream action=\"remove\" targets=\"\(Self.escapeHTML(form)) [data-write-failure]\"></turbo-stream>"
+            + "<turbo-stream action=\"prepend\" targets=\"\(Self.escapeHTML(form))\"><template><p role=\"alert\" data-write-failure>\(Self.escapeHTML(problem))</p></template></turbo-stream>"
     }
 
     /// A page of the library's that shows a write still to be answered.
@@ -137,11 +199,21 @@ struct WriteStanding: View {
 
     private var told: WriteStatus { WriteStatus(node.args) }
 
+    nonisolated static func amendFields(_ prop: String, wrote: [String: String]) -> [String] {
+        var seen: Set<String> = []
+        return prop.split(separator: " ").map(String.init).filter { wrote[$0] != nil && seen.insert($0).inserted }
+    }
+
     // The sheet hangs on the outside, which stands still as the write moves on.
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let release = told.releaseAt, told.state == .held {
-                TimelineView(.explicit([.now, release])) { drawn(told.after($0.date)) }
+                let now = Date()
+                if release > now {
+                    TimelineView(.explicit([now, release])) { drawn(told.after($0.date)) }
+                } else {
+                    drawn(told.after(now))
+                }
             } else {
                 drawn(told)
             }
@@ -155,7 +227,7 @@ struct WriteStanding: View {
 
     @ViewBuilder private func drawn(_ status: WriteStatus) -> some View {
         if status.unsettled || status.state == .returned || (status.state == .settled && node.prop("settled") == "true") {
-            let fields = node.prop("amend").split(separator: " ").map(String.init).filter { status.wrote[$0] != nil }
+            let fields = Self.amendFields(node.prop("amend"), wrote: status.wrote)
             VStack(alignment: .leading, spacing: 4) {
                 Label(status.label, systemImage: symbol(status.state))
                     .foregroundStyle(status.state == .returned ? AnyShapeStyle(.red) : AnyShapeStyle(theme.muted))
@@ -228,6 +300,7 @@ private struct AmendSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Send") {
+                        problem = ""
                         sending = true
                         send(values) { said in
                             sending = false

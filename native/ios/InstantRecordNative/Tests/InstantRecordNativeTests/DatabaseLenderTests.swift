@@ -209,6 +209,117 @@ final class DatabaseLenderTests: XCTestCase {
         XCTAssertTrue(made)
         XCTAssertTrue(FileManager.default.fileExists(atPath: copy))
     }
+
+    func testCommitRefusesNonPositiveSizeAndOverflowWithoutTrapping() {
+        final class CustomSizePages: EnginePages {
+            let size: Int
+            var open = false, rolled = 0
+            init(_ size: Int) { self.size = size }
+            func begin() -> (size: Int, count: Int, version: Int)? { open = true; return (size, 2, 1) }
+            func read(first: Int, count: Int) -> Data? { nil }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { XCTFail("should not commit"); return false }
+            func rollback() { if open { rolled += 1 }; open = false }
+            func copy(to path: String) -> Bool { false }
+            func close() {}
+        }
+
+        for (size, numbers, data, count) in [
+            (0, [UInt32(1)], Data(), 2),
+            (-16, [UInt32(1)], Data(), 2),
+            (Int.max / 2, [UInt32(1), UInt32(2), UInt32(3)], Data(), 3),
+            (16, [], Data(), 2),
+            (16, [UInt32(1)], Data(repeating: 9, count: 16), 0),
+            (16, [UInt32(1)], Data(repeating: 9, count: 16), -1),
+        ] {
+            let pages = CustomSizePages(size)
+            let custom = DatabaseLender(run: thread.run, path: { [unowned self] in self.path }, open: { _ in pages }, idle: 0.3, most: 0.9)
+            let id = fields(wait { custom.open($0) })["database"] as? String ?? ""
+            let token = fields(wait { custom.lease(id, $0) })["token"] as? String ?? ""
+            XCTAssertEqual(wait { custom.ask(token, .commit(numbers, data, count: count), $0) }.status, 409, "size \(size) count \(count)")
+            thread.wait()
+            XCTAssertFalse(pages.open, "size \(size) count \(count)")
+            XCTAssertEqual(pages.rolled, 1, "size \(size) count \(count)")
+        }
+    }
+
+    func testSanitizedTimeoutsHandleInvalidValues() {
+        for (idle, most) in [(-1.0, 0.2), (.nan, 0.2), (.infinity, 0.2), (10.0, 0.2), (0.0, 0.2)] {
+            let pages = MemoryPages()
+            let custom = DatabaseLender(run: thread.run, path: { [unowned self] in self.path }, open: { _ in pages }, idle: idle, most: most)
+            let id = fields(wait { custom.open($0) })["database"] as? String ?? ""
+            let began = Date()
+            let token = fields(wait { custom.lease(id, $0) })["token"] as? String ?? ""
+            XCTAssertEqual(wait { custom.ask(token, .read(first: 1, count: 1), $0) }.status, 200, "idle \(idle) most \(most)")
+            thread.wait()
+            XCTAssertLessThan(Date().timeIntervalSince(began), 1.0, "idle \(idle) most \(most)")
+            XCTAssertEqual(pages.rolled, 1, "idle \(idle) most \(most)")
+        }
+
+        for badMost in [-1.0, 0.0, .nan, .infinity] {
+            let pages = MemoryPages()
+            let custom = DatabaseLender(run: thread.run, path: { [unowned self] in self.path }, open: { _ in pages }, idle: 0.15, most: badMost)
+            let id = fields(wait { custom.open($0) })["database"] as? String ?? ""
+            let began = Date()
+            let token = fields(wait { custom.lease(id, $0) })["token"] as? String ?? ""
+            XCTAssertEqual(wait { custom.ask(token, .read(first: 1, count: 1), $0) }.status, 200, "most \(badMost)")
+            thread.wait()
+            XCTAssertLessThan(Date().timeIntervalSince(began), 1.0, "most \(badMost)")
+            XCTAssertEqual(pages.rolled, 1, "most \(badMost)")
+        }
+    }
+
+    func testFinishedAndRevokedLeasesLeaveNoStaleHolder() {
+        let first = NSObject(), second = NSObject(), id = opened()
+        let firstToken = fields(wait { lender.lease(id, for: first, $0) })["token"] as? String ?? ""
+        XCTAssertEqual(wait { lender.ask(firstToken, .end, $0) }.status, 200)
+        thread.wait()
+
+        // Revoking the old holder after its lease finished must not disturb a later lease.
+        let secondToken = fields(wait { lender.lease(id, for: second, $0) })["token"] as? String ?? ""
+        lender.revoke(from: first)
+        XCTAssertEqual(wait { lender.ask(secondToken, .read(first: 1, count: 1), $0) }.status, 200)
+        lender.revoke(secondToken)
+        thread.wait()
+        // Repeated revoke after token revocation is a clean no-op.
+        lender.revoke(from: second)
+        XCTAssertEqual(made[0].rolled, 2)
+    }
+
+    func testAnswerRejectsNonBridgePathAndInvalidReadBounds() {
+        let foreign = URL(string: "instant-record://app/aaaaaaaaaaaaaaaaaaaaaaa/open")!
+        XCTAssertFalse(lender.answer(foreign, body: Data(), from: nil, wanted: { true }) { _ in XCTFail("should not answer") })
+
+        for query in [
+            "token=any&first=0&count=1",
+            "token=any&first=-1&count=1",
+            "token=any&first=1&count=0",
+            "token=any&first=1&count=257",
+            "token=any&first=4294967296&count=1",
+            "token=any&first=4294967295&count=2",
+            "token=any&first=abc&count=1",
+        ] {
+            let url = URL(string: "instant-record://app/instant_record_database/read?\(query)")!
+            XCTAssertEqual(wait { XCTAssertTrue(lender.answer(url, body: Data(), from: nil, wanted: { true }, $0)) }.status, 400, query)
+        }
+    }
+
+    func testPagesRejectsZeroDatabaseCountZeroWrittenAndBadPageNumbers() {
+        // count = 0, written = 1, page = 1, 16 bytes
+        let zeroCount = Data([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]) + Data(repeating: 1, count: 16)
+        XCTAssertNil(DatabaseLender.pages(zeroCount))
+        // count = 2, written = 0
+        let zeroWritten = Data([0, 0, 0, 2, 0, 0, 0, 0])
+        XCTAssertNil(DatabaseLender.pages(zeroWritten))
+        // count = 2, written = 1, page = 0, 16 bytes
+        let zeroPage = Data([0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0]) + Data(repeating: 1, count: 16)
+        XCTAssertNil(DatabaseLender.pages(zeroPage))
+        // count = 2, written = 1, page = 3 (> count), 16 bytes
+        let outOfRange = Data([0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 3]) + Data(repeating: 1, count: 16)
+        XCTAssertNil(DatabaseLender.pages(outOfRange))
+        // count = 2, written = 1, page = 1, 0 page bytes (step == 4)
+        let emptyPageData = Data([0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1])
+        XCTAssertNil(DatabaseLender.pages(emptyPageData))
+    }
 }
 
 /// Who may reach the database through the device's scheme.
@@ -235,7 +346,7 @@ final class LendingTests: XCTestCase {
     private var pages: LocalPages!
     private let web = WKWebView()
 
-    override func setUp() {
+    override func setUp() async throws {
         let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try? Data("x".utf8).write(to: file)
         pages = LocalPages(app: nil, server: URL(string: "http://localhost:1")!, bundled: nil)
@@ -290,6 +401,10 @@ final class LendingTests: XCTestCase {
     }
 
     func testAnAppWithNoServerIsNotAskedToSendAnything() async {
+        struct Box: @unchecked Sendable {
+            let app: AppHost
+            nonisolated func shares(_ list: Releases.List) async -> Bool { await app.shares(list) }
+        }
         let app = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "d", endpoint: "e") }, syncs: false, exchange: { _ in
             XCTFail("asked")
             return "0\n"
@@ -299,7 +414,7 @@ final class LendingTests: XCTestCase {
         XCTAssertEqual(said["pending"] as? Int, 0)
         XCTAssertEqual(said["offline"] as? Bool, false)
         // An engine that has no pages to lend shares nothing.
-        let shares = await app.shares(.init(number: 1, requires: 1, routes: [], files: [:], database: "1-x"))
+        let shares = await Box(app: app).shares(.init(number: 1, requires: 1, routes: [], files: [:], database: "1-x"))
         XCTAssertFalse(shares)
     }
 }
