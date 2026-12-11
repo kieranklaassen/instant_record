@@ -291,6 +291,12 @@ struct NodeView: View {
             RowNodeView(node: node, route: route, host: host, first: first)
         case "stack":
             StackNodeView(node: node, route: route, host: host, first: first)
+        case "date":
+            DateNodeView(node: node)
+        case "image":
+            ImageNodeView(node: node)
+        case "spacer":
+            Spacer(minLength: 8)
         default:
             OtherNodeView(node: node, route: route, host: host, first: first, idle: idle)
         }
@@ -299,9 +305,13 @@ struct NodeView: View {
     static func unregistered(_ name: String) -> String { "No Swift view is registered as \(name)" }
 }
 
-private struct KeyedIndex: Identifiable {
+struct KeyedIndex: Identifiable, Equatable {
     let id: String
     let index: Int
+
+    static func make(_ node: Node, at index: Int) -> KeyedIndex {
+        KeyedIndex(id: node.id.isEmpty ? "#\(index)" : node.id, index: index)
+    }
 }
 
 private struct KeyedIndices: RandomAccessCollection {
@@ -310,77 +320,7 @@ private struct KeyedIndices: RandomAccessCollection {
     var endIndex: Int { nodes.count }
 
     subscript(position: Int) -> KeyedIndex {
-        let id = nodes[position].id
-        return KeyedIndex(id: id.isEmpty ? "#\(position)" : id, index: position)
-    }
-}
-
-private struct PlainTextRowView: View {
-    let node: Node
-    let theme: Theme
-
-    static func matches(_ child: Node) -> Bool {
-        guard child.kind == "row", (child.props["with"] ?? "").isEmpty else { return false }
-        let count = child.children.count
-        guard count >= 1 && count <= 3 else { return false }
-        for sub in child.children {
-            if sub.kind != "text" || !sub.id.isEmpty || !(sub.props["with"] ?? "").isEmpty {
-                return false
-            }
-        }
-        return true
-    }
-
-    private static func parseLines(_ value: String?) -> Int? {
-        guard let value else { return nil }
-        switch value {
-        case "1": return 1
-        case "2": return 2
-        case "3": return 3
-        case "4": return 4
-        default: return Int(value)
-        }
-    }
-
-    @ViewBuilder private static func plainText(_ child: Node, theme: Theme) -> some View {
-        let styleName = child.props["style"] ?? ""
-        let style = TextNodeView.style(styleName)
-        let reading = styleName.isEmpty
-        let themed = theme.font(style, reading: reading, face: nil)
-        let face: Font.Design = reading ? theme.reading : theme.ui
-        let tone = TextNodeView.tone(child.props["tone"] ?? "", theme: theme)
-        let base = Text(child.text).font(themed ?? .system(style))
-        let designed = themed == nil ? base.fontDesign(face) : base
-        let words = designed.foregroundStyle(tone)
-        if let lines = parseLines(child.props["lines"]) {
-            words.lineLimit(lines)
-        } else {
-            words
-        }
-    }
-
-    @ViewBuilder var body: some View {
-        let children = node.children
-        let content = VStack(alignment: .leading, spacing: 3) {
-            if children.count == 2 {
-                Self.plainText(children[0], theme: theme)
-                Self.plainText(children[1], theme: theme)
-            } else if children.count == 1 {
-                Self.plainText(children[0], theme: theme)
-            } else {
-                Self.plainText(children[0], theme: theme)
-                Self.plainText(children[1], theme: theme)
-                Self.plainText(children[2], theme: theme)
-            }
-        }
-        .accessibilityElement(children: .combine)
-        let link = node.props["link"] ?? ""
-        if link.isEmpty {
-            content.accessibilityIdentifier(node.id)
-        } else {
-            NavigationLink(value: Route(link, node.params)) { content }
-                .accessibilityIdentifier(node.id)
-        }
+        KeyedIndex.make(nodes[position], at: position)
     }
 }
 
@@ -507,34 +447,68 @@ private struct TextNodeView: View {
 // A row's children one under another, read aloud as one thing. With a
 // `link` the row is a navigation link to that screen, opened with the
 // params the row carries.
-private struct RowNodeView: View {
+struct RowNodeView: View {
     let node: Node
     let route: Route
     let host: AppHost
     let first: Bool
 
+    struct SwipePartition: Equatable {
+        var content: [KeyedIndex]
+        var trailing: [KeyedIndex]
+        var leading: [KeyedIndex]
+    }
+
+    static func partition(_ children: [Node]) -> SwipePartition? {
+        var content: [KeyedIndex]?
+        var trailing: [KeyedIndex] = []
+        var leading: [KeyedIndex] = []
+        for index in children.indices {
+            let child = children[index]
+            if child.kind == "swipe" {
+                if content == nil {
+                    var prefix: [KeyedIndex] = []
+                    prefix.reserveCapacity(children.count - 1)
+                    for prior in 0..<index {
+                        prefix.append(KeyedIndex.make(children[prior], at: prior))
+                    }
+                    content = prefix
+                }
+                let entry = KeyedIndex.make(child, at: index)
+                if child.props["edge"] == "leading" {
+                    leading.append(entry)
+                } else {
+                    trailing.append(entry)
+                }
+            } else if content != nil {
+                content?.append(KeyedIndex.make(child, at: index))
+            }
+        }
+        guard let content else { return nil }
+        return SwipePartition(content: content, trailing: trailing, leading: leading)
+    }
+
     @ViewBuilder var body: some View {
-        if node.children.contains(where: { $0.kind == "swipe" }) {
-            let keyed = node.keyed
-            let content = keyed.filter { $0.node.kind != "swipe" }
-            let trailing = keyed.filter { $0.node.kind == "swipe" && $0.node.props["edge"] != "leading" }
-            let leading = keyed.filter { $0.node.kind == "swipe" && $0.node.props["edge"] == "leading" }
-            rowBody(children: content)
-                .swipeActions(edge: .trailing) {
-                    ForEach(trailing) { ButtonNodeView(node: $0.node, route: route, host: host, first: first, idle: false) }
-                }
-                .swipeActions(edge: .leading) {
-                    ForEach(leading) { ButtonNodeView(node: $0.node, route: route, host: host, first: first, idle: false) }
-                }
+        let children = node.children
+        if let parts = Self.partition(children) {
+            let base = rowBody(parts.content, nodes: children)
+            if !parts.trailing.isEmpty && !parts.leading.isEmpty {
+                base
+                    .swipeActions(edge: .trailing) { swipeButtons(parts.trailing, nodes: children) }
+                    .swipeActions(edge: .leading) { swipeButtons(parts.leading, nodes: children) }
+            } else if !parts.trailing.isEmpty {
+                base.swipeActions(edge: .trailing) { swipeButtons(parts.trailing, nodes: children) }
+            } else {
+                base.swipeActions(edge: .leading) { swipeButtons(parts.leading, nodes: children) }
+            }
         } else {
-            let children = node.children
-            rowBody(indices: KeyedIndices(nodes: children), nodes: children)
+            rowBody(KeyedIndices(nodes: children), nodes: children)
         }
     }
 
-    @ViewBuilder private func rowBody(indices: KeyedIndices, nodes: [Node]) -> some View {
+    @ViewBuilder private func rowBody<Entries: RandomAccessCollection>(_ entries: Entries, nodes: [Node]) -> some View where Entries.Element == KeyedIndex {
         let content = VStack(alignment: .leading, spacing: 3) {
-            ForEach(indices) { NodeView(node: nodes[$0.index], route: route, host: host, first: first) }
+            ForEach(entries) { NodeView(node: nodes[$0.index], route: route, host: host, first: first) }
         }
         .accessibilityElement(children: .combine)
         let link = node.props["link"] ?? ""
@@ -546,18 +520,8 @@ private struct RowNodeView: View {
         }
     }
 
-    @ViewBuilder private func rowBody(children: [Node.Keyed]) -> some View {
-        let content = VStack(alignment: .leading, spacing: 3) {
-            ForEach(children) { NodeView(node: $0.node, route: route, host: host, first: first) }
-        }
-        .accessibilityElement(children: .combine)
-        let link = node.props["link"] ?? ""
-        if link.isEmpty {
-            content.accessibilityIdentifier(node.id)
-        } else {
-            NavigationLink(value: Route(link, node.params)) { content }
-                .accessibilityIdentifier(node.id)
-        }
+    private func swipeButtons(_ entries: [KeyedIndex], nodes: [Node]) -> some View {
+        ForEach(entries) { ButtonNodeView(node: nodes[$0.index], route: route, host: host, first: first, idle: false) }
     }
 }
 
@@ -566,27 +530,57 @@ private struct StackNodeView: View {
     let route: Route
     let host: AppHost
     let first: Bool
-    @Environment(\.theme) private var theme
 
     @ViewBuilder var body: some View {
         let children = node.children
         let indices = KeyedIndices(nodes: children)
         if node.props["axis"] == "horizontal" {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                ForEach(indices) { item(children[$0.index]) }
+                ForEach(indices) { NodeView(node: children[$0.index], route: route, host: host, first: first) }
             }
         } else {
             VStack(alignment: .leading, spacing: 3) {
-                ForEach(indices) { item(children[$0.index]) }
+                ForEach(indices) { NodeView(node: children[$0.index], route: route, host: host, first: first) }
             }
         }
     }
+}
 
-    @ViewBuilder private func item(_ child: Node) -> some View {
-        if PlainTextRowView.matches(child) {
-            PlainTextRowView(node: child, theme: theme)
+private struct DateNodeView: View {
+    let node: Node
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let styleName = node.props["style"] ?? ""
+        let style = TextNodeView.style(styleName)
+        let font = theme.font(style, reading: styleName.isEmpty) ?? .system(style)
+        let tone = TextNodeView.tone(node.props["tone"] ?? "", theme: theme)
+        Text(Moment.written(node.text)).font(font).fontDesign(theme.ui).foregroundStyle(tone)
+    }
+}
+
+// An icon by what it means, called that aloud. One the table does not
+// know is decoration.
+private struct ImageNodeView: View {
+    let node: Node
+    @Environment(\.theme) private var theme
+
+    @ViewBuilder var body: some View {
+        let picture = toned(Image(systemName: Icons.symbol(node.text)).imageScale(.small))
+        let spoken = Icons.spoken(node.text)
+        if spoken.isEmpty {
+            picture.accessibilityHidden(true)
         } else {
-            NodeView(node: child, route: route, host: host, first: first)
+            picture.accessibilityLabel(spoken)
+        }
+    }
+
+    @ViewBuilder private func toned(_ picture: some View) -> some View {
+        let with = node.props["with"] ?? ""
+        if !with.isEmpty, Modified.named(with).contains("color") {
+            picture
+        } else {
+            picture.foregroundStyle(TextNodeView.tone(node.props["tone"] ?? "", theme: theme))
         }
     }
 }
@@ -604,9 +598,6 @@ private struct OtherNodeView: View {
         case "screen", "navigation": PageNodeView(node: node, route: route, host: host, first: first)
         case "list": list
         case "section": section
-        case "spacer": Spacer(minLength: 8)
-        case "date": date
-        case "image": image
         case "button": ButtonNodeView(node: node, route: route, host: host, first: first, idle: idle)
         case "item": ItemNodeView(node: node, route: route, host: host)
         case "field": FieldNodeView(node: node, route: route, host: host)
@@ -622,13 +613,8 @@ private struct OtherNodeView: View {
     }
 
     private func each(_ nodes: [Node]) -> some View {
-        ForEach(KeyedIndices(nodes: nodes)) { entry in
-            let child = nodes[entry.index]
-            if PlainTextRowView.matches(child) {
-                PlainTextRowView(node: child, theme: theme)
-            } else {
-                NodeView(node: child, route: route, host: host, first: first)
-            }
+        ForEach(KeyedIndices(nodes: nodes)) {
+            NodeView(node: nodes[$0.index], route: route, host: host, first: first)
         }
     }
 
@@ -649,35 +635,6 @@ private struct OtherNodeView: View {
             Section { each(node.children) }
         } else {
             Section(node.text) { each(node.children) }
-        }
-    }
-
-    private var date: some View {
-        let styleName = node.props["style"] ?? ""
-        let style = TextNodeView.style(styleName)
-        let font = theme.font(style, reading: styleName.isEmpty) ?? .system(style)
-        let tone = TextNodeView.tone(node.props["tone"] ?? "", theme: theme)
-        return Text(Moment.written(node.text)).font(font).fontDesign(theme.ui).foregroundStyle(tone)
-    }
-
-    // An icon by what it means, called that aloud. One the table does not
-    // know is decoration.
-    @ViewBuilder private var image: some View {
-        let picture = toned(Image(systemName: Icons.symbol(node.text)).imageScale(.small))
-        let spoken = Icons.spoken(node.text)
-        if spoken.isEmpty {
-            picture.accessibilityHidden(true)
-        } else {
-            picture.accessibilityLabel(spoken)
-        }
-    }
-
-    @ViewBuilder private func toned(_ picture: some View) -> some View {
-        let with = node.props["with"] ?? ""
-        if !with.isEmpty, Modified.named(with).contains("color") {
-            picture
-        } else {
-            picture.foregroundStyle(TextNodeView.tone(node.props["tone"] ?? "", theme: theme))
         }
     }
 
@@ -788,7 +745,6 @@ private struct ButtonNodeView: View {
     private var role: ButtonRole? { node.prop("role") == "destructive" ? .destructive : nil }
 
     @ViewBuilder var body: some View {
-        let items = node.keyed.filter { $0.node.kind == "item" }
         if node.kind == "swipe" {
             // Not the destructive role: with it the list takes the row out
             // itself, at once, and the app's own answer arrives a moment
@@ -796,13 +752,16 @@ private struct ButtonNodeView: View {
             // tint says the same, and the row leaves when Ruby says it has.
             Button { host.perform(node.action, args: node.args, on: route) } label: { label(image: node.prop("image")) }
                 .tint(role == .destructive ? .red : nil)
-        } else if items.isEmpty {
-            Button(role: role) { host.perform(node.action, args: node.args, on: route) } label: { label(image: node.prop("image")) }
-                .disabled(idle)
         } else {
-            Menu {
-                ForEach(items) { NodeView(node: $0.node, route: route, host: host, first: first) }
-            } label: { label(image: node.prop("image")) }
+            let items = node.children.isEmpty ? [] : node.keyed.filter { $0.node.kind == "item" }
+            if items.isEmpty {
+                Button(role: role) { host.perform(node.action, args: node.args, on: route) } label: { label(image: node.prop("image")) }
+                    .disabled(idle)
+            } else {
+                Menu {
+                    ForEach(items) { NodeView(node: $0.node, route: route, host: host, first: first) }
+                } label: { label(image: node.prop("image")) }
+            }
         }
     }
 
@@ -936,30 +895,6 @@ private struct Titled: ViewModifier {
         } else {
             content
         }
-    }
-}
-
-/// A moment the app wrote as ISO 8601, in the phone's language and time zone:
-/// the time when it is today, or else the day.
-enum Moment {
-    private static let lock = NSLock()
-    private static let fractional: ISO8601DateFormatter = {
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return parser
-    }()
-    private static let whole = ISO8601DateFormatter()
-
-    static func date(_ iso8601: String) -> Date? {
-        lock.lock()
-        defer { lock.unlock() }
-        return fractional.date(from: iso8601) ?? whole.date(from: iso8601)
-    }
-
-    static func written(_ iso8601: String, now: Date = Date(), calendar: Calendar = .current) -> String {
-        guard let date = date(iso8601) else { return iso8601 }
-        if calendar.isDate(date, inSameDayAs: now) { return date.formatted(date: .omitted, time: .shortened) }
-        return date.formatted(.dateTime.month(.abbreviated).day())
     }
 }
 
