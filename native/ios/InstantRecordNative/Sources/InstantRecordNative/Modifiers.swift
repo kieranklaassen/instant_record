@@ -40,6 +40,9 @@ struct Modified: ViewModifier {
         list.reduce(AnyView(content)) { view, one in AnyView(apply(one.name, one.value, to: view)) }
     }
 
+    /// Which of the theme's faces the element asks for, if it asks.
+    private var face: String? { list.last { $0.name == "face" }.map(\.value).flatMap { ["title", "ui", "reading"].contains($0) ? $0 : nil } }
+
     private func number(_ text: String) -> CGFloat? { Double(text).flatMap { $0.isFinite ? CGFloat($0) : nil } }
 
     static func color(_ text: String, theme: Theme) -> Color? {
@@ -73,7 +76,9 @@ struct Modified: ViewModifier {
 
     private func color(_ text: String) -> Color? { Self.color(text, theme: theme) }
 
-    static func font(_ text: String) -> Font? {
+    static func font(_ text: String) -> Font? { style(text).map { Font.system($0) } }
+
+    static func style(_ text: String) -> Font.TextStyle? {
         switch text {
         case "largeTitle": .largeTitle
         case "title": .title
@@ -109,7 +114,7 @@ struct Modified: ViewModifier {
     @ViewBuilder private func apply(_ name: String, _ value: String, to view: AnyView) -> some View {
         switch name {
         // Text
-        case "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "selectable", "scale", "truncate", "line-spacing", "font-width", "type-size":
+        case "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "selectable", "scale", "truncate", "line-spacing", "font-width", "type-size", "face":
             text(name, value, view)
         // Room
         case "padding", "padding-x", "padding-y", "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-width", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z":
@@ -123,7 +128,8 @@ struct Modified: ViewModifier {
 
     @ViewBuilder private func text(_ name: String, _ value: String, _ view: AnyView) -> some View {
         switch name {
-        case "font": if let font = Self.font(value) { view.font(font) } else { view }
+        case "font": if let font = Self.style(value).flatMap({ theme.font($0, face: face) }) ?? Self.font(value) { view.font(font) } else { view }
+        case "face": view  // the text, or "font", sets it: it needs the style
         case "weight": view.fontWeight(weight(value))
         case "design": view.fontDesign(["serif": .serif, "rounded": .rounded, "monospaced": .monospaced][value] ?? .default)
         case "bold": view.bold(value != "false")

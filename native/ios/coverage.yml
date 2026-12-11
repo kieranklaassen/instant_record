@@ -207,7 +207,7 @@ modifiers:
     draggable: styled draggable
     dynamicTypeSize: styled type-size
     fixedSize: styled fixed
-    font: styled font
+    font: styled font, styled face
     fontDesign: styled design
     fontWeight: styled weight
     fontWidth: styled font-width
