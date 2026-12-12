@@ -452,6 +452,53 @@ final class AppHostTests: XCTestCase {
         XCTAssertEqual(0, clock.planned.last)
     }
 
+    func testAppHostRetainsReachabilityForItsLifetimeAndReleasesBothCleanly() {
+        var reachable = false
+        weak var weakHost: AppHost?
+        weak var weakReachability: ManualReachability?
+
+        autoreleasepool {
+            var host: AppHost? = {
+                let localReachability = ManualReachability()
+                weakReachability = localReachability
+                let created = AppHost(
+                    engine: engine,
+                    root: mailbox,
+                    store: { _ in AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support) },
+                    exchange: { _ in reachable ? "200\n" : Transport.offline },
+                    clock: clock,
+                    reachability: localReachability
+                )
+                weakHost = created
+                return created
+            }()
+
+            XCTAssertNotNil(weakHost)
+            XCTAssertNotNil(weakReachability, "AppHost must retain its reachability monitor")
+
+            if let activeHost = host {
+                activeHost.start()
+                pass(activeHost)
+                XCTAssertTrue(activeHost.status.offline)
+                XCTAssertEqual(5, clock.planned.last)
+
+                engine.calls = []
+                reachable = true
+                weakReachability?.comeBack()
+                XCTAssertEqual(0, clock.planned.last)
+                pass(activeHost)
+
+                XCTAssertTrue(engine.calls.contains("sync " + support))
+                XCTAssertFalse(activeHost.status.offline)
+            }
+
+            host = nil
+        }
+
+        XCTAssertNil(weakHost, "AppHost must deallocate cleanly without a retain cycle")
+        XCTAssertNil(weakReachability, "Reachability must deallocate with AppHost")
+    }
+
     func testAServerThatAnswersAndRefusesIsNamedAndAskedLessOften() {
         var status = "401"
         let host = host(answer: { _ in status + "\nno" })
