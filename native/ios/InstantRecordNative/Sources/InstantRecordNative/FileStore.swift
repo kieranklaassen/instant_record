@@ -360,7 +360,7 @@ public actor FileStore {
         filename: String,
         contentType: String,
         pinned: Bool,
-        writePartial: (URL) throws -> Int64
+        writePartial: @Sendable (URL) async throws -> Int64
     ) async throws -> AttachedFile {
         guard let key = Self.recordKey(type, id) else {
             throw FileStoreError.invalidRecord(type: type, id: id)
@@ -393,7 +393,7 @@ public actor FileStore {
                 let folder = try createRecordFolder(type: type, id: id)
                 try writeMeta(meta, in: folder)
                 let partialURL = folder.appendingPathComponent(Self.partialFileName)
-                let written = try writePartial(partialURL)
+                let written = try await writePartial(partialURL)
                 guard written > 0 else {
                     throw FileStoreError.emptyFile
                 }
@@ -569,15 +569,30 @@ public actor FileStore {
     }
 
     private func removeAll(where isGone: (StoredMeta) -> Bool) async -> Int {
-        let gone = allMetas().filter(isGone)
+        let gone = allMetas(includeTorn: true).filter(isGone)
+        var removed = 0
         for meta in gone {
-            await remove(type: meta.type, id: meta.id)
+            guard let key = Self.recordKey(meta.type, meta.id) else { continue }
+            let dropped: StoredMeta? = await withRecordLock(key) {
+                guard let current = readMeta(type: meta.type, id: meta.id, includeTorn: true),
+                      isGone(current) else {
+                    return nil
+                }
+                dropRecord(type: meta.type, id: meta.id)
+                return current
+            }
+            guard let dropped else { continue }
+            removed += 1
+            if !dropped.torn {
+                emit(.removed(type: dropped.type, id: dropped.id))
+            }
         }
-        return gone.count
+        return removed
     }
 
-    /// Evict already-uploaded, unpinned files (incomplete downloads first, then
-    /// least recently used) until at least `bytes` are freed. Returns bytes freed.
+    /// Evict torn partials and already-uploaded, unpinned files (torn partials
+    /// first, then incomplete downloads, then least recently used) until at
+    /// least `bytes` are freed. Returns bytes freed.
     @discardableResult
     public func free(bytes: Int64) -> Int64 {
         evict(bytes: bytes, keeping: nil)
@@ -750,21 +765,38 @@ public actor FileStore {
                     dropRecord(type: type, id: id)
                 }
                 try requireFile(response, type: type, id: id)
-                var pieceData = body
-                if response.statusCode == 200 && Int64(body.count) == meta.size {
-                    pieceData = body.subdata(in: Int(from)..<Int(to + 1))
-                }
-                guard pieceData.count == expected else {
-                    throw FileStoreError.unexpectedPieceSize(expected: expected, actual: pieceData.count)
+                let writeOffset: Int64
+                let writeData: Data
+                let nextReceived: Int64
+                let shouldTruncate: Bool
+                if response.statusCode == 200 {
+                    guard Int64(body.count) == meta.size else {
+                        throw FileStoreError.unexpectedPieceSize(expected: Int(clamping: meta.size), actual: body.count)
+                    }
+                    writeOffset = 0
+                    writeData = body
+                    nextReceived = meta.size
+                    shouldTruncate = true
+                } else {
+                    guard body.count == expected else {
+                        throw FileStoreError.unexpectedPieceSize(expected: expected, actual: body.count)
+                    }
+                    writeOffset = from
+                    writeData = body
+                    nextReceived = to + 1
+                    shouldTruncate = false
                 }
 
                 let handle = try FileHandle(forUpdating: partialURL)
                 defer { try? handle.close() }
-                try handle.seek(toOffset: UInt64(from))
-                try handle.write(contentsOf: pieceData)
+                try handle.seek(toOffset: UInt64(writeOffset))
+                try handle.write(contentsOf: writeData)
+                if shouldTruncate {
+                    try handle.truncate(atOffset: UInt64(writeData.count))
+                }
                 try handle.synchronize()
 
-                meta.received = to + 1
+                meta.received = nextReceived
                 try writeMeta(meta, in: folder)
 
                 onProgress?(TransferProgress(transferred: meta.received, size: meta.size))
@@ -951,11 +983,14 @@ public actor FileStore {
 
     private func evict(bytes: Int64, keeping keep: StoredMeta?) -> Int64 {
         guard bytes > 0 else { return 0 }
-        let droppable = allMetas()
+        let droppable = allMetas(includeTorn: true)
             .filter { meta in
-                meta.uploaded && !meta.pinned && keep.map(meta.isSameRecord) != true
+                (meta.torn || (meta.uploaded && !meta.pinned)) && keep.map(meta.isSameRecord) != true
             }
             .sorted { lhs, rhs in
+                if lhs.torn != rhs.torn {
+                    return lhs.torn && !rhs.torn
+                }
                 if lhs.complete != rhs.complete {
                     return !lhs.complete && rhs.complete
                 }
@@ -968,10 +1003,23 @@ public actor FileStore {
             guard let key = Self.recordKey(meta.type, meta.id) else { continue }
             if downloads[key] != nil { continue }
             guard tryLockRecord(key) else { continue }
-            dropRecord(type: meta.type, id: meta.id)
+            let dropped: StoredMeta?
+            if let current = readMeta(type: meta.type, id: meta.id, includeTorn: true),
+               (current.torn || (current.uploaded && !current.pinned)),
+               keep.map(current.isSameRecord) != true {
+                dropRecord(type: meta.type, id: meta.id)
+                dropped = current
+            } else {
+                dropped = nil
+            }
             unlockRecord(key)
-            freed += meta.size
-            emit(.evicted(type: meta.type, id: meta.id))
+            guard let dropped else { continue }
+            freed += max(0, dropped.size)
+            // Torn records were never added or visible to callers, so match
+            // `tidy()` and reclaim their budget silently without `.evicted`.
+            if !dropped.torn {
+                emit(.evicted(type: dropped.type, id: dropped.id))
+            }
         }
         return freed
     }
