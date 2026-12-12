@@ -231,50 +231,68 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     }
 
     /// Whether the library draws what is at an address.
-    func has(_ url: URL, method: String = "GET") -> Bool { routes.contains { $0.matches(method, url.path) } }
+    func has(_ url: URL, method: String = "GET") -> Bool { Self.matches(url, method: method, in: routes) }
+
+    private static func matches(_ url: URL, method: String, in routes: [LocalRoute]) -> Bool {
+        routes.contains { $0.matches(method, url.path) }
+    }
 
     /// A write is taken from this app's own pages. A frame, and a page of a
     /// server's, say another origin, or none.
     static func own(_ request: URLRequest) -> Bool {
-        let method = request.httpMethod ?? "GET"
+        let method = (request.httpMethod ?? "GET").uppercased()
         if ["GET", "HEAD"].contains(method) { return true }
         if let origin = request.value(forHTTPHeaderField: "Origin") { return origin == "\(scheme)://app" }
         return request.value(forHTTPHeaderField: "Referer")?.hasPrefix("\(scheme)://app/") ?? false
     }
 
-    private func plain(_ url: URL?, _ status: Int, _ text: String) -> Answer {
-        Answer(url: url, status: status, headers: ["Content-Type": "text/plain; charset=utf-8"], body: Data(text.utf8))
+    private func plain(_ url: URL?, _ status: Int, _ text: String, head: Bool = false) -> Answer {
+        let body = Data(text.utf8)
+        return Answer(
+            url: url,
+            status: status,
+            headers: ["Content-Type": "text/plain; charset=utf-8", "Content-Length": String(body.count)],
+            body: head ? Data() : body
+        )
     }
 
     // To an address this app does not draw: the page script of a Turbo visit
     // reads the header, and a plain navigation runs the line.
-    private func away(to target: URL, at url: URL) -> Answer {
+    private func away(to target: URL, at url: URL, head: Bool = false) -> Answer {
         let json = (try? JSONEncoder().encode(target.absoluteString)).map { String(decoding: $0, as: UTF8.self).replacingOccurrences(of: "<", with: "\\u003c") } ?? "\"\""
-        return Answer(url: url, status: 200, headers: ["Content-Type": "text/html; charset=utf-8", Self.elsewhere: target.absoluteString],
-                      body: Data("<!doctype html><script>window.InstantRecord.visit(\(json), { replace: true })</script>".utf8))
+        let body = Data("<!doctype html><script>window.InstantRecord.visit(\(json), { replace: true })</script>".utf8)
+        return Answer(
+            url: url,
+            status: 200,
+            headers: ["Content-Type": "text/html; charset=utf-8", "Content-Length": String(body.count), Self.elsewhere: target.absoluteString],
+            body: head ? Data() : body
+        )
     }
 
     func answer(_ request: URLRequest, of database: String? = nil) async -> Answer {
-        guard let url = request.url, url.host == "app" else { return plain(request.url, 400, "Not this app's.") }
-        guard Self.own(request) else { return plain(url, 403, "A write comes from this app's own pages.") }
-        let get = request.httpMethod == nil || request.httpMethod == "GET"
+        let requestMethod = (request.httpMethod ?? "GET").uppercased()
+        let head = requestMethod == "HEAD"
+        let readOnly = requestMethod == "GET" || head
+        guard let url = request.url, url.host == "app" else { return plain(request.url, 400, "Not this app's.", head: head) }
+        guard Self.own(request) else { return plain(url, 403, "A write comes from this app's own pages.", head: head) }
         // A form still open on a page the library drew is the library's to take.
-        if let release, get { return await answer(url, from: release) }
+        if let release, readOnly { return await answer(url, from: release, head: head) }
         var bundled = bundled
         #if DEBUG
         // A style that was just saved is the server's.
         if app?.developing == true { bundled = nil }
         #endif
-        if get, let file = bundledFile(url.path, in: bundled) { return file.answer(for: url) }
-        if get, isAsset(url.path) { return await asset(url) }
+        if readOnly, let file = bundledFile(url.path, in: bundled) { return file.answer(for: url, head: head) }
+        if readOnly, isAsset(url.path) { return await asset(url, head: head) }
         if routes.isEmpty { await learn() }
 
         let sent = request.body
-        guard let text = String(data: sent, encoding: .utf8), !text.contains("\0") else { return plain(url, 415, "A file cannot be sent from a page drawn on the device.") }
+        guard let text = String(data: sent, encoding: .utf8), !text.contains("\0") else { return plain(url, 415, "A file cannot be sent from a page drawn on the device.", head: head) }
         let turbo = request.value(forHTTPHeaderField: "X-Turbo-Request-Id") != nil
-        var method = HTTPText.method(request.httpMethod ?? "GET", type: request.value(forHTTPHeaderField: "Content-Type") ?? "", text: text)
+        var method = HTTPText.method(requestMethod, type: request.value(forHTTPHeaderField: "Content-Type") ?? "", text: text)
         var (body, at) = (sent, url)
-        let drawn = release == nil ? has(url, method: method) : LocalRoute.all(await fetchRoutes() ?? "").contains { $0.matches(method, url.path) }
+        let activeRoutes = release == nil ? routes : LocalRoute.all(await fetchRoutes() ?? "")
+        let drawn = Self.matches(url, method: method, in: activeRoutes)
         // How a write stands is changed by a form of the gem's, and not by a
         // route of the app's. Then back to the page it stood on.
         if !drawn, method == "POST", app != nil, let form = WriteForm(path: url.path, mount: mount, body: text) {
@@ -283,33 +301,50 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
                 return Answer(url: url, status: 422, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(form.failure(problem).utf8))
             }
             let back = URL(string: form.returnTo, relativeTo: Self.root)?.absoluteURL ?? Self.root
-            guard has(back) else { return away(to: Self.remote(back, server: server), at: url) }
-            if turbo { return away(to: back, at: url) }
+            // Turbo visits load through the web view (which serves `release` if active);
+            // plain submissions fall through to `fetchPage` on the compiled library.
+            let backRoutes = turbo ? routes : activeRoutes
+            guard Self.matches(back, method: "GET", in: backRoutes) else { return away(to: Self.remote(back, server: server), at: url, head: head) }
+            if turbo { return away(to: back, at: url, head: head) }
             (method, body, at) = ("GET", Data(), back)
         } else if !drawn {
-            return get ? away(to: Self.remote(url, server: server), at: url) : plain(url, 404, "This app draws no such page.")
+            return readOnly ? away(to: Self.remote(url, server: server), at: url, head: head) : plain(url, 404, "This app draws no such page.", head: head)
         }
         // A redirect is followed here: a web view follows none of a scheme's.
         for _ in 0..<5 {
-            let said = await fetchPage(HTTPText.request(method: method, path: Self.path(at), headers: request.allHTTPHeaderFields ?? [:], body: body, host: Self.root.host!, cookies: cookies), of: get ? nil : database)
-            guard let said else { return plain(at, 500, "The app could not draw this page.") }
+            let said = await fetchPage(HTTPText.request(method: method, path: Self.path(at), headers: request.allHTTPHeaderFields ?? [:], body: body, host: Self.root.host!, cookies: cookies), of: readOnly ? nil : database)
+            guard let said else { return plain(at, 500, "The app could not draw this page.", head: head) }
             keep(said.cookies)
             guard [301, 302, 303, 307, 308].contains(said.status), let to = said.headers["location"].flatMap({ URL(string: $0, relativeTo: at)?.absoluteURL }) else {
                 var headers = said.headers
                 headers["content-type"] = headers["content-type"] ?? "text/html; charset=utf-8"
+                if head {
+                    if said.body.isEmpty {
+                        let existingLength = headers["content-length"].flatMap { Int($0) }.flatMap { $0 >= 0 ? String($0) : nil }
+                        headers["content-length"] = existingLength ?? "0"
+                    } else {
+                        headers["content-length"] = String(said.body.count)
+                    }
+                    return Answer(url: at, status: said.status, headers: headers, body: Data())
+                }
                 headers["content-length"] = String(said.body.count)
                 return Answer(url: at, status: said.status, headers: headers, body: said.body)
             }
             let ours = (to.scheme == Self.scheme && to.host == "app") || Origin.matches(to, server) || (Origin(to) != nil && to.host == "app")
-            guard ours, has(Self.local(to)) || said.status >= 307 else {
-                return away(to: ours ? Self.remote(to, server: server) : to, at: at)
+            // Turbo takes a form's answer only as a GET redirect it saw itself;
+            // 307/308 preserve method and body so they continue locally against the compiled library.
+            let handOffToTurbo = turbo && !readOnly && said.status < 307
+            let nextMethod = said.status < 307 ? (head ? "HEAD" : "GET") : method
+            let localTarget = Self.local(to)
+            let targetRoutes = handOffToTurbo ? routes : activeRoutes
+            guard ours, Self.matches(localTarget, method: nextMethod, in: targetRoutes) else {
+                return away(to: ours ? Self.remote(to, server: server) : to, at: at, head: head)
             }
-            // Turbo takes a form's answer only as a redirect it saw itself.
-            if turbo, !get { return away(to: Self.local(to), at: at) }
-            at = Self.local(to)
-            if said.status < 307 { (method, body) = ("GET", Data()) }
+            if handOffToTurbo { return away(to: localTarget, at: at, head: head) }
+            at = localTarget
+            if said.status < 307 { (method, body) = (nextMethod, Data()) }
         }
-        return plain(at, 508, "Too many redirects.")
+        return plain(at, 508, "Too many redirects.", head: head)
     }
 
     private static func path(_ url: URL) -> String {
@@ -343,13 +378,18 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     }
 
     // A release is a site: its files, and for a page the shell that draws it.
-    private func answer(_ url: URL, from release: (folder: URL, list: Releases.List)) async -> Answer {
-        if let file = bundledFile(url.path, in: release.folder) { return file.answer(for: url) }
+    private func answer(_ url: URL, from release: (folder: URL, list: Releases.List), head: Bool = false) async -> Answer {
+        if let file = bundledFile(url.path, in: release.folder) { return file.answer(for: url, head: head) }
         // A page of the one before, still on show, asks for its own.
-        if let file = bundledFile(url.path, in: before) ?? bundledFile(url.path, in: bundled) { return file.answer(for: url) }
-        if isAsset(url.path) { return await asset(url) }
-        guard has(url), let shell = try? Data(contentsOf: release.folder.appending(path: "index.html")) else { return away(to: Self.remote(url, server: server), at: url) }
-        return Answer(url: url, status: 200, headers: ["Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store"], body: shell)
+        if let file = bundledFile(url.path, in: before) ?? bundledFile(url.path, in: bundled) { return file.answer(for: url, head: head) }
+        if isAsset(url.path) { return await asset(url, head: head) }
+        guard has(url), let shell = try? Data(contentsOf: release.folder.appending(path: "index.html")) else { return away(to: Self.remote(url, server: server), at: url, head: head) }
+        return Answer(
+            url: url,
+            status: 200,
+            headers: ["Content-Type": "text/html; charset=utf-8", "Content-Length": String(shell.count), "Cache-Control": "no-store"],
+            body: head ? Data() : shell
+        )
     }
 
     private func bundledFile(_ path: String, in bundled: URL?) -> File? {
@@ -364,11 +404,11 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         return File(data: data, type: File.type(path))
     }
 
-    private func asset(_ url: URL) async -> Answer {
+    private func asset(_ url: URL, head: Bool = false) async -> Answer {
         let remote = Self.remote(url, server: server)
         let copy = copies.appending(path: SHA256.hash(data: Data(remote.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined())
         let fingerprinted = url.path.range(of: #"-[0-9a-f]{8,}\.\w+$"#, options: .regularExpression) != nil
-        if fingerprinted, let data = try? Data(contentsOf: copy) { return File(data: data, type: File.type(url.path)).answer(for: url) }
+        if fingerprinted, let data = try? Data(contentsOf: copy) { return File(data: data, type: File.type(url.path)).answer(for: url, head: head) }
         var request = URLRequest(url: remote)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         prepare(&request)
@@ -380,7 +420,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
             if http.statusCode == 200 {
                 try? FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
                 try? data.write(to: copy, options: .atomic)
-                return File(data: data, type: File.type(url.path)).answer(for: url)
+                return File(data: data, type: File.type(url.path)).answer(for: url, head: head)
             }
             if [401, 403, 404].contains(http.statusCode) || (300..<400).contains(http.statusCode) {
                 try? FileManager.default.removeItem(at: copy)
@@ -388,7 +428,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
                 return Answer(url: url, status: status, headers: [:], body: Data())
             }
         }
-        if let data = try? Data(contentsOf: copy) { return File(data: data, type: File.type(url.path)).answer(for: url) }
+        if let data = try? Data(contentsOf: copy) { return File(data: data, type: File.type(url.path)).answer(for: url, head: head) }
         return Answer(url: url, status: 404, headers: [:], body: Data())
     }
 
@@ -396,8 +436,13 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         let data: Data
         let type: String
 
-        func answer(for url: URL) -> Answer {
-            Answer(url: url, status: 200, headers: ["Content-Type": type, "Content-Length": String(data.count), "Access-Control-Allow-Origin": "instant-record://app"], body: data)
+        func answer(for url: URL, head: Bool = false) -> Answer {
+            Answer(
+                url: url,
+                status: 200,
+                headers: ["Content-Type": type, "Content-Length": String(data.count), "Access-Control-Allow-Origin": "instant-record://app"],
+                body: head ? Data() : data
+            )
         }
 
         static func type(_ path: String) -> String {
@@ -450,13 +495,14 @@ struct LocalRoute: Equatable {
         text.components(separatedBy: "\n").compactMap { line in
             let words = line.split(separator: " ", maxSplits: 1)
             guard words.count == 2, words[1].hasPrefix("/") else { return nil }
-            return LocalRoute(verb: String(words[0]), parts: words[1].split(separator: "/").map(String.init))
+            return LocalRoute(verb: String(words[0]).uppercased(), parts: words[1].split(separator: "/").map(String.init))
         }
     }
 
     func matches(_ method: String, _ path: String) -> Bool {
         let words = path.split(separator: "/")
-        guard (method == "HEAD" ? "GET" : method) == verb, words.count == parts.count else { return false }
+        let normalized = method.uppercased()
+        guard (normalized == "HEAD" ? "GET" : normalized) == verb.uppercased(), words.count == parts.count else { return false }
         return zip(parts, words).allSatisfy { $0.hasPrefix(":") || $0 == $1 }
     }
 
