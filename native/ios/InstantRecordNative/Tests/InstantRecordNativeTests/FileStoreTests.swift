@@ -1337,6 +1337,294 @@ final class FileStoreTests: XCTestCase {
         let pinnedStillThere = try await store.get(type: "Clip", id: "grew-fits")
         XCTAssertEqual(pinnedStillThere, Data("twelve bytes".utf8))
     }
+
+    private func writeTornRecord(
+        in store: FileStore,
+        type: String,
+        id: String,
+        size: Int64,
+        partial: Data = Data("part".utf8),
+        pinned: Bool = false,
+        usedAt: TimeInterval = 1
+    ) throws -> URL {
+        let folder = store.root
+            .appendingPathComponent("type-\(type)", isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let metaJSON = """
+        {"type":"\(type)","id":"\(id)","name":"\(id).bin","contentType":"application/octet-stream","size":\(size),"piece":4,"received":0,"upload":"torn-\(id)","complete":false,"uploaded":false,"pinned":\(pinned ? "true" : "false"),"addedAt":\(usedAt),"usedAt":\(usedAt)}
+        """
+        try Data(metaJSON.utf8).write(to: folder.appendingPathComponent("meta.json"))
+        try partial.write(to: folder.appendingPathComponent("partial"))
+        return folder
+    }
+
+    func testEvictAndFreeReclaimUnlockedTornRecordsFirstAndSkipLockedInFlightAttach() async throws {
+        let clock = TestClock()
+        let server = FakeFilesServer(records: ["Clip/uploaded"])
+        server.hold(type: "Clip", id: "remote", data: Data("0123456789".utf8))
+        let store = try makeStore(server: server, budget: 20, clock: clock)
+        let recorder = EventRecorder()
+        _ = await store.subscribe { recorder.record($0) }
+
+        // Keep an uploaded, unpinned record that is older than the torn record.
+        try await store.attach(type: "Clip", id: "uploaded", data: Data("0123456789".utf8))
+        _ = await store.sync()
+
+        // Plant a newer, pinned torn record (simulating a crashed attach) occupying 10 bytes.
+        let tornAttachFolder = try writeTornRecord(
+            in: store,
+            type: "Clip",
+            id: "crashed-attach",
+            size: 10,
+            partial: Data("partial-bytes".utf8),
+            pinned: true,
+            usedAt: clock.now().timeIntervalSince1970 + 100
+        )
+
+        // Attaching 10 bytes needs 10 bytes freed: torn record must be evicted BEFORE "uploaded",
+        // without emitting `.evicted`.
+        try await store.attach(type: "Clip", id: "fresh", data: Data("abcdefghij".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tornAttachFolder.path))
+        let uploadedStillPresent = try await store.get(type: "Clip", id: "uploaded")
+        XCTAssertEqual(uploadedStillPresent, Data("0123456789".utf8))
+        XCTAssertFalse(recorder.events.contains(.evicted(type: "Clip", id: "crashed-attach")))
+        XCTAssertFalse(recorder.events.contains(.evicted(type: "Clip", id: "uploaded")))
+
+        // Remove "fresh", plant another torn record, and verify download reclaims it within budget.
+        await store.remove(type: "Clip", id: "fresh")
+        let tornDownloadFolder = try writeTornRecord(in: store, type: "Clip", id: "crashed-dl", size: 10)
+        let downloaded = try await store.open(type: "Clip", id: "remote")
+        XCTAssertEqual(downloaded, Data("0123456789".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tornDownloadFolder.path))
+
+        // `free(bytes:)` directly reclaims an unlocked torn record without emitting `.evicted`.
+        _ = await store.clear()
+        let tornFreeFolder = try writeTornRecord(in: store, type: "Clip", id: "crashed-free", size: 12)
+        let freed = await store.free(bytes: 5)
+        XCTAssertEqual(freed, 12)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tornFreeFolder.path))
+        XCTAssertFalse(recorder.events.contains(.evicted(type: "Clip", id: "crashed-free")))
+
+        // An active, locked in-flight `attachStream` writes a torn meta while holding its record lock.
+        // Both `free(bytes:)` and `ensureRoom` must skip it safely.
+        let writeStarted = AsyncGate()
+        let inFlightTask = Task {
+            try await store.attachStream(
+                type: "Clip",
+                id: "inflight",
+                size: 15,
+                filename: "inflight.bin",
+                contentType: "application/octet-stream",
+                pinned: false
+            ) { partialURL in
+                try Data("01234".utf8).write(to: partialURL)
+                await writeStarted.enterAndWait()
+                try Data("0123456789abcde".utf8).write(to: partialURL)
+                return 15
+            }
+        }
+        await writeStarted.waitUntilEntered()
+
+        let inFlightFolder = store.root.appendingPathComponent("type-Clip/inflight", isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inFlightFolder.appendingPathComponent("partial").path))
+
+        let freedWhileLocked = await store.free(bytes: 15)
+        XCTAssertEqual(freedWhileLocked, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: inFlightFolder.path))
+
+        do {
+            _ = try await store.attach(type: "Clip", id: "no-room-rival", data: Data("0123456789".utf8))
+            XCTFail("Expected noRoom while in-flight attach holds the only 15 bytes")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .noRoom(needed: 10))
+        }
+
+        await writeStarted.release()
+        let finished = try await inFlightTask.value
+        XCTAssertEqual(finished.byteSize, 15)
+        let inFlightBytes = try await store.get(type: "Clip", id: "inflight")
+        XCTAssertEqual(inFlightBytes, Data("0123456789abcde".utf8))
+    }
+
+    func testClearAndPruneRemoveTornRecordsAndSerializeWithInFlightAttach() async throws {
+        let store = try makeStore()
+        let recorder = EventRecorder()
+        _ = await store.subscribe { recorder.record($0) }
+
+        try await store.attach(type: "Clip", id: "kept", data: Data("kept".utf8))
+        let tornClipGone = try writeTornRecord(in: store, type: "Clip", id: "torn-gone", size: 8, partial: Data("secret-1".utf8))
+        let tornClipKept = try writeTornRecord(in: store, type: "Clip", id: "torn-kept", size: 8, partial: Data("secret-2".utf8))
+        let tornCover = try writeTornRecord(in: store, type: "Cover", id: "torn-cover", size: 8, partial: Data("secret-3".utf8))
+
+        // `prune` removes torn records not in `keepingIds` (along with their `partial` files),
+        // without emitting `.removed` for torn entries.
+        let pruned = await store.prune(type: "Clip", keepingIds: ["kept", "torn-kept"])
+        XCTAssertEqual(pruned, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tornClipGone.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tornClipKept.appendingPathComponent("partial").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tornCover.appendingPathComponent("partial").path))
+        XCTAssertFalse(recorder.events.contains(.removed(type: "Clip", id: "torn-gone")))
+
+        // `clear(type:)` removes both complete and torn records of that type only.
+        let clearedClips = await store.clear(type: "Clip")
+        XCTAssertEqual(clearedClips, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tornClipKept.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tornCover.appendingPathComponent("partial").path))
+        XCTAssertTrue(recorder.events.contains(.removed(type: "Clip", id: "kept")))
+        XCTAssertFalse(recorder.events.contains(.removed(type: "Clip", id: "torn-kept")))
+
+        // `clear()` removes remaining torn records of every type.
+        let clearedAll = await store.clear()
+        XCTAssertEqual(clearedAll, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tornCover.path))
+        XCTAssertFalse(recorder.events.contains(.removed(type: "Cover", id: "torn-cover")))
+
+        // Concurrent `clear()` while an `attachStream` is in flight waits on the record lock,
+        // does not clobber `partial` mid-write, and removes the finished record cleanly.
+        let writeStarted = AsyncGate()
+        let inFlightAttach = Task {
+            try await store.attachStream(
+                type: "Clip",
+                id: "racing",
+                size: 8,
+                filename: "racing.bin",
+                contentType: "application/octet-stream",
+                pinned: false
+            ) { partialURL in
+                try Data("1234".utf8).write(to: partialURL)
+                await writeStarted.enterAndWait()
+                let existing = try Data(contentsOf: partialURL)
+                XCTAssertEqual(existing, Data("1234".utf8))
+                try Data("12345678".utf8).write(to: partialURL)
+                return 8
+            }
+        }
+        await writeStarted.waitUntilEntered()
+
+        let concurrentClear = Task { await store.clear() }
+        await Task.yield()
+        await writeStarted.release()
+
+        _ = try await inFlightAttach.value
+        let clearedRacing = await concurrentClear.value
+        XCTAssertEqual(clearedRacing, 1)
+        let racingAfter = try await store.get(type: "Clip", id: "racing")
+        XCTAssertNil(racingAfter)
+        let racingFolder = store.root.appendingPathComponent("type-Clip/racing", isDirectory: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: racingFolder.path))
+
+        let racingEvents = recorder.events.filter {
+            switch $0 {
+            case .added(type: "Clip", id: "racing"), .removed(type: "Clip", id: "racing"):
+                return true
+            default:
+                return false
+            }
+        }
+        XCTAssertEqual(racingEvents, [.added(type: "Clip", id: "racing"), .removed(type: "Clip", id: "racing")])
+    }
+
+    func testNonRange200FullFileDownloadCompletesInSingleGetForFreshAndResumedDownloads() async throws {
+        let server = FakeFilesServer()
+        server.supportsRanges = false
+        let payload = Data("0123456789abcdef".utf8) // 16 bytes across 4 chunks of 4 bytes
+        server.hold(type: "Clip", id: "fresh-200", data: payload)
+        server.hold(type: "Clip", id: "resumed-200", data: payload)
+
+        let store = try makeStore(server: server, chunkSize: 4)
+        let recorder = EventRecorder()
+        _ = await store.subscribe { recorder.record($0) }
+
+        // Case 1: Fresh download (received == 0) completes in 1 GET request.
+        let freshProgress = LockedBox<[TransferProgress]>([])
+        let freshData = try await store.open(type: "Clip", id: "fresh-200") { progress in
+            var items = freshProgress.get()
+            items.append(progress)
+            freshProgress.set(items)
+        }
+        XCTAssertEqual(freshData, payload)
+        XCTAssertEqual(server.asked("HEAD").count, 1)
+        XCTAssertEqual(server.asked("GET").count, 1)
+        XCTAssertEqual(freshProgress.get(), [TransferProgress(transferred: Int64(payload.count), size: Int64(payload.count))])
+        XCTAssertTrue(recorder.events.contains(.progress(type: "Clip", id: "fresh-200", transferred: 16, size: 16)))
+        XCTAssertTrue(recorder.events.contains(.fetched(type: "Clip", id: "fresh-200")))
+        let cachedFresh = try await store.get(type: "Clip", id: "fresh-200")
+        XCTAssertEqual(cachedFresh, payload)
+
+        // Case 2: Resumed download (received > 0 with stale partial bytes) completes in 1 GET request
+        // and overwrites from offset 0 so the cached file matches the authoritative 200 body.
+        server.clearRequests()
+        let resumedFolder = store.root.appendingPathComponent("type-Clip/resumed-200", isDirectory: true)
+        try FileManager.default.createDirectory(at: resumedFolder, withIntermediateDirectories: true)
+        let resumedMeta = """
+        {"type":"Clip","id":"resumed-200","name":"","contentType":"audio/wav","size":\(payload.count),"piece":4,"received":4,"complete":false,"uploaded":true,"pinned":false,"addedAt":1,"usedAt":1}
+        """
+        try Data(resumedMeta.utf8).write(to: resumedFolder.appendingPathComponent("meta.json"))
+        try Data("XXXX".utf8).write(to: resumedFolder.appendingPathComponent("partial"))
+
+        let resumedProgress = LockedBox<[TransferProgress]>([])
+        let resumedData = try await store.open(type: "Clip", id: "resumed-200") { progress in
+            var items = resumedProgress.get()
+            items.append(progress)
+            resumedProgress.set(items)
+        }
+        XCTAssertEqual(resumedData, payload)
+        XCTAssertEqual(server.asked("HEAD").count, 0)
+        XCTAssertEqual(server.asked("GET").count, 1)
+        XCTAssertEqual(server.asked("GET").first?.range, "bytes=4-7")
+        XCTAssertEqual(resumedProgress.get(), [TransferProgress(transferred: Int64(payload.count), size: Int64(payload.count))])
+        let cachedResumed = try await store.get(type: "Clip", id: "resumed-200")
+        XCTAssertEqual(cachedResumed, payload)
+
+        // Case 3: 200 OK with wrong body length (truncated or chunk-sized for a larger file)
+        // throws `unexpectedPieceSize`.
+        for (id, advertisedSize, bodyBytes) in [
+            ("wrong-len", 10, Data("0123456".utf8)),
+            ("chunk-on-200", 10, Data("0123".utf8)),
+            ("short-single", 4, Data("012".utf8)),
+        ] {
+            let badClient = ScriptedFileHTTPClient { request in
+                let url = request.url!
+                if request.httpMethod == "HEAD" {
+                    let http = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": String(advertisedSize),
+                        ]
+                    )!
+                    return (Data(), http)
+                }
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(bodyBytes.count),
+                    ]
+                )!
+                return (bodyBytes, http)
+            }
+            let badStore = try FileStore(
+                directory: root.appendingPathComponent("bad-200-\(id)"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: badClient
+            )
+            do {
+                _ = try await badStore.download(type: "Clip", id: id)
+                XCTFail("Expected unexpectedPieceSize for \(id)")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .unexpectedPieceSize(expected: advertisedSize, actual: bodyBytes.count), id)
+            }
+            let stored = try await badStore.get(type: "Clip", id: id)
+            XCTAssertNil(stored, id)
+        }
+    }
 }
 
 private func rangeResponse(url: URL, request: URLRequest, payload: Data) -> (Data, HTTPURLResponse) {
