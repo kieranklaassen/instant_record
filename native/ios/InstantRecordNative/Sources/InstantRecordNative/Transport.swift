@@ -36,9 +36,8 @@ public struct Transport {
         guard line.count == 2 else { return nil }
         let method = String(line[0]).uppercased()
         let rawURL = String(line[1])
-        guard Self.isToken(method),
-              !rawURL.isEmpty,
-              !rawURL.contains(where: \.isWhitespace),
+        guard HTTPHeader.isToken(method),
+              HTTPHeader.isAddress(rawURL),
               let url = URL(string: rawURL)?.web else { return nil }
         #if DEBUG
         if Development.offline { return nil }
@@ -55,9 +54,11 @@ public struct Transport {
         case .invalid:
             return nil
         case .none:
-            if (method == "GET" || method == "HEAD") && !rest.isEmpty { return nil }
+            break
         }
-        if method != "GET" && method != "HEAD" {
+        if method == "GET" || method == "HEAD" {
+            if !rest.isEmpty { return nil }
+        } else {
             call.httpBody = Data(rest.utf8)
             if call.value(forHTTPHeaderField: "Content-Type") == nil {
                 call.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -92,44 +93,42 @@ public struct Transport {
     private static func parseHeaders(in text: String) -> HeaderParse {
         var remaining = text[...]
         var headers: [(String, String)] = []
-        var invalid = false
+        var sawMalformedFirstLine = false
         while true {
             let (line, next) = splitLine(remaining)
-            guard let next else { return .none }
             if line.isEmpty {
-                guard !headers.isEmpty || invalid else { return .none }
-                return invalid ? .invalid : .parsed(headers, String(next))
+                guard let next else {
+                    return headers.isEmpty ? .none : .invalid
+                }
+                if sawMalformedFirstLine { return .invalid }
+                guard !headers.isEmpty else { return .none }
+                return .parsed(headers, String(next))
             }
-            guard let colon = line.range(of: ": ") else { return .none }
-            let name = String(line[..<colon.lowerBound])
-            guard isToken(name) else { return .none }
-            let value = String(line[colon.upperBound...])
-            if isHeaderValue(value) {
-                headers.append((name, value))
-            } else {
-                invalid = true
+            guard let colon = line.range(of: ": ") else {
+                return headers.isEmpty ? .none : .invalid
             }
+            let name = line[..<colon.lowerBound]
+            let value = line[colon.upperBound...]
+            if HTTPHeader.isToken(name) {
+                if sawMalformedFirstLine { return .invalid }
+                guard HTTPHeader.isValue(value) else { return .invalid }
+                guard let next else { return .invalid }
+                headers.append((String(name), String(value)))
+                remaining = next
+                continue
+            }
+            if !headers.isEmpty { return .invalid }
+            if isBodyOnlyPrefix(name) { return .none }
+            guard let next else { return .none }
+            sawMalformedFirstLine = true
             remaining = next
         }
     }
 
-    /// RFC 9110 HTTP field value: rejects C0 controls (except HTAB) and DEL.
-    private static func isHeaderValue(_ text: String) -> Bool {
-        text.utf8.allSatisfy { b in
-            (b >= 0x20 && b != 0x7F) || b == 0x09
-        }
-    }
-
-    /// RFC 9110 HTTP token (valid method or header field name).
-    private static func isToken(_ text: String) -> Bool {
-        !text.isEmpty && text.utf8.allSatisfy { b in
-            (b >= 0x30 && b <= 0x39) // 0-9
-                || (b >= 0x41 && b <= 0x5A) // A-Z
-                || (b >= 0x61 && b <= 0x7A) // a-z
-                || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26
-                || b == 0x27 || b == 0x2A || b == 0x2B || b == 0x2D || b == 0x2E
-                || b == 0x5E || b == 0x5F || b == 0x60 || b == 0x7C || b == 0x7E
-        }
+    private static func isBodyOnlyPrefix(_ name: Substring) -> Bool {
+        let trimmed = name.drop(while: { $0 == " " || $0 == "\t" })
+        guard let first = trimmed.first else { return false }
+        return first == "{" || first == "[" || first == "\"" || first == "<"
     }
 
     /// Blocks the calling thread until the answer is in. Never call it on the
@@ -200,4 +199,44 @@ struct Reply {
     }
 
     var ok: Bool { (200..<300).contains(status) }
+}
+
+/// RFC 9110 HTTP token, field-value, and address validation shared by
+/// `Transport`, `StreamClient`, and `AppHost`.
+enum HTTPHeader {
+    /// RFC 9110 HTTP token (valid method or header field name).
+    static func isToken<S: StringProtocol>(_ text: S) -> Bool {
+        !text.isEmpty && text.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) // 0-9
+                || (b >= 0x41 && b <= 0x5A) // A-Z
+                || (b >= 0x61 && b <= 0x7A) // a-z
+                || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26
+                || b == 0x27 || b == 0x2A || b == 0x2B || b == 0x2D || b == 0x2E
+                || b == 0x5E || b == 0x5F || b == 0x60 || b == 0x7C || b == 0x7E
+        }
+    }
+
+    /// RFC 9110 HTTP field value: rejects C0 controls (except HTAB) and DEL.
+    static func isValue<S: StringProtocol>(_ text: S) -> Bool {
+        text.utf8.allSatisfy { b in
+            (b >= 0x20 && b != 0x7F) || b == 0x09
+        }
+    }
+
+    /// Non-empty, whitespace-free address with no C0 controls or DEL.
+    static func isAddress<S: StringProtocol>(_ text: S) -> Bool {
+        !text.isEmpty
+            && isValue(text)
+            && !text.contains(where: \.isWhitespace)
+    }
+
+    /// Validates every header key and value against RFC 9110 and formats them
+    /// as sorted `Name: Value` lines joined by LF, or nil when any entry fails.
+    static func formattedBlock(_ headers: [String: String]) -> String? {
+        guard headers.allSatisfy({ isToken($0.key) && isValue($0.value) }) else { return nil }
+        return headers
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key): \($0.value)" }
+            .joined(separator: "\n")
+    }
 }

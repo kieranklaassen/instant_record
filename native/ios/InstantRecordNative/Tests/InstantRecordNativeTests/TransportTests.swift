@@ -215,6 +215,85 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual(1, prepareCalls)
     }
 
+    func testFailsClosedOnMalformedHeaderBlocksAcrossMutatingMethodsWithoutInvokingPrepare() {
+        var prepareCalls = 0
+        let transport = Transport(prepare: {
+            prepareCalls += 1
+            $0.setValue("Bearer secret", forHTTPHeaderField: "Authorization")
+        })
+
+        let malformedExchanges = [
+            // Bad header name after a valid header.
+            "POST http://example.test/m\nX-Good: ok\nBad Name: val\n\nbody",
+            "PUT http://example.test/m\nX-Good: ok\nBad Name: val\n\nbody",
+            "PATCH http://example.test/m\nX-Good: ok\nBad Name: val\n\nbody",
+            "DELETE http://example.test/m\nX-Good: ok\nBad Name: val\n\nbody",
+            // Bad header name on the first line before a blank line or valid header.
+            "POST http://example.test/m\nBad Name: val\n\nbody",
+            "POST http://example.test/m\nBad Name: val\nX-Good: ok\n\nbody",
+            "POST http://example.test/m\nBad@Name: val\n\nbody",
+            "POST http://example.test/m\n: val\n\nbody",
+            // Line missing ": " after a header has started.
+            "POST http://example.test/m\nX-Good: ok\nnot-a-header\n\nbody",
+            "POST http://example.test/m\nX-Good: ok\nX-No-Space:val\n\nbody",
+            "PATCH http://example.test/m\nX-Good: ok\nnot-a-header\n\nbody",
+            // Missing blank-line terminator after a header.
+            "POST http://example.test/m\nX-Good: ok\nbody",
+            "POST http://example.test/m\nX-Good: ok\n",
+            "POST http://example.test/m\nX-Good: ok",
+            "POST http://example.test/m\r\nX-Good: ok\r\n",
+            "PUT http://example.test/m\nX-Good: ok\nbody",
+            // Invalid header value without a blank-line terminator.
+            "POST http://example.test/m\nX-Bad: a\u{0000}b",
+            "POST http://example.test/m\nX-Bad: a\u{0000}b\n",
+            "POST http://example.test/m\nX-Bad: a\u{0001}b\nbody",
+            "POST http://example.test/m\nX-Good: ok\nX-Bad: a\u{007F}b",
+            "POST http://example.test/m\nX-Bad: a\rb",
+            // Control characters or tabs in request target URL.
+            "GET http://example.test/events\u{0001}\n",
+            "GET http://example.test/events\u{007F}\n",
+            "GET http://example.test/events\tfoo\n",
+            // GET/HEAD with valid headers followed by non-empty trailing body text.
+            "GET http://example.test/events\nX-Scope: anna\n\nextra",
+            "GET http://example.test/events\r\nX-Scope: anna\r\n\r\nextra",
+            "HEAD http://example.test/ping\nX-Scope: anna\n\nextra",
+        ]
+
+        for raw in malformedExchanges {
+            XCTAssertNil(transport.request(raw), "must fail closed: \(raw.debugDescription)")
+        }
+        XCTAssertEqual(0, prepareCalls, "prepare must not run for rejected requests")
+    }
+
+    func testPreservesBodyOnlyPostsAndValidHeadersWithEmptyHTABAndUTF8Values() {
+        let transport = Transport(prepare: { $0.setValue("Bearer tok", forHTTPHeaderField: "Authorization") })
+
+        let bodyOnlyCases: [(raw: String, expectedBody: String)] = [
+            ("POST http://example.test/m\n{\"key\": \"val\"}\n\ntrailing", "{\"key\": \"val\"}\n\ntrailing"),
+            ("POST http://example.test/m\n[{\"key\": \"val\"}]\n\ntrailing", "[{\"key\": \"val\"}]\n\ntrailing"),
+            ("POST http://example.test/m\n{\"mutations\":[]}", "{\"mutations\":[]}"),
+            ("POST http://example.test/m\na=1&b=2", "a=1&b=2"),
+            ("POST http://example.test/m\nplain body", "plain body"),
+            ("POST http://example.test/m\nplain line 1\n\nplain line 2", "plain line 1\n\nplain line 2"),
+        ]
+
+        for (raw, expectedBody) in bodyOnlyCases {
+            let req = transport.request(raw)
+            XCTAssertNotNil(req, raw)
+            XCTAssertEqual("application/json", req?.value(forHTTPHeaderField: "Content-Type"), raw)
+            XCTAssertEqual("Bearer tok", req?.value(forHTTPHeaderField: "Authorization"), raw)
+            XCTAssertEqual(expectedBody, req?.httpBody.map { String(decoding: $0, as: UTF8.self) }, raw)
+        }
+
+        let withValidHeaders = transport.request(
+            "POST http://example.test/m\nX-Empty: \nX-Tab: a\tb\nX-UTF8: café-🚀\n\n{\"ok\":true}"
+        )
+        XCTAssertEqual("", withValidHeaders?.value(forHTTPHeaderField: "X-Empty"))
+        XCTAssertEqual("a\tb", withValidHeaders?.value(forHTTPHeaderField: "X-Tab"))
+        XCTAssertEqual("café-🚀", withValidHeaders?.value(forHTTPHeaderField: "X-UTF8"))
+        XCTAssertEqual("{\"ok\":true}", withValidHeaders?.httpBody.map { String(decoding: $0, as: UTF8.self) })
+    }
+
     func testInvalidTimeoutsFallBackToDefaultWhilePositiveFiniteValuesArePreserved() {
         for invalid in [0.0, -1.0, -5.0, Double.nan, Double.infinity, -Double.infinity] {
             let transport = Transport(timeout: invalid)

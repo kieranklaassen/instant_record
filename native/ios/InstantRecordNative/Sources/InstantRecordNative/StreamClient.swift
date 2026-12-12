@@ -87,28 +87,10 @@ final class StreamClient {
     }
 
     static func exchange(address: String, headers: [String: String]) -> String? {
-        guard !address.isEmpty, isHeaderValue(address) else { return nil }
-        let lines = headers
-            .filter { isHeaderName($0.key) && isHeaderValue($0.value) }
-            .sorted { $0.key < $1.key }
-            .map { "\($0.key): \($0.value)" }
-        let headerBlock = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n\n"
-        return "GET \(address)\n\(headerBlock)"
-    }
-
-    private static func isHeaderName(_ text: String) -> Bool {
-        !text.isEmpty && text.utf8.allSatisfy { b in
-            (b >= 0x30 && b <= 0x39)
-                || (b >= 0x41 && b <= 0x5A)
-                || (b >= 0x61 && b <= 0x7A)
-                || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26
-                || b == 0x27 || b == 0x2A || b == 0x2B || b == 0x2D || b == 0x2E
-                || b == 0x5E || b == 0x5F || b == 0x60 || b == 0x7C || b == 0x7E
-        }
-    }
-
-    private static func isHeaderValue(_ text: String) -> Bool {
-        text.utf8.allSatisfy { $0 != 0x0D && $0 != 0x0A && $0 != 0x00 }
+        guard HTTPHeader.isAddress(address) else { return nil }
+        guard !headers.isEmpty else { return "GET \(address)\n" }
+        guard let block = HTTPHeader.formattedBlock(headers) else { return nil }
+        return "GET \(address)\n\(block)\n\n"
     }
 
     private static func follow(

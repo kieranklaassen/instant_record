@@ -547,53 +547,123 @@ final class StreamClientTests: XCTestCase {
         await fulfillment(of: [cancelled, invalidated], timeout: 5)
     }
 
-    func testExchangeRejectsNewlineAddressAndFiltersUnsafeHeadersWhileKeepingValidAndEmptyHeaders() async {
-        XCTAssertNil(StreamClient.exchange(address: "", headers: [:]))
-        XCTAssertNil(StreamClient.exchange(address: "http://example.test/events\nX-Evil: 1", headers: [:]))
-        XCTAssertNil(StreamClient.exchange(address: "http://example.test/events\rX-Evil: 1", headers: [:]))
-        XCTAssertNil(StreamClient.exchange(address: "http://example.test/events\r\nAuthorization: Bearer evil", headers: [:]))
-        XCTAssertNil(StreamClient.exchange(address: "http://example.test/events\0tail", headers: [:]))
+    func testExchangeFailsClosedOnInvalidAddressesAndHeadersWhileAllowingValidHeaders() async {
+        for badAddress in [
+            "",
+            "http://example.test/events\nX-Evil: 1",
+            "http://example.test/events\rX-Evil: 1",
+            "http://example.test/events\r\nAuthorization: Bearer evil",
+            "http://example.test/events\0tail",
+            "http://example.test/events\u{0001}tail",
+            "http://example.test/events\u{001F}tail",
+            "http://example.test/events\u{007F}tail",
+            "http://example.test/events extra",
+            "http://example.test/events\tfoo",
+        ] {
+            XCTAssertNil(StreamClient.exchange(address: badAddress, headers: [:]), "must reject address: \(badAddress.debugDescription)")
+        }
+
+        let invalidHeaderSets: [[String: String]] = [
+            ["X-Instant-Record-Partition": "team:1", "X-CRLF": "ok\r\nAuthorization: Bearer evil"],
+            ["X-Instant-Record-Partition": "team:1", "X-LF": "line1\nline2"],
+            ["X-Instant-Record-Partition": "team:1", "X-CR": "a\rb"],
+            ["X-Instant-Record-Partition": "team:1", "X-NUL": "a\0b"],
+            ["X-Instant-Record-Partition": "team:1", "X-C0": "a\u{0001}b"],
+            ["X-Instant-Record-Partition": "team:1", "X-US": "a\u{001F}b"],
+            ["X-Instant-Record-Partition": "team:1", "X-DEL": "a\u{007F}b"],
+            ["X-Instant-Record-Partition": "team:1", "Bad Name": "value"],
+            ["X-Instant-Record-Partition": "team:1", "Bad@Name": "value"],
+            ["X-Instant-Record-Partition": "team:1", "": "value"],
+        ]
+        for badHeaders in invalidHeaderSets {
+            XCTAssertNil(
+                StreamClient.exchange(address: "http://example.test/events?after=0", headers: badHeaders),
+                "must fail closed for invalid headers: \(badHeaders)"
+            )
+        }
+
         XCTAssertEqual(
             StreamClient.exchange(
                 address: "http://example.test/events?after=0",
                 headers: [
                     "X-Instant-Record-Partition": "team:1",
                     "X-Empty": "",
-                    "X-CRLF": "ok\r\nAuthorization: Bearer evil",
-                    "X-LF": "line1\nline2",
-                    "X-NUL": "a\0b",
-                    "Bad Name": "value",
-                    "": "value",
+                    "X-Tab": "a\tb",
+                    "X-UTF8": "café-🚀",
                 ]
             ),
-            "GET http://example.test/events?after=0\nX-Empty: \nX-Instant-Record-Partition: team:1\n\n"
+            "GET http://example.test/events?after=0\nX-Empty: \nX-Instant-Record-Partition: team:1\nX-Tab: a\tb\nX-UTF8: café-🚀\n\n"
         )
 
-        let host = uniqueHost()
-        defer { StreamStubURLProtocol.unregister(id: host) }
+        // Follow loop must send zero requests and skip prepare when any store header is invalid.
+        let badHost = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: badHost) }
 
-        let store = AppHost.Store(
-            database: "/tmp/sanitized-headers.sqlite3",
-            endpoint: "http://\(host)/instant_record",
+        let invalidStore = AppHost.Store(
+            database: "/tmp/invalid-headers.sqlite3",
+            endpoint: "http://\(badHost)/instant_record",
+            headers: [
+                "X-Instant-Record-Partition": "mailbox:ops",
+                "X-C0": "bad\u{0001}value",
+            ]
+        )
+        let badRequests = Locked(0)
+        let prepareCalls = Locked(0)
+        let sleptOnInvalid = expectation(description: "follow loop slept without sending request")
+
+        StreamStubURLProtocol.register(id: badHost) { _, stub in
+            badRequests.withLock { $0 += 1 }
+            stub.sendResponse(statusCode: 200)
+            stub.finish()
+        }
+
+        let badClient = StreamClient(
+            transport: Transport(prepare: { _ in
+                prepareCalls.withLock { $0 += 1 }
+            }),
+            address: { ("\(invalidStore.endpoint)/events?after=0", invalidStore) },
+            feed: { _, _ in },
+            session: makeSession(),
+            sleep: { _ in
+                sleptOnInvalid.fulfill()
+                try await Self.waitForCancellation()
+            }
+        )
+        defer { badClient.stop() }
+
+        badClient.start()
+        await fulfillment(of: [sleptOnInvalid], timeout: 5)
+        badClient.stop()
+
+        XCTAssertEqual(0, badRequests.current, "follow loop must not send requests with invalid headers")
+        XCTAssertEqual(0, prepareCalls.current, "transport prepare must not run when headers are invalid")
+
+        // Valid headers including empty string, HTAB, and UTF-8 values still connect.
+        let validHost = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: validHost) }
+
+        let validStore = AppHost.Store(
+            database: "/tmp/valid-headers.sqlite3",
+            endpoint: "http://\(validHost)/instant_record",
             headers: [
                 "X-Instant-Record-Partition": "mailbox:ops",
                 "X-Empty": "",
-                "X-Injected": "ok\r\nAuthorization: Bearer evil",
-                "Bad Header": "ignored",
+                "X-Tab": "a\tb",
+                "X-UTF8": "café-🚀",
             ]
         )
         let captured = Locked<URLRequest?>(nil)
-        let done = expectation(description: "sanitized request captured")
+        let done = expectation(description: "valid request captured")
 
-        StreamStubURLProtocol.register(id: host) { request, stub in
+        StreamStubURLProtocol.register(id: validHost) { request, stub in
             captured.withLock { $0 = request }
             stub.sendResponse(statusCode: 200)
             stub.finish()
         }
 
-        let client = StreamClient(
+        let validClient = StreamClient(
             transport: Transport(),
-            address: { ("\(store.endpoint)/events?after=0", store) },
+            address: { ("\(validStore.endpoint)/events?after=0", validStore) },
             feed: { _, _ in },
             session: makeSession(),
             sleep: { _ in
@@ -601,18 +671,17 @@ final class StreamClientTests: XCTestCase {
                 try await Self.waitForCancellation()
             }
         )
-        defer { client.stop() }
+        defer { validClient.stop() }
 
-        client.start()
+        validClient.start()
         await fulfillment(of: [done], timeout: 5)
-        client.stop()
+        validClient.stop()
 
         let request = captured.current
         XCTAssertEqual("mailbox:ops", request?.value(forHTTPHeaderField: "X-Instant-Record-Partition"))
         XCTAssertEqual("", request?.value(forHTTPHeaderField: "X-Empty"))
-        XCTAssertNil(request?.value(forHTTPHeaderField: "Authorization"))
-        XCTAssertNil(request?.value(forHTTPHeaderField: "X-Injected"))
-        XCTAssertNil(request?.value(forHTTPHeaderField: "Bad Header"))
+        XCTAssertEqual("a\tb", request?.value(forHTTPHeaderField: "X-Tab"))
+        XCTAssertEqual("café-🚀", request?.value(forHTTPHeaderField: "X-UTF8"))
     }
 
     func testStopCalledInsideFeedPreventsFurtherEventsAndPostStreamSleep() async {

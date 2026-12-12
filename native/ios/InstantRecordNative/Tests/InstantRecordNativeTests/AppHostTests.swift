@@ -940,4 +940,266 @@ final class AppHostTests: XCTestCase {
         host.settle()
         XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("render feedback") }.count)
     }
+
+    func testWithHeadersRejectsHeaderInjectionAndMalformedHeadersWhilePreservingValidHeaders() {
+        XCTAssertEqual(
+            "GET http://example.test/events\n",
+            AppHost.withHeaders("GET http://example.test/events\n", [:])
+        )
+        XCTAssertEqual(
+            "POST http://example.test/mutations\nX-Empty: \nX-Tab: a\tb\nX-UTF8: café-🚀\n\n{\"mutations\":[]}",
+            AppHost.withHeaders(
+                "POST http://example.test/mutations\n{\"mutations\":[]}",
+                ["X-Empty": "", "X-Tab": "a\tb", "X-UTF8": "café-🚀"]
+            )
+        )
+
+        let invalidHeaderSets: [[String: String]] = [
+            ["X-Instant-Record-Scope": "alice\nX-Instant-Record-Partition: other"],
+            ["X-Instant-Record-Scope": "alice\r\nX-Instant-Record-Partition: other"],
+            ["X-Instant-Record-Scope": "alice\rbob"],
+            ["X-Instant-Record-Scope": "alice\u{0000}bob"],
+            ["X-Instant-Record-Scope": "alice\u{0001}bob"],
+            ["X-Instant-Record-Scope": "alice\u{001F}bob"],
+            ["X-Instant-Record-Scope": "alice\u{007F}bob"],
+            ["Bad Name": "alice"],
+            ["Bad@Name": "alice"],
+            ["": "alice"],
+        ]
+
+        for badHeaders in invalidHeaderSets {
+            XCTAssertNil(
+                AppHost.withHeaders("GET http://example.test/events\n", badHeaders),
+                "must fail closed for GET headers: \(badHeaders)"
+            )
+            XCTAssertNil(
+                AppHost.withHeaders("POST http://example.test/mutations\n{}", badHeaders),
+                "must fail closed for POST headers: \(badHeaders)"
+            )
+        }
+
+        XCTAssertNil(
+            AppHost.withHeaders("GET http://example.test/events", ["X-Scope": "anna"]),
+            "must fail closed when non-empty headers cannot be attached to a line without newline"
+        )
+    }
+
+    func testSyncLoadMoreAndShellHydrationFailClosedWithoutCallingExchangeOnInjectedStoreHeaders() {
+        let injectedHeaders = ["X-Instant-Record-Scope": "alice\nX-Instant-Record-Partition: other"]
+        var exchangeCalls: [String] = []
+        var downloadCalls: [String] = []
+
+        // 1. Sync pass (with pending mutation) and loadMore never invoke exchange.
+        let syncHost = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/injected-sync.sqlite3", endpoint: self.support, headers: injectedHeaders) },
+            exchange: { request in
+                self.lock.withLock { exchangeCalls.append(request) }
+                return "200\n"
+            },
+            download: { address in
+                self.lock.withLock { downloadCalls.append(address) }
+                return nil
+            },
+            clock: clock,
+            reachability: network
+        )
+        syncHost.start()
+        pass(syncHost)
+        XCTAssertTrue(syncHost.status.offline, "invalid store headers must fail closed as offline")
+
+        syncHost.perform("archive", args: ["id": "m2"], on: mailbox)
+        pass(syncHost)
+        XCTAssertTrue(syncHost.status.offline)
+
+        syncHost.loadMore("older:support", query: "type=MailEntry&before_id=m1")
+        syncHost.settle()
+        XCTAssertEqual(.failed, syncHost.paging["older:support"])
+
+        // 2. Shell hydration never invokes exchange or download.
+        engine.bootstrapped = false
+        engine.shellFingerprint = "fp-injected"
+        engine.push = ""
+        let shellHost = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/injected-shell.sqlite3", endpoint: self.support, headers: injectedHeaders) },
+            exchange: { request in
+                self.lock.withLock { exchangeCalls.append(request) }
+                return "200\n{\"cursor\":1,\"identity\":\"a\",\"path\":\"/shell/file?token=t\"}"
+            },
+            download: { address in
+                self.lock.withLock { downloadCalls.append(address) }
+                return (200, Data("SQLite format 3\0".utf8))
+            },
+            clock: clock,
+            reachability: network
+        )
+        shellHost.start()
+        pass(shellHost)
+        XCTAssertTrue(shellHost.status.offline)
+
+        XCTAssertEqual([], lock.withLock { exchangeCalls }, "exchange must never be called with injected headers")
+        XCTAssertEqual([], lock.withLock { downloadCalls }, "download must never be called with injected headers")
+    }
+
+    func testHydrateFromShellRejectsInjectedGrantPathWithAndWithoutStoreHeaders() {
+        let badPaths = [
+            "/shell/file?token=t\nX-Injected: evil\n\n",
+            "/shell/file?token=t\r\nX-Injected: evil\r\n\r\n",
+            "/shell/file?token=t\u{0000}x",
+            "/shell/file?token=t extra",
+        ]
+
+        for headers in [[String: String](), ["X-Instant-Record-Partition": "mailbox_id:support"]] {
+            for badPath in badPaths {
+                let engine = FakeEngine()
+                engine.bootstrapped = false
+                engine.shellFingerprint = "fp-bad-path"
+                engine.push = ""
+                let localClock = ManualClock()
+                let localNetwork = ManualReachability()
+                var exchangeCalls: [String] = []
+                var downloadCalls: [String] = []
+
+                let escapedPath = badPath
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                    .replacingOccurrences(of: "\n", with: "\\n")
+                    .replacingOccurrences(of: "\r", with: "\\r")
+                    .replacingOccurrences(of: "\0", with: "\\u0000")
+
+                let host = AppHost(
+                    engine: engine,
+                    root: mailbox,
+                    store: { _ in AppHost.Store(database: "/tmp/bad-shell-path.sqlite3", endpoint: self.support, headers: headers) },
+                    exchange: { request in
+                        self.lock.withLock { exchangeCalls.append(request) }
+                        if request.contains("/shell?fingerprint=") {
+                            return "200\n{\"cursor\":1,\"identity\":\"a\",\"path\":\"\(escapedPath)\"}"
+                        }
+                        return "200\n{\"events\":[]}"
+                    },
+                    download: { address in
+                        self.lock.withLock { downloadCalls.append(address) }
+                        return (200, Data("SQLite format 3\0".utf8))
+                    },
+                    clock: localClock,
+                    reachability: localNetwork
+                )
+                host.start()
+                host.settle()
+                localClock.fire()
+                host.settle()
+
+                let recordedExchanges = lock.withLock { exchangeCalls }
+                XCTAssertTrue(
+                    recordedExchanges.contains { $0.contains("/shell?fingerprint=fp-bad-path") },
+                    "test must exercise hydrateFromShell grant request"
+                )
+                XCTAssertTrue(
+                    recordedExchanges.contains { $0.contains("/bootstrap") },
+                    "rejected shell download must fall back to normal bootstrap sync"
+                )
+                XCTAssertEqual(
+                    [],
+                    lock.withLock { downloadCalls },
+                    "download must never run for malformed grant path \(badPath.debugDescription) with headers \(headers)"
+                )
+            }
+        }
+    }
+
+    func testLoadMoreAndShellGrantRejectInjectedQueryAndFingerprint() {
+        var exchangeCalls: [String] = []
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let engine = FakeEngine()
+        engine.bootstrapped = false
+        engine.shellFingerprint = "fp\nX-Injected: evil\n\n"
+        engine.push = ""
+
+        let host = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/bad-query-fp.sqlite3", endpoint: self.support, headers: [:]) },
+            exchange: { request in
+                self.lock.withLock { exchangeCalls.append(request) }
+                return "200\n{\"events\":[]}"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        let afterBootstrap = lock.withLock { exchangeCalls }
+        XCTAssertFalse(afterBootstrap.contains { $0.contains("/shell?fingerprint=") }, "injected shellFingerprint must skip grant request")
+        XCTAssertTrue(afterBootstrap.contains { $0.contains("/bootstrap") }, "injected shellFingerprint must fall back to bootstrap sync")
+
+        let countBeforeLoadMore = afterBootstrap.count
+        host.loadMore("older:support", query: "type=MailEntry\nX-Injected: evil\n\n")
+        host.settle()
+        XCTAssertEqual(.failed, host.paging["older:support"])
+        XCTAssertEqual(countBeforeLoadMore, lock.withLock { exchangeCalls.count }, "loadMore with injected query must not call exchange")
+    }
+
+    func testRunSyncFailsClosedWithoutCallingExchangeOnInjectedEndpointOrIdentity() {
+        let injectedEndpoint = "http://example.test/api\nX-Injected: evil\n\n"
+        for headers in [[String: String](), ["X-Instant-Record-Partition": "mailbox_id:support"]] {
+            var exchangeCalls: [String] = []
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let engine = FakeEngine()
+            engine.push = "{\"mutations\":[\"archive\"]}"
+
+            let host = AppHost(
+                engine: engine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/bad-endpoint.sqlite3", endpoint: injectedEndpoint, headers: headers) },
+                exchange: { request in
+                    self.lock.withLock { exchangeCalls.append(request) }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            XCTAssertTrue(host.status.offline, "injected store.endpoint must fail closed as offline (headers: \(headers))")
+            XCTAssertEqual([], lock.withLock { exchangeCalls }, "exchange must never run for injected store.endpoint (headers: \(headers))")
+        }
+
+        // Control characters in cursor/identity from position() also fail closed without invoking exchange.
+        var identityExchangeCalls: [String] = []
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let engine = FakeEngine()
+        engine.identityValue = "acct\u{0000}evil"
+
+        let host = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/bad-identity.sqlite3", endpoint: self.support, headers: [:]) },
+            exchange: { request in
+                self.lock.withLock { identityExchangeCalls.append(request) }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        XCTAssertTrue(host.status.offline, "control characters in sync identity must fail closed as offline")
+        XCTAssertEqual([], lock.withLock { identityExchangeCalls }, "exchange must never run for malformed sync identity")
+    }
 }
