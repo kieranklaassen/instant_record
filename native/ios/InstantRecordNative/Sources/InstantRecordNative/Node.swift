@@ -37,6 +37,24 @@ public struct Node: Decodable, Equatable, Sendable {
         public let node: Node
         public var id: String { key }
     }
+
+    public static func == (lhs: Node, rhs: Node) -> Bool {
+        guard lhs.text == rhs.text,
+              lhs.kind == rhs.kind,
+              lhs.id == rhs.id,
+              lhs.action == rhs.action,
+              lhs.children.count == rhs.children.count,
+              lhs.props.count == rhs.props.count,
+              lhs.params.count == rhs.params.count,
+              lhs.args.count == rhs.args.count else {
+            return false
+        }
+        if !lhs.children.isEmpty && lhs.children != rhs.children { return false }
+        if !lhs.props.isEmpty && lhs.props != rhs.props { return false }
+        if !lhs.params.isEmpty && lhs.params != rhs.params { return false }
+        if !lhs.args.isEmpty && lhs.args != rhs.args { return false }
+        return true
+    }
 }
 
 // Not in the struct, so that it keeps the init Swift gives it.

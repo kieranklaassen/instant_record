@@ -320,6 +320,56 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertEqual(gregorianAgain, gregorianText)
     }
 
+    func testMomentDayEpochTracksMidnightTimezoneLocaleAndCalendarChanges() throws {
+        var utcUS = Calendar(identifier: .gregorian)
+        utcUS.timeZone = TimeZone(identifier: "UTC")!
+        utcUS.locale = Locale(identifier: "en_US")
+
+        var utcFR = utcUS
+        utcFR.locale = Locale(identifier: "fr_FR")
+
+        var tokyoUS = utcUS
+        tokyoUS.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+
+        var islamicUS = Calendar(identifier: .islamicCivil)
+        islamicUS.timeZone = utcUS.timeZone
+        islamicUS.locale = utcUS.locale
+
+        let morning = try XCTUnwrap(Moment.date("2026-11-19T08:00:00Z"))
+        let evening = try XCTUnwrap(Moment.date("2026-11-19T23:59:00Z"))
+        let afterMidnight = try XCTUnwrap(Moment.date("2026-11-20T00:01:00Z"))
+
+        let morningEpoch = Moment.dayEpoch(now: morning, calendar: utcUS)
+        let eveningEpoch = Moment.dayEpoch(now: evening, calendar: utcUS)
+        let nextDayEpoch = Moment.dayEpoch(now: afterMidnight, calendar: utcUS)
+        let tokyoEpoch = Moment.dayEpoch(now: morning, calendar: tokyoUS)
+        let frenchEpoch = Moment.dayEpoch(now: afterMidnight, calendar: utcFR)
+        let islamicEpoch = Moment.dayEpoch(now: morning, calendar: islamicUS)
+
+        XCTAssertEqual(morningEpoch, eveningEpoch)
+        XCTAssertNotEqual(morningEpoch, nextDayEpoch)
+        XCTAssertNotEqual(morningEpoch, tokyoEpoch)
+        XCTAssertNotEqual(nextDayEpoch, frenchEpoch)
+        XCTAssertNotEqual(morningEpoch, islamicEpoch)
+
+        // Formatting with `in: epoch` must match `Moment.written(_:now:calendar:)` across every transition.
+        let sample = "2026-11-19T06:21:00Z"
+        XCTAssertEqual(Moment.written(sample, in: morningEpoch), Moment.written(sample, now: morning, calendar: utcUS))
+        XCTAssertEqual(Moment.written(sample, in: nextDayEpoch), Moment.written(sample, now: afterMidnight, calendar: utcUS))
+        XCTAssertEqual(Moment.written(sample, in: tokyoEpoch), Moment.written(sample, now: morning, calendar: tokyoUS))
+        XCTAssertEqual(Moment.written(sample, in: frenchEpoch), Moment.written(sample, now: afterMidnight, calendar: utcFR))
+        XCTAssertEqual(Moment.written(sample, in: islamicEpoch), Moment.written(sample, now: morning, calendar: islamicUS))
+        XCTAssertNotEqual(Moment.written(sample, in: morningEpoch), Moment.written(sample, in: nextDayEpoch))
+        XCTAssertNotEqual(Moment.written(sample, in: morningEpoch), Moment.written(sample, in: tokyoEpoch))
+        XCTAssertNotEqual(Moment.written(sample, in: nextDayEpoch), Moment.written(sample, in: frenchEpoch))
+
+        // Manual Epoch (nil token) equals a cached Epoch with identical bounds/locale/timezone/calendar.
+        let interval = try XCTUnwrap(utcUS.dateInterval(of: .day, for: morning))
+        let manual = Moment.Epoch(dayStart: interval.start, dayEnd: interval.end, locale: utcUS.locale!, timeZone: utcUS.timeZone, calendarID: utcUS.identifier)
+        XCTAssertEqual(manual, morningEpoch)
+        XCTAssertEqual(Moment.written(sample, in: manual), Moment.written(sample, in: morningEpoch))
+    }
+
     func testMomentIsThreadSafeUnderConcurrentFallbackParsingAndCalendarSwitches() async throws {
         let samples = [
             "2026-11-19T06:21:00.123456Z",
@@ -1342,6 +1392,487 @@ final class ScreenViewTests: XCTestCase {
         )
         defer { window.orderOut(nil) }
         XCTAssertGreaterThan(hosting.fittingSize.width, 0)
+    }
+
+    @MainActor
+    func testRenderThemeCachesCustomThemesAndMatchesThemeFonts() {
+        XCTAssertTrue(RenderTheme.of(.system) === RenderTheme.system)
+        XCTAssertTrue(RenderTheme.of(.cora) === RenderTheme.cora)
+
+        var custom = Theme.system
+        custom.titleFont = "Georgia-Bold"
+        custom.uiFont = "HelveticaNeue"
+        custom.readingFont = "Georgia"
+        custom.ink = .blue
+        custom.muted = .gray
+        custom.tint = .orange
+
+        let first = RenderTheme.of(custom)
+        let second = RenderTheme.of(custom)
+        XCTAssertTrue(first === second, "RenderTheme.of must cache custom themes")
+        XCTAssertEqual(first, second)
+        XCTAssertTrue(first.hasCustomFonts)
+        XCTAssertEqual(first.textFont(""), custom.font(.body, reading: true))
+        XCTAssertEqual(first.textFont("headline"), custom.font(.headline, reading: false))
+        XCTAssertEqual(first.textFont("subheadline"), custom.font(.subheadline, reading: false))
+        XCTAssertEqual(first.textFont("caption"), custom.font(.caption, reading: false))
+        XCTAssertEqual(first.textFont("title"), custom.font(.title, reading: false))
+        XCTAssertEqual(first.textFont("other"), custom.font(.body, reading: false))
+        XCTAssertEqual(first.dateFont(""), custom.font(.body, reading: true))
+        XCTAssertEqual(first.dateFont("caption"), custom.font(.caption, reading: false))
+        XCTAssertEqual(first.tone("secondary"), custom.muted)
+        XCTAssertEqual(first.tone("accent"), custom.tint)
+        XCTAssertEqual(first.tone(""), custom.ink)
+
+        // Eviction beyond cache limit remains valid and recreates cleanly.
+        for i in 0..<12 {
+            var variant = Theme.system
+            variant.corner = CGFloat(10 + i)
+            let resolved = RenderTheme.of(variant)
+            XCTAssertEqual(resolved.theme, variant)
+        }
+    }
+
+    @MainActor
+    func testDateNodeStyleConsumesLeadingModifiersAndUsesEpoch() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        utc.locale = Locale(identifier: "en_US")
+        let sameDayNow = try XCTUnwrap(Moment.date("2026-11-19T12:00:00Z"))
+        let nextDayNow = try XCTUnwrap(Moment.date("2026-11-20T12:00:00Z"))
+        let sameEpoch = Moment.dayEpoch(now: sameDayNow, calendar: utc)
+        let nextEpoch = Moment.dayEpoch(now: nextDayNow, calendar: utc)
+
+        let styledDate = Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["with": "font caption\ncolor muted\nmonospaced"])
+        let parsed = ParsedStyle.of(styledDate.prop("with"))
+        let resolved = DateNodeStyle.resolve(node: styledDate, parsedWith: parsed, consume: true, renderTheme: .cora, dateEpoch: sameEpoch)
+        XCTAssertEqual(resolved.consumedCount, 3, "All leading text modifiers on date should be consumed")
+
+        let host = makeHost()
+        let imgSame = try XCTUnwrap(render(NodeView(node: styledDate, route: host.root, host: host, dateEpoch: sameEpoch).background(Color.white), width: 120, height: 40))
+        let imgNext = try XCTUnwrap(render(NodeView(node: styledDate, route: host.root, host: host, dateEpoch: nextEpoch).background(Color.white), width: 120, height: 40))
+        XCTAssertNotEqual(imgSame.dataProvider?.data as Data?, imgNext.dataProvider?.data as Data?, "DateNodeStyle must redraw when Moment.Epoch crosses midnight")
+    }
+
+    @MainActor
+    func testFastListClassificationAndMultiRowInterleavedSwipeHandling() throws {
+        // Multi-row and interleaved swipe scan verification.
+        let interleavedChildren = [
+            Self.makeNode("text", text: "First"),
+            Self.makeNode("swipe", text: "Pin", action: "pin", props: ["edge": "leading", "image": "pin"]),
+            Self.makeNode("text", id: "second", text: "Second"),
+            Self.makeNode("swipe", text: "Archive", action: "archive", props: ["edge": "trailing", "role": "destructive", "image": "archive"]),
+            Self.makeNode("swipe", text: "Mute", action: "mute", props: ["edge": "trailing"]),
+            Self.makeNode("swipe", text: "Flag", action: "flag", props: ["edge": "leading"]),
+        ]
+        let scan = RowNodeView.scanSwipes(interleavedChildren)
+        XCTAssertTrue(scan.hasSwipes)
+        XCTAssertEqual(scan.leading.count, 2)
+        XCTAssertEqual(scan.trailing.count, 2)
+        XCTAssertEqual(scan.interleaved?.map(\.id), ["#0", "second"])
+        XCTAssertEqual(scan.contentIndices(in: interleavedChildren).map(\.index), [0, 2])
+
+        let host = makeHost()
+        let interleavedRow = Self.makeNode("row", id: "interleaved", props: ["link": "thread"], children: interleavedChildren)
+        XCTAssertNotNil(render(NodeView(node: interleavedRow, route: host.root, host: host)))
+
+        // Classification checks for linked two-text, plain inbox, styled card inbox, and general fallback.
+        let twoTextRow = Self.makeNode("row", id: "r1", props: ["link": "letter"], children: [
+            Self.makeNode("text", text: "Person", props: ["style": "headline", "lines": "1"]),
+            Self.makeNode("text", text: "Subject", props: ["tone": "secondary", "lines": "2"]),
+        ])
+        XCTAssertEqual(FastListNode.classifyVertical([twoTextRow], theme: .system), .linkedTwoTextRows)
+
+        let plainInboxRow = Self.makeNode("row", id: "m1", props: ["link": "thread"], children: [
+            Self.makeNode("stack", props: ["axis": "horizontal"], children: [
+                Self.makeNode("image", text: "unread", props: ["tone": "accent"]),
+                Self.makeNode("text", text: "Person", props: ["style": "headline", "lines": "1"]),
+                Self.makeNode("spacer"),
+                Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["style": "caption", "tone": "secondary"]),
+            ]),
+            Self.makeNode("text", text: "Subject", props: ["lines": "1"]),
+            Self.makeNode("text", text: "Preview", props: ["style": "subheadline", "tone": "secondary", "lines": "2"]),
+            Self.makeNode("swipe", text: "Archive", action: "archive", props: ["role": "destructive", "image": "archive"]),
+        ])
+        XCTAssertEqual(FastListNode.classifyVertical([plainInboxRow], theme: .system), .linkedHeaderTwoBodySwipeRows)
+
+        let styledInboxRow = Self.makeNode("row", id: "s1", props: ["link": "thread", "with": "padding 10\nbackground surface\ncorner 12\nopacity 0.85"], children: [
+            Self.makeNode("stack", props: ["axis": "horizontal"], children: [
+                Self.makeNode("image", text: "unread", props: ["with": "color accent"]),
+                Self.makeNode("text", text: "Person", props: ["with": "font headline\ncolor ink\nlines 1"]),
+                Self.makeNode("spacer"),
+                Self.makeNode("text", text: "Support", props: ["with": "font caption2\nbold\ncolor white\npadding-x 6\npadding-y 2\nbackground tint\ncorner 6"]),
+                Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["with": "font caption\ncolor muted\nmonospaced"]),
+            ]),
+            Self.makeNode("text", text: "Subject", props: ["with": "font subheadline\nweight semibold\nlines 1"]),
+            Self.makeNode("text", text: "Preview", props: ["with": "color secondary\nopacity 0.9\nlines 2"]),
+            Self.makeNode("swipe", text: "Archive", action: "archive", props: ["role": "destructive", "image": "archive"]),
+        ])
+        XCTAssertEqual(FastListNode.classifyVertical([styledInboxRow], theme: .system), .styledCardHeaderTwoBodySwipeRows)
+
+        // Explicit child id or motion modifier or stateful child must force .general fallback.
+        let keyedChildRow = Self.makeNode("row", id: "r2", props: ["link": "letter"], children: [
+            Self.makeNode("text", id: "explicit", text: "Person"),
+            Self.makeNode("text", text: "Subject"),
+        ])
+        XCTAssertEqual(FastListNode.classifyVertical([keyedChildRow], theme: .system), .general)
+
+        let motionRow = Self.makeNode("row", id: "r3", props: ["link": "letter"], children: [
+            Self.makeNode("text", text: "Person", props: ["with": "enter fade"]),
+            Self.makeNode("text", text: "Subject"),
+        ])
+        XCTAssertEqual(FastListNode.classifyVertical([motionRow], theme: .system), .general)
+
+        // Mixed list falls back to .general cleanly.
+        XCTAssertEqual(FastListNode.classifyVertical([plainInboxRow, twoTextRow], theme: .system), .general)
+        XCTAssertNotNil(render(NodeView(node: Self.makeNode("stack", children: [plainInboxRow, styledInboxRow, interleavedRow]), route: host.root, host: host)))
+    }
+
+    @MainActor
+    func testFastPathVisualParityAcrossSystemCoraAndCustomFontThemes() throws {
+        let host = makeHost()
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        utc.locale = Locale(identifier: "en_US")
+        let epoch = Moment.dayEpoch(now: try XCTUnwrap(Moment.date("2026-11-20T12:00:00Z")), calendar: utc)
+
+        var customFontTheme = Theme.cora
+        customFontTheme.titleFont = "Georgia-Bold"
+        customFontTheme.uiFont = "HelveticaNeue"
+        customFontTheme.readingFont = "Georgia"
+
+        let themes: [(String, Theme)] = [
+            ("system", .system),
+            ("cora", .cora),
+            ("customFont", customFontTheme),
+        ]
+
+        let plainRow = Self.makeNode("row", id: "m1", params: ["thread": "m1"], props: ["link": "thread"], children: [
+            Self.makeNode("stack", props: ["axis": "horizontal"], children: [
+                Self.makeNode("image", text: "unread", props: ["tone": "accent"]),
+                Self.makeNode("text", text: "Sam Ortiz", props: ["style": "headline", "lines": "1"]),
+                Self.makeNode("spacer"),
+                Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["style": "caption", "tone": "secondary"]),
+            ]),
+            Self.makeNode("text", text: "Quarterly update", props: ["lines": "1"]),
+            Self.makeNode("text", text: "Preview text for parity check", props: ["style": "subheadline", "tone": "secondary", "lines": "2"]),
+            Self.makeNode("swipe", text: "Archive", action: "archive", args: ["id": "m1"], props: ["role": "destructive", "image": "archive"]),
+        ])
+
+        let styledRow = Self.makeNode("row", id: "s1", params: ["thread": "s1"], props: ["link": "thread", "with": "padding 10\nbackground surface\ncorner 12\nopacity 0.85"], children: [
+            Self.makeNode("stack", props: ["axis": "horizontal"], children: [
+                Self.makeNode("image", text: "unread", props: ["with": "color accent"]),
+                Self.makeNode("text", text: "Sam Ortiz", props: ["with": "font headline\ncolor ink\nlines 1"]),
+                Self.makeNode("spacer"),
+                Self.makeNode("text", text: "Support", props: ["with": "font caption2\nbold\ncolor white\npadding-x 6\npadding-y 2\nbackground tint\ncorner 6"]),
+                Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["with": "font caption\ncolor muted\nmonospaced"]),
+            ]),
+            Self.makeNode("text", text: "Quarterly update", props: ["with": "font subheadline\nweight semibold\nlines 1"]),
+            Self.makeNode("text", text: "Preview text for parity check", props: ["with": "color secondary\nopacity 0.9\nlines 2"]),
+            Self.makeNode("swipe", text: "Archive", action: "archive", args: ["id": "s1"], props: ["role": "destructive", "image": "archive"]),
+        ])
+
+        let twoTextRow = Self.makeNode("row", id: "r1", params: ["id": "1"], props: ["link": "letter"], children: [
+            Self.makeNode("text", text: "Sam Ortiz", props: ["style": "headline", "lines": "1"]),
+            Self.makeNode("text", text: "Quarterly update", props: ["tone": "secondary", "lines": "2"]),
+        ])
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 140), styleMask: [.titled], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        let hosting = NSHostingView(rootView: AnyView(EmptyView()))
+        hosting.frame = NSRect(x: 0, y: 0, width: 390, height: 140)
+        window.contentView = hosting
+
+        func hostedPixels(_ node: Node, theme: Theme) -> Data? {
+            hosting.rootView = AnyView(
+                NodeView(node: node, route: host.root, host: host, dateEpoch: epoch)
+                    .buttonStyle(.plain)
+                    .environment(\.colorScheme, .light)
+                    .environment(\.theme, theme)
+                    .frame(width: 390, height: 140)
+                    .background(Color.white)
+            )
+            return snapshotBitmap(hosting)
+        }
+
+        for (label, theme) in themes {
+            // Force generic ForEach path via an explicit child id on the first child while keeping identical visual structure.
+            var genericPlainChildren = plainRow.children
+            genericPlainChildren[0] = Self.makeNode("stack", id: "k0", props: genericPlainChildren[0].props, children: genericPlainChildren[0].children)
+            let genericPlainRow = Self.makeNode("row", id: plainRow.id, params: plainRow.params, props: plainRow.props, children: genericPlainChildren)
+
+            var genericStyledChildren = styledRow.children
+            genericStyledChildren[0] = Self.makeNode("stack", id: "k0", props: genericStyledChildren[0].props, children: genericStyledChildren[0].children)
+            let genericStyledRow = Self.makeNode("row", id: styledRow.id, params: styledRow.params, props: styledRow.props, children: genericStyledChildren)
+
+            var genericTwoTextChildren = twoTextRow.children
+            genericTwoTextChildren[0] = Self.makeNode("text", id: "k0", text: genericTwoTextChildren[0].text, props: genericTwoTextChildren[0].props)
+            let genericTwoTextRow = Self.makeNode("row", id: twoTextRow.id, params: twoTextRow.params, props: twoTextRow.props, children: genericTwoTextChildren)
+
+            let fastPlainStack = Self.makeNode("stack", children: [plainRow])
+            let genericPlainStack = Self.makeNode("stack", children: [genericPlainRow])
+            XCTAssertEqual(FastListNode.classifyVertical(fastPlainStack.children, theme: theme), .linkedHeaderTwoBodySwipeRows)
+            XCTAssertEqual(FastListNode.classifyVertical(genericPlainStack.children, theme: theme), .general)
+            XCTAssertEqual(
+                try XCTUnwrap(hostedPixels(fastPlainStack, theme: theme)),
+                try XCTUnwrap(hostedPixels(genericPlainStack, theme: theme)),
+                "FastInboxRowView must match generic NodeBodyView pixel-for-pixel under \(label) theme"
+            )
+
+            let badgedProps = ["link": "thread", "with": "padding 10\nbackground surface\ncorner 12\nbadge 1"]
+            let fastBadgedStack = Self.makeNode("stack", children: [Self.makeNode("row", id: "s1", params: styledRow.params, props: badgedProps, children: styledRow.children)])
+            let genericBadgedStack = Self.makeNode("stack", children: [Self.makeNode("row", id: "s1", params: styledRow.params, props: badgedProps, children: genericStyledRow.children)])
+            XCTAssertEqual(FastListNode.classifyVertical(fastBadgedStack.children, theme: theme), .styledCardHeaderTwoBodySwipeRows)
+            XCTAssertEqual(FastListNode.classifyVertical(genericBadgedStack.children, theme: theme), .general)
+            let fastBadgedPixels = try XCTUnwrap(hostedPixels(fastBadgedStack, theme: theme))
+            let genericBadgedPixels = try XCTUnwrap(hostedPixels(genericBadgedStack, theme: theme))
+            XCTAssertEqual(
+                fastBadgedPixels,
+                genericBadgedPixels,
+                "FastStyledInboxRowView (card + badge) must match generic NodeBodyView pixel-for-pixel under \(label) theme"
+            )
+
+            let fastStyledStack = Self.makeNode("stack", children: [styledRow])
+            let genericStyledStack = Self.makeNode("stack", children: [genericStyledRow])
+            XCTAssertEqual(FastListNode.classifyVertical(fastStyledStack.children, theme: theme), .styledCardHeaderTwoBodySwipeRows)
+            XCTAssertEqual(FastListNode.classifyVertical(genericStyledStack.children, theme: theme), .general)
+            let fastStyledPixels = try XCTUnwrap(hostedPixels(fastStyledStack, theme: theme))
+            let genericStyledPixels = try XCTUnwrap(hostedPixels(genericStyledStack, theme: theme))
+            XCTAssertNotEqual(fastStyledPixels, fastBadgedPixels, "Row opacity 0.85 must visibly affect rendered pixels under \(label) theme")
+            let repFast = try XCTUnwrap(NSBitmapImageRep(data: fastStyledPixels))
+            let repGeneric = try XCTUnwrap(NSBitmapImageRep(data: genericStyledPixels))
+            XCTAssertEqual(repFast.pixelsWide, repGeneric.pixelsWide)
+            XCTAssertEqual(repFast.pixelsHigh, repGeneric.pixelsHigh)
+            let ptrFast = try XCTUnwrap(repFast.bitmapData)
+            let ptrGeneric = try XCTUnwrap(repGeneric.bitmapData)
+            let total = repFast.bytesPerRow * repFast.pixelsHigh
+            var maxDelta = 0
+            for i in 0..<total {
+                let d = abs(Int(ptrFast[i]) - Int(ptrGeneric[i]))
+                if d > maxDelta { maxDelta = d }
+            }
+            XCTAssertLessThanOrEqual(maxDelta, 10, "FastStyledInboxRowView (opacity 0.85) must match generic NodeBodyView within compositing rounding under \(label) theme")
+
+            let fastTwoTextStack = Self.makeNode("stack", children: [twoTextRow])
+            let genericTwoTextStack = Self.makeNode("stack", children: [genericTwoTextRow])
+            XCTAssertEqual(FastListNode.classifyVertical(fastTwoTextStack.children, theme: theme), .linkedTwoTextRows)
+            XCTAssertEqual(FastListNode.classifyVertical(genericTwoTextStack.children, theme: theme), .general)
+            XCTAssertEqual(
+                try XCTUnwrap(hostedPixels(fastTwoTextStack, theme: theme)),
+                try XCTUnwrap(hostedPixels(genericTwoTextStack, theme: theme)),
+                "FastTwoTextLinkedRowView must match generic NodeBodyView pixel-for-pixel under \(label) theme"
+            )
+        }
+    }
+
+    @MainActor
+    private func snapshotBitmap(_ view: NSView) -> Data? {
+        view.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        view.layoutSubtreeIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return nil }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    @MainActor
+    func testHostedFastInboxRowsRedrawInPlaceOnContentThemeAndMomentEpochChanges() throws {
+        let host = makeHost()
+        var utcUS = Calendar(identifier: .gregorian)
+        utcUS.timeZone = TimeZone(identifier: "UTC")!
+        utcUS.locale = Locale(identifier: "en_US")
+        var utcFR = utcUS
+        utcFR.locale = Locale(identifier: "fr_FR")
+
+        let sameDayEpoch = Moment.dayEpoch(now: try XCTUnwrap(Moment.date("2026-11-19T12:00:00Z")), calendar: utcUS)
+        let nextDayEpoch = Moment.dayEpoch(now: try XCTUnwrap(Moment.date("2026-11-20T12:00:00Z")), calendar: utcUS)
+        let frenchNextDayEpoch = Moment.dayEpoch(now: try XCTUnwrap(Moment.date("2026-11-20T12:00:00Z")), calendar: utcFR)
+
+        func makeInboxStack(subject: String, styled: Bool) -> Node {
+            if styled {
+                return Self.makeNode("stack", children: [
+                    Self.makeNode("row", id: "s1", params: ["thread": "s1"], props: ["link": "thread", "with": "padding 10\nbackground surface\ncorner 12\nopacity 0.85"], children: [
+                        Self.makeNode("stack", props: ["axis": "horizontal"], children: [
+                            Self.makeNode("image", text: "unread", props: ["with": "color accent"]),
+                            Self.makeNode("text", text: "Sam Ortiz", props: ["with": "font headline\ncolor ink\nlines 1"]),
+                            Self.makeNode("spacer"),
+                            Self.makeNode("text", text: "Support", props: ["with": "font caption2\nbold\ncolor white\npadding-x 6\npadding-y 2\nbackground tint\ncorner 6"]),
+                            Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["with": "font caption\ncolor muted\nmonospaced"]),
+                        ]),
+                        Self.makeNode("text", text: subject, props: ["with": "font subheadline\nweight semibold\nlines 1"]),
+                        Self.makeNode("text", text: "Preview text", props: ["with": "color secondary\nopacity 0.9\nlines 2"]),
+                        Self.makeNode("swipe", text: "Archive", action: "archive", props: ["role": "destructive", "image": "archive"]),
+                    ]),
+                ])
+            }
+            return Self.makeNode("stack", children: [
+                Self.makeNode("row", id: "m1", params: ["thread": "m1"], props: ["link": "thread"], children: [
+                    Self.makeNode("stack", props: ["axis": "horizontal"], children: [
+                        Self.makeNode("image", text: "unread", props: ["tone": "accent"]),
+                        Self.makeNode("text", text: "Sam Ortiz", props: ["style": "headline", "lines": "1"]),
+                        Self.makeNode("spacer"),
+                        Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["style": "caption", "tone": "secondary"]),
+                    ]),
+                    Self.makeNode("text", text: subject, props: ["lines": "1"]),
+                    Self.makeNode("text", text: "Preview text", props: ["style": "subheadline", "tone": "secondary", "lines": "2"]),
+                    Self.makeNode("swipe", text: "Archive", action: "archive", props: ["role": "destructive", "image": "archive"]),
+                ]),
+            ])
+        }
+
+        for (label, styled) in [("plain inbox", false), ("styled inbox", true)] {
+            let firstTree = makeInboxStack(subject: "Initial subject", styled: styled)
+            let updatedTree = makeInboxStack(subject: "Updated subject with new content", styled: styled)
+
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 160), styleMask: [.titled], backing: .buffered, defer: false)
+            defer { window.orderOut(nil) }
+            let hosting = NSHostingView(rootView: AnyView(
+                NodeView(node: firstTree, route: host.root, host: host, dateEpoch: sameDayEpoch)
+                    .buttonStyle(.plain)
+                    .environment(\.colorScheme, .light)
+                    .environment(\.theme, .system)
+                    .frame(width: 390, height: 160)
+                    .background(Color.white)
+            ))
+            hosting.frame = NSRect(x: 0, y: 0, width: 390, height: 160)
+            window.contentView = hosting
+
+            let snapInitial = try XCTUnwrap(snapshotBitmap(hosting))
+
+            // 1. In-place content redraw (subject changes while header/date/swipe stay equal).
+            hosting.rootView = AnyView(
+                NodeView(node: updatedTree, route: host.root, host: host, dateEpoch: sameDayEpoch)
+                    .buttonStyle(.plain)
+                    .environment(\.colorScheme, .light)
+                    .environment(\.theme, .system)
+                    .frame(width: 390, height: 160)
+                    .background(Color.white)
+            )
+            let snapUpdated = try XCTUnwrap(snapshotBitmap(hosting))
+            XCTAssertNotEqual(snapInitial, snapUpdated, "\(label): in-place content change must redraw")
+
+            // 2. In-place Moment.Epoch redraw across midnight (identical Node, new dateEpoch).
+            hosting.rootView = AnyView(
+                NodeView(node: updatedTree, route: host.root, host: host, dateEpoch: nextDayEpoch)
+                    .buttonStyle(.plain)
+                    .environment(\.colorScheme, .light)
+                    .environment(\.theme, .system)
+                    .frame(width: 390, height: 160)
+                    .background(Color.white)
+            )
+            let snapNextDay = try XCTUnwrap(snapshotBitmap(hosting))
+            XCTAssertNotEqual(snapUpdated, snapNextDay, "\(label): Moment.Epoch midnight transition must redraw .equatable() header")
+
+            // 3. In-place Moment.Epoch locale transition.
+            hosting.rootView = AnyView(
+                NodeView(node: updatedTree, route: host.root, host: host, dateEpoch: frenchNextDayEpoch)
+                    .buttonStyle(.plain)
+                    .environment(\.colorScheme, .light)
+                    .environment(\.theme, .system)
+                    .frame(width: 390, height: 160)
+                    .background(Color.white)
+            )
+            let snapFrench = try XCTUnwrap(snapshotBitmap(hosting))
+            XCTAssertNotEqual(snapNextDay, snapFrench, "\(label): Moment.Epoch locale transition must redraw .equatable() header")
+
+            // 4. In-place Theme change (.system -> .cora).
+            hosting.rootView = AnyView(
+                NodeView(node: updatedTree, route: host.root, host: host, dateEpoch: frenchNextDayEpoch)
+                    .buttonStyle(.plain)
+                    .environment(\.colorScheme, .light)
+                    .environment(\.theme, .cora)
+                    .frame(width: 390, height: 160)
+                    .background(Color.white)
+            )
+            let snapCora = try XCTUnwrap(snapshotBitmap(hosting))
+            XCTAssertNotEqual(snapFrench, snapCora, "\(label): Theme change must redraw .equatable() rows")
+        }
+    }
+
+    @MainActor
+    func testLineLimitPrecedenceAndMotionStyledDateParity() throws {
+        let host = makeHost()
+        let longText = Array(repeating: "SwiftUI wraps long text across many lines", count: 10).joined(separator: " ")
+
+        func measuredHeight(_ node: Node) -> CGFloat {
+            let hosting = NSHostingView(
+                rootView: NodeView(node: node, route: host.root, host: host)
+                    .frame(width: 140, alignment: .topLeading)
+                    .environment(\.theme, .system)
+            )
+            hosting.frame = NSRect(x: 0, y: 0, width: 140, height: 1000)
+            hosting.layoutSubtreeIfNeeded()
+            return hosting.fittingSize.height
+        }
+
+        // 1. Unconsumed outer `lines 1` must not be clobbered by an inner `.lineLimit(nil)`.
+        let oneLine = measuredHeight(Self.makeNode("text", text: longText, props: ["with": "lines 1\npadding 8"]))
+        let unlimited = measuredHeight(Self.makeNode("text", text: longText, props: ["with": "padding 8"]))
+        XCTAssertLessThan(oneLine * 2, unlimited, "fixture must wrap across multiple lines when unlimited")
+
+        let paddingThenLines = measuredHeight(Self.makeNode("text", text: longText, props: ["with": "padding 8\nlines 1"]))
+        let colorPaddingLines = measuredHeight(Self.makeNode("text", text: longText, props: ["with": "color secondary\npadding 8\nlines 1"]))
+        let motionLines = measuredHeight(Self.makeNode("text", text: longText, props: ["with": "enter fade\nlines 1"]))
+        XCTAssertEqual(paddingThenLines, oneLine, accuracy: 2.0, "padding 8 + lines 1 must stay single-line")
+        XCTAssertEqual(colorPaddingLines, oneLine, accuracy: 2.0, "color secondary + padding 8 + lines 1 must stay single-line")
+        XCTAssertLessThan(motionLines, unlimited * 0.5, "motion-styled text with lines 1 must stay single-line")
+
+        // 2. Opacity-tail `lines` preserves SwiftUI inner-wins precedence (inner `lines 2` beats outer `lines 1` / `lines none`).
+        let plainOneLine = measuredHeight(Self.makeNode("text", text: longText, props: ["with": "color secondary\nlines 1\nopacity 0.9"]))
+        let plainTwoLines = measuredHeight(Self.makeNode("text", text: longText, props: ["with": "color secondary\nlines 2\nopacity 0.9"]))
+        let innerTwoOuterOne = measuredHeight(Self.makeNode("text", text: longText, props: ["with": "color secondary\nlines 2\nopacity 0.9\nlines 1"]))
+        let innerTwoOuterNone = measuredHeight(Self.makeNode("text", text: longText, props: ["with": "color secondary\nlines 2\nopacity 0.9\nlines none"]))
+        XCTAssertGreaterThan(plainTwoLines, plainOneLine + 5.0)
+        XCTAssertEqual(innerTwoOuterOne, plainTwoLines, accuracy: 2.0, "inner lines 2 must win over outer lines 1 in opacity tail")
+        XCTAssertEqual(innerTwoOuterNone, plainTwoLines, accuracy: 2.0, "inner lines 2 must win over outer lines none in opacity tail")
+
+        // Same inner-wins check through FastLeaf.textOrOpacity inside a styled inbox row.
+        let context = RenderContext(route: host.root, host: host, first: false, idle: false, styled: "", renderTheme: .system)
+        let fastInnerTwoOuterOne = NSHostingView(
+            rootView: FastLeaf.textOrOpacity(
+                Self.makeNode("text", text: longText, props: ["with": "color secondary\nlines 2\nopacity 0.9\nlines 1"]),
+                context: context
+            )
+            .frame(width: 140, alignment: .topLeading)
+            .environment(\.theme, .system)
+        )
+        fastInnerTwoOuterOne.frame = NSRect(x: 0, y: 0, width: 140, height: 1000)
+        fastInnerTwoOuterOne.layoutSubtreeIfNeeded()
+        XCTAssertEqual(fastInnerTwoOuterOne.fittingSize.height, plainTwoLines, accuracy: 2.0, "FastLeaf.textOrOpacity must preserve inner-wins lineLimit")
+
+        // 3. inheritedLineLimit uses forward (innermost-wins) order.
+        XCTAssertEqual(ModifiedLeafStyle.inheritedLineLimit(from: ParsedStyle.of("lines 1\nlines 3"), current: nil), 1)
+        XCTAssertNil(ModifiedLeafStyle.inheritedLineLimit(from: ParsedStyle.of("lines none\nlines 2"), current: 4))
+        let stackedOneThenThree = measuredHeight(Self.makeNode("stack", props: ["with": "lines 1\nlines 3"], children: [
+            Self.makeNode("text", text: longText),
+        ]))
+        let stackedOne = measuredHeight(Self.makeNode("stack", props: ["with": "lines 1"], children: [
+            Self.makeNode("text", text: longText),
+        ]))
+        XCTAssertEqual(stackedOneThenThree, stackedOne, accuracy: 2.0, "parent stack lines 1 + lines 3 must propagate inner limit 1")
+
+        // 4. Motion-styled date respects parsedWith font and color overrides.
+        let epoch = Moment.dayEpoch(now: Date(timeIntervalSince1970: 1_794_600_000), calendar: Calendar(identifier: .gregorian))
+        let plainDate = Self.makeNode("date", text: "2026-11-12T10:15:00Z")
+        let styledDate = Self.makeNode("date", text: "2026-11-12T10:15:00Z", props: ["with": "font caption\ncolor accent"])
+        let motionDate = Self.makeNode("date", text: "2026-11-12T10:15:00Z", props: ["with": "enter fade\nfont caption\ncolor accent"])
+        let renderDate = { (node: Node) -> Data? in
+            let hosting = NSHostingView(
+                rootView: NodeView(node: node, route: host.root, host: host, dateEpoch: epoch)
+                    .environment(\.colorScheme, .light)
+                    .environment(\.theme, .system)
+                    .frame(width: 160, height: 40)
+                    .background(Color.white)
+            )
+            hosting.frame = NSRect(x: 0, y: 0, width: 160, height: 40)
+            hosting.layoutSubtreeIfNeeded()
+            return self.snapshotBitmap(hosting)
+        }
+        let plainSnap = try XCTUnwrap(renderDate(plainDate))
+        let styledSnap = try XCTUnwrap(renderDate(styledDate))
+        let motionSnap = try XCTUnwrap(renderDate(motionDate))
+        XCTAssertNotEqual(plainSnap, styledSnap)
+        XCTAssertEqual(motionSnap, styledSnap, "motion-styled date must apply font and color overrides instead of stamping default body/ink")
     }
     #endif
 }
