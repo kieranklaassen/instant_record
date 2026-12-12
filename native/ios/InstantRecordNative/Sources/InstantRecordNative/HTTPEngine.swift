@@ -8,6 +8,7 @@ import Foundation
 public final class HTTPEngine: Engine {
     private let server: String
     private let exchange: (String) -> String
+    private let lock = NSLock()
     private var problem = ""
 
     /// `server` is where the gem's engine is mounted, such as
@@ -17,7 +18,7 @@ public final class HTTPEngine: Engine {
     }
 
     init(server: String, exchange: @escaping (String) -> String) {
-        var trimmed = server
+        var trimmed = server.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasSuffix("/") { trimmed.removeLast() }
         self.server = trimmed
         self.exchange = exchange
@@ -27,7 +28,7 @@ public final class HTTPEngine: Engine {
     public func boot(database: String) -> Bool { true }
     public func open(database: String) -> Bool { true }
     public func notice() -> String { "" }
-    public func error() -> String { problem }
+    public func error() -> String { lock.withLock { problem } }
     public func onExchange(_ answer: @escaping (String) -> String) {}
 
     public func call(_ entry: String, _ input: String) -> String? {
@@ -36,16 +37,18 @@ public final class HTTPEngine: Engine {
         let reply = Reply(exchange("POST \(server)/native/\(entry)\n\(input)"))
         // An action answers with no content, a render with the screen.
         if reply.ok {
-            problem = ""
+            lock.withLock { problem = "" }
             return reply.body
         }
+        let message: String
         if reply.status == 0 {
-            problem = "The server at \(server) did not answer."
+            message = "The server at \(server) did not answer."
         } else if reply.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            problem = "The server at \(server) answered \(reply.status)."
+            message = "The server at \(server) answered \(reply.status)."
         } else {
-            problem = reply.body
+            message = reply.body
         }
+        lock.withLock { problem = message }
         return nil
     }
 }

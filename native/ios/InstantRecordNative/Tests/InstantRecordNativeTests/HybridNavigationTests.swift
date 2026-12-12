@@ -60,4 +60,24 @@ final class HybridNavigationTests: XCTestCase {
             XCTAssertFalse(site.owns(URL(string: candidate)!), "HybridSite.owns must reject \(candidate) against non-HTTP server")
         }
     }
+
+    func testMethodAboutBlankAndExternalSchemesAreCaseInsensitive() {
+        for method in ["GET", "get", "Get"] {
+            XCTAssertEqual(decide("https://elsewhere.test/", method: method), .outside, method)
+        }
+        for method in ["POST", "post", "Post", "put", "delete"] {
+            XCTAssertEqual(decide("https://elsewhere.test/", method: method), .refuse, method)
+        }
+
+        for blank in ["about:blank", "ABOUT:BLANK", "About:Blank"] {
+            XCTAssertEqual(decide(blank), .stay, blank)
+        }
+        for nonBlank in ["about:settings", "about:blank?x=1", "about:srcdoc"] {
+            XCTAssertEqual(decide(nonBlank), .refuse, nonBlank)
+        }
+
+        for external in ["MAILTO:a@b.c", "TEL:123", "SMS:123", "FaceTime:a@b.c"] {
+            XCTAssertEqual(decide(external), .outside, external)
+        }
+    }
 }

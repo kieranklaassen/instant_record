@@ -27,6 +27,7 @@ final class StreamClient {
     private let feed: @Sendable (String, AppHost.Store) async -> Void
     private let session: URLSession
     private let sleep: @Sendable (UInt64) async throws -> Void
+    private let lock = NSLock()
     private var task: Task<Void, Never>?
 
     /// `address` is where to ask from the app's present cursor and the
@@ -57,26 +58,57 @@ final class StreamClient {
     }
 
     deinit {
-        task?.cancel()
+        stop()
         session.invalidateAndCancel()
     }
 
     func start() {
-        guard task == nil else { return }
-        task = Task { [requests, address, feed, session, sleep] in
-            await Self.follow(
-                requests: requests,
-                address: address,
-                feed: feed,
-                session: session,
-                sleep: sleep
-            )
+        lock.withLock {
+            guard task == nil else { return }
+            task = Task { [requests, address, feed, session, sleep] in
+                await Self.follow(
+                    requests: requests,
+                    address: address,
+                    feed: feed,
+                    session: session,
+                    sleep: sleep
+                )
+            }
         }
     }
 
     func stop() {
-        task?.cancel()
-        task = nil
+        let running = lock.withLock { () -> Task<Void, Never>? in
+            let current = task
+            task = nil
+            return current
+        }
+        running?.cancel()
+    }
+
+    static func exchange(address: String, headers: [String: String]) -> String? {
+        guard !address.isEmpty, isHeaderValue(address) else { return nil }
+        let lines = headers
+            .filter { isHeaderName($0.key) && isHeaderValue($0.value) }
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key): \($0.value)" }
+        let headerBlock = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n\n"
+        return "GET \(address)\n\(headerBlock)"
+    }
+
+    private static func isHeaderName(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || b == 0x21 || b == 0x23 || b == 0x24 || b == 0x25 || b == 0x26
+                || b == 0x27 || b == 0x2A || b == 0x2B || b == 0x2D || b == 0x2E
+                || b == 0x5E || b == 0x5F || b == 0x60 || b == 0x7C || b == 0x7E
+        }
+    }
+
+    private static func isHeaderValue(_ text: String) -> Bool {
+        text.utf8.allSatisfy { $0 != 0x0D && $0 != 0x0A && $0 != 0x00 }
     }
 
     private static func follow(
@@ -94,12 +126,13 @@ final class StreamClient {
                     continue
                 }
                 if Task.isCancelled { return }
-                let headerBlock = store.headers.isEmpty ? "" : store.headers.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: "\n") + "\n\n"
-                guard let request = requests.request("GET " + address + "\n" + headerBlock) else {
+                guard let rawExchange = exchange(address: address, headers: store.headers),
+                      let request = requests.request(rawExchange) else {
                     try await sleep(1_000_000_000)
                     continue
                 }
                 let (bytes, response) = try await session.bytes(for: request)
+                if Task.isCancelled { return }
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                     throw URLError(.badServerResponse)
                 }
@@ -109,8 +142,10 @@ final class StreamClient {
                     if Task.isCancelled { return }
                     if let event = decoder.append(byte) {
                         await feed(event, store)
+                        if Task.isCancelled { return }
                     }
                 }
+                if Task.isCancelled { return }
                 try await sleep(1_000_000_000)
             } catch is CancellationError {
                 return

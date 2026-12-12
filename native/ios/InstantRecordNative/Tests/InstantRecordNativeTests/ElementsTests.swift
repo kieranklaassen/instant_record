@@ -84,6 +84,12 @@ final class ElementsTests: XCTestCase {
         }
     }
 
+    func testColorHexClampsNonFiniteAndOutOfRangeComponentsSafely() {
+        XCTAssertEqual(Color(red: .nan, green: .nan, blue: .nan).hex, "#000000")
+        XCTAssertEqual(Color(red: .infinity, green: -.infinity, blue: 0.5).hex, "#FF0080")
+        XCTAssertEqual(Color(red: 1.5, green: -0.5, blue: 0.0).hex, "#FF0000")
+    }
+
     // MARK: - URL.web
 
     func testURLWebAcceptsHTTPAndHTTPSAndRejectsUnsafeSchemes() {
@@ -101,10 +107,23 @@ final class ElementsTests: XCTestCase {
             "tel:12345",
             "instant-record://app/orders",
             "/relative/path",
+            "http:",
+            "https:",
+            "http://",
+            "https://",
+            "https:///path-only",
         ] {
             XCTAssertNil(URL(string: rejected)?.web, "Expected nil for \(rejected)")
         }
         XCTAssertNil(URL(string: "")?.web)
+
+        let base = URL(string: "https://example.com/app/")!
+        XCTAssertEqual(URL.web("  /images/logo.png  ", relativeTo: base)?.absoluteString, "https://example.com/images/logo.png")
+        XCTAssertEqual(URL.web("  https://cdn.example.com/a.png\n")?.absoluteString, "https://cdn.example.com/a.png")
+        XCTAssertNil(URL.web("   ", relativeTo: base))
+        XCTAssertNil(URL.web("/images/logo.png", relativeTo: nil))
+        XCTAssertNil(URL.web("/images/logo.png", relativeTo: URL(string: "file:///tmp/")!))
+        XCTAssertNil(URL.web("http:///no-host", relativeTo: base))
     }
 
     // MARK: - ElementView.written
@@ -206,9 +225,14 @@ final class ElementsTests: XCTestCase {
             node("stepper", text: "Qty", props: ["name": "qty", "min": "10", "max": "3", "step": "nan", "value": "nan"]),
             node("stepper", text: "QtyInf", props: ["name": "qty2", "min": "0", "max": "5", "step": "1", "value": "inf"]),
             node("progress", text: "Indeterminate"),
+            node("progress", text: "WhitespaceIndeterminate", props: ["value": "   \n"]),
+            node("progress", text: "WhitespacePadded", props: ["value": " 5 ", "total": " 10 "]),
             node("progress", text: "Clamped", props: ["value": "nan", "total": "-5"]),
             node("progress", text: "Over", props: ["value": "99", "total": "10"]),
             node("gauge", text: "Speed", props: ["value": "inf", "total": "0"]),
+            node("gauge", text: "Padded", props: ["value": " 3 ", "total": " 10 "]),
+            node("video", props: ["url": "file:///etc/passwd"]),
+            node("video", props: ["url": "https:///no-host.mp4"]),
             node("picker", text: "Empty"),
             node("picker", text: "Seg", props: ["style": "segmented", "value": "a"], children: [
                 node("option", text: "A", props: ["value": "a"]),

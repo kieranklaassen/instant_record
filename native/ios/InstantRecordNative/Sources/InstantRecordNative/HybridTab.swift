@@ -158,6 +158,17 @@ public final class HybridTab: NSObject, ObservableObject {
         site.owns(url) ? .stay : HybridNavigation.decide(url, server: server, mainFrame: mainFrame, method: method)
     }
 
+    private static let selectDirtyScript = """
+    const selectDirty = field => {
+      const options = [...field.options]
+      if (field.multiple) return options.some(option => option.selected !== option.defaultSelected)
+      const fallback = field.size > 1 ? null : (options.find(option => !option.disabled && !option.closest("optgroup")?.disabled) ?? null)
+      const initial = options.findLast(option => option.defaultSelected) ?? fallback
+      const current = field.selectedIndex >= 0 ? options[field.selectedIndex] : null
+      return current !== initial
+    }
+    """
+
     /// The app's data changed: a page drawn from it is drawn again in place.
     func recordsChanged() {
         // A release redraws its own pages, from its own database.
@@ -167,10 +178,11 @@ public final class HybridTab: NSObject, ObservableObject {
         }
         // Not under a form that is being filled in or sent: it would be lost.
         run("""
+        \(Self.selectDirtyScript)
         const event = new CustomEvent("instant-record:records-changed", { cancelable: true })
         const fields = [...document.querySelectorAll("input, textarea, select")].filter(field => field.type !== "hidden")
         const filled = fields.some(field => field.type === "checkbox" || field.type === "radio" ? field.checked !== field.defaultChecked :
-          field.options ? [...field.options].some(option => option.selected !== option.defaultSelected && field.multiple) : field.value !== field.defaultValue)
+          field.options ? selectDirty(field) : field.value !== field.defaultValue)
         const busy = document.querySelector("[aria-busy=true]") || document.activeElement?.matches?.("input, textarea, select, [contenteditable]") || form
         if (window.dispatchEvent(event) && !busy && !filled) window.Turbo?.session?.refresh?.(location.href)
         """, ["form": signals?.form ?? false])
@@ -188,13 +200,14 @@ public final class HybridTab: NSObject, ObservableObject {
             guard await local.answer(URLRequest(url: url)).status < 500,
                   let self, self.isCommitted, self.navigationGeneration == generation, self.web.url == url else { return }
             self.run("""
+            \(Self.selectDirtyScript)
             const at = location.href
             const fields = () => [...document.querySelectorAll("input, textarea, select")].filter(field => !["hidden", "file", "password"].includes(field.type))
             const name = (field, n) => field.id ? "#" + field.id : (field.name || "") + ":" + n
             const chosen = field => field.options ? [...field.options].filter(option => option.selected).map(option => option.value) : null
             const said = fields().map((field, n) => ({ name: name(field, n), value: field.value, checked: field.checked, chosen: chosen(field),
               changed: field.type === "checkbox" || field.type === "radio" ? field.checked !== field.defaultChecked :
-                field.options ? [...field.options].some(option => option.selected !== option.defaultSelected) : field.value !== field.defaultValue })).filter(field => field.changed)
+                field.options ? selectDirty(field) : field.value !== field.defaultValue })).filter(field => field.changed)
             const inside = fields().indexOf(document.activeElement)
             const focused = inside < 0 ? null : name(document.activeElement, inside)
             const back = () => {
@@ -399,7 +412,7 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
         if mainFrame, pendingNavigation != nil, !userInitiated {
             return decisionHandler(.cancel)
         }
-        let method = action.request.httpMethod ?? "GET"
+        let method = (action.request.httpMethod ?? "GET").uppercased()
         switch decide(url, mainFrame: mainFrame, method: method) {
         case .stay:
             if url.scheme == LocalPages.scheme {
@@ -422,7 +435,7 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
 
     public func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         // decidePolicyFor has sent an address of another server outside.
-        guard let url = action.request.url, decide(url) == .stay else { return nil }
+        guard let url = action.request.url, decide(url, method: action.request.httpMethod ?? "GET") == .stay else { return nil }
         let userInitiated = Self.isUserInitiated(action.navigationType)
         guard pendingNavigation == nil || userInitiated else { return nil }
         if userInitiated { beginNavigation() }
@@ -436,6 +449,7 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
 
     // Before the page's images have come: it is already there to be tapped.
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let current = provisionalNavigation, current !== navigation { return }
         committedURL = webView.url
         provisionalNavigation = nil
         site.local?.committed(webView)
@@ -443,6 +457,7 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let current = provisionalNavigation, current !== navigation { return }
         if provisionalNavigation === navigation { provisionalNavigation = nil }
         failure = nil
         ended()
@@ -450,11 +465,13 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
     }
 
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if let current = provisionalNavigation, current !== navigation { return }
         if provisionalNavigation === navigation { provisionalNavigation = nil }
         failed(error)
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if let current = provisionalNavigation, current !== navigation { return }
         if provisionalNavigation === navigation { provisionalNavigation = nil }
         failed(error)
     }
@@ -485,6 +502,29 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
         #endif
     }
 
+    /// Ensures a WebKit dialog completion handler is called exactly once, even
+    /// when a presented alert is declined or dismissed without a button tap.
+    final class OnceAnswer: @unchecked Sendable {
+        private var fallback: (@MainActor @Sendable () -> Void)?
+
+        @MainActor
+        init(otherwise: @escaping @MainActor @Sendable () -> Void) {
+            self.fallback = otherwise
+        }
+
+        @MainActor
+        func answer(_ perform: () -> Void) {
+            guard fallback != nil else { return }
+            fallback = nil
+            perform()
+        }
+
+        deinit {
+            guard let fallback else { return }
+            Task { @MainActor in fallback() }
+        }
+    }
+
     #if os(iOS)
     public func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable () -> Void) {
         ask(message, [("OK", .default, { _ in completionHandler() })], otherwise: completionHandler)
@@ -500,15 +540,21 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
             otherwise: { completionHandler(nil) })
     }
 
-    // WebKit must be answered exactly once, also when nothing can be shown.
-    private func ask(_ message: String, field: String? = nil, _ choices: [(String, UIAlertAction.Style, (UIAlertController) -> Void)], otherwise: () -> Void) {
+    // WebKit must be answered exactly once, also when nothing can be shown or
+    // the alert is dismissed programmatically without tapping a button.
+    private func ask(_ message: String, field: String? = nil, _ choices: [(String, UIAlertAction.Style, (UIAlertController) -> Void)], otherwise: @escaping @MainActor @Sendable () -> Void) {
         var top = web.window?.rootViewController
-        while let next = top?.presentedViewController, !next.isBeingDismissed { top = next }
-        guard let top else { return otherwise() }
+        while let next = top?.presentedViewController { top = next }
+        guard !choices.isEmpty, let top, top.viewIfLoaded?.window != nil, !top.isBeingDismissed, !top.isBeingPresented, top.transitionCoordinator == nil else {
+            return otherwise()
+        }
+        let once = OnceAnswer(otherwise: otherwise)
         let panel = UIAlertController(title: nil, message: message, preferredStyle: .alert)
         if let field { panel.addTextField { $0.text = field } }
         for (title, style, answer) in choices {
-            panel.addAction(UIAlertAction(title: title, style: style) { [unowned panel] _ in answer(panel) })
+            panel.addAction(UIAlertAction(title: title, style: style) { [unowned panel] _ in
+                once.answer { answer(panel) }
+            })
         }
         top.present(panel, animated: true)
     }
