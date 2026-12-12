@@ -51,6 +51,9 @@ module InstantRecord
         line_height: "`normal`, `tight`, `loose`, `variable`, `multiple` with a positive factor, `exact` with positive points, or `leading` with a non-negative increase",
         detents: "one or more of `medium`, `large`, a fraction up to `1`, or a height in points",
         input_labels: "one or more labels with commas between",
+        custom_content: "a label and value with `:` between (such as `Author: Ada`)",
+        user_activity: "a reverse-DNS activity type (such as `com.example.view`), with an optional title after a space",
+        transform: "six numbers (`a b c d tx ty`) for an affine transform",
         web_url: "an `http` or `https` URL",
         curve: "`default`, `#{CURVES.join("`, `")}`, then seconds, bounce and `delay` with seconds",
         effects: "one or more of `#{EFFECTS.join("`, `")}`, or `none`",
@@ -116,6 +119,9 @@ module InstantRecord
         when :line_height then line_height?(value)
         when :detents then detents?(value)
         when :input_labels then input_labels?(value)
+        when :custom_content then custom_content?(value)
+        when :user_activity then user_activity?(value)
+        when :transform then transform?(value)
         when :web_url then web_url?(value)
         when :words then (style.words + [style.usual].compact).include?(value)
         when :curve then curve?(value)
@@ -209,9 +215,28 @@ module InstantRecord
         parts.any? && parts.all? { |one| DETENTS.include?(one) || (finite_number?(one) && one.to_f > 0) }
       end
 
+      REVERSE_DNS = /\A[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+\z/
+
       def input_labels?(value)
         parts = value.split(",", -1)
         parts.any? && parts.all? { |one| !one.strip.empty? }
+      end
+
+      def custom_content?(value)
+        label, detail = value.split(":", 2)
+        !detail.nil? && !label.strip.empty? && !detail.strip.empty?
+      end
+
+      def user_activity?(value)
+        return false if value.empty? || value.strip != value
+
+        type, title = value.split(" ", 2)
+        REVERSE_DNS.match?(type.to_s) && (title.nil? || !title.strip.empty?)
+      end
+
+      def transform?(value)
+        parts = value.split
+        parts.size == 6 && parts.all? { |one| finite_number?(one) }
       end
 
       def web_url?(value)
@@ -345,6 +370,7 @@ module InstantRecord
         add.call "Look", :words, "blend", words: "multiply screen overlay", usual: "normal"
         add.call "Look", :colors, "gradient"
         add.call "Look", :number, "rotate rotate-3d zoom"
+        add.call "Look", :transform, "transform"
         add.call "Look", :words, "rendering", words: "hierarchical palette multicolor", usual: "monochrome"
 
         add.call "Behaviour", :action, "tap long-press on-appear on-disappear on-rename"
@@ -388,6 +414,7 @@ module InstantRecord
 
         add.call "Spoken", :text, "label hint value id", optional: true
         add.call "Spoken", :input_labels, "input-labels", says: "for Voice Control"
+        add.call "Spoken", :custom_content, "custom-content", says: "extra detail VoiceOver reads on demand"
         add.call "Spoken", :none, "heading decorative"
 
         add.call "Typing", :words, "content-type", words: "name username password new-password code email phone url organization address city postcode country"
@@ -401,6 +428,7 @@ module InstantRecord
         add.call "Other", :text, "dialog-icon", optional: true, says: "on `alert` or `confirm`, an icon name or SF Symbol"
         add.call "Other", :text, "draggable"
         add.call "Other", :web_url, "navigation-document", says: "on `navigation`, the document URL for sharing and drag-and-drop"
+        add.call "Other", :user_activity, "user-activity", says: "advertises an `NSUserActivity` for Handoff while on show"
         add.call "Other", :text, "subtitle", says: "on `navigation`, from iOS 26 (macOS 11)"
         add.call "Other", :words, "scheme", words: "dark", usual: "light"
         add.call "Other", :none, "safe redacted private"

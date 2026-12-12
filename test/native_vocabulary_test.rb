@@ -20,6 +20,9 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     line_height: ["normal", "tight", "loose", "variable", "multiple 1.4", "exact 24", "leading 4", "leading 0"],
     detents: ["medium", "large", "medium large", "0.4", "1", "240", "0.5 medium 300 large"],
     input_labels: ["Save", "Save, Keep", "Save Changes, Store Draft"],
+    custom_content: ["Author: Ada", "Updated: 12:30 PM", "Status:Open"],
+    user_activity: ["com.example.view", "com.example.app.view-letter Night shift", "io.instantrecord.note_1 Draft #4"],
+    transform: ["1 0 0 1 0 0", "1 0.2 0 1 12 -6.5", "-1 0 0 1 .5 1e2"],
     web_url: ["https://example.com", "http://example.com/notes/1?a=1"],
     curve: ["spring", "spring 0.4 0.2 delay 0.1", "ease-in 1", "default", "delay 1"], effects: ["fade", "fade bottom", "none"], stagger: ["3", "3 0.08"], matched: ["hero", "hero follow"],
     phases: ["scale 1; scale 1.1 opacity 0.8"], frames: ["0.1 scale 1.3; 0.2 scale 1"], shown: ["open", "tab 2", "tab !2"],
@@ -34,6 +37,9 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     line_height: ["", "wide", "normal 2", "multiple 0", "multiple -1", "exact 0", "leading -2", "multiple nan", "exact 12 14"],
     detents: ["", "0", "-0.5", "small", "medium small", "nan"],
     input_labels: ["", "   ", ",", ", ,", "Save, ", ", Save", "Save,,Keep"],
+    custom_content: ["", "   ", "Author", ":", ": Value", "   : Value", "Author:", "Author:   "],
+    user_activity: ["", "   ", "view", ".com.example", "com..example", "com.example.", "com.example/bad", " com.example.view", "com.example.view ", "com.-bad.view"],
+    transform: ["", "1 0 0 1", "1 0 0 1 0 0 0", "1 0 0 1 nan 0", "1 0 0 1 inf 0", "1 0 0 1 1e309 0", "1 0 0 1 a b"],
     web_url: ["", "   ", "/relative", "https://", "http:", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/a", " https://example.com ", "not a url"],
     curve: ["wobble", "spring fast", "spring 1 2 3", "spring delay", "spring delay -1"], effects: ["spin", "fade none"], stagger: ["x", "-1", "1 2 3"], matched: ["", "hero leads"],
     phases: ["scale 1", "scale; scale 1", "size 1; size 2"], frames: ["scale 1", "0.1", "-1 scale 2"], shown: [""],
@@ -179,6 +185,34 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_includes table, "| `on-rename` | an action's name |"
     assert_includes table, "| `input-labels` | for Voice Control: one or more labels with commas between |"
     assert_includes table, "| `navigation-document` | on `navigation`, the document URL for sharing and drag-and-drop: an `http` or `https` URL |"
+  end
+
+  test "custom-content, user-activity and transform are checked by the vocabulary" do
+    assert_nil Vocabulary.problem("custom-content", "Author: Ada")
+    assert_nil Vocabulary.problem("custom-content", "Updated: 12:30 PM")
+    assert Vocabulary.problem("custom-content", "")
+    assert Vocabulary.problem("custom-content", "NoColon")
+    assert Vocabulary.problem("custom-content", ": MissingLabel")
+    assert Vocabulary.problem("custom-content", "MissingValue:   ")
+
+    assert_nil Vocabulary.problem("user-activity", "com.example.view")
+    assert_nil Vocabulary.problem("user-activity", "com.example.app.view-letter Night shift")
+    assert Vocabulary.problem("user-activity", "")
+    assert Vocabulary.problem("user-activity", "singleword")
+    assert Vocabulary.problem("user-activity", "com..example")
+    assert Vocabulary.problem("user-activity", "com.example.view ")
+
+    assert_nil Vocabulary.problem("transform", "1 0 0 1 0 0")
+    assert_nil Vocabulary.problem("transform", "1 0.25 0 1 -8 12.5")
+    assert Vocabulary.problem("transform", "")
+    assert Vocabulary.problem("transform", "1 0 0 1")
+    assert Vocabulary.problem("transform", "1 0 0 1 nan 0")
+    assert Vocabulary.problem("transform", "1 0 0 1 1e309 0")
+
+    table = Vocabulary.table
+    assert_includes table, "| `custom-content` | extra detail VoiceOver reads on demand: a label and value with `:` between (such as `Author: Ada`) |"
+    assert_includes table, "| `user-activity` | advertises an `NSUserActivity` for Handoff while on show: a reverse-DNS activity type (such as `com.example.view`), with an optional title after a space |"
+    assert_includes table, "| `transform` | six numbers (`a b c d tx ty`) for an affine transform |"
   end
 
   test "the table and the Swift hold the same names" do

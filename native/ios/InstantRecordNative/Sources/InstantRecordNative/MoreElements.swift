@@ -6,7 +6,7 @@ import SwiftUI
 struct MoreElementView: View {
     static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "alert", "popover", "empty", "group", "labeled", "web-link", "layers",
                                      "shape", "gradient", "mesh", "clock", "table", "days", "paste", "reorder", "split", "fit", "controls", "form",
-                                     "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit", "rename"]
+                                     "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit", "rename", "outline", "outline-branch"]
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
@@ -105,6 +105,16 @@ struct MoreElementView: View {
             EmptyView()
             #endif
         case "rename": RenameButton()
+        case "outline":
+            OutlineGroup(OutlineEntry.build(node.children), children: \.children) { entry in
+                NodeView(node: entry.node, route: route, host: host)
+            }
+        case "outline-branch":
+            if node.prop("image").isEmpty {
+                Text(node.text)
+            } else {
+                Label(node.text, systemImage: Icons.symbol(node.prop("image")))
+            }
         default: EmptyView()
         }
     }
@@ -202,6 +212,42 @@ struct MoreElementView: View {
     static func gradientColors(_ raw: String, theme: Theme) -> [Color] {
         let parsed = raw.split(whereSeparator: \.isWhitespace).map { Modified.color(String($0), theme: theme) ?? theme.tint }
         return parsed.isEmpty ? [theme.tint] : parsed
+    }
+}
+
+struct OutlineEntry: Identifiable, Equatable, Sendable {
+    struct PathID: Hashable, Sendable {
+        enum Key: Hashable, Sendable {
+            case id(String)
+            case position(Int)
+        }
+
+        struct Step: Hashable, Sendable {
+            let key: Key
+            let occurrence: Int
+        }
+
+        let steps: [Step]
+    }
+
+    let id: PathID
+    let node: Node
+    let children: [OutlineEntry]?
+
+    nonisolated static func build(_ nodes: [Node], prefix: [PathID.Step] = []) -> [OutlineEntry] {
+        var seen: [PathID.Key: Int] = [:]
+        return nodes.enumerated().map { index, child in
+            let key: PathID.Key = child.id.isEmpty ? .position(index) : .id(child.id)
+            let occurrence = seen[key, default: 0]
+            seen[key] = occurrence + 1
+            let path = prefix + [PathID.Step(key: key, occurrence: occurrence)]
+            let nested: [OutlineEntry]? = if child.kind == "outline-branch", !child.children.isEmpty {
+                build(child.children, prefix: path)
+            } else {
+                nil
+            }
+            return OutlineEntry(id: PathID(steps: path), node: child, children: nested)
+        }
     }
 }
 

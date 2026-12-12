@@ -479,10 +479,12 @@ module InstantRecord
 
       # -- Arranging.
 
-      # Outside a list: what scrolls, "vertical" or "horizontal".
-      def scroll(axis = "vertical")
+      # Outside a list: what scrolls, "vertical" or "horizontal". With `to:` it
+      # scrolls to the child with that id (`row id:` or `.keyed`).
+      def scroll(axis = "vertical", to: "")
         node = add("scroll")
         node.set("axis", axis)
+        node.set("to", to)
         inside(node) { yield }
       end
 
@@ -500,6 +502,22 @@ module InstantRecord
         node = add("disclosure", label)
         node.set("name", name)
         inside(node) { yield }
+      end
+
+      # A tree of expandable `outline_branch` entries.
+      def outline
+        node = add("outline")
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # One branch or leaf in an `outline`. Give a block for nested children.
+      def outline_branch(label, id: "", image: "")
+        node = add("outline-branch", label)
+        node.id = id
+        node.set("image", image)
+        inside(node) { yield } if block_given?
+        node
       end
 
       def card

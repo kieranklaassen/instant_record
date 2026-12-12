@@ -249,7 +249,17 @@ final class ElementsTests: XCTestCase {
             node("label", text: "Star", props: ["image": "star"]),
             node("card", children: [node("text", text: "Card body")]),
             node("scroll", props: ["axis": "horizontal"], children: [node("text", text: "H")]),
+            node("scroll", props: ["axis": "horizontal", "to": "h2"], children: [
+                node("text", id: "h1", text: "H1"),
+                node("text", id: "h2", text: "H2"),
+            ]),
             node("scroll", children: [node("text", text: "V")]),
+            node("scroll", props: ["to": "v2"], children: [
+                node("text", id: "v1", text: "V1"),
+                node("text", id: "v2", text: "V2"),
+            ]),
+            node("scroll", props: ["to": "missing-id"], children: [node("text", id: "v1", text: "Only")]),
+            node("scroll", props: ["to": "   "], children: [node("text", id: "v1", text: "BlankTarget")]),
             node("grid", props: ["width": "-20"], children: [node("text", text: "Cell")]),
             node("grid", props: ["axis": "vertical", "width": "120"], children: [node("text", text: "VCell")]),
             node("grid", props: ["axis": "horizontal", "width": "120"], children: [node("text", text: "HCell 1"), node("text", text: "HCell 2")]),
@@ -322,6 +332,52 @@ final class ElementsTests: XCTestCase {
         _ = ElementView(node: emptyMap, route: route, host: host).body
         XCTAssertTrue(ElementView.kinds.contains("map"))
     }
+
+    func testScrollTargetTrimsWhitespaceAndRejectsBlank() {
+        XCTAssertEqual(ElementView.scrollTarget("msg-42"), "msg-42")
+        XCTAssertEqual(ElementView.scrollTarget("  section 2  "), "section 2")
+        XCTAssertNil(ElementView.scrollTarget(""))
+        XCTAssertNil(ElementView.scrollTarget("   \n\t "))
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testScrollViewReaderHandlesInitialAndDynamicTargetsInWindow() {
+        let host = makeHost()
+        let route = Route("scroll")
+        let items = (1...20).map { index in
+            node("text", id: "item-\(index)", text: "Row \(index)", props: ["with": "height 32"])
+        }
+
+        func makeScrollNode(axis: String = "vertical", to: String) -> Node {
+            node("scroll", props: ["axis": axis, "to": to], children: items)
+        }
+
+        let (window, hosting) = hostInWindow(
+            ElementView(node: makeScrollNode(to: "item-18"), route: route, host: host),
+            width: 240,
+            height: 160,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+
+        for next in ["item-2", "item-15", "missing-item", "", "   "] {
+            hosting.rootView = AnyView(
+                ElementView(node: makeScrollNode(to: next), route: route, host: host)
+                    .frame(width: 240, height: 160)
+            )
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        }
+
+        hosting.rootView = AnyView(
+            ElementView(node: makeScrollNode(axis: "horizontal", to: "item-10"), route: route, host: host)
+                .frame(width: 240, height: 160)
+        )
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+    }
+    #endif
 
     // MARK: - Helpers
 

@@ -34,10 +34,7 @@ struct ElementView: View {
             Gauge(value: min(max(amount("value"), 0), total), in: 0...total) { Text(node.text) } currentValueLabel: { Text(node.prop("value")) }
                 .gaugeStyle(.accessoryCircularCapacity)
         case "divider": Divider()
-        case "scroll":
-            ScrollView(node.prop("axis") == "horizontal" ? .horizontal : .vertical) {
-                if node.prop("axis") == "horizontal" { LazyHStack(spacing: 12) { children }.scrollTargetLayout() } else { LazyVStack(alignment: .leading, spacing: 12) { children }.scrollTargetLayout().padding(.horizontal) }
-            }
+        case "scroll": scroll
         case "grid":
             let item = GridItem(.adaptive(minimum: max(40, amount("width"))), spacing: 12)
             if node.prop("axis") == "horizontal" {
@@ -74,6 +71,38 @@ struct ElementView: View {
 
     private var children: some View {
         ForEach(node.keyed) { NodeView(node: $0.node, route: route, host: host) }
+    }
+
+    nonisolated static func scrollTarget(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var scroll: some View {
+        let horizontal = node.prop("axis") == "horizontal"
+        let target = Self.scrollTarget(node.prop("to"))
+        return ScrollViewReader { proxy in
+            ScrollView(horizontal ? .horizontal : .vertical) {
+                if horizontal {
+                    LazyHStack(spacing: 12) { scrollChildren }.scrollTargetLayout()
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 12) { scrollChildren }.scrollTargetLayout().padding(.horizontal)
+                }
+            }
+            .onAppear {
+                if let target { proxy.scrollTo(target) }
+            }
+            .onChange(of: target) { _, next in
+                if let next { proxy.scrollTo(next) }
+            }
+        }
+    }
+
+    private var scrollChildren: some View {
+        ForEach(node.keyed) { item in
+            NodeView(node: item.node, route: route, host: host)
+                .id(item.id)
+        }
     }
 
     private var value: String { host.held(node, on: route, usual: node.prop("value")) }

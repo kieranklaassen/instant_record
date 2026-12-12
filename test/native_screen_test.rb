@@ -735,4 +735,54 @@ class NativeScreenTest < ActiveSupport::TestCase
   ensure
     InstantRecord::Native::Vocabulary.unwatch
   end
+
+  test "outline, scroll target, custom-content, user-activity and transform build their nodes cleanly" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        navigation title: "Tree" do
+          outline do
+            outline_branch "Mailboxes", id: "mailboxes", image: "tray" do
+              outline_branch "Inbox", id: "inbox", image: "inbox"
+              outline_branch "Folders", id: "folders" do
+                outline_branch "Work", id: "work"
+              end
+            end
+            outline_branch "Archive"
+          end
+          outline
+          scroll { text "Plain" }
+          scroll("horizontal", to: "msg-42") do
+            text("First").keyed("msg-1")
+            text("Target").keyed("msg-42")
+          end
+          text("Summary")
+            .styled("custom-content", "Status: Open")
+            .styled("transform", "1 0 0 1 8 -4")
+        end.styled("user-activity", "com.example.tree.view Mail Tree")
+      end
+    end
+
+    nav = screen.new.render.children.sole
+    tree, empty_tree, plain_scroll, targeted_scroll, summary = nav.children
+    mailboxes, archive = tree.children
+    inbox, folders = mailboxes.children
+    work = folders.children.sole
+
+    assert_empty told
+    assert_equal({ "title" => "Tree", "with" => "user-activity com.example.tree.view Mail Tree" }, nav.props)
+    assert_equal ["outline", {}], [tree.kind, tree.props]
+    assert_equal ["outline", []], [empty_tree.kind, empty_tree.children]
+    assert_equal ["outline-branch", "mailboxes", "Mailboxes", { "image" => "tray" }], [mailboxes.kind, mailboxes.id, mailboxes.text, mailboxes.props]
+    assert_equal ["outline-branch", "inbox", "Inbox", { "image" => "inbox" }, []], [inbox.kind, inbox.id, inbox.text, inbox.props, inbox.children]
+    assert_equal ["outline-branch", "work", "Work", {}], [work.kind, work.id, work.text, work.props]
+    assert_equal ["outline-branch", "", "Archive", {}, []], [archive.kind, archive.id, archive.text, archive.props, archive.children]
+    assert_equal ["scroll", { "axis" => "vertical" }], [plain_scroll.kind, plain_scroll.props]
+    assert_equal ["scroll", { "axis" => "horizontal", "to" => "msg-42" }], [targeted_scroll.kind, targeted_scroll.props]
+    assert_equal %w[msg-1 msg-42], targeted_scroll.children.map(&:id)
+    assert_equal "custom-content Status: Open\ntransform 1 0 0 1 8 -4", summary.props["with"]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
 end

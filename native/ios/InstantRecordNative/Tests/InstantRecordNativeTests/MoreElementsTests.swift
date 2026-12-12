@@ -397,6 +397,19 @@ final class MoreElementsTests: XCTestCase {
             node("glass", children: [node("text", text: "Pane")]),
             node("edit"),
             node("rename"),
+            node("outline", children: [
+                node("outline-branch", id: "mail", text: "Mailboxes", props: ["image": "tray"], children: [
+                    node("outline-branch", id: "inbox", text: "Inbox", props: ["image": "inbox"]),
+                    node("outline-branch", id: "folders", text: "Folders", children: [
+                        node("outline-branch", id: "work", text: "Work"),
+                    ]),
+                    node("text", text: "Direct Leaf"),
+                ]),
+                node("outline-branch", text: "Archive"),
+            ]),
+            node("outline"),
+            node("outline-branch", text: "Standalone Leaf"),
+            node("outline-branch", text: "Standalone Icon Leaf", props: ["image": "folder"]),
             node("unknown-more"),
         ]
 
@@ -470,6 +483,104 @@ final class MoreElementsTests: XCTestCase {
             XCTAssertNil(MeshSpec.parse(columns: cols, rows: rows, palette: [.red, .blue], smooth: "true", fallback: theme.tint), "Expected nil for \(cols)x\(rows)")
         }
     }
+
+    // MARK: - OutlineEntry & OutlineGroup
+
+    func testOutlineEntryBuildsRecursiveTreeWithNilChildrenForLeavesAndUniqueIDs() throws {
+        XCTAssertEqual(OutlineEntry.build([]), [])
+
+        let tree = OutlineEntry.build([
+            node("outline-branch", id: "root", text: "Root", children: [
+                node("outline-branch", id: "leaf", text: "Leaf A"),
+                node("outline-branch", id: "leaf", text: "Leaf B"),
+                node("outline-branch", id: "leaf#1", text: "Explicit Hash Leaf"),
+                node("outline-branch", text: "Nested", children: [
+                    node("outline-branch", text: "Deep"),
+                ]),
+                node("text", text: "Plain child", children: [
+                    node("text", text: "Ignored by outline keypath"),
+                ]),
+            ]),
+            node("outline-branch", id: "root", text: "Duplicate Root"),
+            node("outline-branch", id: "root/leaf", text: "Slash Top-Level Leaf"),
+            node("outline-branch", text: "Unnamed Leaf"),
+            node("outline-branch", id: "#3", text: "Explicit Position-Shaped ID"),
+        ])
+
+        XCTAssertEqual(tree.map(\.id), [
+            OutlineEntry.PathID(steps: [.init(key: .id("root"), occurrence: 0)]),
+            OutlineEntry.PathID(steps: [.init(key: .id("root"), occurrence: 1)]),
+            OutlineEntry.PathID(steps: [.init(key: .id("root/leaf"), occurrence: 0)]),
+            OutlineEntry.PathID(steps: [.init(key: .position(3), occurrence: 0)]),
+            OutlineEntry.PathID(steps: [.init(key: .id("#3"), occurrence: 0)]),
+        ])
+        XCTAssertNil(tree[1].children, "Empty outline-branch must have nil children so OutlineGroup draws a leaf")
+        XCTAssertNil(tree[2].children)
+        XCTAssertNil(tree[3].children)
+        XCTAssertNil(tree[4].children)
+
+        let firstChildren = try XCTUnwrap(tree[0].children)
+        XCTAssertEqual(firstChildren.map(\.id), [
+            OutlineEntry.PathID(steps: [.init(key: .id("root"), occurrence: 0), .init(key: .id("leaf"), occurrence: 0)]),
+            OutlineEntry.PathID(steps: [.init(key: .id("root"), occurrence: 0), .init(key: .id("leaf"), occurrence: 1)]),
+            OutlineEntry.PathID(steps: [.init(key: .id("root"), occurrence: 0), .init(key: .id("leaf#1"), occurrence: 0)]),
+            OutlineEntry.PathID(steps: [.init(key: .id("root"), occurrence: 0), .init(key: .position(3), occurrence: 0)]),
+            OutlineEntry.PathID(steps: [.init(key: .id("root"), occurrence: 0), .init(key: .position(4), occurrence: 0)]),
+        ])
+        XCTAssertNil(firstChildren[0].children)
+        XCTAssertNil(firstChildren[1].children)
+        XCTAssertNil(firstChildren[2].children)
+        XCTAssertNil(firstChildren[4].children, "Non-outline-branch nodes must remain leaves in OutlineGroup")
+
+        let deepChildren = try XCTUnwrap(firstChildren[3].children)
+        XCTAssertEqual(deepChildren.map(\.id), [
+            OutlineEntry.PathID(steps: [.init(key: .id("root"), occurrence: 0), .init(key: .position(3), occurrence: 0), .init(key: .position(0), occurrence: 0)]),
+        ])
+        XCTAssertNil(deepChildren[0].children)
+
+        // All IDs across the flattened tree are unique even with '/', '#1', duplicates, and unnamed siblings.
+        func collect(_ entries: [OutlineEntry]) -> [OutlineEntry.PathID] {
+            entries.flatMap { [$0.id] + ($0.children.map(collect) ?? []) }
+        }
+        let allIDs = collect(tree)
+        XCTAssertEqual(Set(allIDs).count, allIDs.count)
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testOutlineGroupRendersStandaloneAndInsideListInWindow() {
+        let host = makeHost()
+        let route = Route("outline")
+        let outlineNode = node("outline", children: [
+            node("outline-branch", id: "boxes", text: "Mailboxes", props: ["image": "tray"], children: [
+                node("outline-branch", id: "inbox", text: "Inbox", props: ["image": "inbox", "with": "color tint"]),
+                node("outline-branch", id: "folders", text: "Folders", children: [
+                    node("outline-branch", id: "work", text: "Work"),
+                ]),
+            ]),
+            node("outline-branch", id: "archive", text: "Archive", props: ["image": "archive"]),
+        ])
+
+        let (standaloneWindow, standaloneHosting) = hostInWindow(
+            MoreElementView(node: outlineNode, route: route, host: host),
+            width: 260,
+            height: 200,
+            fixedHeight: true
+        )
+        defer { standaloneWindow.orderOut(nil) }
+        XCTAssertGreaterThan(standaloneHosting.fittingSize.height, 0)
+
+        let listNode = node("list", children: [outlineNode])
+        let (listWindow, listHosting) = hostInWindow(
+            NodeView(node: listNode, route: route, host: host),
+            width: 260,
+            height: 200,
+            fixedHeight: true
+        )
+        defer { listWindow.orderOut(nil) }
+        XCTAssertGreaterThan(listHosting.fittingSize.height, 0)
+    }
+    #endif
 
     // MARK: - Helpers
 
