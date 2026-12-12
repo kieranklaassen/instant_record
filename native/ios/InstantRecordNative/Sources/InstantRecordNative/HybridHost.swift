@@ -6,17 +6,38 @@ import UIKit
 import AppKit
 #endif
 
+/// One SwiftUI view tab of a hybrid app, holding the places pushed or
+/// presented over it.
+@MainActor
+final class ViewTab: ObservableObject {
+    let name: String
+    @Published var path: [Route] = []
+    @Published var sheet: Route?
+
+    init(name: String) {
+        self.name = name
+    }
+}
+
 /// A hybrid app: the tabs and routes the server's config names, each drawn
 /// by a web page, a Ruby screen or a SwiftUI view, whichever this app has.
 @MainActor
 public final class HybridHost: ObservableObject {
     /// One tab as shown: one of the three.
     struct Shown: Identifiable {
-        enum Kind { case page(HybridTab), screen(AppHost), view(String) }
+        enum Kind { case page(HybridTab), screen(AppHost), view(ViewTab) }
         let id: String
         let tab: HybridConfig.Tab
         let kind: Kind
         var page: HybridTab? { if case .page(let page) = kind { page } else { nil } }
+        var view: ViewTab? { if case .view(let view) = kind { view } else { nil } }
+        var guestID: ObjectIdentifier? {
+            switch kind {
+            case .page(let page): ObjectIdentifier(page)
+            case .view(let view): ObjectIdentifier(view)
+            case .screen: nil
+            }
+        }
     }
 
     @Published private(set) var config: HybridConfig
@@ -123,10 +144,10 @@ public final class HybridHost: ObservableObject {
         await releases.tell()
     }
 
-    /// Open the place a widget's tap names (DeepLink): in the tab Ruby draws
-    /// for a Ruby screen, if there is one, and otherwise over the page on
-    /// show. False, and nothing happens, for a URL that names no place links
-    /// may open.
+    /// Open the place a widget's tap names (DeepLink): in a matching SwiftUI
+    /// view tab, in the tab Ruby draws for a Ruby screen, over the page on
+    /// show, or over a SwiftUI view tab when there is no page tab. False, and
+    /// nothing happens, for a URL that names no place links may open.
     @discardableResult
     public func open(_ url: URL) -> Bool {
         guard let widgets else { return false }
@@ -140,19 +161,41 @@ public final class HybridHost: ObservableObject {
             tab.sheet = nil
             app?.visited(tab.path, in: ObjectIdentifier(tab))
         }
+        for tab in shown.compactMap(\.view) where tab.sheet != nil {
+            tab.sheet = nil
+            app?.visited(tab.path, in: ObjectIdentifier(tab))
+        }
+        func push(_ route: Route, onto path: inout [Route], in stack: ObjectIdentifier) {
+            guard path.last != route else { return }
+            app?.comesByLink(route)
+            path.append(route)
+            // The tab may not have been on show, and have no view to say so.
+            app?.visited(path, in: stack)
+        }
         let ruby = shown.first { if case .screen = $0.kind { true } else { false } }
         let page = shown.first { $0.id == selected && $0.page != nil } ?? shown.first { $0.page != nil }
-        if let app, let ruby, route.isScreen || page == nil {
+        let view = shown.first { $0.id == selected && $0.view != nil } ?? shown.first { $0.view != nil }
+        if let name = route.viewName,
+           let matched = shown.first(where: { $0.id == selected && $0.view?.name == name }) ?? shown.first(where: { $0.view?.name == name }),
+           let tab = matched.view {
+            selected = matched.id
+            if route.params.isEmpty {
+                if !tab.path.isEmpty {
+                    tab.path = []
+                    app?.visited([], in: ObjectIdentifier(tab))
+                }
+            } else {
+                push(route, onto: &tab.path, in: ObjectIdentifier(tab))
+            }
+        } else if let app, let ruby, route.isScreen || (page == nil && view == nil) {
             selected = ruby.id
             app.go(to: route)
         } else if let page, let tab = page.page {
             selected = page.id
-            if tab.path.last != route {
-                app?.comesByLink(route)
-                tab.path.append(route)
-                // The tab may not have been on show, and have no view to say so.
-                app?.visited(tab.path, in: ObjectIdentifier(tab))
-            }
+            push(route, onto: &tab.path, in: ObjectIdentifier(tab))
+        } else if let view, let tab = view.view {
+            selected = view.id
+            push(route, onto: &tab.path, in: ObjectIdentifier(tab))
         } else {
             return false
         }
@@ -174,13 +217,13 @@ public final class HybridHost: ObservableObject {
     }
     #endif
 
-    // A tab that is still listed keeps its web view, and where it was.
+    // A tab that is still listed keeps its web view or view stack, and where it was.
     private func show(_ config: HybridConfig) {
         site.use(config.places(screens: screens, views: views))
         let drawn = config.screenTab(root: app?.home)
-        let dropped = shown.compactMap(\.page)
+        let previous = shown
         let entry = config.tabs.firstIndex { $0.path == config.entryPath }
-        let before = Dictionary(shown.map { ($0.id, $0) }) { first, _ in first }
+        let before = Dictionary(previous.map { ($0.id, $0) }) { first, _ in first }
         var seen: [String: Int] = [:]
         func id(_ kind: String, _ name: String) -> String {
             seen[kind + name, default: 0] += 1
@@ -189,7 +232,10 @@ public final class HybridHost: ObservableObject {
         var entered = false
         shown = config.tabs.enumerated().map { n, tab in
             if n == drawn, let app { return Shown(id: id("screen", ""), tab: tab, kind: .screen(app)) }
-            if let view = tab.view, views.has(view) { return Shown(id: id("view", view), tab: tab, kind: .view(view)) }
+            if let view = tab.view, views.has(view) {
+                let id = id("view", view)
+                return Shown(id: id, tab: tab, kind: .view(before[id]?.view ?? ViewTab(name: view)))
+            }
             // An entry that is no tab's own page is where the first page begins.
             let first = entry == nil && !entered ? config.entryPath : tab.path
             entered = true
@@ -198,8 +244,8 @@ public final class HybridHost: ObservableObject {
         }
         self.config = config
         // What a tab that is gone had opened is no longer on show.
-        let kept = Set(shown.compactMap(\.page).map(ObjectIdentifier.init))
-        for page in dropped where !kept.contains(ObjectIdentifier(page)) { app?.visited([], in: ObjectIdentifier(page)) }
+        let kept = Set(shown.compactMap(\.guestID))
+        for tabID in previous.compactMap(\.guestID) where !kept.contains(tabID) { app?.visited([], in: tabID) }
         if !shown.contains(where: { $0.id == selected }) {
             selected = (entry.flatMap { shown.indices.contains($0) ? shown[$0] : nil } ?? shown.first)?.id ?? ""
         }

@@ -33,7 +33,15 @@ public struct HybridView: View {
         #endif
         .tint(tint)
         .environment(\.theme, theme)
+        #if DEBUG
+        .preference(key: HybridLatestSignalsKey.self, value: latest)
+        #endif
         .onOpenURL { host.open($0) }
+        .onChange(of: host.selected, initial: true) { _, now in
+            if let signals = host.shown.first(where: { $0.id == now })?.page?.signals {
+                latest = signals
+            }
+        }
         .onChange(of: phase, initial: true) { _, now in
             if now == .active { host.front() }
             // Also where no Ruby tab has been on show: a page may open a screen.
@@ -44,8 +52,8 @@ public struct HybridView: View {
     @ViewBuilder private func content(_ shown: HybridHost.Shown) -> some View {
         switch shown.kind {
         case .screen(let app): AppView(host: app, theme: theme, links: false)
-        case .view(let name):
-            NavigationStack { PlaceView(route: .view(name), host: host.app, site: host.site, views: host.views, pushed: false) }
+        case .view(let tab):
+            ViewStack(tab: tab, host: host.app, site: host.site, views: host.views, theme: theme)
         case .page(let page):
             PageStack(page: page, host: host.app, site: host.site, views: host.views, theme: theme,
                       tabs: host.shown.count, latest: latest) { signals in
@@ -59,6 +67,45 @@ public struct HybridView: View {
         return Color(Theme.Shade(light: tint.light, dark: tint.dark))
     }
 }
+
+/// A SwiftUI view tab, with the native places it opens pushed or presented over it.
+private struct ViewStack: View {
+    @ObservedObject var tab: ViewTab
+    let host: AppHost?
+    let site: HybridSite
+    let views: Screens
+    let theme: Theme
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let host, tab.path.contains(where: \.isScreen) { AppBanners(host: host, theme: theme) }
+            NavigationStack(path: $tab.path) {
+                PlaceView(route: .view(tab.name), host: host, site: site, views: views, pushed: false)
+                    .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: site, views: views).modifier(ZoomArrival(route: $0)) }
+            }
+            .modifier(ZoomStack())
+        }
+        .sheet(isPresented: Binding(get: { tab.sheet != nil }, set: { if !$0 { tab.sheet = nil } })) {
+            if let route = tab.sheet { SheetView(route: route, host: host, site: site, views: views, theme: theme) }
+        }
+        .environment(\.opens, Opens(push: { tab.path.append($0) }, sheet: { tab.sheet = $0 }, replace: { if !tab.path.isEmpty { tab.path[tab.path.count - 1] = $0 } }))
+        .onChange(of: tab.path) { visited() }
+        .onChange(of: tab.sheet) { visited() }
+    }
+
+    private func visited() {
+        host?.visited(tab.path + (tab.sheet.map { [$0] } ?? []), in: ObjectIdentifier(tab))
+    }
+}
+
+#if DEBUG
+struct HybridLatestSignalsKey: PreferenceKey {
+    static let defaultValue: PageSignals? = nil
+    static func reduce(value: inout PageSignals?, nextValue: () -> PageSignals?) {
+        if let next = nextValue() { value = next }
+    }
+}
+#endif
 
 /// A tab's page, with the native places it opens pushed over it.
 private struct PageStack: View {
@@ -123,10 +170,17 @@ struct PagePlace: View {
         self.pushed = pushed
     }
 
+    init(page: @autoclosure @escaping () -> HybridTab, pushed: Bool = true) {
+        _page = StateObject(wrappedValue: page())
+        self.pushed = pushed
+    }
+
     var body: some View {
         content
             .onChange(of: page.path) { _, now in
-                if let route = now.last { page.path = []; opens.push?(route) }
+                guard !now.isEmpty else { return }
+                page.path = []
+                for route in now { opens.push?(route) }
             }
             .onChange(of: page.sheet) { _, now in
                 if let route = now { page.sheet = nil; opens.sheet?(route) }

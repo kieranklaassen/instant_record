@@ -1,0 +1,665 @@
+import Combine
+import Foundation
+import SwiftUI
+import XCTest
+@testable import InstantRecordNative
+
+@MainActor
+final class HybridHostTests: XCTestCase {
+    private let server = URL(string: "http://127.0.0.1:9")!
+
+    private func makeDefaults() -> UserDefaults {
+        let name = "hybrid-host-tests-\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: name) }
+        return UserDefaults(suiteName: name)!
+    }
+
+    private func makeSite() -> HybridSite {
+        HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+    }
+
+    private func makeApp(
+        engine: FakeEngine = FakeEngine(),
+        root: Route = Route("mailbox"),
+        views: Screens = Screens()
+    ) -> AppHost {
+        let app = AppHost(
+            engine: engine,
+            root: root,
+            views: views,
+            store: { _ in AppHost.Store(database: "d", endpoint: "e") },
+            exchange: { _ in "0\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        app.start()
+        app.settle()
+        return app
+    }
+
+    private func settle(_ app: AppHost) async throws {
+        app.settle()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        app.settle()
+    }
+
+    private func makeWidgets(scheme: String = "com.example.app", opens: Set<String>) -> Widgets {
+        let group = "hybrid-host-widgets-\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: group) }
+        return Widgets(group: group, scheme: scheme, kinds: [:], opens: opens)
+    }
+
+    // MARK: - Init
+
+    func testInitUsesBareConfigWhenStoreIsEmptyAndCachedConfigWhenPresent() {
+        let defaults = makeDefaults()
+        var exchangeCalls = 0
+        let bareHost = HybridHost(
+            site: makeSite(),
+            app: nil,
+            screens: [],
+            views: Screens(),
+            defaults: defaults,
+            exchange: { _ in
+                exchangeCalls += 1
+                return "0\n"
+            }
+        )
+        XCTAssertEqual(bareHost.config, .bare)
+        XCTAssertEqual(bareHost.shown.count, 1)
+        XCTAssertNotNil(bareHost.shown[0].page)
+        XCTAssertEqual(bareHost.selected, bareHost.shown[0].id)
+        XCTAssertEqual(exchangeCalls, 0)
+
+        let cachedJSON = #"{"start":"/orders","tabs":[{"title":"Home","path":"/"},{"title":"Orders","path":"/orders"}],"routes":[{"path":"/map","view":"Map"}]}"#
+        let store = HybridConfigStore(server: server, defaults: defaults, exchange: { _ in "200\n" + cachedJSON })
+        XCTAssertNotNil(store.fetch())
+
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+
+        let cachedHost = HybridHost(
+            site: makeSite(),
+            app: nil,
+            screens: [],
+            views: views,
+            defaults: defaults,
+            exchange: { _ in
+                exchangeCalls += 1
+                return "0\n"
+            }
+        )
+        XCTAssertEqual(cachedHost.config.entryPath, "/orders")
+        XCTAssertEqual(cachedHost.shown.map(\.tab.path), ["/", "/orders"])
+        XCTAssertEqual(cachedHost.selected, cachedHost.shown[1].id)
+        XCTAssertEqual(cachedHost.site.routes.map(\.path), ["/map"])
+        XCTAssertEqual(exchangeCalls, 0)
+    }
+
+    func testInitEmptiesScreensWhenAppIsNilAndUsesAppViewsWhenAppIsPresent() {
+        let defaults = makeDefaults()
+        let cachedJSON = #"{"tabs":[{"title":"A","path":"/a","view":"AppOnly"},{"title":"B","path":"/b","view":"FallbackOnly"}],"routes":[{"path":"/threads/:id","screen":"thread"},{"path":"/app-view","view":"AppOnly"}]}"#
+        _ = HybridConfigStore(server: server, defaults: defaults, exchange: { _ in "200\n" + cachedJSON }).fetch()
+
+        var fallbackViews = Screens()
+        fallbackViews.register("FallbackOnly") { _, _ in EmptyView() }
+
+        let noAppHost = HybridHost(
+            site: makeSite(),
+            app: nil,
+            screens: ["thread"],
+            views: fallbackViews,
+            defaults: defaults,
+            exchange: { _ in "0\n" }
+        )
+        XCTAssertTrue(noAppHost.site.routes.isEmpty, "screens must be cleared when app is nil")
+        XCTAssertNotNil(noAppHost.shown[0].page)
+        XCTAssertEqual(noAppHost.shown[1].view?.name, "FallbackOnly")
+
+        var appViews = Screens()
+        appViews.register("AppOnly") { _, _ in EmptyView() }
+        let app = makeApp(views: appViews)
+
+        let withAppHost = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread"],
+            views: fallbackViews,
+            defaults: defaults,
+            exchange: { _ in "0\n" }
+        )
+        XCTAssertEqual(withAppHost.site.routes.map(\.path), ["/threads/:id", "/app-view"])
+        XCTAssertEqual(withAppHost.shown[0].view?.name, "AppOnly")
+        XCTAssertNotNil(withAppHost.shown[1].page, "app.views takes precedence over passed views")
+    }
+
+    func testWidgetsFallsBackToAppWidgetsAndRespectsOverride() {
+        let app = makeApp()
+        let appWidgets = makeWidgets(scheme: "com.example.app", opens: ["thread"])
+        let ownWidgets = makeWidgets(scheme: "com.example.own", opens: ["page:/orders"])
+        app.widgets = appWidgets
+
+        let host = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread"],
+            views: Screens(),
+            defaults: makeDefaults(),
+            exchange: { _ in "0\n" }
+        )
+        XCTAssertEqual(host.widgets?.scheme, appWidgets.scheme)
+        XCTAssertEqual(host.widgets?.opens, appWidgets.opens)
+
+        host.widgets = ownWidgets
+        XCTAssertEqual(host.widgets?.scheme, ownWidgets.scheme)
+        XCTAssertEqual(host.widgets?.opens, ownWidgets.opens)
+
+        host.widgets = nil
+        XCTAssertEqual(host.widgets?.scheme, appWidgets.scheme)
+        XCTAssertEqual(host.widgets?.opens, appWidgets.opens)
+    }
+
+    func testLocalPagesWiringFollowsAppDrawsPages() {
+        let compiledEngine = FakeEngine()
+        compiledEngine.syncs = true
+        let compiledApp = makeApp(engine: compiledEngine)
+        let compiledSite = makeSite()
+        let compiledHost = HybridHost(
+            site: compiledSite,
+            app: compiledApp,
+            screens: [],
+            views: Screens(),
+            defaults: makeDefaults(),
+            exchange: { _ in "0\n" }
+        )
+        XCTAssertTrue(compiledApp.site === compiledHost.site)
+        XCTAssertNotNil(compiledSite.local, "app with drawsPages == true wires LocalPages")
+
+        let remoteEngine = FakeEngine()
+        remoteEngine.syncs = false
+        let remoteApp = makeApp(engine: remoteEngine)
+        let remoteSite = makeSite()
+        let remoteHost = HybridHost(
+            site: remoteSite,
+            app: remoteApp,
+            screens: [],
+            views: Screens(),
+            defaults: makeDefaults(),
+            exchange: { _ in "0\n" }
+        )
+        XCTAssertTrue(remoteApp.site === remoteHost.site)
+        XCTAssertNil(remoteSite.local, "app with drawsPages == false and no releases leaves local nil")
+    }
+
+    func testConvenienceInitWiresDefaultAndExplicitCapabilitiesWithoutOverwritingAppCapabilities() {
+        let appWithoutCaps = makeApp()
+        XCTAssertNil(appWithoutCaps.capabilities)
+        let defaultHost = HybridHost(server: server, app: appWithoutCaps)
+        XCTAssertNotNil(defaultHost.site.capabilities)
+        XCTAssertTrue(appWithoutCaps.capabilities === defaultHost.site.capabilities)
+
+        let existing = Capabilities(standard: false)
+        let appWithCaps = makeApp()
+        appWithCaps.capabilities = existing
+        let explicit = Capabilities(standard: false)
+        let customHost = HybridHost(server: server, app: appWithCaps, capabilities: explicit)
+        XCTAssertTrue(customHost.site.capabilities === explicit)
+        XCTAssertTrue(appWithCaps.capabilities === existing, "existing app.capabilities must not be overwritten")
+    }
+
+    // MARK: - show(_:) tab preservation, cleanup, entryPath, duplicates, eager loading
+
+    func testShowPreservesPageAndViewTabsAcrossConfigRefresh() async {
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+        views.register("Settings") { _, _ in EmptyView() }
+
+        var answer = #"200\#n{"tabs":[{"title":"Home","path":"/home"},{"title":"Map","path":"/map","view":"Map"},{"title":"Settings","path":"/settings","view":"Settings"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: nil,
+            screens: [],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in answer }
+        )
+
+        await host.refresh()
+        let originalPage = host.shown[0].page
+        let originalMap = host.shown[1].view
+        let originalSettings = host.shown[2].view
+        XCTAssertNotNil(originalPage)
+        XCTAssertNotNil(originalMap)
+        XCTAssertNotNil(originalSettings)
+
+        originalPage?.path = [.view("Map")]
+        originalMap?.path = [.page("/orders/1")]
+        originalMap?.sheet = .view("Settings")
+
+        // Reorder and rename titles while keeping the same tab identities.
+        answer = #"200\#n{"tabs":[{"title":"Explore","path":"/map","view":"Map"},{"title":"Feed","path":"/home"},{"title":"Prefs","path":"/settings","view":"Settings"}]}"#
+        await host.refresh()
+
+        XCTAssertTrue(host.shown[0].view === originalMap)
+        XCTAssertEqual(host.shown[0].view?.path, [.page("/orders/1")])
+        XCTAssertEqual(host.shown[0].view?.sheet, .view("Settings"))
+        XCTAssertTrue(host.shown[1].page === originalPage)
+        XCTAssertEqual(host.shown[1].page?.path, [.view("Map")])
+        XCTAssertTrue(host.shown[2].view === originalSettings)
+    }
+
+    func testShowCleansUpVisitedScreensForDroppedPageAndViewTabs() async throws {
+        let engine = FakeEngine()
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+        let app = makeApp(engine: engine, views: views)
+
+        var answer = #"200\#n{"tabs":[{"title":"Home","path":"/home"},{"title":"Orders","path":"/orders"},{"title":"Map","path":"/map","view":"Map"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread", "detail"],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in answer }
+        )
+
+        await host.refresh()
+        let ordersPage = try XCTUnwrap(host.shown[1].page)
+        let mapView = try XCTUnwrap(host.shown[2].view)
+
+        let pageThread = Route("thread", ["id": "1"])
+        let viewDetail = Route("detail", ["id": "2"])
+        app.visited([pageThread], in: ObjectIdentifier(ordersPage))
+        app.visited([viewDetail], in: ObjectIdentifier(mapView))
+        try await settle(app)
+        XCTAssertNotNil(app.screens[pageThread])
+        XCTAssertNotNil(app.screens[viewDetail])
+
+        // Drop both the Orders .page tab and the Map .view tab.
+        answer = #"200\#n{"tabs":[{"title":"Home","path":"/home"}]}"#
+        await host.refresh()
+        try await settle(app)
+
+        XCTAssertNil(app.screens[pageThread], "dropped .page tab must clear its visited screens")
+        XCTAssertNil(app.screens[viewDetail], "dropped .view tab must clear its visited screens")
+
+        engine.calls = []
+        app.perform("tap", on: Route("mailbox"))
+        try await settle(app)
+        XCTAssertFalse(engine.calls.contains { $0.hasPrefix("render thread") || $0.hasPrefix("render detail") })
+    }
+
+    func testShowEntryPathSelectionAndFirstPageFallbackWhenLeadingTabIsView() async {
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+        views.register("Profile") { _, _ in EmptyView() }
+
+        var answer = #"200\#n{"start":"/map","tabs":[{"title":"Map","path":"/map","view":"Map"},{"title":"Home","path":"/home"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: nil,
+            screens: [],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in answer }
+        )
+
+        await host.refresh()
+        XCTAssertEqual(host.selected, host.shown[0].id)
+        XCTAssertEqual(host.shown[0].view?.name, "Map")
+
+        // When entryPath matches no tab, first .page tab takes entryPath even after a leading .view tab,
+        // and removing the previously selected tab falls back to shown.first.
+        answer = #"200\#n{"start":"/welcome","tabs":[{"title":"Profile","path":"/profile","view":"Profile"},{"title":"Home","path":"/home"},{"title":"Orders","path":"/orders"}]}"#
+        await host.refresh()
+        XCTAssertEqual(host.selected, host.shown[0].id)
+        XCTAssertEqual(host.shown[0].id, "view Profile 1")
+        XCTAssertEqual(host.shown[1].id, "page /welcome 1")
+        XCTAssertEqual(host.shown[2].id, "page /orders 1")
+    }
+
+    func testShowDisambiguatesDuplicateTabIDsForPagesAndViews() async throws {
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+
+        var answer = #"200\#n{"tabs":[{"title":"A1","path":"/a"},{"title":"A2","path":"/a"},{"title":"M1","path":"/m1","view":"Map"},{"title":"M2","path":"/m2","view":"Map"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: nil,
+            screens: [],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in answer }
+        )
+
+        await host.refresh()
+        XCTAssertEqual(host.shown.map(\.id), ["page /a 1", "page /a 2", "view Map 1", "view Map 2"])
+        let page1 = try XCTUnwrap(host.shown[0].page)
+        let page2 = try XCTUnwrap(host.shown[1].page)
+        let view1 = try XCTUnwrap(host.shown[2].view)
+        let view2 = try XCTUnwrap(host.shown[3].view)
+        XCTAssertFalse(page1 === page2)
+        XCTAssertFalse(view1 === view2)
+
+        answer = #"200\#n{"tabs":[{"title":"A1b","path":"/a"},{"title":"A2b","path":"/a"},{"title":"M1b","path":"/m1","view":"Map"},{"title":"M2b","path":"/m2","view":"Map"}]}"#
+        await host.refresh()
+        XCTAssertTrue(host.shown[0].page === page1)
+        XCTAssertTrue(host.shown[1].page === page2)
+        XCTAssertTrue(host.shown[2].view === view1)
+        XCTAssertTrue(host.shown[3].view === view2)
+    }
+
+    func testShowLoadsSelectedAndEagerPageTabsOnly() async throws {
+        let json = #"200\#n{"start":"/selected","tabs":[{"title":"Lazy","path":"/lazy"},{"title":"Selected","path":"/selected"},{"title":"Eager","path":"/eager","eager":true}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: nil,
+            screens: [],
+            views: Screens(),
+            defaults: makeDefaults(),
+            exchange: { _ in json }
+        )
+
+        await host.refresh()
+        let lazyTab = try XCTUnwrap(host.shown[0].page)
+        let selectedTab = try XCTUnwrap(host.shown[1].page)
+        let eagerTab = try XCTUnwrap(host.shown[2].page)
+
+        XCTAssertEqual(host.selected, host.shown[1].id)
+        XCTAssertNil(lazyTab.web.url, "unselected non-eager tab must not load immediately")
+        XCTAssertFalse(lazyTab.web.isLoading)
+        XCTAssertTrue(selectedTab.web.isLoading || selectedTab.web.url != nil, "selected tab must start loading")
+        XCTAssertTrue(eagerTab.web.isLoading || eagerTab.web.url != nil, "eager tab must start loading")
+    }
+
+    // MARK: - refresh()
+
+    func testRefreshReentrancyGuardAndNoOpOnUnchangedOrFailedConfig() async throws {
+        final class FetchGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            private var didEnter = false
+            private var shouldBlock = true
+            let release = DispatchSemaphore(value: 0)
+            private var payload: String
+
+            init(payload: String) {
+                self.payload = payload
+            }
+
+            var calls: Int { lock.withLock { count } }
+            var entered: Bool { lock.withLock { didEnter } }
+
+            func set(payload: String, block: Bool) {
+                lock.withLock {
+                    self.payload = payload
+                    self.shouldBlock = block
+                }
+            }
+
+            func exchange(_: String) -> String {
+                let (block, reply): (Bool, String) = lock.withLock {
+                    count += 1
+                    didEnter = true
+                    return (shouldBlock, payload)
+                }
+                if block {
+                    release.wait()
+                }
+                return reply
+            }
+        }
+
+        let initialJSON = #"200\#n{"tabs":[{"title":"Home","path":"/home"},{"title":"Orders","path":"/orders"}]}"#
+        let gate = FetchGate(payload: initialJSON)
+        let host = HybridHost(
+            site: makeSite(),
+            app: nil,
+            screens: [],
+            views: Screens(),
+            defaults: makeDefaults(),
+            exchange: { gate.exchange($0) }
+        )
+
+        var released = false
+        defer { if !released { gate.release.signal() } }
+
+        let first = Task { await host.refresh() }
+        for _ in 0..<200 where !gate.entered {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(gate.entered)
+
+        // Concurrent refresh while reading == true must return immediately without invoking exchange.
+        await host.refresh()
+        XCTAssertEqual(gate.calls, 1)
+
+        released = true
+        gate.release.signal()
+        await first.value
+        XCTAssertEqual(host.shown.map(\.tab.path), ["/home", "/orders"])
+
+        // Unchanged config is a no-op (no objectWillChange emission, same HybridTab instances).
+        gate.set(payload: initialJSON, block: false)
+        var changes = 0
+        let cancellable = host.objectWillChange.sink { changes += 1 }
+        defer { cancellable.cancel() }
+        let tabsBefore = host.shown.compactMap(\.page)
+
+        await host.refresh()
+        XCTAssertEqual(gate.calls, 2)
+        XCTAssertEqual(changes, 0)
+        XCTAssertTrue(zip(tabsBefore, host.shown.compactMap(\.page)).allSatisfy { $0 === $1 })
+
+        // Failed/malformed config leaves existing config and tabs intact.
+        gate.set(payload: "500\n{\"error\":\"boom\"}", block: false)
+        await host.refresh()
+        XCTAssertEqual(gate.calls, 3)
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(host.shown.map(\.tab.path), ["/home", "/orders"])
+    }
+
+    // MARK: - open(_ url:)
+
+    func testOpenSelectsMatchingViewTabPopsToRootAndDismissesSheetsAcrossAllTabKinds() async throws {
+        let engine = FakeEngine()
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+        views.register("Settings") { _, _ in EmptyView() }
+        let app = makeApp(engine: engine, views: views)
+        app.widgets = makeWidgets(opens: ["thread", "swift:Map", "swift:Settings", "page:/orders"])
+
+        let json = #"200\#n{"tabs":[{"title":"Home","path":"/home"},{"title":"Mail","path":"/mail","screen":"mailbox"},{"title":"Map","path":"/map","view":"Map"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread", "compose"],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in json }
+        )
+        await host.refresh()
+
+        let pageTab = try XCTUnwrap(host.shown[0].page)
+        let mapTab = try XCTUnwrap(host.shown[2].view)
+
+        let pageSheet = Route("compose", ["from": "page"])
+        let mapSheet = Route("compose", ["from": "map"])
+        let mapPushed = Route("thread", ["id": "9"])
+        app.sheet = Route("compose", ["from": "app"])
+        pageTab.sheet = pageSheet
+        mapTab.path = [mapPushed]
+        mapTab.sheet = mapSheet
+        app.visited([pageSheet], in: ObjectIdentifier(pageTab))
+        app.visited([mapPushed, mapSheet], in: ObjectIdentifier(mapTab))
+        try await settle(app)
+        XCTAssertNotNil(app.screens[pageSheet])
+        XCTAssertNotNil(app.screens[mapSheet])
+        XCTAssertNotNil(app.screens[mapPushed])
+
+        // Deep link to swift:Map matches the Map .view tab directly instead of pushing onto the .page tab.
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=swift:Map")!))
+        try await settle(app)
+
+        XCTAssertEqual(host.selected, host.shown[2].id)
+        XCTAssertEqual(mapTab.path, [])
+        XCTAssertNil(app.sheet)
+        XCTAssertNil(pageTab.sheet)
+        XCTAssertNil(mapTab.sheet)
+        XCTAssertEqual(pageTab.path, [])
+        XCTAssertNil(app.screens[pageSheet], "dismissed .page sheet must update app.visited")
+        XCTAssertNil(app.screens[mapSheet], "dismissed .view sheet must update app.visited")
+        XCTAssertNil(app.screens[mapPushed], "popped .view path must update app.visited")
+
+        // Deep link to swift:Map with params selects Map tab and pushes with params preserved (deduping repeat).
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=swift:Map&p.id=42")!))
+        XCTAssertEqual(host.selected, host.shown[2].id)
+        XCTAssertEqual(mapTab.path, [.view("Map", ["id": "42"])])
+
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=swift:Map&p.id=42")!))
+        XCTAssertEqual(mapTab.path, [.view("Map", ["id": "42"])], "repeating same top route must not duplicate")
+    }
+
+    func testOpenFallsBackToSelectedOrFirstViewTabInViewOnlyApps() async throws {
+        let engine = FakeEngine()
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+        views.register("Settings") { _, _ in EmptyView() }
+        views.register("Detail") { _, _ in EmptyView() }
+        let app = makeApp(engine: engine, views: views)
+        app.widgets = makeWidgets(opens: ["thread", "swift:Map", "swift:Detail", "page:/orders"])
+
+        let json = #"200\#n{"tabs":[{"title":"Map","path":"/map","view":"Map"},{"title":"Settings","path":"/settings","view":"Settings"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread"],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in json }
+        )
+        await host.refresh()
+
+        let mapTab = try XCTUnwrap(host.shown[0].view)
+        let settingsTab = try XCTUnwrap(host.shown[1].view)
+
+        // Select second .view tab: fallback push should target the selected .view tab.
+        host.selected = host.shown[1].id
+        engine.calls = []
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=thread&p.id=7")!))
+        try await settle(app)
+
+        XCTAssertEqual(host.selected, host.shown[1].id)
+        XCTAssertEqual(settingsTab.path, [Route("thread", ["id": "7"])])
+        XCTAssertEqual(mapTab.path, [])
+        XCTAssertTrue(engine.calls.contains("action thread id=7 open from=link"), "\(engine.calls)")
+
+        // Duplicate push to same top route is a no-op.
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=thread&p.id=7")!))
+        XCTAssertEqual(settingsTab.path, [Route("thread", ["id": "7"])])
+
+        // Push a page and an unmatched view onto the selected .view tab.
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=page:/orders/99")!))
+        XCTAssertEqual(settingsTab.path, [Route("thread", ["id": "7"]), .page("/orders/99")])
+
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=swift:Detail")!))
+        XCTAssertEqual(settingsTab.path, [Route("thread", ["id": "7"]), .page("/orders/99"), .view("Detail")])
+
+        // When no matching tab is selected (e.g. selected is empty), fall back to the first .view tab.
+        host.selected = ""
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=page:/orders/5")!))
+        XCTAssertEqual(host.selected, host.shown[0].id)
+        XCTAssertEqual(mapTab.path, [.page("/orders/5")])
+    }
+
+    func testOpenPrefersScreenTabForScreensPageTabForPagesAndScreenFallbackInScreenOnlyApps() async throws {
+        let engine = FakeEngine()
+        var views = Screens()
+        views.register("Detail") { _, _ in EmptyView() }
+        let app = makeApp(engine: engine, views: views)
+        app.widgets = makeWidgets(opens: ["thread", "swift:Detail", "page:/orders"])
+
+        // Screen-only app: non-screen routes fall back to the screen tab when no page or view tab exists.
+        var answer = #"200\#n{"tabs":[{"title":"Mail","path":"/mail","screen":"mailbox"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread"],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in answer }
+        )
+        await host.refresh()
+
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=page:/orders/1")!))
+        XCTAssertEqual(host.selected, host.shown[0].id)
+        XCTAssertEqual(app.path, [.page("/orders/1")])
+
+        // Two page tabs + one screen tab: prefers the selected page tab over the first page tab.
+        answer = #"200\#n{"tabs":[{"title":"A","path":"/a"},{"title":"B","path":"/b"},{"title":"Mail","path":"/mail","screen":"mailbox"}]}"#
+        await host.refresh()
+
+        host.selected = host.shown[1].id
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=swift:Detail")!))
+        XCTAssertEqual(host.selected, host.shown[1].id)
+        XCTAssertEqual(host.shown[1].page?.path, [.view("Detail")])
+        XCTAssertEqual(host.shown[0].page?.path, [])
+
+        // Ruby screen routes go to the .screen tab.
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=thread&p.id=3")!))
+        XCTAssertEqual(host.selected, host.shown[2].id)
+        XCTAssertEqual(app.path, [Route("thread", ["id": "3"])])
+    }
+
+    func testOpenRejectsUnauthorizedUnknownOrMissingWidgetURLsWithoutSideEffects() async throws {
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+        let app = makeApp(views: views)
+
+        let json = #"200\#n{"tabs":[{"title":"Home","path":"/home"},{"title":"Map","path":"/map","view":"Map"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread"],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in json }
+        )
+        await host.refresh()
+
+        let pageTab = try XCTUnwrap(host.shown[0].page)
+        let mapTab = try XCTUnwrap(host.shown[1].view)
+        pageTab.sheet = .page("/orders/1")
+        mapTab.sheet = .view("Map")
+        mapTab.path = [.page("/orders/2")]
+        let initialSelected = host.selected
+
+        // Without widgets, open returns false and leaves state untouched.
+        XCTAssertFalse(host.open(URL(string: "com.example.app://open?to=swift:Map")!))
+        XCTAssertEqual(host.selected, initialSelected)
+        XCTAssertEqual(pageTab.sheet, .page("/orders/1"))
+        XCTAssertEqual(mapTab.sheet, .view("Map"))
+        XCTAssertEqual(mapTab.path, [.page("/orders/2")])
+
+        // Configure widgets allowing only thread, swift:Map, and page:/orders.
+        host.widgets = makeWidgets(opens: ["thread", "undrawn", "swift:Map", "swift:Missing", "page:/orders"])
+
+        let rejected = [
+            "other.scheme://open?to=swift:Map",
+            "com.example.app://wrong?to=swift:Map",
+            "com.example.app://open?to=undrawn",
+            "com.example.app://open?to=swift:Missing",
+            "com.example.app://open?to=page:/admin",
+            "com.example.app://open?to=page://evil.test/orders",
+            "com.example.app://open",
+        ]
+        for raw in rejected {
+            XCTAssertFalse(host.open(URL(string: raw)!), "expected rejection for \(raw)")
+        }
+        XCTAssertEqual(host.selected, initialSelected)
+        XCTAssertEqual(pageTab.sheet, .page("/orders/1"))
+        XCTAssertEqual(mapTab.sheet, .view("Map"))
+        XCTAssertEqual(mapTab.path, [.page("/orders/2")])
+    }
+}
