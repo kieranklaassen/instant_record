@@ -69,21 +69,38 @@ module InstantRecord
       # Whoever has the key can change the app's pages, so it is in no commit
       # and not about to be.
       def require_secret(key)
-        path = File.expand_path(key)
-        return unless File.file?(path) && path.start_with?(top + "/")
+        prefix = top.end_with?("/") ? top : "#{top}/"
+        secret_paths(key).each do |path|
+          next unless path.start_with?(prefix)
 
-        inside = path.delete_prefix(top + "/")
-        tracked = git("ls-files", "-z", "--", ":/" + inside) != ""
-        raise Refused, "#{inside} is in git. Whoever has read it can sign releases: make another key, and take this one out of the history" if tracked
+          inside = path.delete_prefix(prefix)
+          tracked = git("ls-files", "-z", "--", ":(literal,top)#{inside}") != ""
+          raise Refused, "#{inside} is in git. Whoever has read it can sign releases: make another key, and take this one out of the history" if tracked
 
-        _, ignored = Open3.capture2e("git", "-C", @root, "check-ignore", "-q", path)
-        raise Refused, "Add #{inside} to .gitignore, and to .dockerignore: it signs releases and is in no commit" unless ignored.success?
+          _, ignored = Open3.capture2e("git", "-C", top, "check-ignore", "-q", "--", inside)
+          raise Refused, "Add #{inside} to .gitignore, and to .dockerignore: it signs releases and is in no commit" unless ignored.success?
+        end
+        nil
       end
 
       # Nothing that is shipped may differ from the commit it is recorded as.
       def require_clean
-        dirty = git("status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none", "--", ":/").split("\0").map { |line| line[3..] }.compact
-        dirty = dirty.map { |path| inside(path) }.reject { |path| path == Marker::FILE || path.start_with?("public/native_release/") }
+        fields = git("status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none", "--", ":/").split("\0")
+        dirty = []
+        index = 0
+        while index < fields.length
+          entry = fields[index]
+          xy = entry[0, 2]
+          dirty << entry[3..] if entry.length > 3
+          if xy && (xy.include?("R") || xy.include?("C"))
+            orig = fields[index + 1]
+            dirty << orig if orig && !orig.empty?
+            index += 2
+          else
+            index += 1
+          end
+        end
+        dirty = dirty.uniq.map { |path| inside(path) }.reject { |path| path == Marker::FILE || path.start_with?("public/native_release/") }
         raise Refused, "Commit these first: what is shipped is recorded by its commit.\n  #{dirty.first(10).join("\n  ")}" if dirty.any?
       end
 
@@ -225,7 +242,67 @@ module InstantRecord
         text.gsub(%r{"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/}m) { |found| found.gsub(/[^\n]/, " ") }
       end
 
-      def top = @top ||= git("rev-parse", "--show-toplevel").strip
+      def top = @top ||= File.realpath(git("rev-parse", "--show-toplevel").strip)
+
+      # Every symlink hop (parent canonicalized, final entry not dereferenced)
+      # and the final realpath target, resolved against @root and Dir.pwd when
+      # relative. Literal '~' relative paths are checked alongside tilde
+      # expansion because File.read does not expand '~'.
+      def secret_paths(key)
+        raw = File.path(key)
+        bases = if Pathname(raw).absolute?
+          [raw]
+        elsif raw.start_with?("~")
+          first, rest = raw.split("/", 2)
+          expanded = begin
+            home = File.expand_path(first)
+            [rest ? File.join(home, rest) : home]
+          rescue ArgumentError
+            []
+          end
+          (expanded + [File.join(@root, raw), File.join(Dir.pwd, raw)]).uniq
+        else
+          [File.join(@root, raw), File.join(Dir.pwd, raw)].uniq
+        end
+
+        paths = []
+        bases.each do |candidate|
+          next unless File.file?(candidate) || (File.symlink?(candidate) && !File.directory?(candidate))
+
+          current = candidate
+          seen = {}
+          40.times do
+            base = File.basename(current)
+            if base != "." && base != ".." && !base.empty?
+              begin
+                link_path = File.join(File.realpath(File.dirname(current)), base)
+                break if seen[link_path]
+                seen[link_path] = true
+                paths << link_path
+                current = link_path
+              rescue Errno::ENOENT, Errno::ELOOP, Errno::ENOTDIR, Errno::EACCES
+                break
+              end
+            end
+
+            break unless File.symlink?(current)
+
+            target = begin
+              File.readlink(current)
+            rescue SystemCallError
+              break
+            end
+            current = Pathname(target).absolute? ? target : File.join(File.dirname(current), target)
+          end
+
+          begin
+            real = File.realpath(candidate)
+            paths << real if File.file?(real)
+          rescue Errno::ENOENT, Errno::ELOOP, Errno::ENOTDIR, Errno::EACCES
+          end
+        end
+        paths.uniq
+      end
 
       # A path from the repository's top as one from the app, with .. for what
       # is outside it.

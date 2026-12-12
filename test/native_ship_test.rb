@@ -183,6 +183,71 @@ class NativeShipTest < ActiveSupport::TestCase
     end
   end
 
+  test "require_clean keeps full rename and copy paths and only exempts renames inside public/native_release" do
+    in_app do |root|
+      put(root, "public/native_release/old.json" => "{\"v\":1}\n")
+      commit(root)
+
+      # Staged rename preserves both destination and full source path (no 3-char truncation)
+      git(root, "mv", "app/models/todo.rb", "app/models/task.rb")
+      error = assert_raises(Ship::Refused) { ship(root).require_clean }.message
+      assert_includes error, "  app/models/task.rb"
+      assert_includes error, "  app/models/todo.rb"
+      refute_includes error, "  /models/todo.rb"
+      git(root, "reset", "--hard", "-q")
+
+      # Staged rename + worktree edit (RM) preserves both full paths
+      git(root, "mv", "app/models/todo.rb", "app/models/task.rb")
+      put(root, "app/models/task.rb" => "class Task; end")
+      error = assert_raises(Ship::Refused) { ship(root).require_clean }.message
+      assert_includes error, "  app/models/task.rb"
+      assert_includes error, "  app/models/todo.rb"
+      git(root, "reset", "--hard", "-q")
+
+      # Staged rename strictly inside public/native_release/ is exempted
+      git(root, "mv", "public/native_release/old.json", "public/native_release/new.json")
+      assert_nil ship(root).require_clean
+      git(root, "reset", "--hard", "-q")
+
+      # Staged rename from public/native_release/ to outside is refused
+      git(root, "mv", "public/native_release/old.json", "app/models/moved.json")
+      error = assert_raises(Ship::Refused) { ship(root).require_clean }.message
+      assert_includes error, "  app/models/moved.json"
+      refute_includes error, "public/native_release/old.json"
+      git(root, "reset", "--hard", "-q")
+
+      # Staged rename from outside into public/native_release/ is refused with full source path
+      git(root, "mv", "app/models/todo.rb", "public/native_release/todo.rb")
+      error = assert_raises(Ship::Refused) { ship(root).require_clean }.message
+      assert_includes error, "  app/models/todo.rb"
+      refute_includes error, "  /models/todo.rb"
+      refute_includes error, "public/native_release/todo.rb"
+      git(root, "reset", "--hard", "-q")
+
+      # Staged copy (C) preserves full source and destination paths and exempts copies inside public/native_release/
+      git(root, "config", "status.renames", "copies")
+      put(root, "public/native_release/old.json" => "{\"v\":1,\"extra\":\"line1\\nline2\\nline3\"}\n")
+      commit(root)
+      put(root, "public/native_release/copy.json" => "{\"v\":1,\"extra\":\"line1\\nline2\\nline3\"}\n")
+      put(root, "public/native_release/old.json" => "{\"v\":2,\"extra\":\"line1\\nline2\\nline3\"}\n")
+      git(root, "add", "public/native_release/old.json", "public/native_release/copy.json")
+      assert_includes git(root, "status", "--porcelain", "-z"), "C  public/native_release/copy.json\0public/native_release/old.json\0"
+      assert_nil ship(root).require_clean
+      git(root, "reset", "--hard", "-q")
+
+      todo_body = "class Todo\n  def title\n    :hello\n  end\nend\n"
+      put(root, "app/models/todo.rb" => todo_body)
+      commit(root)
+      put(root, "app/models/todo_copy.rb" => todo_body, "app/models/todo.rb" => "#{todo_body}# edited\n")
+      git(root, "add", "app/models/todo.rb", "app/models/todo_copy.rb")
+      assert_includes git(root, "status", "--porcelain", "-z"), "C  app/models/todo_copy.rb\0app/models/todo.rb\0"
+      error = assert_raises(Ship::Refused) { ship(root).require_clean }.message
+      assert_includes error, "  app/models/todo_copy.rb"
+      assert_includes error, "  app/models/todo.rb"
+      refute_includes error, "  /models/todo.rb"
+    end
+  end
+
   test "the marker waits for a person's word, and one that cannot be read is not guessed at" do
     in_app do |root|
       ship(root).marker.pend(:build, commit: ship(root).head, at: 1, schema: 7, number: 3)
@@ -521,6 +586,126 @@ class NativeShipTest < ActiveSupport::TestCase
       out, ok = run_task(root, "instant_record:ship", { "ACT" => "1" })
       refute ok, out
       assert_match(/is in git/, out)
+    end
+  end
+
+  test "require_secret catches keys reached through symlinks and relative paths" do
+    Dir.mktmpdir do |outside_dir|
+      outside_dir = File.realpath(outside_dir)
+
+      # 1. Symlinked parent directory (e.g. symlink to repo root)
+      in_shop do |root|
+        shipping = Ship.new(root: root)
+        repo_link = File.join(outside_dir, "repo_link")
+        File.symlink(root, repo_link)
+        via_link = File.join(repo_link, "config/native_release.key")
+
+        assert_nil shipping.require_secret(via_link)
+        put(root, ".gitignore" => "tmp\n")
+        assert_match(%r{Add config/native_release\.key to \.gitignore}, assert_raises(Ship::Refused) { shipping.require_secret(via_link) }.message)
+        commit(root)
+        assert_match(/is in git/, assert_raises(Ship::Refused) { shipping.require_secret(via_link) }.message)
+      end
+
+      # 2. Outside symlink pointing to a tracked or unignored key inside the repo
+      in_shop do |root|
+        shipping = Ship.new(root: root)
+        outside_link = File.join(outside_dir, "outside_link.key")
+        File.symlink(File.join(root, "config/native_release.key"), outside_link)
+
+        assert_nil shipping.require_secret(outside_link)
+        put(root, ".gitignore" => "tmp\n")
+        assert_match(%r{Add config/native_release\.key to \.gitignore}, assert_raises(Ship::Refused) { shipping.require_secret(outside_link) }.message)
+        commit(root)
+        assert_match(/is in git/, assert_raises(Ship::Refused) { shipping.require_secret(outside_link) }.message)
+      end
+
+      # 3. Inside symlink pointing to an outside key file (refused when unignored/tracked, allowed when ignored)
+      in_shop do |root|
+        shipping = Ship.new(root: root)
+        outside_key = File.join(outside_dir, "real_outside.key")
+        InstantRecord::Native::Release.write_key(outside_key)
+        inside_link = File.join(root, "config/linked_release.key")
+        File.symlink(outside_key, inside_link)
+
+        assert_match(%r{Add config/linked_release\.key to \.gitignore}, assert_raises(Ship::Refused) { shipping.require_secret(inside_link) }.message)
+        put(root, ".gitignore" => "config/native_release.key\nconfig/linked_release.key\npublic/native_release\ntmp\n")
+        assert_nil shipping.require_secret(inside_link)
+
+        git(root, "add", "-f", "config/linked_release.key")
+        assert_match(/is in git/, assert_raises(Ship::Refused) { shipping.require_secret(inside_link) }.message)
+
+        # Inside symlink pointing to an inside file requires both link and target to be ignored
+        inner_target = File.join(root, "config/inner_target.key")
+        InstantRecord::Native::Release.write_key(inner_target)
+        inner_link = File.join(root, "config/inner_link.key")
+        File.symlink(inner_target, inner_link)
+        put(root, ".gitignore" => "config/native_release.key\nconfig/linked_release.key\nconfig/inner_link.key\npublic/native_release\ntmp\n")
+        assert_match(%r{Add config/inner_target\.key to \.gitignore}, assert_raises(Ship::Refused) { shipping.require_secret(inner_link) }.message)
+        put(root, ".gitignore" => "config/native_release.key\nconfig/linked_release.key\nconfig/inner_link.key\nconfig/inner_target.key\npublic/native_release\ntmp\n")
+        assert_nil shipping.require_secret(inner_link)
+
+        # Broken symlink and symlink loop do not raise Errno::ENOENT / Errno::ELOOP
+        broken = File.join(outside_dir, "broken.key")
+        File.symlink(File.join(outside_dir, "missing.key"), broken)
+        assert_nil shipping.require_secret(broken)
+
+        loop_a = File.join(outside_dir, "loop_a.key")
+        loop_b = File.join(outside_dir, "loop_b.key")
+        File.symlink(loop_b, loop_a)
+        File.symlink(loop_a, loop_b)
+        assert_nil shipping.require_secret(loop_a)
+      end
+
+      # 4. Relative paths resolved against @root (even when Dir.pwd != @root) and Dir.pwd
+      in_shop do |root|
+        shipping = Ship.new(root: root)
+        assert_nil shipping.require_secret("config/native_release.key")
+        put(root, ".gitignore" => "tmp\n")
+        assert_match(%r{Add config/native_release\.key to \.gitignore}, assert_raises(Ship::Refused) { shipping.require_secret("config/native_release.key") }.message)
+        commit(root)
+        assert_match(/is in git/, assert_raises(Ship::Refused) { shipping.require_secret("config/native_release.key") }.message)
+      end
+
+      in_app(FILES.merge(".gitignore" => "config/native_release.key\ntmp\n"), sub: "web") do |root, top|
+        InstantRecord::Native::Release.write_key(File.join(root, "config/native_release.key"))
+        shipping = Ship.new(root: root)
+        Dir.chdir(top) do
+          assert_nil shipping.require_secret("web/config/native_release.key")
+          put(root, ".gitignore" => "tmp\n")
+          assert_match(%r{Add web/config/native_release\.key to \.gitignore}, assert_raises(Ship::Refused) { shipping.require_secret("web/config/native_release.key") }.message)
+          commit(top)
+          assert_match(/is in git/, assert_raises(Ship::Refused) { shipping.require_secret("web/config/native_release.key") }.message)
+        end
+      end
+
+      # Literal '~' and '~/...' relative paths inside the repo are still checked
+      # even when File.expand_path succeeds, because File.read opens them literally.
+      in_app(FILES) do |root|
+        InstantRecord::Native::Release.write_key(File.join(root, "~/native_release.key"))
+        shipping = Ship.new(root: root)
+        Dir.chdir(root) do
+          assert_match(%r{Add ~/native_release\.key to \.gitignore}, assert_raises(Ship::Refused) { shipping.require_secret("~/native_release.key") }.message)
+          commit(root)
+          assert_match(/is in git/, assert_raises(Ship::Refused) { shipping.require_secret("~/native_release.key") }.message)
+        end
+      end
+
+      # Multi-hop symlink chains inside the repo check every intermediate symlink.
+      in_app(FILES.merge(".gitignore" => "config/link1.key\ntmp\n")) do |root|
+        outside = File.join(outside_dir, "multi-hop-outside.key")
+        InstantRecord::Native::Release.write_key(outside)
+        FileUtils.mkdir_p(File.join(root, "config"))
+        link2 = File.join(root, "config/link2.key")
+        link1 = File.join(root, "config/link1.key")
+        File.symlink(outside, link2)
+        File.symlink("link2.key", link1)
+
+        shipping = Ship.new(root: root)
+        assert_match(%r{Add config/link2\.key to \.gitignore}, assert_raises(Ship::Refused) { shipping.require_secret(link1) }.message)
+        commit(root)
+        assert_match(/is in git/, assert_raises(Ship::Refused) { shipping.require_secret(link1) }.message)
+      end
     end
   end
 
