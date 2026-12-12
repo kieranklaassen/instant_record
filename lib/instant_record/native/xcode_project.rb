@@ -1,3 +1,4 @@
+require "cgi/escape"
 require "fileutils"
 require "pathname"
 
@@ -36,11 +37,33 @@ module InstantRecord
     # that also runs on the Mac has no widgets there.
     class XcodeProject
       def initialize(folder:, name:, bundle_id:, package:, headers: nil, libraries: nil, packages: {}, pages: nil, widgets: nil)
+        validate_target_name!(:name, name)
+        validate_non_empty_string!(:bundle_id, bundle_id)
+        validate_non_empty_string!(:package, package)
+        raise ArgumentError, "Give headers: and libraries: together" if headers.nil? != libraries.nil?
+        validate_non_empty_string!(:headers, headers) unless headers.nil?
+        validate_non_empty_string!(:libraries, libraries) unless libraries.nil?
+        validate_non_empty_string!(:pages, pages) unless pages.nil?
+        unless widgets.nil?
+          validate_target_name!(:widgets, widgets)
+          if widgets.casecmp?(name) || widgets.casecmp?("#{name}UITests")
+            raise ArgumentError, "widgets: must differ from name: and its UI tests target"
+          end
+        end
+
+        extra_packages = packages.to_a
+        seen_products = { "InstantRecordNative" => true }
+        extra_packages.each do |product, path|
+          validate_non_empty_string!(:packages, product)
+          validate_non_empty_string!(:packages, path)
+          raise ArgumentError, "duplicate Swift package product: #{product.inspect}" if seen_products[product]
+          seen_products[product] = true
+        end
+
         @folder = Pathname(folder)
         @name = name
         @bundle_id = bundle_id
-        @packages = [["InstantRecordNative", package]] + packages.to_a
-        raise ArgumentError, "Give headers: and libraries: together" if headers.nil? != libraries.nil?
+        @packages = [["InstantRecordNative", package]] + extra_packages
         @pages = pages
         @widgets = widgets
         @headers = headers
@@ -222,10 +245,54 @@ module InstantRecord
           extra_phases: [], dependencies: [], settings: widget_settings)
       end
 
+      MAX_OBJECT_INDEX = (1 << 80) - 1
+      PBX_ESCAPES = { "\\" => "\\\\", '"' => '\"', "\n" => '\n', "\r" => '\r', "\t" => '\t' }.freeze
+
       # An object's id: 24 hex digits that say what it is and which one.
       def id(kind, index = 0)
         kind_index = KIND_INDEX.fetch(kind) { raise KeyError, "unknown XcodeProject object kind: #{kind.inspect}" }
+        unless index.is_a?(Integer) && index >= 0 && index <= MAX_OBJECT_INDEX
+          raise ArgumentError, "XcodeProject object index out of range: #{index.inspect}"
+        end
         format("1D%02X%020X", kind_index, index)
+      end
+
+      def validate_non_empty_string!(field, value)
+        unless value.is_a?(String) && !value.strip.empty? && !value.match?(/[\x00-\x1f\x7f]/)
+          raise ArgumentError, "invalid #{field}: #{value.inspect}"
+        end
+      end
+
+      def validate_target_name!(field, value)
+        validate_non_empty_string!(field, value)
+        if value == "." || value == ".." || value.include?("/") || value.include?("\\")
+          raise ArgumentError, "invalid #{field}: #{value.inspect}"
+        end
+      end
+
+      def pbx_escape(value)
+        value.to_s.gsub(/[\\"\n\r\t]/, PBX_ESCAPES)
+      end
+
+      def pbx_quoted(value)
+        %("#{pbx_escape(value)}")
+      end
+
+      def pbx_string(value)
+        str = value.to_s
+        if str.match?(/\A[A-Za-z0-9_.\/]+\z/) && !str.include?("//")
+          str
+        else
+          pbx_quoted(str)
+        end
+      end
+
+      def pbx_comment(text)
+        text.to_s.gsub("*/", "* /").gsub(/[\r\n]/, " ")
+      end
+
+      def package_paths
+        @packages.map(&:last).uniq
       end
 
       def swift_files(subfolder) = files(subfolder, ".swift")
@@ -252,7 +319,7 @@ module InstantRecord
       end
 
       def entry(object_id, label)
-        "\t\t#{object_id} /* #{label} */,"
+        "\t\t#{object_id} /* #{pbx_comment(label)} */,"
       end
 
       def numbered(list)
@@ -281,7 +348,8 @@ module InstantRecord
       end
 
       def build_file(kind, label, phase, ref:, ref_name: "fileRef", index: 0, extra: "")
-        "\t\t#{id(kind, index)} /* #{label} in #{phase} */ = {isa = PBXBuildFile; #{ref_name} = #{id(ref, index)} /* #{label} */;#{extra} };"
+        comment_label = pbx_comment(label)
+        "\t\t#{id(kind, index)} /* #{comment_label} in #{phase} */ = {isa = PBXBuildFile; #{ref_name} = #{id(ref, index)} /* #{comment_label} */;#{extra} };"
       end
 
       def container_item_proxy(target)
@@ -291,7 +359,7 @@ module InstantRecord
           	containerPortal = #{id(:project)} /* Project object */;
           	proxyType = 1;
           	remoteGlobalIDString = #{id(target.kind(:target))};
-          	remoteInfo = #{target.name};
+          	remoteInfo = #{pbx_string(target.name)};
           };
         PBX
       end
@@ -319,17 +387,16 @@ module InstantRecord
 
       def file_references(files, kind)
         numbered(files) do |file, n|
-          quoted = file.match?(/\A[\w.]+\z/) ? file : %("#{file}")
-          "\t\t#{id(kind, n)} /* #{file} */ = {isa = PBXFileReference; lastKnownFileType = #{yield file}; path = #{quoted}; sourceTree = \"<group>\"; };"
+          "\t\t#{id(kind, n)} /* #{pbx_comment(file)} */ = {isa = PBXFileReference; lastKnownFileType = #{yield file}; path = #{pbx_string(file)}; sourceTree = \"<group>\"; };"
         end
       end
 
       def product_reference(target)
-        "\t\t#{id(target.kind(:product))} /* #{target.product} */ = {isa = PBXFileReference; explicitFileType = #{target.file_type}; includeInIndex = 0; path = #{target.product}; sourceTree = BUILT_PRODUCTS_DIR; };"
+        "\t\t#{id(target.kind(:product))} /* #{pbx_comment(target.product)} */ = {isa = PBXFileReference; explicitFileType = #{target.file_type}; includeInIndex = 0; path = #{pbx_string(target.product)}; sourceTree = BUILT_PRODUCTS_DIR; };"
       end
 
       def pages_reference
-        "\t\t#{id(:pages_file)} /* Pages */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Pages; path = \"#{@pages}\"; sourceTree = SOURCE_ROOT; };"
+        "\t\t#{id(:pages_file)} /* Pages */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Pages; path = #{pbx_quoted(@pages)}; sourceTree = SOURCE_ROOT; };"
       end
 
       def sources_phase(target)
@@ -398,10 +465,10 @@ module InstantRecord
       end
 
       def group(kind, children:, comment: nil, path: nil, name: nil)
-        header = comment ? "#{id(kind)} /* #{comment} */" : id(kind)
+        header = comment ? "#{id(kind)} /* #{pbx_comment(comment)} */" : id(kind)
         attrs = []
-        attrs << "\tpath = #{path};" if path
-        attrs << "\tname = #{name};" if name
+        attrs << "\tpath = #{pbx_string(path)};" if path
+        attrs << "\tname = #{pbx_string(name)};" if name
         attrs << %(\tsourceTree = "<group>";)
 
         pbx_object(<<~PBX)
@@ -418,10 +485,11 @@ module InstantRecord
       def native_target(target)
         phases = [[target.kind(:sources), "Sources"], ([target.kind(:frameworks), "Frameworks"] if target.packages.any?), *target.extra_phases].compact
         products = numbered(target.packages) { |(product, _), n| entry(id(target.kind(:package_product), n), product) }
+        comment_name = pbx_comment(target.name)
         pbx_object(<<~PBX)
-          #{id(target.kind(:target))} /* #{target.name} */ = {
+          #{id(target.kind(:target))} /* #{comment_name} */ = {
           	isa = PBXNativeTarget;
-          	buildConfigurationList = #{id(target.kind(:configurations))} /* Build configuration list for PBXNativeTarget "#{target.name}" */;
+          	buildConfigurationList = #{id(target.kind(:configurations))} /* Build configuration list for PBXNativeTarget "#{comment_name}" */;
           	buildPhases = (
           #{phases.map { |kind, label| entry(id(kind), label) }.join("\n")}
           	);
@@ -429,16 +497,16 @@ module InstantRecord
           	);
           	dependencies = (#{target.dependencies.map { |kind| "\n#{entry(id(kind), "PBXTargetDependency")}" }.join}
           	);
-          	name = #{target.name};#{"\n\tpackageProductDependencies = (\n#{products}\n\t);" if target.packages.any?}
-          	productName = #{target.name};
-          	productReference = #{id(target.kind(:product))} /* #{target.product} */;
+          	name = #{pbx_string(target.name)};#{"\n\tpackageProductDependencies = (\n#{products}\n\t);" if target.packages.any?}
+          	productName = #{pbx_string(target.name)};
+          	productReference = #{id(target.kind(:product))} /* #{pbx_comment(target.product)} */;
           	productType = "#{target.type}";
           };
         PBX
       end
 
       def project_object(targets)
-        package_refs = numbered(@packages) { |(_, path), n| entry(id(:package, n), %(XCLocalSwiftPackageReference "#{path}")) }
+        package_refs = numbered(package_paths) { |path, n| entry(id(:package, n), %(XCLocalSwiftPackageReference "#{path}")) }
         pbx_object(<<~PBX)
           #{id(:project)} /* Project object */ = {
           	isa = PBXProject;
@@ -446,7 +514,7 @@ module InstantRecord
           		BuildIndependentTargetsInParallel = 1;
           		LastUpgradeCheck = 2720;
           	};
-          	buildConfigurationList = #{id(:project_configurations)} /* Build configuration list for PBXProject "#{@name}" */;
+          	buildConfigurationList = #{id(:project_configurations)} /* Build configuration list for PBXProject "#{pbx_comment(@name)}" */;
           	compatibilityVersion = "Xcode 15.0";
           	developmentRegion = en;
           	hasScannedForEncodings = 0;
@@ -472,18 +540,18 @@ module InstantRecord
         pbx_object(<<~PBX)
           #{id(target.kind(:dependency))} /* PBXTargetDependency */ = {
           	isa = PBXTargetDependency;#{filter}
-          	target = #{id(target.kind(:target))} /* #{target.name} */;
+          	target = #{id(target.kind(:target))} /* #{pbx_comment(target.name)} */;
           	targetProxy = #{id(target.kind(:proxy))} /* PBXContainerItemProxy */;
           };
         PBX
       end
 
       def package_references
-        numbered(@packages) do |(_, path), n|
+        numbered(package_paths) do |path, n|
           pbx_object(<<~PBX)
-            #{id(:package, n)} /* XCLocalSwiftPackageReference "#{path}" */ = {
+            #{id(:package, n)} /* XCLocalSwiftPackageReference "#{pbx_comment(path)}" */ = {
             	isa = XCLocalSwiftPackageReference;
-            	relativePath = #{path};
+            	relativePath = #{pbx_string(path)};
             };
           PBX
         end
@@ -492,9 +560,9 @@ module InstantRecord
       def package_products(target)
         numbered(target.packages) do |(product, _), n|
           pbx_object(<<~PBX)
-            #{id(target.kind(:package_product), n)} /* #{product} */ = {
+            #{id(target.kind(:package_product), n)} /* #{pbx_comment(product)} */ = {
             	isa = XCSwiftPackageProductDependency;
-            	productName = #{product};
+            	productName = #{pbx_string(product)};
             };
           PBX
         end
@@ -502,22 +570,22 @@ module InstantRecord
 
       def app_settings
         ["CODE_SIGN_STYLE = Automatic", "CURRENT_PROJECT_VERSION = 1", "GENERATE_INFOPLIST_FILE = YES",
-          "INFOPLIST_FILE = #{@name}/Info.plist",
+          "INFOPLIST_FILE = #{pbx_string("#{@name}/Info.plist")}",
           "INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES", "INFOPLIST_KEY_UILaunchScreen_Generation = YES",
           "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait",
           %(INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"),
           "MARKETING_VERSION = 0.1",
-          %(PRODUCT_BUNDLE_IDENTIFIER = "#{@bundle_id}"), %(PRODUCT_NAME = "$(TARGET_NAME)"),
-          'TARGETED_DEVICE_FAMILY = "1,2"'] + (@libraries ? library_settings : mac_settings) + (@widgets ? [%("CODE_SIGN_ENTITLEMENTS[sdk=iphone*]" = "#{@name}/#{@name}.entitlements")] : [])
+          "PRODUCT_BUNDLE_IDENTIFIER = #{pbx_quoted(@bundle_id)}", %(PRODUCT_NAME = "$(TARGET_NAME)"),
+          'TARGETED_DEVICE_FAMILY = "1,2"'] + (@libraries ? library_settings : mac_settings) + (@widgets ? [%("CODE_SIGN_ENTITLEMENTS[sdk=iphone*]" = #{pbx_quoted("#{@name}/#{@name}.entitlements")})] : [])
       end
 
       def widget_settings
-        ["APPLICATION_EXTENSION_API_ONLY = YES", %(CODE_SIGN_ENTITLEMENTS = "#{@widgets}/#{@widgets}.entitlements"), "CODE_SIGN_STYLE = Automatic",
-          "CURRENT_PROJECT_VERSION = 1", "GENERATE_INFOPLIST_FILE = YES", %(INFOPLIST_FILE = "#{@widgets}/Info.plist"),
-          %(INFOPLIST_KEY_CFBundleDisplayName = "#{@name}"),
+        ["APPLICATION_EXTENSION_API_ONLY = YES", "CODE_SIGN_ENTITLEMENTS = #{pbx_quoted("#{@widgets}/#{@widgets}.entitlements")}", "CODE_SIGN_STYLE = Automatic",
+          "CURRENT_PROJECT_VERSION = 1", "GENERATE_INFOPLIST_FILE = YES", "INFOPLIST_FILE = #{pbx_quoted("#{@widgets}/Info.plist")}",
+          "INFOPLIST_KEY_CFBundleDisplayName = #{pbx_quoted(@name)}",
           %(LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"), "MARKETING_VERSION = 0.1",
           # An extension's identifier must begin with its app's.
-          %(PRODUCT_BUNDLE_IDENTIFIER = "#{@bundle_id}.widgets"), %(PRODUCT_NAME = "$(TARGET_NAME)"), "SKIP_INSTALL = YES",
+          "PRODUCT_BUNDLE_IDENTIFIER = #{pbx_quoted("#{@bundle_id}.widgets")}", %(PRODUCT_NAME = "$(TARGET_NAME)"), "SKIP_INSTALL = YES",
           'TARGETED_DEVICE_FAMILY = "1,2"']
       end
 
@@ -530,33 +598,42 @@ module InstantRecord
       end
 
       def library_settings
-        [%(HEADER_SEARCH_PATHS = "$(SRCROOT)/#{@headers}"),
-          %(LIBRARY_SEARCH_PATHS = "$(SRCROOT)/#{@libraries}/$(PLATFORM_NAME)"),
+        [search_path_setting("HEADER_SEARCH_PATHS", "$(SRCROOT)/#{@headers}"),
+          search_path_setting("LIBRARY_SEARCH_PATHS", "$(SRCROOT)/#{@libraries}/$(PLATFORM_NAME)"),
           %(OTHER_LDFLAGS = (\n\t"-linstant_record_app",\n\t"-lspinel_rt",\n)),
-          %(SWIFT_OBJC_BRIDGING_HEADER = "#{@name}/#{@name}-Bridging-Header.h")]
+          "SWIFT_OBJC_BRIDGING_HEADER = #{pbx_quoted("#{@name}/#{@name}-Bridging-Header.h")}"]
+      end
+
+      def search_path_setting(key, value)
+        if value.match?(/[\s"'\\]/)
+          quoted = %("#{value.gsub(/([\\"])/, '\\\\\1')}")
+          "#{key} = (\n\t#{pbx_quoted(quoted)},\n)"
+        else
+          "#{key} = #{pbx_quoted(value)}"
+        end
       end
 
       def test_settings
-        ["CODE_SIGN_STYLE = Automatic", "GENERATE_INFOPLIST_FILE = YES", %(PRODUCT_BUNDLE_IDENTIFIER = "#{@bundle_id}UITests"),
-          %(PRODUCT_NAME = "$(TARGET_NAME)"), "TARGETED_DEVICE_FAMILY = 1", "TEST_TARGET_NAME = #{@name}"]
+        ["CODE_SIGN_STYLE = Automatic", "GENERATE_INFOPLIST_FILE = YES", "PRODUCT_BUNDLE_IDENTIFIER = #{pbx_quoted("#{@bundle_id}UITests")}",
+          %(PRODUCT_NAME = "$(TARGET_NAME)"), "TARGETED_DEVICE_FAMILY = 1", "TEST_TARGET_NAME = #{pbx_string(@name)}"]
       end
 
       def configuration(kind, name, settings)
         lines = settings.sort.map { |setting| "#{setting};".gsub(/^/, "\t\t") }.join("\n")
         pbx_object(<<~PBX)
-          #{id(kind)} /* #{name} */ = {
+          #{id(kind)} /* #{pbx_comment(name)} */ = {
           	isa = XCBuildConfiguration;
           	buildSettings = {
           #{lines}
           	};
-          	name = #{name};
+          	name = #{pbx_string(name)};
           };
         PBX
       end
 
       def configuration_list(prefix, isa, name)
         pbx_object(<<~PBX)
-          #{id(:"#{prefix}_configurations")} /* Build configuration list for #{isa} "#{name}" */ = {
+          #{id(:"#{prefix}_configurations")} /* Build configuration list for #{isa} "#{pbx_comment(name)}" */ = {
           	isa = XCConfigurationList;
           	buildConfigurations = (
           		#{id(:"#{prefix}_debug")} /* Debug */,
@@ -569,7 +646,7 @@ module InstantRecord
       end
 
       def buildable(kind, product, target)
-        %(<BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "#{id(kind)}" BuildableName = "#{product}" BlueprintName = "#{target}" ReferencedContainer = "container:#{@name}.xcodeproj">\n            </BuildableReference>)
+        %(<BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "#{id(kind)}" BuildableName = "#{CGI.escapeHTML(product)}" BlueprintName = "#{CGI.escapeHTML(target)}" ReferencedContainer = "container:#{CGI.escapeHTML(@name)}.xcodeproj">\n            </BuildableReference>)
       end
     end
   end

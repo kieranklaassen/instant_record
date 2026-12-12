@@ -1,5 +1,7 @@
 require "test_helper"
 require "digest"
+require "open3"
+require "nokogiri"
 require "tmpdir"
 require "instant_record/native/xcode_project"
 
@@ -19,7 +21,7 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
     assert_equal Digest::SHA256.hexdigest(expected_pbxproj), Digest::SHA256.hexdigest(actual_pbxproj)
     assert_equal expected_scheme, actual_scheme
     assert_equal Digest::SHA256.hexdigest(expected_scheme), Digest::SHA256.hexdigest(actual_scheme)
-    assert_equal %w[ConversationView.swift InboxApp.swift InboxSummary.swift InstantRecordContracts.swift LibraryEngine.swift], project.sources
+    assert_equal %w[ConversationView.swift InboxApp.swift InboxStoreFilename.swift InboxSummary.swift InstantRecordContracts.swift LibraryEngine.swift], project.sources
   end
 
   test "the Inbox's engine wrapper is the one the generator gives a new app" do
@@ -226,6 +228,136 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
       assert_equal expected_paths, section(pbxproj, "XCLocalSwiftPackageReference").scan(/relativePath = (\S+);/).flatten
       assert_equal expected_paths, section(pbxproj, "PBXProject").scan(/XCLocalSwiftPackageReference "([^"]+)"/).flatten
       assert_unique_object_ids(pbxproj)
+    end
+  end
+
+  test "pbxproj and scheme escape special characters in names, files, paths, and comments" do
+    Dir.mktmpdir do |folder|
+      app_name = 'My & <App> "1"'
+      widget_name = 'My-"Widgets"'
+      FileUtils.mkdir_p(File.join(folder, app_name))
+      FileUtils.mkdir_p(File.join(folder, widget_name))
+      File.write(File.join(folder, app_name, "PlainView.swift"), "")
+      File.write(File.join(folder, app_name, 'Quote"View.swift'), "")
+      File.write(File.join(folder, app_name, 'Back\\Slash.swift'), "")
+      File.write(File.join(folder, app_name, "Tab\tView.swift"), "")
+      File.write(File.join(folder, widget_name, "Widget.swift"), "")
+
+      project = InstantRecord::Native::XcodeProject.new(
+        folder: folder,
+        name: app_name,
+        bundle_id: 'com.example."My\\App"',
+        package: "../mypkg//sub",
+        headers: '../h "quoted" */ dir',
+        libraries: "../lib\\path",
+        pages: '../Pages "1"',
+        widgets: widget_name,
+        packages: { 'Kit*/"1"' => "../kit*/pkg" }
+      )
+      written = project.write
+      pbxproj = written.join("project.pbxproj").read
+      scheme = written.join("xcshareddata/xcschemes/#{app_name}.xcscheme").read
+
+      assert_unique_object_ids(pbxproj)
+      assert_includes pbxproj, 'path = "Quote\\"View.swift";'
+      assert_includes pbxproj, 'path = "Back\\\\Slash.swift";'
+      assert_includes pbxproj, 'path = "Tab\\tView.swift";'
+      assert_includes pbxproj, 'relativePath = "../mypkg//sub";'
+      assert_includes pbxproj, 'relativePath = "../kit*/pkg";'
+      assert_includes pbxproj, '/* XCLocalSwiftPackageReference "../kit* /pkg" */'
+      assert_includes pbxproj, '/* Kit* /"1" in Frameworks */'
+      assert_includes pbxproj, "HEADER_SEARCH_PATHS = (\n\t\t\t\t\t\"\\\"$(SRCROOT)/../h \\\\\\\"quoted\\\\\\\" */ dir\\\"\",\n\t\t\t\t);"
+      assert_includes pbxproj, "LIBRARY_SEARCH_PATHS = (\n\t\t\t\t\t\"\\\"$(SRCROOT)/../lib\\\\\\\\path/$(PLATFORM_NAME)\\\"\",\n\t\t\t\t);"
+      assert_includes pbxproj, 'path = "../Pages \\"1\\"";'
+      assert_includes pbxproj, 'PRODUCT_BUNDLE_IDENTIFIER = "com.example.\\"My\\\\App\\"";'
+      assert_includes pbxproj, 'CODE_SIGN_ENTITLEMENTS = "My-\\"Widgets\\"/My-\\"Widgets\\".entitlements";'
+      assert_includes pbxproj, 'name = "My & <App> \\"1\\"";'
+      assert_includes pbxproj, 'INFOPLIST_FILE = "My & <App> \\"1\\"/Info.plist";'
+      assert_includes pbxproj, 'TEST_TARGET_NAME = "My & <App> \\"1\\"";'
+
+      begin
+        out, status = Open3.capture2e("plutil", "-lint", written.join("project.pbxproj").to_s)
+        assert status.success?, "plutil -lint failed:\n#{out}\n\n#{pbxproj}"
+      rescue Errno::ENOENT
+        # plutil is macOS-only
+      end
+
+      doc = Nokogiri::XML(scheme) { |config| config.strict }
+      buildable = doc.at_xpath("//BuildActionEntry/BuildableReference")
+      assert_equal "#{app_name}.app", buildable["BuildableName"]
+      assert_equal app_name, buildable["BlueprintName"]
+      assert_equal "container:#{app_name}.xcodeproj", buildable["ReferencedContainer"]
+    end
+  end
+
+  test "initialize validates names, widgets, bundle_id, packages, and optional paths" do
+    Dir.mktmpdir do |folder|
+      base = { folder: folder, name: "Shop", bundle_id: "com.example.Shop", package: "../pkg" }
+
+      [nil, "", "   ", ".", "..", "../evil", "a/b", 'a\\b', "Shop\nEvil", "Shop\0"].each do |bad_name|
+        assert_raises(ArgumentError, "expected name #{bad_name.inspect} to fail") do
+          InstantRecord::Native::XcodeProject.new(**base, name: bad_name)
+        end
+      end
+
+      ["", "   ", ".", "..", "../evil", "a/b", 'a\\b', "Shop", "shop", "ShopUITests", "shopuitests", "W\n1"].each do |bad_widgets|
+        assert_raises(ArgumentError, "expected widgets #{bad_widgets.inspect} to fail") do
+          InstantRecord::Native::XcodeProject.new(**base, widgets: bad_widgets)
+        end
+      end
+
+      [nil, "", "   ", "com.example\nShop", "com.example\0Shop"].each do |bad_bundle|
+        assert_raises(ArgumentError, "expected bundle_id #{bad_bundle.inspect} to fail") do
+          InstantRecord::Native::XcodeProject.new(**base, bundle_id: bad_bundle)
+        end
+      end
+
+      [nil, "", "   "].each do |bad_pkg|
+        assert_raises(ArgumentError, "expected package #{bad_pkg.inspect} to fail") do
+          InstantRecord::Native::XcodeProject.new(**base, package: bad_pkg)
+        end
+      end
+
+      assert_raises(ArgumentError) { InstantRecord::Native::XcodeProject.new(**base, headers: "", libraries: "../lib") }
+      assert_raises(ArgumentError) { InstantRecord::Native::XcodeProject.new(**base, headers: "../h", libraries: "") }
+      assert_raises(ArgumentError) { InstantRecord::Native::XcodeProject.new(**base, pages: "") }
+      assert_raises(ArgumentError) { InstantRecord::Native::XcodeProject.new(**base, packages: { "InstantRecordNative" => "../other" }) }
+      assert_raises(ArgumentError) { InstantRecord::Native::XcodeProject.new(**base, packages: [["Kit", "../a"], ["Kit", "../b"]]) }
+      assert_raises(ArgumentError) { InstantRecord::Native::XcodeProject.new(**base, packages: { "" => "../kit" }) }
+      assert_raises(ArgumentError) { InstantRecord::Native::XcodeProject.new(**base, packages: { "Kit" => "" }) }
+    end
+  end
+
+  test "id rejects negative, non-integer, and overflowing indices and formats max index" do
+    project = InstantRecord::Native::XcodeProject.new(folder: INBOX, name: "Inbox", bundle_id: "dev.instantrecord.Inbox", package: "../pkg")
+
+    assert_raises(ArgumentError) { project.send(:id, :app_file, -1) }
+    assert_raises(ArgumentError) { project.send(:id, :app_file, "0") }
+    assert_raises(ArgumentError) { project.send(:id, :app_file, 1 << 80) }
+    assert_match(/\A1D\h{22}\z/, project.send(:id, :app_file, (1 << 80) - 1))
+  end
+
+  test "multiple extra products from the same local package path share one XCLocalSwiftPackageReference" do
+    Dir.mktmpdir do |folder|
+      FileUtils.mkdir_p(File.join(folder, "Shop"))
+      File.write(File.join(folder, "Shop/ShopApp.swift"), "")
+
+      pbxproj = InstantRecord::Native::XcodeProject.new(
+        folder: folder, name: "Shop", bundle_id: "com.example.Shop",
+        package: "../pkg",
+        packages: { "Maps" => "../../kit", "MapsUI" => "../../kit", "Extra" => "../extra" }
+      ).pbxproj
+
+      assert_equal %w[InstantRecordNative Maps MapsUI Extra],
+        section(pbxproj, "XCSwiftPackageProductDependency").scan(/productName = (\S+);/).flatten
+      assert_equal %w[../pkg ../../kit ../extra],
+        section(pbxproj, "XCLocalSwiftPackageReference").scan(/relativePath = (\S+);/).flatten
+      assert_equal %w[../pkg ../../kit ../extra],
+        section(pbxproj, "PBXProject").scan(/XCLocalSwiftPackageReference "([^"]+)"/).flatten
+      assert_unique_object_ids(pbxproj)
+      referenced = pbxproj.scan(/\b1D\h{22}\b/).uniq
+      defined = pbxproj.scan(/^\t\t(1D\h{22}) /).flatten
+      assert_empty referenced - defined
     end
   end
 

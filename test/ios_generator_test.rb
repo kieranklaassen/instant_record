@@ -412,6 +412,110 @@ class IosGeneratorTest < Rails::Generators::TestCase
     end
   end
 
+  test "RubyScreens.swift ignores malformed, non-screen, or directory entries in app/screens" do
+    write_dest("app/screens/orders_screen.rb", "class OrdersScreen < InstantRecord::Native::Screen; end\n")
+    write_dest("app/screens/_screen.rb", "")
+    write_dest("app/screens/bad-name_screen.rb", "")
+    write_dest("app/screens/123_screen.rb", "")
+    write_dest("app/screens/a__b_screen.rb", "")
+    write_dest("app/screens/stock_widget_screen.rb", "")
+    write_dest("app/screens/notes", "")
+    FileUtils.mkdir_p(File.join(destination_root, "app/screens/nested_screen.rb"))
+
+    run_generator %w[Shop --hybrid --screen catalog]
+
+    assert_file "native/ios/Shop/Shop/RubyScreens.swift" do |content|
+      assert_includes content, 'let rubyScreens: Set<String> = ["catalog", "orders"]'
+    end
+
+    FileUtils.rm_rf(File.join(destination_root, "app/screens"))
+    write_dest("app/screens", "not a directory\n")
+    run_generator %w[FileScreens --hybrid --screen catalog]
+    assert_file "native/ios/FileScreens/FileScreens/RubyScreens.swift" do |content|
+      assert_includes content, 'let rubyScreens: Set<String> = ["catalog"]'
+    end
+  end
+
+  test "rejects --server with credentials, query, or fragment and strips trailing slashes in generated Swift" do
+    [
+      "https://user:secret@shop.example.com",
+      "http://localhost:3000?",
+      "http://localhost:3000#",
+      "http://localhost:3000?a=1",
+      "https://shop.example.com#section",
+      "https://shop.example.com/api?x=1"
+    ].each do |bad_server|
+      error = assert_raises(Thor::Error, "expected #{bad_server.inspect} to fail") do
+        run_generator ["Shop", "--screen", "catalog", "--server", bad_server]
+      end
+      assert_match(/server/i, error.message)
+    end
+
+    run_generator %w[Shop --screen catalog --server https://shop.example.com/]
+    assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
+      assert_includes content, '///   -server https://shop.example.com'
+      assert_includes content, 'let server = defaults.string(forKey: "server") ?? "https://shop.example.com"'
+      refute_includes content, "https://shop.example.com/"
+    end
+
+    run_generator %w[HybridShop --hybrid --server https://shop.example.com///]
+    assert_file "native/ios/HybridShop/HybridShop/HybridShopApp.swift" do |content|
+      assert_includes content, '///   -server https://shop.example.com'
+      assert_includes content, 'let address = defaults.string(forKey: "server") ?? "https://shop.example.com"'
+      refute_includes content, "https://shop.example.com/"
+    end
+  end
+
+  test "normalizes and validates configured mount_path including on --force re-runs" do
+    [
+      ["", "/instant_record", "BlankMount"],
+      ["   ", "/instant_record", "SpaceMount"],
+      [false, "/instant_record", "FalseMount"],
+      ["/custom_sync/", "/custom_sync", "TrailingSlashMount"],
+      ["custom_sync", "/custom_sync", "NoLeadingSlashMount"]
+    ].each do |configured, expected, app|
+      ir = Struct.new(:mount_path).new(configured)
+      fake_app = Struct.new(:config).new(Struct.new(:instant_record).new(ir))
+      with_rails_application(fake_app) do
+        run_generator [app, "--hybrid", "--screen", "catalog"]
+      end
+
+      assert_file "native/ios/#{app}/#{app}/#{app}App.swift" do |content|
+        assert_includes content, %(address + "#{expected}")
+        assert_includes content, %(mount: "#{expected}")
+      end
+    end
+
+    write_dest("native/ios/Shop/Shop/ShopApp.swift", "// existing app\n")
+    [
+      "/",
+      "///",
+      "//sync",
+      "/a//b",
+      "/../admin",
+      "/./sync",
+      "/sync?a=1",
+      "/sync#frag",
+      '/bad"quote',
+      '/bad\\(x)',
+      "/bad\nline",
+      "/bad space",
+      "/bad\u00a0space",
+      "/bad\x00null",
+      "/bad\x7fdel"
+    ].each do |bad_mount|
+      ir = Struct.new(:mount_path).new(bad_mount)
+      fake_app = Struct.new(:config).new(Struct.new(:instant_record).new(ir))
+      error = assert_raises(Thor::Error, "expected mount_path #{bad_mount.inspect} to fail") do
+        with_rails_application(fake_app) do
+          run_generator %w[Shop --screen catalog --force]
+        end
+      end
+      assert_match(/mount_path/i, error.message)
+    end
+    assert_no_file "native/ios/Shop/Shop/Info.plist"
+  end
+
   private
 
   def run_generator(args = default_arguments, config = {})

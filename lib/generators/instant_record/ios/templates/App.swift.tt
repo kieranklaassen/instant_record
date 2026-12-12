@@ -5,7 +5,7 @@ import SwiftUI
 /// names the first one and says where the app keeps its data and syncs.
 ///
 /// Launch arguments:
-///   -server <%= options[:server] %>   the Rails app
+///   -server <%= server_url %>   the Rails app
 ///   -dev NO                           in a debug build, do not use bin/rails instant_record:dev
 @main
 struct <%= app_name %>App: App {
@@ -18,7 +18,7 @@ struct <%= app_name %>App: App {
         register(&views)
 
         let defaults = UserDefaults.standard
-        let server = defaults.string(forKey: "server") ?? "<%= options[:server] %>"
+        let server = defaults.string(forKey: "server") ?? "<%= server_url %>"
         let folder = URL.applicationSupportDirectory
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         // While bin/rails instant_record:dev runs, the screens are drawn by

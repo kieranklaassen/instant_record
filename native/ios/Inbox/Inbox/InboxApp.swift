@@ -52,7 +52,8 @@ struct InboxApp: App {
         // through the core /instant_record engine using partition & member headers.
         let host = AppHost(engine: engine, root: first, views: views, store: { route in
             let member = route.params["member"] ?? "", inbox = route.params["inbox"] ?? ""
-            return AppHost.Store(database: folder.appending(path: "\(member)-\(inbox).sqlite3").path,
+            let database = folder.appending(component: InboxStoreFilename.filename(member: member, inbox: inbox), directoryHint: .notDirectory).path
+            return AppHost.Store(database: database,
                                  endpoint: "\(server)/instant_record",
                                  headers: [
                                     "X-Instant-Record-Partition": "mailbox_id:\(inbox)",

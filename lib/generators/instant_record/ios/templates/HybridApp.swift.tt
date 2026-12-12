@@ -6,7 +6,7 @@ import SwiftUI
 /// names a Ruby screen is drawn by it, from the phone's own database.<% end %>
 ///
 /// Launch arguments:
-///   -server <%= options[:server] %>   the Rails app
+///   -server <%= server_url %>   the Rails app
 <% if compiled? -%>
 ///   -dev NO                           in a debug build, do not use bin/rails instant_record:dev
 <% end -%>
@@ -21,7 +21,7 @@ struct <%= app_name %>App: App {
         register(&views)
 
         let defaults = UserDefaults.standard
-        let address = defaults.string(forKey: "server") ?? "<%= options[:server] %>"
+        let address = defaults.string(forKey: "server") ?? "<%= server_url %>"
         guard let server = URL(string: address), server.host != nil else { fatalError("Not a server's address: \(address)") }
         // What Ruby, pages and views may ask of the device. Those that ask the
         // person are added by group: capabilities.allow(.location). Say why in
