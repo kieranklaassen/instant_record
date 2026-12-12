@@ -171,7 +171,7 @@ module InstantRecord
       def check_server
         server = options[:server].to_s
         uri = begin
-          URI.parse(server) unless server.empty? || server.match?(/["\\\s\x00-\x1f\x7f]/)
+          URI.parse(server) unless server.empty? || server.match?(/\s/) || server.match?(/["\\\x00-\x1f\x7f]/)
         rescue URI::InvalidURIError
           nil
         end
@@ -258,7 +258,7 @@ module InstantRecord
         return InstantRecord::DEFAULT_MOUNT_PATH unless configured.is_a?(String)
         return InstantRecord::DEFAULT_MOUNT_PATH if configured.strip.empty?
 
-        if configured.match?(/["\\[:space:]?#\x00-\x1f\x7f]/)
+        if configured.match?(/[[:space:]]/) || configured.match?(/["\\?#\x00-\x1f\x7f]/)
           raise Thor::Error, "Invalid config.instant_record.mount_path: #{configured.inspect}"
         end
 

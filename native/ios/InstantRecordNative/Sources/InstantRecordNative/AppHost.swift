@@ -458,7 +458,9 @@ public final class AppHost: ObservableObject {
         thread.run {
             self.widgetsDue = false
             self.widgetsRetryNeeded = false
-            self.widgets?.forget()
+            if self.widgets?.forget() == false {
+                Widgets.log.error("Could not clear widget snapshots on sign-out")
+            }
         }
     }
 
@@ -478,8 +480,11 @@ public final class AppHost: ObservableObject {
     private func drawDueWidgets() {
         guard widgetsDue || widgetsRetryNeeded, let widgets else { return }
         widgetsDue = false
+        guard databaseState.unavailableMessage == nil else {
+            widgetsRetryNeeded = true
+            return
+        }
         widgetsRetryNeeded = false
-        guard databaseState.unavailableMessage == nil else { return }
         // A server that does not answer is not asked for each.
         if !widgets.draw(owner: databaseState.store?.database ?? "", steadfast: engine.syncs, render: { engine.call("render", $0.input()) }) {
             widgetsRetryNeeded = true

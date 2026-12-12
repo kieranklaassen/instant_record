@@ -59,6 +59,24 @@ final class ScreenViewTests: XCTestCase {
 
     // MARK: - Moment
 
+    private static func expectedMoment(_ date: Date, sameDay: Bool, calendar: Calendar) -> String {
+        let locale = calendar.locale ?? Locale.current
+        if sameDay {
+            return Date.FormatStyle(
+                date: .omitted,
+                time: .shortened,
+                locale: locale,
+                calendar: calendar,
+                timeZone: calendar.timeZone
+            ).format(date)
+        }
+        return Date.FormatStyle(
+            locale: locale,
+            calendar: calendar,
+            timeZone: calendar.timeZone
+        ).month(.abbreviated).day().format(date)
+    }
+
     func testMomentDateMatchesISO8601FormatterAcrossStandardAndEdgeForms() {
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -105,6 +123,61 @@ final class ScreenViewTests: XCTestCase {
         }
     }
 
+    func testMomentDateASCIIEdgeCasesOffsetsFractionalSecondsAndLeapYears() throws {
+        // Offsets resolving to the exact same instant as 2026-11-19T06:21:00Z.
+        let reference = try XCTUnwrap(Moment.date("2026-11-19T06:21:00Z"))
+        for equivalent in [
+            "2026-11-19T06:21:00z",
+            "2026-11-19T06:21:00+00:00",
+            "2026-11-19T06:21:00-00:00",
+            "2026-11-19T08:51:00+02:30",
+            "2026-11-19T01:21:00-05:00",
+            "2026-11-20T06:20:00+23:59",
+            "2026-11-18T06:22:00-23:59",
+        ] {
+            XCTAssertEqual(Moment.date(equivalent), reference, "Offset mismatch for \(equivalent)")
+        }
+
+        // Fractional seconds (1..9 digits truncate to milliseconds; 10+ digits use fallback parser).
+        let base = reference.timeIntervalSince1970
+        for (iso, expectedDelta) in [
+            ("2026-11-19T06:21:00.1Z", 0.1),
+            ("2026-11-19T06:21:00.05Z", 0.05),
+            ("2026-11-19T06:21:00.007Z", 0.007),
+            ("2026-11-19T06:21:00.123Z", 0.123),
+            ("2026-11-19T06:21:00.123999999Z", 0.123),
+            ("2026-11-19T06:21:00.987654321-04:00", 4 * 3600 + 0.987),
+        ] {
+            let parsed = try XCTUnwrap(Moment.date(iso), "Expected parse for \(iso)")
+            XCTAssertEqual(parsed.timeIntervalSince1970, base + expectedDelta, accuracy: 0.0001, "Fractional mismatch for \(iso)")
+        }
+
+        // Leap years (divisible by 400, divisible by 4 not 100) vs century non-leap years (1900, 2100).
+        let leap2000Feb28 = try XCTUnwrap(Moment.date("2000-02-28T00:00:00Z"))
+        let leap2000Feb29 = try XCTUnwrap(Moment.date("2000-02-29T00:00:00Z"))
+        let leap2000Mar01 = try XCTUnwrap(Moment.date("2000-03-01T00:00:00Z"))
+        XCTAssertEqual(leap2000Feb29.timeIntervalSince(leap2000Feb28), 86_400)
+        XCTAssertEqual(leap2000Mar01.timeIntervalSince(leap2000Feb29), 86_400)
+
+        let leap2024Feb28 = try XCTUnwrap(Moment.date("2024-02-28T00:00:00Z"))
+        let leap2024Mar01 = try XCTUnwrap(Moment.date("2024-03-01T00:00:00Z"))
+        XCTAssertEqual(leap2024Mar01.timeIntervalSince(leap2024Feb28), 2 * 86_400)
+
+        let nonLeap1900Feb28 = try XCTUnwrap(Moment.date("1900-02-28T00:00:00Z"))
+        let nonLeap1900Mar01 = try XCTUnwrap(Moment.date("1900-03-01T00:00:00Z"))
+        XCTAssertEqual(nonLeap1900Mar01.timeIntervalSince(nonLeap1900Feb28), 86_400)
+
+        let nonLeap2100Feb28 = try XCTUnwrap(Moment.date("2100-02-28T00:00:00Z"))
+        let nonLeap2100Mar01 = try XCTUnwrap(Moment.date("2100-03-01T00:00:00Z"))
+        XCTAssertEqual(nonLeap2100Mar01.timeIntervalSince(nonLeap2100Feb28), 86_400)
+
+        // Non-leap Feb 29 and ISO 24:00 end-of-day are rejected by the ASCII fast path and fall back to ISO8601DateFormatter.
+        let fallbackFormatter = ISO8601DateFormatter()
+        for fallbackSample in ["1900-02-29T00:00:00Z", "2026-02-29T00:00:00Z", "2026-11-19T24:00:00Z"] {
+            XCTAssertEqual(Moment.date(fallbackSample), fallbackFormatter.date(from: fallbackSample), "Fallback mismatch for \(fallbackSample)")
+        }
+    }
+
     func testMomentDateRejectsInvalidStrings() {
         let invalid = [
             "",
@@ -114,9 +187,12 @@ final class ScreenViewTests: XCTestCase {
             "2026-11-19 06:21:00Z",
             "2026-11-19T06:21:00.Z",
             "2026-11-19T06:21:60Z",
+            "2026-11-19T25:00:00Z",
             "2026-11-19T06:21:00",
             "2026-11-19t06:21:00Z",
             "2026-11-19T06:21:00.123",
+            "2026-13-01T00:00:00Z",
+            "2026-00-10T00:00:00Z",
         ]
         for sample in invalid {
             XCTAssertNil(Moment.date(sample), "Expected nil for \(sample)")
@@ -135,44 +211,47 @@ final class ScreenViewTests: XCTestCase {
         let withOffsetPriorDay = try XCTUnwrap(Moment.date("2026-11-19T01:00:00+03:00")) // 2026-11-18T22:00:00Z
 
         XCTAssertEqual(
-            sameDay.formatted(date: .omitted, time: .shortened),
+            Self.expectedMoment(sameDay, sameDay: true, calendar: utc),
             Moment.written("2026-11-19T06:21:00.123456Z", now: now, calendar: utc)
         )
         XCTAssertEqual(
-            otherDay.formatted(.dateTime.month(.abbreviated).day()),
+            Self.expectedMoment(otherDay, sameDay: false, calendar: utc),
             Moment.written("2026-01-07T12:00:00.123456Z", now: now, calendar: utc)
         )
         XCTAssertEqual(
-            withOffsetSameDay.formatted(date: .omitted, time: .shortened),
+            Self.expectedMoment(withOffsetSameDay, sameDay: true, calendar: utc),
             Moment.written("2026-11-19T08:21:00+02:00", now: now, calendar: utc)
         )
         XCTAssertEqual(
-            withOffsetPriorDay.formatted(.dateTime.month(.abbreviated).day()),
+            Self.expectedMoment(withOffsetPriorDay, sameDay: false, calendar: utc),
             Moment.written("2026-11-19T01:00:00+03:00", now: now, calendar: utc)
         )
 
-        // Switching calendar timezone with the same `now` must not reuse stale UTC day bounds.
-        var tokyo = Calendar(identifier: .gregorian)
-        tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        // Switching calendar timezone with the same `now` must refresh both day bounds and formatter timezone.
+        var utcUS = utc
+        utcUS.locale = Locale(identifier: "en_US")
+        var tokyoUS = Calendar(identifier: .gregorian)
+        tokyoUS.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+        tokyoUS.locale = Locale(identifier: "en_US")
+
         let tokyoNow = try XCTUnwrap(Moment.date("2026-11-19T16:00:00Z")) // 2026-11-20 01:00 JST
-        let jstSameDayISO = "2026-11-19T15:30:00Z" // 2026-11-20 00:30 JST
-        let jstOtherDayISO = "2026-11-19T14:30:00Z" // 2026-11-19 23:30 JST
+        let jstSameDayISO = "2026-11-19T15:30:00Z" // 2026-11-20 00:30 JST (same day in both UTC and JST, different hours)
+        let jstOtherDayISO = "2026-11-19T14:30:00Z" // 2026-11-19 23:30 JST (same day in UTC, previous day in JST)
         let jstSameDayDate = try XCTUnwrap(Moment.date(jstSameDayISO))
         let jstOtherDayDate = try XCTUnwrap(Moment.date(jstOtherDayISO))
 
-        // Prime day-bounds cache with UTC, then switch to Tokyo.
-        XCTAssertEqual(
-            jstOtherDayDate.formatted(date: .omitted, time: .shortened),
-            Moment.written(jstOtherDayISO, now: tokyoNow, calendar: utc)
-        )
-        XCTAssertEqual(
-            jstOtherDayDate.formatted(.dateTime.month(.abbreviated).day()),
-            Moment.written(jstOtherDayISO, now: tokyoNow, calendar: tokyo)
-        )
-        XCTAssertEqual(
-            jstSameDayDate.formatted(date: .omitted, time: .shortened),
-            Moment.written(jstSameDayISO, now: tokyoNow, calendar: tokyo)
-        )
+        // Prime cache with UTC, then switch to Tokyo.
+        let utcSameDayText = Moment.written(jstSameDayISO, now: tokyoNow, calendar: utcUS)
+        let tokyoSameDayText = Moment.written(jstSameDayISO, now: tokyoNow, calendar: tokyoUS)
+        XCTAssertEqual(utcSameDayText, Self.expectedMoment(jstSameDayDate, sameDay: true, calendar: utcUS))
+        XCTAssertEqual(tokyoSameDayText, Self.expectedMoment(jstSameDayDate, sameDay: true, calendar: tokyoUS))
+        XCTAssertNotEqual(utcSameDayText, tokyoSameDayText)
+
+        let utcOtherDayText = Moment.written(jstOtherDayISO, now: tokyoNow, calendar: utcUS)
+        let tokyoOtherDayText = Moment.written(jstOtherDayISO, now: tokyoNow, calendar: tokyoUS)
+        XCTAssertEqual(utcOtherDayText, Self.expectedMoment(jstOtherDayDate, sameDay: true, calendar: utcUS))
+        XCTAssertEqual(tokyoOtherDayText, Self.expectedMoment(jstOtherDayDate, sameDay: false, calendar: tokyoUS))
+        XCTAssertNotEqual(utcOtherDayText, tokyoOtherDayText)
 
         // Exact midnight boundaries (interval.start inclusive, interval.end exclusive),
         // DST 23h/25h days (including the 25th hour and 1s before start/end), and backward cache invalidation.
@@ -199,10 +278,10 @@ final class ScreenViewTests: XCTestCase {
             let start = try XCTUnwrap(Moment.date(startISO))
             let lastSecond = try XCTUnwrap(Moment.date(lastSecondISO))
             let end = try XCTUnwrap(Moment.date(endISO))
-            XCTAssertEqual(beforeStart.formatted(.dateTime.month(.abbreviated).day()), Moment.written(beforeStartISO, now: ref, calendar: ny))
-            XCTAssertEqual(start.formatted(date: .omitted, time: .shortened), Moment.written(startISO, now: ref, calendar: ny))
-            XCTAssertEqual(lastSecond.formatted(date: .omitted, time: .shortened), Moment.written(lastSecondISO, now: ref, calendar: ny))
-            XCTAssertEqual(end.formatted(.dateTime.month(.abbreviated).day()), Moment.written(endISO, now: ref, calendar: ny))
+            XCTAssertEqual(Self.expectedMoment(beforeStart, sameDay: false, calendar: ny), Moment.written(beforeStartISO, now: ref, calendar: ny))
+            XCTAssertEqual(Self.expectedMoment(start, sameDay: true, calendar: ny), Moment.written(startISO, now: ref, calendar: ny))
+            XCTAssertEqual(Self.expectedMoment(lastSecond, sameDay: true, calendar: ny), Moment.written(lastSecondISO, now: ref, calendar: ny))
+            XCTAssertEqual(Self.expectedMoment(end, sameDay: false, calendar: ny), Moment.written(endISO, now: ref, calendar: ny))
         }
 
         // Stepping `now` backward on the same cached calendar must invalidate `now < dayStart`.
@@ -211,8 +290,34 @@ final class ScreenViewTests: XCTestCase {
         let nov01ISO = "2026-11-01T08:15:00-05:00"
         let oct31Date = try XCTUnwrap(Moment.date(oct31ISO))
         let nov01Date = try XCTUnwrap(Moment.date(nov01ISO))
-        XCTAssertEqual(oct31Date.formatted(date: .omitted, time: .shortened), Moment.written(oct31ISO, now: earlierRef, calendar: ny))
-        XCTAssertEqual(nov01Date.formatted(.dateTime.month(.abbreviated).day()), Moment.written(nov01ISO, now: earlierRef, calendar: ny))
+        XCTAssertEqual(Self.expectedMoment(oct31Date, sameDay: true, calendar: ny), Moment.written(oct31ISO, now: earlierRef, calendar: ny))
+        XCTAssertEqual(Self.expectedMoment(nov01Date, sameDay: false, calendar: ny), Moment.written(nov01ISO, now: earlierRef, calendar: ny))
+    }
+
+    func testMomentWrittenInvalidatesCacheWhenCalendarIdentifierChanges() throws {
+        let locale = Locale(identifier: "en_US")
+        let utc = TimeZone(identifier: "UTC")!
+
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.locale = locale
+        gregorian.timeZone = utc
+
+        var islamic = Calendar(identifier: .islamicCivil)
+        islamic.locale = locale
+        islamic.timeZone = utc
+
+        let now = try XCTUnwrap(Moment.date("2026-11-19T12:00:00Z"))
+        let otherDayISO = "2026-01-07T12:00:00Z"
+        let otherDay = try XCTUnwrap(Moment.date(otherDayISO))
+
+        let gregorianText = Moment.written(otherDayISO, now: now, calendar: gregorian)
+        let islamicText = Moment.written(otherDayISO, now: now, calendar: islamic)
+        let gregorianAgain = Moment.written(otherDayISO, now: now, calendar: gregorian)
+
+        XCTAssertEqual(gregorianText, Self.expectedMoment(otherDay, sameDay: false, calendar: gregorian))
+        XCTAssertEqual(islamicText, Self.expectedMoment(otherDay, sameDay: false, calendar: islamic))
+        XCTAssertNotEqual(gregorianText, islamicText, "Switching calendar.identifier with identical locale and timeZone must invalidate cached formatters")
+        XCTAssertEqual(gregorianAgain, gregorianText)
     }
 
     func testMomentIsThreadSafeUnderConcurrentFallbackParsingAndCalendarSwitches() async throws {
@@ -237,9 +342,7 @@ final class ScreenViewTests: XCTestCase {
                     var cal = Calendar(identifier: .gregorian)
                     cal.timeZone = zone
                     guard let date = Moment.date(sample) else { return false }
-                    let expected = cal.isDate(date, inSameDayAs: ref)
-                        ? date.formatted(date: .omitted, time: .shortened)
-                        : date.formatted(.dateTime.month(.abbreviated).day())
+                    let expected = Self.expectedMoment(date, sameDay: cal.isDate(date, inSameDayAs: ref), calendar: cal)
                     return Moment.written(sample, now: ref, calendar: cal) == expected
                 }
             }

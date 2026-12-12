@@ -26,7 +26,6 @@ enum Moment {
         private var locale: Locale?
         private var timeZone: TimeZone?
         private var calendarID: Calendar.Identifier?
-        private var calendarTimeZone: TimeZone?
         private var dayStart = Date.distantFuture
         private var dayEnd = Date.distantPast
 
@@ -34,21 +33,23 @@ enum Moment {
             lock.lock()
             defer { lock.unlock() }
 
-            let currentLocale = Locale.current
-            let currentTimeZone = TimeZone.current
-            if currentLocale != locale || currentTimeZone != timeZone {
-                locale = currentLocale
-                timeZone = currentTimeZone
-                sameDay = Date.FormatStyle(date: .omitted, time: .shortened, locale: currentLocale, timeZone: currentTimeZone)
-                otherDay = Date.FormatStyle(locale: currentLocale, timeZone: currentTimeZone).month(.abbreviated).day()
+            let resolvedLocale = calendar.locale ?? Locale.current
+            let resolvedTimeZone = calendar.timeZone
+            let resolvedCalendarID = calendar.identifier
+            if resolvedLocale != locale || resolvedTimeZone != timeZone || resolvedCalendarID != calendarID {
+                locale = resolvedLocale
+                timeZone = resolvedTimeZone
+                calendarID = resolvedCalendarID
+                sameDay = Date.FormatStyle(date: .omitted, time: .shortened, locale: resolvedLocale, calendar: calendar, timeZone: resolvedTimeZone)
+                otherDay = Date.FormatStyle(locale: resolvedLocale, calendar: calendar, timeZone: resolvedTimeZone).month(.abbreviated).day()
+                dayStart = .distantFuture
+                dayEnd = .distantPast
             }
 
             let isSameDay: Bool
-            if calendar.identifier == calendarID, calendar.timeZone == calendarTimeZone, now >= dayStart, now < dayEnd {
+            if now >= dayStart, now < dayEnd {
                 isSameDay = date >= dayStart && date < dayEnd
             } else if let interval = calendar.dateInterval(of: .day, for: now) {
-                calendarID = calendar.identifier
-                calendarTimeZone = calendar.timeZone
                 dayStart = interval.start
                 dayEnd = interval.end
                 isSameDay = date >= interval.start && date < interval.end
