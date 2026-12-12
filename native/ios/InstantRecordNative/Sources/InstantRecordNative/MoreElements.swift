@@ -6,7 +6,7 @@ import SwiftUI
 struct MoreElementView: View {
     static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "alert", "popover", "empty", "group", "labeled", "web-link", "layers",
                                      "shape", "gradient", "mesh", "clock", "table", "days", "paste", "reorder", "split", "fit", "controls", "form",
-                                     "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit"]
+                                     "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit", "rename"]
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
@@ -104,6 +104,7 @@ struct MoreElementView: View {
             #else
             EmptyView()
             #endif
+        case "rename": RenameButton()
         default: EmptyView()
         }
     }

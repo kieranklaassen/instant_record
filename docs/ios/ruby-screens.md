@@ -53,7 +53,7 @@ end
 | `write_standing` | [how a record's write stands](../guides/write-status.md), with Amend, Retry and Let go |
 | `glass_group` | things `styled("glass")`, drawn as one piece of glass from iOS 26 |
 | `local_value`, `local_text`, `carousel`, `carousel_dots`, `drag_order` | [state the view keeps](motion.md#local-state), pages and an order under a finger |
-| `edit_button` | in a toolbar, the system's Edit for `reorderable` rows |
+| `edit_button`, `rename_button` | in a toolbar (or `context_menu`), the system's Edit for `reorderable` rows and Rename for `styled("on-rename", ...)` |
 | `swift` | one of your [SwiftUI views](swiftui-views.md) |
 | `web` | one of your [Rails pages](rails-pages.md), in the room that is left: beside a list, not in one |
 
@@ -93,6 +93,9 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `anchor` | where what scrolls starts: `top`, `bottom`, `leading`, `trailing` |
 | `dismiss-keyboard` | `interactively`, `immediately`, `never` |
 | `draggable` | the text a drag carries |
+| `on-appear`, `on-disappear`, `on-rename` | an action performed when the view appears, disappears, or a `rename_button` fires |
+| `input-labels` | comma-separated spoken names for Voice Control |
+| `navigation-document` | on `navigation`, an `http` or `https` URL for sharing and drag-and-drop |
 | `subtitle` | on `navigation`, the words under its title, from iOS 26 |
 
 ## Where a link goes

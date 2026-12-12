@@ -802,6 +802,14 @@ module InstantRecord
         node
       end
 
+      # Triggers the enclosing `styled("on-rename", action)` action.
+      # In a toolbar, `position` is as for a button.
+      def rename_button(position: "")
+        node = add("rename")
+        node.set("position", position)
+        node
+      end
+
       # -- What a screen keeps to itself (docs/ios/motion.md): a value by name
       # that a tap, a control or a carousel writes and other elements read,
       # with no call into Ruby. It lasts while the screen is on show, and

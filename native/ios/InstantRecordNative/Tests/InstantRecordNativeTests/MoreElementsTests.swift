@@ -396,6 +396,7 @@ final class MoreElementsTests: XCTestCase {
             node("copy", text: "Copy", props: ["value": "secret"]),
             node("glass", children: [node("text", text: "Pane")]),
             node("edit"),
+            node("rename"),
             node("unknown-more"),
         ]
 

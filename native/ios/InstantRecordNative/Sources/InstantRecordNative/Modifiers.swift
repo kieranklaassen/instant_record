@@ -292,6 +292,22 @@ struct Modified: ViewModifier {
         return trimmed.isEmpty ? nil : Icons.symbol(trimmed)
     }
 
+    nonisolated static func actionName(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    nonisolated static func inputLabels(_ raw: String) -> [String] {
+        raw.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    nonisolated static func navigationDocumentURL(_ raw: String) -> URL? {
+        guard let url = URL.web(raw), let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
+
     private func fontDesign(_ text: String) -> Font.Design {
         switch text {
         case "serif": .serif
@@ -536,6 +552,9 @@ struct Modified: ViewModifier {
         case "label": view.accessibilityLabel(value)
         case "hint": view.accessibilityHint(value)
         case "value": view.accessibilityValue(value)
+        case "input-labels":
+            let labels = Self.inputLabels(value)
+            if labels.isEmpty { view } else { view.accessibilityInputLabels(labels) }
         case "heading": view.accessibilityAddTraits(.isHeader)
         case "decorative": view.accessibilityHidden(true)
         case "id": view.accessibilityIdentifier(value)
@@ -543,6 +562,9 @@ struct Modified: ViewModifier {
         case "private": view.privacySensitive()
         case "tap": view.contentShape(Rectangle()).onTapGesture { act(value) }.accessibilityAddTraits(.isButton)
         case "long-press": view.onLongPressGesture { act(value) }
+        case "on-appear": if let action = Self.actionName(value) { view.onAppear { act(action) } } else { view }
+        case "on-disappear": if let action = Self.actionName(value) { view.onDisappear { act(action) } } else { view }
+        case "on-rename": if let action = Self.actionName(value) { view.renameAction { act(action) } } else { view }
         case "button": button(view, value)
         case "size": view.controlSize(controlSize(value))
         case "symbol": if reduced { view } else { symbol(view, value) }
@@ -575,6 +597,7 @@ struct Modified: ViewModifier {
             view
             #endif
         case "draggable": view.draggable(value)
+        case "navigation-document": if let url = Self.navigationDocumentURL(value) { view.navigationDocument(url) } else { view }
         case "subtitle": if #available(iOS 26, macOS 11, *) { view.navigationSubtitle(value) } else { view }
         case "scheme": view.environment(\.colorScheme, value == "dark" ? .dark : .light)
         case "keyboard": keyboard(view, value)

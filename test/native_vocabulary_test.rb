@@ -19,6 +19,8 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     border: ["tint", "#A1b2C3", "red 2", "tint 0", "rectangle", "rectangle red", "rectangle #112233 1.5"],
     line_height: ["normal", "tight", "loose", "variable", "multiple 1.4", "exact 24", "leading 4", "leading 0"],
     detents: ["medium", "large", "medium large", "0.4", "1", "240", "0.5 medium 300 large"],
+    input_labels: ["Save", "Save, Keep", "Save Changes, Store Draft"],
+    web_url: ["https://example.com", "http://example.com/notes/1?a=1"],
     curve: ["spring", "spring 0.4 0.2 delay 0.1", "ease-in 1", "default", "delay 1"], effects: ["fade", "fade bottom", "none"], stagger: ["3", "3 0.08"], matched: ["hero", "hero follow"],
     phases: ["scale 1; scale 1.1 opacity 0.8"], frames: ["0.1 scale 1.3; 0.2 scale 1"], shown: ["open", "tab 2", "tab !2"],
     when: ["liked true zoom 1.3", "liked true zoom 1.3 else 0.9", "tab 1 color tint else muted"], gesture: ['{"kind":"drag"}', '{"kind":"swipe","props":{"edge":"top"}}'], key: %w[s return], none: [""]
@@ -31,6 +33,8 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     border: ["", "reddish", "#12345", "red -1", "red nan", "red 1 2", "rectangle reddish", "rectangle 2", "rectangle red -2", "rectangle red 2 extra"],
     line_height: ["", "wide", "normal 2", "multiple 0", "multiple -1", "exact 0", "leading -2", "multiple nan", "exact 12 14"],
     detents: ["", "0", "-0.5", "small", "medium small", "nan"],
+    input_labels: ["", "   ", ",", ", ,", "Save, ", ", Save", "Save,,Keep"],
+    web_url: ["", "   ", "/relative", "https://", "http:", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/a", " https://example.com ", "not a url"],
     curve: ["wobble", "spring fast", "spring 1 2 3", "spring delay", "spring delay -1"], effects: ["spin", "fade none"], stagger: ["x", "-1", "1 2 3"], matched: ["", "hero leads"],
     phases: ["scale 1", "scale; scale 1", "size 1; size 2"], frames: ["scale 1", "0.1", "-1 scale 2"], shown: [""],
     when: ["", "liked true", "liked true zoom big", "liked true zoom 1 else big", "tab 1 color tint", "liked true font", "liked true shadow 3", "liked true gesture {}"], gesture: ["{}", "not json", "[1]", '{"kind":"swipe","props":{"edge":"left"}}', '{"kind":"drag","props":{"axis":"x"}}'], key: ["", "abc"], none: ["x"]
@@ -145,6 +149,36 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_includes table, "| `symbol` | without end (`bounce`, `wiggle`, `rotate`, `breathe` from iOS 18):"
     assert_includes table, "| `symbol-change` | each time `trigger` changes (`wiggle`, `rotate`, `breathe` from iOS 18; `bounce` before):"
     assert_includes table, "| `dialog-icon` | on `alert` or `confirm`, an icon name or SF Symbol: words, or nothing |"
+  end
+
+  test "lifecycle actions, input-labels and navigation-document are checked by the vocabulary" do
+    %w[on-appear on-disappear on-rename].each do |style|
+      assert_nil Vocabulary.problem(style, "refresh")
+      assert_nil Vocabulary.problem(style, "local:toggle renaming")
+      assert Vocabulary.problem(style, "")
+      assert Vocabulary.problem(style, "   ")
+    end
+
+    assert_nil Vocabulary.problem("input-labels", "Save")
+    assert_nil Vocabulary.problem("input-labels", "Save, Keep, Store Draft")
+    assert Vocabulary.problem("input-labels", "")
+    assert Vocabulary.problem("input-labels", " , ")
+    assert Vocabulary.problem("input-labels", "Save, ")
+
+    assert_nil Vocabulary.problem("navigation-document", "https://example.com/notes/1")
+    assert_nil Vocabulary.problem("navigation-document", "http://example.com")
+    assert Vocabulary.problem("navigation-document", "")
+    assert Vocabulary.problem("navigation-document", "/notes/1")
+    assert Vocabulary.problem("navigation-document", "https://")
+    assert Vocabulary.problem("navigation-document", "file:///etc/passwd")
+    assert Vocabulary.problem("navigation-document", "javascript:alert(1)")
+
+    table = Vocabulary.table
+    assert_includes table, "| `on-appear` | an action's name |"
+    assert_includes table, "| `on-disappear` | an action's name |"
+    assert_includes table, "| `on-rename` | an action's name |"
+    assert_includes table, "| `input-labels` | for Voice Control: one or more labels with commas between |"
+    assert_includes table, "| `navigation-document` | on `navigation`, the document URL for sharing and drag-and-drop: an `http` or `https` URL |"
   end
 
   test "the table and the Swift hold the same names" do
