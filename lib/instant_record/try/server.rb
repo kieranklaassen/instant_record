@@ -12,6 +12,8 @@ module InstantRecord
       SYNC = "/instant_record".freeze
       HEADER_LIMIT = 16_384
       SECONDS = 10
+      DRAIN_SECONDS = 0.5
+      DRAIN_LIMIT = 1_048_576
       CONNECTIONS = 64
       PIECE = 65_536
       TYPES = {
@@ -69,11 +71,19 @@ module InstantRecord
         status, type, body, path = answer(method, target, headers)
         return unless status
 
+        write_response(client, method, status, type, body, path)
+        finish(client)
+      rescue Timeout::Error, SystemCallError, IOError
+        nil # the browser left
+      ensure
+        client.close
+      end
+
+      def write_response(client, method, status, type, body, path)
         size = path ? File.size(path) : body.bytesize
         client.write("HTTP/1.1 #{status} #{REASONS.fetch(status)}\r\nContent-Type: #{type}\r\nContent-Length: #{size}\r\n" \
           "Cache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
         return if method == "HEAD"
-
         return client.write(body) unless path
 
         File.open(path, "rb") do |file|
@@ -81,10 +91,28 @@ module InstantRecord
             client.write(piece)
           end
         end
-      rescue Timeout::Error, SystemCallError, IOError
-        nil # the browser left
-      ensure
-        client.close
+      end
+
+      # Half-close first and drain any unread request body (RFC 9112 §9.6) so
+      # closing the socket does not emit TCP RST over an unread response.
+      def finish(client)
+        client.shutdown(Socket::SHUT_WR)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + DRAIN_SECONDS
+        drained = 0
+        while drained < DRAIN_LIMIT
+          left = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          break if left <= 0
+
+          case (chunk = client.read_nonblock([PIECE, DRAIN_LIMIT - drained].min, exception: false))
+          when nil then break
+          when :wait_readable
+            break unless client.wait_readable(left)
+          else
+            drained += chunk.bytesize
+          end
+        end
+      rescue IOError, SystemCallError
+        nil
       end
 
       def read_request(client)

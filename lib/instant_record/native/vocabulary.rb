@@ -163,7 +163,24 @@ module InstantRecord
 
       # Ruby's Float takes "1_000" and " 1", which Swift's Double does not.
       def number?(text) = text.match?(/\A-?(\d+(\.\d*)?|\.\d+)(e[-+]?\d+)?\z/)
-      def finite_number?(text) = number?(text) && text.to_f.finite?
+
+      # Checks IEEE-754 double finiteness without invoking String#to_f on
+      # out-of-range exponents, which warns under -w.
+      def finite_number?(text)
+        return false unless number?(text)
+
+        mantissa, exponent = text.delete_prefix("-").split("e", 2)
+        whole, fraction = mantissa.split(".", 2)
+        digits = "#{whole}#{fraction}"
+        first = digits.index(/[1-9]/)
+        return true unless first
+
+        scale = whole.length - first - 1 + exponent.to_i
+        return scale < 308 unless scale == 308
+
+        tail = digits[(first + 1)..]
+        "#{digits[first]}#{".#{tail}" unless tail.empty?}e308".to_r.to_f.finite?
+      end
       def seconds?(text) = number?(text.to_s) && text.to_f >= 0
       def color?(text) = COLORS.include?(text) || text.match?(/\A#\h{6}\z/)
 

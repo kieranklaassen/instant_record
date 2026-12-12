@@ -303,7 +303,9 @@ class ReadTrackerScanTest < Minitest::Test
 
   def models_asked
     times = 0
+    singleton = InstantRecord.singleton_class
     models = InstantRecord.method(:syncable_models)
+    singleton.remove_method(:syncable_models)
     InstantRecord.define_singleton_method(:syncable_models) do
       times += 1
       models.call
@@ -311,7 +313,8 @@ class ReadTrackerScanTest < Minitest::Test
     yield
     times
   ensure
-    InstantRecord.define_singleton_method(:syncable_models, models)
+    singleton.remove_method(:syncable_models) if singleton&.method_defined?(:syncable_models, false)
+    InstantRecord.define_singleton_method(:syncable_models, models) if models
   end
 
   def pick(list) = list[@random.rand(list.size)]
