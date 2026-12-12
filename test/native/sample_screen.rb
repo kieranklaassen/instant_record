@@ -68,8 +68,11 @@ class LettersScreen < InstantRecord::Native::Screen
         search_field "q", action: "find"
         context_menu do
           held_content { text "Hold me" }
-          held_menu { button "Copy", action: "copy" }
-        end
+          held_menu do
+            button "Copy", action: "copy"
+            rename_button
+          end
+        end.styled("on-rename", "rename")
         confirm "Delete", title: "Sure?", yes: "Delete", action: "gone", role: "destructive"
         alert("Erase", title: "Erase all?", yes: "Erase", action: "erase", note: "Cannot be undone", role: "destructive", cancel: "Keep").styled("dialog-icon", "trash")
         popover("More", image: "info") { text "Inside" }
@@ -106,7 +109,7 @@ class LettersScreen < InstantRecord::Native::Screen
         signature_pad "sign"
         settings_form { secure_field "pin" }
         copy_button "Copy", "text"
-        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set")
+        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("input-labels", "Set, Configure").styled("on-appear", "appeared").styled("on-disappear", "disappeared")
         field("mail").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send").styled("dismiss-keyboard", "interactively")
         button("Save", action: "save").styled("shortcut", "s")
         scroll { text "Last" }.styled("anchor", "bottom").styled("subtitle", "3 letters")
@@ -188,6 +191,7 @@ class LettersScreen < InstantRecord::Native::Screen
       toolbar do
         button "New", action: "compose", image: "square.and.pencil"
         edit_button position: "leading"
+        rename_button position: "trailing"
         button "Boxes", image: "person.crop.circle", position: "leading" do
           item "Here", link: "letters", params: place
           item "Inbox", replace: "letters", params: { "box" => "inbox" }, image: "inbox", selected: param("box") == "inbox"
@@ -196,7 +200,7 @@ class LettersScreen < InstantRecord::Native::Screen
           item "About", sheet: "letters", params: place
         end
       end
-    end
+    end.styled("navigation-document", "https://example.com/letters")
   end
 
   # Where this screen is, built from its own params as a real screen does.

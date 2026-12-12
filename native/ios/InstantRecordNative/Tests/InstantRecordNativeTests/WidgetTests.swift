@@ -395,8 +395,22 @@ final class WidgetTests: XCTestCase {
         XCTAssertTrue(WidgetNodeView.modifiers.contains("container-shape"))
         XCTAssertTrue(WidgetNodeView.modifiers.contains("border"))
         XCTAssertTrue(WidgetNodeView.modifiers.contains("line-height"))
+        XCTAssertTrue(WidgetNodeView.modifiers.contains("input-labels"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("copyable"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("dialog-icon"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-appear"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-disappear"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-rename"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("navigation-document"))
+    }
+
+    @MainActor func testInputLabelsDrawsAndInteractiveLifecycleModifiersAreIgnoredInWidget() throws {
+        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\non-appear load\non-disappear close\non-rename rename\nnavigation-document https://example.com"}"#)
+        let emptyLabels = node("text", text: "Draft", props: #"{"with":"input-labels  , , "}"#)
+        let widget = try Node(json: node("screen", children: [labeled, emptyLabels]))
+
+        let renderer = ImageRenderer(content: WidgetNodeView(node: widget, size: .medium, scheme: "s").frame(width: 240, height: 120))
+        XCTAssertNotNil(renderer.cgImage)
     }
 
     @MainActor func testConcentricShapeAndMeshGradientDrawInWidget() throws {

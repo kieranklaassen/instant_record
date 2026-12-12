@@ -97,6 +97,9 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 |---|---|
 | `tap` | an action's name |
 | `long-press` | an action's name |
+| `on-appear` | an action's name |
+| `on-disappear` | an action's name |
+| `on-rename` | an action's name |
 | `button` | `glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before): `prominent`, `bordered`, `plain`, `glass`, `glass-prominent`, `borderless` |
 | `size` | `mini`, `small`, `large`, `extraLarge`, `regular` |
 | `disabled` | nothing, `true` or `false` |
@@ -153,6 +156,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `hint` | words, or nothing |
 | `value` | words, or nothing |
 | `id` | words, or nothing |
+| `input-labels` | for Voice Control: one or more labels with commas between |
 | `heading` | no value |
 | `decorative` | no value |
 
@@ -174,6 +178,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `copyable` | from iOS 27 (macOS 13): words |
 | `dialog-icon` | on `alert` or `confirm`, an icon name or SF Symbol: words, or nothing |
 | `draggable` | words |
+| `navigation-document` | on `navigation`, the document URL for sharing and drag-and-drop: an `http` or `https` URL |
 | `subtitle` | on `navigation`, from iOS 26 (macOS 11): words |
 | `scheme` | `dark`, `light` |
 | `safe` | no value |

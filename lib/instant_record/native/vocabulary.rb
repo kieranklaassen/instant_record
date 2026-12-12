@@ -50,6 +50,8 @@ module InstantRecord
         border: "a colour with an optional width, or `rectangle` with an optional colour and width",
         line_height: "`normal`, `tight`, `loose`, `variable`, `multiple` with a positive factor, `exact` with positive points, or `leading` with a non-negative increase",
         detents: "one or more of `medium`, `large`, a fraction up to `1`, or a height in points",
+        input_labels: "one or more labels with commas between",
+        web_url: "an `http` or `https` URL",
         curve: "`default`, `#{CURVES.join("`, `")}`, then seconds, bounce and `delay` with seconds",
         effects: "one or more of `#{EFFECTS.join("`, `")}`, or `none`",
         stagger: "its place, counted from 0, then the seconds between two",
@@ -113,6 +115,8 @@ module InstantRecord
         when :border then border?(value)
         when :line_height then line_height?(value)
         when :detents then detents?(value)
+        when :input_labels then input_labels?(value)
+        when :web_url then web_url?(value)
         when :words then (style.words + [style.usual].compact).include?(value)
         when :curve then curve?(value)
         when :effects then value == "none" || (value.split.any? && (value.split - EFFECTS).empty?)
@@ -203,6 +207,21 @@ module InstantRecord
       def detents?(value)
         parts = value.split
         parts.any? && parts.all? { |one| DETENTS.include?(one) || (finite_number?(one) && one.to_f > 0) }
+      end
+
+      def input_labels?(value)
+        parts = value.split(",", -1)
+        parts.any? && parts.all? { |one| !one.strip.empty? }
+      end
+
+      def web_url?(value)
+        require "uri"
+        return false if value.empty? || value.strip != value
+
+        uri = URI.parse(value)
+        %w[http https].include?(uri.scheme&.downcase) && !uri.host.to_s.empty?
+      rescue URI::InvalidURIError
+        false
       end
 
       def curve?(value)
@@ -328,7 +347,7 @@ module InstantRecord
         add.call "Look", :number, "rotate rotate-3d zoom"
         add.call "Look", :words, "rendering", words: "hierarchical palette multicolor", usual: "monochrome"
 
-        add.call "Behaviour", :action, "tap long-press"
+        add.call "Behaviour", :action, "tap long-press on-appear on-disappear on-rename"
         add.call "Behaviour", :words, "button", words: "prominent bordered plain glass glass-prominent", usual: "borderless", says: "`glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before)"
         add.call "Behaviour", :words, "size", words: "mini small large extraLarge", usual: "regular"
         add.call "Behaviour", :flag, "disabled hidden"
@@ -368,6 +387,7 @@ module InstantRecord
         add.call "Lists", :text, "badge", optional: true
 
         add.call "Spoken", :text, "label hint value id", optional: true
+        add.call "Spoken", :input_labels, "input-labels", says: "for Voice Control"
         add.call "Spoken", :none, "heading decorative"
 
         add.call "Typing", :words, "content-type", words: "name username password new-password code email phone url organization address city postcode country"
@@ -380,6 +400,7 @@ module InstantRecord
         add.call "Other", :text, "copyable", says: "from iOS 27 (macOS 13)"
         add.call "Other", :text, "dialog-icon", optional: true, says: "on `alert` or `confirm`, an icon name or SF Symbol"
         add.call "Other", :text, "draggable"
+        add.call "Other", :web_url, "navigation-document", says: "on `navigation`, the document URL for sharing and drag-and-drop"
         add.call "Other", :text, "subtitle", says: "on `navigation`, from iOS 26 (macOS 11)"
         add.call "Other", :words, "scheme", words: "dark", usual: "light"
         add.call "Other", :none, "safe redacted private"

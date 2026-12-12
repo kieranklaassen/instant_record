@@ -292,6 +292,34 @@ final class ModifiersTests: XCTestCase {
         XCTAssertNil(Modified.dialogIconSymbol("   \n\t "))
     }
 
+    // MARK: - actionName, inputLabels & navigationDocumentURL
+
+    func testActionNameTrimsWhitespaceAndRejectsBlank() {
+        XCTAssertEqual(Modified.actionName("rename"), "rename")
+        XCTAssertEqual(Modified.actionName("  appeared  "), "appeared")
+        XCTAssertEqual(Modified.actionName("local:toggle renaming"), "local:toggle renaming")
+        XCTAssertNil(Modified.actionName(""))
+        XCTAssertNil(Modified.actionName("   \n\t "))
+    }
+
+    func testInputLabelsParsesCommaSeparatedValuesAndDropsEmptyItems() {
+        XCTAssertEqual(Modified.inputLabels("Save"), ["Save"])
+        XCTAssertEqual(Modified.inputLabels("Save, Keep, Done"), ["Save", "Keep", "Done"])
+        XCTAssertEqual(Modified.inputLabels("  Save Changes , , Store Draft , "), ["Save Changes", "Store Draft"])
+        XCTAssertEqual(Modified.inputLabels(""), [])
+        XCTAssertEqual(Modified.inputLabels("   "), [])
+        XCTAssertEqual(Modified.inputLabels(", , ,"), [])
+    }
+
+    func testNavigationDocumentURLAcceptsWebURLsAndRejectsInvalidOrNonWebInputs() {
+        XCTAssertEqual(Modified.navigationDocumentURL("https://example.com/notes/1")?.absoluteString, "https://example.com/notes/1")
+        XCTAssertEqual(Modified.navigationDocumentURL("  HTTP://example.com/doc?v=2\n")?.absoluteString, "HTTP://example.com/doc?v=2")
+
+        for bad in ["", "   ", "/relative/path", "https://", "http:", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/a", "data:text/plain,hi", "not a url"] {
+            XCTAssertNil(Modified.navigationDocumentURL(bad), "Expected nil navigationDocumentURL for \(bad)")
+        }
+    }
+
     // MARK: - Rendering edge cases
 
     func testModifiedBodyAppliesDetentsUnevenCornersMonospacedTextAndMasksSafely() {
@@ -482,6 +510,87 @@ final class ModifiersTests: XCTestCase {
         XCTAssertNotEqual(whenRounded, whenRectangular)
     }
 
+    func testModifiedBodyAppliesLifecycleRenameInputLabelsAndNavigationDocumentSafely() {
+        let cases = [
+            "on-appear loaded",
+            "on-appear",
+            "on-appear    ",
+            "on-disappear closed",
+            "on-disappear",
+            "on-rename start_rename",
+            "on-rename",
+            "input-labels Save, Keep, Store Draft",
+            "input-labels  , , ",
+            "input-labels",
+            "navigation-document https://example.com/notes/1",
+            "navigation-document http://example.com",
+            "navigation-document https://",
+            "navigation-document file:///etc/passwd",
+            "navigation-document javascript:alert(1)",
+            "navigation-document",
+        ]
+
+        for raw in cases {
+            let view = Text("Document")
+                .frame(width: 140, height: 48)
+                .modifier(Modified(list: Modified.parse(raw), act: { _ in }))
+            let renderer = ImageRenderer(content: view)
+            XCTAssertNotNil(renderer.cgImage, "Expected view to render for '\(raw)'")
+        }
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testModifiedLifecycleAndRenameActionsDispatchAndGuardBlankNamesInWindow() {
+        struct RenameProbe: View {
+            @Environment(\.rename) private var rename
+            let capture: (RenameAction?) -> Void
+
+            var body: some View {
+                Text("Probe").onAppear { capture(rename) }
+            }
+        }
+
+        var lifecycleActions: [String] = []
+        let lifecycleView = Text("Tracked")
+            .modifier(Modified(list: Modified.parse("on-appear   loaded  \non-disappear   closed  "), act: { lifecycleActions.append($0) }))
+        let (lifecycleWindow, lifecycleHosting) = hostInWindow(lifecycleView, width: 160, height: 80)
+        defer { lifecycleWindow.orderOut(nil) }
+        XCTAssertEqual(lifecycleActions, ["loaded"])
+
+        lifecycleHosting.rootView = AnyView(EmptyView())
+        lifecycleHosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        XCTAssertEqual(lifecycleActions, ["loaded", "closed"])
+
+        var renameActions: [String] = []
+        var capturedRename: RenameAction?
+        let renameView = RenameProbe { capturedRename = $0 }
+            .modifier(Modified(list: Modified.parse("on-rename   start_rename  "), act: { renameActions.append($0) }))
+        let (renameWindow, _) = hostInWindow(renameView, width: 160, height: 80)
+        defer { renameWindow.orderOut(nil) }
+        XCTAssertNotNil(capturedRename)
+        capturedRename?()
+        XCTAssertEqual(renameActions, ["start_rename"])
+
+        var blankActions: [String] = []
+        var outerRenameCalls = 0
+        var blankRename: RenameAction?
+        let blankView = RenameProbe { blankRename = $0 }
+            .modifier(Modified(list: Modified.parse("on-appear   \non-disappear\non-rename   "), act: { blankActions.append($0) }))
+            .renameAction { outerRenameCalls += 1 }
+        let (blankWindow, blankHosting) = hostInWindow(blankView, width: 160, height: 80)
+        defer { blankWindow.orderOut(nil) }
+        XCTAssertNotNil(blankRename)
+        blankRename?()
+        blankHosting.rootView = AnyView(EmptyView())
+        blankHosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        XCTAssertTrue(blankActions.isEmpty)
+        XCTAssertEqual(outerRenameCalls, 1)
+    }
+    #endif
+
     func testModifiedBodyAppliesValidAndEdgeCaseModifiersWithoutCrashing() {
         let styles = Modified.parse("""
         face title
@@ -541,6 +650,14 @@ final class ModifiersTests: XCTestCase {
         dialog-icon trash
         dialog-icon archive
         dialog-icon
+        on-appear appeared
+        on-appear
+        on-disappear disappeared
+        on-rename rename
+        input-labels Save, Keep
+        input-labels ,
+        navigation-document https://example.com/notes/1
+        navigation-document file:///etc/passwd
         unknown-future-modifier whatever
         """)
 

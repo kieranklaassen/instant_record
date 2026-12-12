@@ -55,6 +55,7 @@ views:
     ProgressView: progress
     RadialGradient: gradient
     Rectangle: shape_view
+    RenameButton: rename_button
     RoundedRectangle: shape_view, styled mask, styled border
     ScrollView: scroll
     Section: section
@@ -82,7 +83,6 @@ views:
     OutlineGroup:
     Path:
     PhaseAnimator:
-    RenameButton:
     RoundedRectangularShape:
     ScrollViewReader:
     Shape:
@@ -183,6 +183,7 @@ modifiers:
     accessibilityHint: styled hint
     accessibilityIdentifier: styled id
     accessibilityIgnoresInvertColors: styled accessibility-ignores-invert-colors
+    accessibilityInputLabels: styled input-labels
     accessibilityLabel: styled label
     accessibilityRemoveTraits: styled accessibility-remove-traits
     accessibilityRespondsToUserInteraction: styled accessibility-responds-to-user-interaction
@@ -335,6 +336,7 @@ modifiers:
     navigationBarBackButtonHidden: styled navigation-bar-back-button-hidden
     navigationBarTitleDisplayMode: styled navigation-bar-title-display-mode
     navigationDestination: row
+    navigationDocument: styled navigation-document
     navigationLinkIndicatorVisibility: styled navigation-link-indicator-visibility
     navigationSplitViewColumnWidth: styled navigation-split-view-column-width
     navigationSplitViewStyle: styled navigation-split-view-style
@@ -342,6 +344,8 @@ modifiers:
     navigationTitle: navigation
     navigationTransition: styled opens
     offset: styled offset-x, styled offset-y
+    onAppear: styled on-appear
+    onDisappear: styled on-disappear
     onLongPressGesture: styled long-press, gesture on_hold
     onOpenURL: styled on-open-url
     onSubmit: search_field
@@ -370,6 +374,7 @@ modifiers:
     progressViewStyle: styled progress-view-style
     redacted: styled redacted, skeleton
     refreshable: list, gesture on_pull
+    renameAction: styled on-rename
     replaceDisabled: styled replace-disabled
     rotation3DEffect: styled rotate-3d
     rotationEffect: styled rotate
@@ -475,7 +480,6 @@ modifiers:
     accessibilityCustomContent:
     accessibilityDefaultFocus:
     accessibilityFocused:
-    accessibilityInputLabels:
     accessibilityLinkedGroup:
     accessibilityRepresentation:
     accessibilityRotor:
@@ -511,12 +515,9 @@ modifiers:
     highPriorityGesture:
     inspector:
     layerEffect:
-    navigationDocument:
-    onAppear: "`more` hears of it, and `perform(\"open\")` is the screen's"
     onChange:
     onContinueUserActivity:
     onContinuousHover:
-    onDisappear:
     onDrag:
     onDragSessionUpdated:
     onDrop:
@@ -534,7 +535,6 @@ modifiers:
     onScrollVisibilityChange:
     pasteDestination:
     projectionEffect:
-    renameAction:
     reorderContainer:
     safeAreaBar:
     sceneAccessory:

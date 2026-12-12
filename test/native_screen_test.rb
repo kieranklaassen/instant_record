@@ -703,4 +703,36 @@ class NativeScreenTest < ActiveSupport::TestCase
   ensure
     InstantRecord::Native::Vocabulary.unwatch
   end
+
+  test "rename_button, lifecycle actions, input-labels and navigation-document build their nodes cleanly" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        navigation title: "Note" do
+          text("Draft")
+            .styled("on-appear", "note_opened")
+            .styled("on-disappear", "note_closed")
+            .styled("on-rename", "start_rename")
+            .styled("input-labels", "Draft, Edit Note")
+          rename_button
+          toolbar do
+            rename_button position: "leading"
+          end
+        end.styled("navigation-document", "https://example.com/notes/1")
+      end
+    end
+
+    nav = screen.new.render.children.sole
+    draft, inline_rename, bar = nav.children
+    toolbar_rename = bar.children.sole
+
+    assert_empty told
+    assert_equal({ "title" => "Note", "with" => "navigation-document https://example.com/notes/1" }, nav.props)
+    assert_equal "on-appear note_opened\non-disappear note_closed\non-rename start_rename\ninput-labels Draft, Edit Note", draft.props["with"]
+    assert_equal ["rename", {}], [inline_rename.kind, inline_rename.props]
+    assert_equal ["rename", { "position" => "leading" }], [toolbar_rename.kind, toolbar_rename.props]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
 end

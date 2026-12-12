@@ -18,7 +18,7 @@ struct WidgetNodeView: View {
         "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "line-height", "scale", "truncate",
         "padding", "padding-x", "padding-y", "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-width", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z",
         "color", "background", "tint", "corner", "border", "shadow", "opacity", "clip", "container-shape", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient",
-        "rotate", "zoom", "hidden", "label", "value", "heading", "decorative", "redacted", "private", "rendering", "number", "scheme",
+        "rotate", "zoom", "hidden", "label", "value", "input-labels", "heading", "decorative", "redacted", "private", "rendering", "number", "scheme",
     ]
 
     var body: some View {
