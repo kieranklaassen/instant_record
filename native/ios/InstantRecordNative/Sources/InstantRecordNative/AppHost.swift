@@ -121,6 +121,7 @@ public final class AppHost: ObservableObject {
     private let follows: Bool
     private let syncsWithServer: Bool
     private let leaveWithin: TimeInterval
+    private let reachability: Reachability
     private let thread = EngineThread()
     /// Lends the database to a release's pages.
     private(set) var lender: DatabaseLender!
@@ -192,12 +193,13 @@ public final class AppHost: ObservableObject {
         self.exchange = exchange ?? transport.exchange
         self.download = download ?? transport.download
         self.shellFingerprint = shellFingerprint
+        self.reachability = reachability
         visible = [root]
         lender = DatabaseLender(run: thread.run, path: { [weak self] in self?.databaseState.store?.database }, open: engine.pages)
         lender.wrote = { [weak self] client in self?.lent(to: client) }
         schedule = SyncSchedule(pace: pace, clock: clock) { [weak self] in self?.pass() }
         stream = StreamClient(transport: transport, address: { [weak self] in await self?.streamAddress() }, feed: { [weak self] in await self?.feed($0, from: $1) })
-        reachability.watch { [weak self] in self?.schedule.reachable() }
+        self.reachability.watch { [weak self] in self?.schedule.reachable() }
     }
 
     /// Open the database, draw from it, then sync. The first screen does not
