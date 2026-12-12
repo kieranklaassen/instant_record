@@ -50,6 +50,7 @@ views:
     MultiDatePicker: days_picker
     NavigationLink: row
     NavigationStack: navigation
+    OutlineGroup: outline
     PasteButton: paste_button
     Picker: picker
     ProgressView: progress
@@ -58,6 +59,7 @@ views:
     RenameButton: rename_button
     RoundedRectangle: shape_view, styled mask, styled border
     ScrollView: scroll
+    ScrollViewReader: scroll
     Section: section
     SecureField: secure_field
     ShareLink: share_link
@@ -80,11 +82,9 @@ views:
     InsettableShape:
     KeyframeAnimator:
     NavigationSplitView: two_panes lays two parts side by side with no navigation between them
-    OutlineGroup:
     Path:
     PhaseAnimator:
     RoundedRectangularShape:
-    ScrollViewReader:
     Shape:
     Table: data_table draws a Grid, which does not sort or select
     UIViewControllerRepresentable:
@@ -174,6 +174,7 @@ modifiers:
     accessibilityActivationPoint: styled accessibility-activation-point
     accessibilityAddTraits: styled heading, styled tap
     accessibilityAdjustableAction: star_rating
+    accessibilityCustomContent: styled custom-content
     accessibilityDirectTouch: styled accessibility-direct-touch
     accessibilityDragPoint: styled accessibility-drag-point
     accessibilityDropPoint: styled accessibility-drop-point
@@ -462,12 +463,14 @@ modifiers:
     toolbarVerticalCompressionBehavior: styled toolbar-vertical-compression-behavior
     toolbarVisibility: styled toolbar-visibility
     tracking: styled tracking
+    transformEffect: styled transform
     transition: styled enter, styled leave
     truncationMode: styled truncate
     typeSelectEquivalent: styled type-select-equivalent
     typesettingLanguage: styled typesetting-language
     underline: styled underline
     unredacted: styled unredacted
+    userActivity: styled user-activity
     visualEffect: styled parallax
     windowToolbarFullScreenVisibility: styled window-toolbar-full-screen-visibility
     writingDirection: styled writing-direction
@@ -477,7 +480,6 @@ modifiers:
   view:
     accessibilityChartDescriptor:
     accessibilityChildren:
-    accessibilityCustomContent:
     accessibilityDefaultFocus:
     accessibilityFocused:
     accessibilityLinkedGroup:
@@ -551,8 +553,6 @@ modifiers:
     task:
     textRenderer:
     toolbarOverflowMenu:
-    transformEffect:
-    userActivity:
   internal:
     - accessibilityLabeledPair
     - anchorPreference

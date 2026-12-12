@@ -320,6 +320,58 @@ final class ModifiersTests: XCTestCase {
         }
     }
 
+    // MARK: - customContent, userActivity & transform
+
+    func testCustomContentParsesFirstColonAndRejectsMissingOrBlankParts() {
+        XCTAssertEqual(Modified.customContent("Author: Ada"), Modified.CustomContentSpec(label: "Author", value: "Ada"))
+        XCTAssertEqual(Modified.customContent("Updated: 12:30 PM"), Modified.CustomContentSpec(label: "Updated", value: "12:30 PM"))
+        XCTAssertEqual(Modified.customContent("  Status :  Open  "), Modified.CustomContentSpec(label: "Status", value: "Open"))
+        XCTAssertEqual(Modified.customContent("URL:https://example.com"), Modified.CustomContentSpec(label: "URL", value: "https://example.com"))
+
+        for bad in ["", "   ", "NoColon", ":", ": Value", "   : Value", "Label:", "Label:   \n"] {
+            XCTAssertNil(Modified.customContent(bad), "Expected nil customContent for \(bad)")
+        }
+    }
+
+    func testUserActivityParsesReverseDNSTypeWithOptionalTitleAndRejectsInvalidInputs() {
+        XCTAssertEqual(Modified.userActivity("com.example.view"), Modified.UserActivitySpec(type: "com.example.view", title: nil))
+        XCTAssertEqual(Modified.userActivity("  com.example.app.view-letter  "), Modified.UserActivitySpec(type: "com.example.app.view-letter", title: nil))
+        XCTAssertEqual(
+            Modified.userActivity("com.example.app.view-letter Night shift"),
+            Modified.UserActivitySpec(type: "com.example.app.view-letter", title: "Night shift")
+        )
+        XCTAssertEqual(
+            Modified.userActivity("  io.instantrecord.note_1   Draft #4  "),
+            Modified.UserActivitySpec(type: "io.instantrecord.note_1", title: "Draft #4")
+        )
+
+        for bad in ["", "   ", "singleword", ".com.example", "com..example", "com.example.", "com.example/bad", "com.-bad.view", "com.example:view"] {
+            XCTAssertNil(Modified.userActivity(bad), "Expected nil userActivity for \(bad)")
+        }
+    }
+
+    func testTransformParsesSixFiniteNumbersAndRejectsInvalidCountsOrNonFiniteValues() {
+        XCTAssertEqual(Modified.transform("1 0 0 1 0 0"), .identity)
+        XCTAssertEqual(
+            Modified.transform(" 1  0.25  -0.5  2  12.5  -8 "),
+            CGAffineTransform(a: 1, b: 0.25, c: -0.5, d: 2, tx: 12.5, ty: -8)
+        )
+
+        for bad in [
+            "",
+            "   ",
+            "1 0 0 1",
+            "1 0 0 1 0 0 0",
+            "1 0 0 1 nan 0",
+            "1 0 0 1 inf 0",
+            "1 0 0 1 -inf 0",
+            "1 0 0 1 1e999 0",
+            "1 0 0 1 a b",
+        ] {
+            XCTAssertNil(Modified.transform(bad), "Expected nil transform for \(bad)")
+        }
+    }
+
     // MARK: - Rendering edge cases
 
     func testModifiedBodyAppliesDetentsUnevenCornersMonospacedTextAndMasksSafely() {
@@ -539,6 +591,59 @@ final class ModifiersTests: XCTestCase {
         }
     }
 
+    func testModifiedBodyAppliesCustomContentUserActivityAndTransformSafely() {
+        let cases = [
+            "custom-content Author: Ada",
+            "custom-content Updated: 12:30 PM",
+            "custom-content InvalidNoColon",
+            "custom-content : MissingLabel",
+            "custom-content MissingValue:",
+            "custom-content",
+            "user-activity com.example.view",
+            "user-activity com.example.view Night shift",
+            "user-activity singleword",
+            "user-activity",
+            "transform 1 0 0 1 0 0",
+            "transform 1 0 0 1 12 -6",
+            "transform 1 0.3 0 1 0 0",
+            "transform 1 0 0 1 nan 0",
+            "transform 1 0 0 1 inf 0",
+            "transform 1 0 0 1",
+            "transform",
+        ]
+
+        for raw in cases {
+            let view = Text("Transform")
+                .frame(width: 140, height: 48)
+                .modifier(Modified(list: Modified.parse(raw), act: { _ in }))
+            let renderer = ImageRenderer(content: view)
+            XCTAssertNotNil(renderer.cgImage, "Expected view to render for '\(raw)'")
+        }
+
+        func boxPixels(for style: String) -> Data? {
+            let box = Color.blue
+                .frame(width: 24, height: 24)
+                .modifier(Modified(list: Modified.parse(style), act: { _ in }))
+                .frame(width: 80, height: 80, alignment: .topLeading)
+                .background(Color.white)
+            return ImageRenderer(content: box).cgImage?.dataProvider?.data as Data?
+        }
+
+        let plain = boxPixels(for: "")
+        let identity = boxPixels(for: "transform 1 0 0 1 0 0")
+        let shifted = boxPixels(for: "transform 1 0 0 1 20 12")
+        let skewed = boxPixels(for: "transform 1 0.3 0 1 0 0")
+        let invalidNaN = boxPixels(for: "transform 1 0 0 1 nan 0")
+        let invalidShort = boxPixels(for: "transform 1 0 0 1")
+        XCTAssertNotNil(plain)
+        XCTAssertEqual(plain, identity)
+        XCTAssertEqual(plain, invalidNaN)
+        XCTAssertEqual(plain, invalidShort)
+        XCTAssertNotEqual(plain, shifted)
+        XCTAssertNotEqual(plain, skewed)
+        XCTAssertNotEqual(shifted, skewed)
+    }
+
     #if os(macOS)
     @MainActor
     func testModifiedLifecycleAndRenameActionsDispatchAndGuardBlankNamesInWindow() {
@@ -588,6 +693,29 @@ final class ModifiersTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.03))
         XCTAssertTrue(blankActions.isEmpty)
         XCTAssertEqual(outerRenameCalls, 1)
+    }
+
+    @MainActor
+    func testModifiedCustomContentUserActivityAndTransformHostSafelyInWindow() {
+        let validView = Text("Handoff")
+            .modifier(Modified(list: Modified.parse("""
+            custom-content Author: Ada
+            user-activity com.example.handoff.view Reading Letter
+            transform 1 0 0 1 8 4
+            """), act: { _ in }))
+        let (validWindow, validHosting) = hostInWindow(validView, width: 160, height: 80)
+        defer { validWindow.orderOut(nil) }
+        XCTAssertGreaterThan(validHosting.fittingSize.width, 0)
+
+        let invalidView = Text("Fallback")
+            .modifier(Modified(list: Modified.parse("""
+            custom-content invalid
+            user-activity not-reverse-dns
+            transform 1 0 0 1 nan inf
+            """), act: { _ in }))
+        let (invalidWindow, invalidHosting) = hostInWindow(invalidView, width: 160, height: 80)
+        defer { invalidWindow.orderOut(nil) }
+        XCTAssertGreaterThan(invalidHosting.fittingSize.width, 0)
     }
     #endif
 
@@ -656,8 +784,14 @@ final class ModifiersTests: XCTestCase {
         on-rename rename
         input-labels Save, Keep
         input-labels ,
+        custom-content Author: Ada
+        custom-content invalid
+        transform 1 0 0 1 4 2
+        transform 1 0 0 1 nan 0
         navigation-document https://example.com/notes/1
         navigation-document file:///etc/passwd
+        user-activity com.example.view Sample
+        user-activity invalid
         unknown-future-modifier whatever
         """)
 

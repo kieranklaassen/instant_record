@@ -89,6 +89,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `rotate` | a number |
 | `rotate-3d` | a number |
 | `zoom` | a number |
+| `transform` | six numbers (`a b c d tx ty`) for an affine transform |
 | `rendering` | `hierarchical`, `palette`, `multicolor`, `monochrome` |
 
 ### Behaviour
@@ -157,6 +158,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `value` | words, or nothing |
 | `id` | words, or nothing |
 | `input-labels` | for Voice Control: one or more labels with commas between |
+| `custom-content` | extra detail VoiceOver reads on demand: a label and value with `:` between (such as `Author: Ada`) |
 | `heading` | no value |
 | `decorative` | no value |
 
@@ -179,6 +181,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `dialog-icon` | on `alert` or `confirm`, an icon name or SF Symbol: words, or nothing |
 | `draggable` | words |
 | `navigation-document` | on `navigation`, the document URL for sharing and drag-and-drop: an `http` or `https` URL |
+| `user-activity` | advertises an `NSUserActivity` for Handoff while on show: a reverse-DNS activity type (such as `com.example.view`), with an optional title after a space |
 | `subtitle` | on `navigation`, from iOS 26 (macOS 11): words |
 | `scheme` | `dark`, `light` |
 | `safe` | no value |

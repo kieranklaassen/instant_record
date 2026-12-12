@@ -396,21 +396,41 @@ final class WidgetTests: XCTestCase {
         XCTAssertTrue(WidgetNodeView.modifiers.contains("border"))
         XCTAssertTrue(WidgetNodeView.modifiers.contains("line-height"))
         XCTAssertTrue(WidgetNodeView.modifiers.contains("input-labels"))
+        XCTAssertTrue(WidgetNodeView.modifiers.contains("custom-content"))
+        XCTAssertTrue(WidgetNodeView.modifiers.contains("transform"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("copyable"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("dialog-icon"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-appear"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-disappear"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-rename"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("navigation-document"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("user-activity"))
     }
 
     @MainActor func testInputLabelsDrawsAndInteractiveLifecycleModifiersAreIgnoredInWidget() throws {
-        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\non-appear load\non-disappear close\non-rename rename\nnavigation-document https://example.com"}"#)
-        let emptyLabels = node("text", text: "Draft", props: #"{"with":"input-labels  , , "}"#)
+        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\non-appear load\non-disappear close\non-rename rename\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
+        let emptyLabels = node("text", text: "Draft", props: #"{"with":"input-labels  , , \ncustom-content invalid\ntransform 1 0 0 1 nan 0"}"#)
         let widget = try Node(json: node("screen", children: [labeled, emptyLabels]))
 
         let renderer = ImageRenderer(content: WidgetNodeView(node: widget, size: .medium, scheme: "s").frame(width: 240, height: 120))
         XCTAssertNotNil(renderer.cgImage)
+
+        func widgetBoxPixels(with style: String) throws -> Data? {
+            let box = node("shape", props: "{\"style\":\"rectangle\",\"color\":\"blue\",\"width\":\"24\",\"height\":\"24\",\"with\":\"\(style)\"}")
+            let tree = try Node(json: node("screen", children: [box]))
+            return ImageRenderer(
+                content: WidgetNodeView(node: tree, size: .small, scheme: "s")
+                    .frame(width: 80, height: 80, alignment: .topLeading)
+                    .background(Color.white)
+            ).cgImage?.dataProvider?.data as Data?
+        }
+
+        let plain = try widgetBoxPixels(with: "")
+        let shifted = try widgetBoxPixels(with: "transform 1 0 0 1 20 10")
+        let invalid = try widgetBoxPixels(with: "transform 1 0 0 1 nan 0")
+        XCTAssertNotNil(plain)
+        XCTAssertEqual(plain, invalid)
+        XCTAssertNotEqual(plain, shifted)
     }
 
     @MainActor func testConcentricShapeAndMeshGradientDrawInWidget() throws {

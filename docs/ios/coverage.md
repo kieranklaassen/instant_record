@@ -6,8 +6,8 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 64 | 305 | 15 | from Ruby or a page now |
-| view | 14 | 78 | 31 | write it in SwiftUI and register the view |
+| covered | 66 | 308 | 15 | from Ruby or a page now |
+| view | 12 | 75 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
@@ -63,6 +63,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `MultiDatePicker` | `days_picker` |
 | `NavigationLink` | `row` |
 | `NavigationStack` | `navigation` |
+| `OutlineGroup` | `outline` |
 | `PasteButton` | `paste_button` |
 | `Picker` | `picker` |
 | `ProgressView` | `progress` |
@@ -71,6 +72,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `RenameButton` | `rename_button` |
 | `RoundedRectangle` | `shape_view`, `styled mask`, `styled border` |
 | `ScrollView` | `scroll` |
+| `ScrollViewReader` | `scroll` |
 | `Section` | `section` |
 | `SecureField` | `secure_field` |
 | `ShareLink` | `share_link` |
@@ -96,7 +98,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `NavigationSplitView` | two_panes lays two parts side by side with no navigation between them |
 | `Table` | data_table draws a Grid, which does not sort or select |
 
-`GeometryReader`, `InsettableShape`, `KeyframeAnimator`, `OutlineGroup`, `Path`, `PhaseAnimator`, `RoundedRectangularShape`, `ScrollViewReader`, `Shape`, `UIViewControllerRepresentable`, `UIViewRepresentable`
+`GeometryReader`, `InsettableShape`, `KeyframeAnimator`, `Path`, `PhaseAnimator`, `RoundedRectangularShape`, `Shape`, `UIViewControllerRepresentable`, `UIViewRepresentable`
 
 ### Views: internal
 
@@ -120,6 +122,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `accessibilityActivationPoint` | `styled accessibility-activation-point` |
 | `accessibilityAddTraits` | `styled heading`, `styled tap` |
 | `accessibilityAdjustableAction` | `star_rating` |
+| `accessibilityCustomContent` | `styled custom-content` |
 | `accessibilityDirectTouch` | `styled accessibility-direct-touch` |
 | `accessibilityDragPoint` | `styled accessibility-drag-point` |
 | `accessibilityDropPoint` | `styled accessibility-drop-point` |
@@ -408,12 +411,14 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `toolbarVerticalCompressionBehavior` | `styled toolbar-vertical-compression-behavior` |
 | `toolbarVisibility` | `styled toolbar-visibility` |
 | `tracking` | `styled tracking` |
+| `transformEffect` | `styled transform` |
 | `transition` | `styled enter`, `styled leave` |
 | `truncationMode` | `styled truncate` |
 | `typeSelectEquivalent` | `styled type-select-equivalent` |
 | `typesettingLanguage` | `styled typesetting-language` |
 | `underline` | `styled underline` |
 | `unredacted` | `styled unredacted` |
+| `userActivity` | `styled user-activity` |
 | `visualEffect` | `styled parallax` |
 | `windowToolbarFullScreenVisibility` | `styled window-toolbar-full-screen-visibility` |
 | `writingDirection` | `styled writing-direction` |
@@ -430,7 +435,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `fullScreenCover` | a menu item's `sheet:` is a sheet |
 | `scrollInputBehavior` | every ScrollInputKind is watchOS- or visionOS-only |
 
-`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityCustomContent`, `accessibilityDefaultFocus`, `accessibilityFocused`, `accessibilityLinkedGroup`, `accessibilityRepresentation`, `accessibilityRotor`, `accessibilityRotorEntry`, `accessibilityScrollAction`, `alignmentGuide`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `contentToolbar`, `coordinateSpace`, `cuttable`, `defaultFocus`, `dialogSuppressionToggle`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `findNavigator`, `focused`, `glassEffectUnion`, `handlesExternalEvents`, `highPriorityGesture`, `inspector`, `layerEffect`, `onChange`, `onContinueUserActivity`, `onContinuousHover`, `onDrag`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onGeometryChange`, `onHingeChange`, `onHover`, `onInteractiveResizeChange`, `onKeyPress`, `onPencilDoubleTap`, `onPencilSqueeze`, `onScrollGeometryChange`, `onScrollPhaseChange`, `onScrollTargetVisibilityChange`, `onScrollVisibilityChange`, `pasteDestination`, `projectionEffect`, `reorderContainer`, `safeAreaBar`, `sceneAccessory`, `searchFocused`, `searchScopes`, `searchSelection`, `sectionActions`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `task`, `textRenderer`, `toolbarOverflowMenu`, `transformEffect`, `userActivity`
+`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityDefaultFocus`, `accessibilityFocused`, `accessibilityLinkedGroup`, `accessibilityRepresentation`, `accessibilityRotor`, `accessibilityRotorEntry`, `accessibilityScrollAction`, `alignmentGuide`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `contentToolbar`, `coordinateSpace`, `cuttable`, `defaultFocus`, `dialogSuppressionToggle`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `findNavigator`, `focused`, `glassEffectUnion`, `handlesExternalEvents`, `highPriorityGesture`, `inspector`, `layerEffect`, `onChange`, `onContinueUserActivity`, `onContinuousHover`, `onDrag`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onGeometryChange`, `onHingeChange`, `onHover`, `onInteractiveResizeChange`, `onKeyPress`, `onPencilDoubleTap`, `onPencilSqueeze`, `onScrollGeometryChange`, `onScrollPhaseChange`, `onScrollTargetVisibilityChange`, `onScrollVisibilityChange`, `pasteDestination`, `projectionEffect`, `reorderContainer`, `safeAreaBar`, `sceneAccessory`, `searchFocused`, `searchScopes`, `searchSelection`, `sectionActions`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `task`, `textRenderer`, `toolbarOverflowMenu`
 
 ### Modifiers: internal
 

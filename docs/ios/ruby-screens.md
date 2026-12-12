@@ -45,7 +45,7 @@ end
 | `progress`, `gauge`, `labeled`, `divider` | how far, how full, words with an icon, a line |
 | `picture`, `video`, `model_3d`, `share_link` | media by URL: an image, a film, a USDZ, a share button |
 | `chart` with `point`, `map_view` with `pin` | a chart, a map |
-| `scroll`, `grid`, `card`, `pages`, `disclosure` | arrangements outside a list |
+| `scroll` (with optional `to:` target id), `grid`, `card`, `pages`, `disclosure`, `outline` with `outline_branch` | arrangements outside a list |
 | `secure_field`, `text_editor`, `search_field`, `days_picker`, `star_rating`, `photo_picker`, `signature_pad`, `paste_button`, `copy_button` | more controls |
 | `confirm`, `alert`, `popover`, `context_menu` with `held_content` and `held_menu`, `reorderable` | asking, alerting, showing, holding, dragging |
 | `empty_state`, `notice_banner`, `skeleton`, `chip`, `avatar_image`, `qr_code`, `audio_player`, `clock_text`, `countdown`, `labeled_value`, `web_link` | small ready-made parts |
@@ -95,7 +95,10 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `draggable` | the text a drag carries |
 | `on-appear`, `on-disappear`, `on-rename` | an action performed when the view appears, disappears, or a `rename_button` fires |
 | `input-labels` | comma-separated spoken names for Voice Control |
+| `custom-content` | `Label: Value` detail VoiceOver reads on demand |
+| `transform` | six numbers (`a b c d tx ty`) for a 2D affine transform |
 | `navigation-document` | on `navigation`, an `http` or `https` URL for sharing and drag-and-drop |
+| `user-activity` | a reverse-DNS `NSUserActivity` type with an optional title after a space |
 | `subtitle` | on `navigation`, the words under its title, from iOS 26 |
 
 ## Where a link goes

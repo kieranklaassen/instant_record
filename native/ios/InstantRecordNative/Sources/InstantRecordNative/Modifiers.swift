@@ -303,6 +303,56 @@ struct Modified: ViewModifier {
             .filter { !$0.isEmpty }
     }
 
+    struct CustomContentSpec: Equatable, Sendable {
+        let label: String
+        let value: String
+    }
+
+    nonisolated static func customContent(_ raw: String) -> CustomContentSpec? {
+        guard let colon = raw.firstIndex(of: ":") else { return nil }
+        let label = raw[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = raw[raw.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty, !value.isEmpty else { return nil }
+        return CustomContentSpec(label: label, value: value)
+    }
+
+    struct UserActivitySpec: Equatable, Sendable {
+        let type: String
+        let title: String?
+    }
+
+    nonisolated static func userActivity(_ raw: String) -> UserActivitySpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+        guard let first = parts.first else { return nil }
+        let type = String(first)
+        guard isReverseDNS(type) else { return nil }
+        let title = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        return UserActivitySpec(type: type, title: title.isEmpty ? nil : title)
+    }
+
+    private nonisolated static func isReverseDNS(_ value: String) -> Bool {
+        let segments = value.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count >= 2 else { return false }
+        return segments.allSatisfy { segment in
+            guard let first = segment.first, first.isASCII, first.isLetter || first.isNumber else { return false }
+            return segment.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+        }
+    }
+
+    nonisolated static func transform(_ raw: String) -> CGAffineTransform? {
+        let parts = raw.split(whereSeparator: \.isWhitespace)
+        guard parts.count == 6,
+              let a = Self.number(parts[0]),
+              let b = Self.number(parts[1]),
+              let c = Self.number(parts[2]),
+              let d = Self.number(parts[3]),
+              let tx = Self.number(parts[4]),
+              let ty = Self.number(parts[5]) else { return nil }
+        return CGAffineTransform(a: a, b: b, c: c, d: d, tx: tx, ty: ty)
+    }
+
     nonisolated static func navigationDocumentURL(_ raw: String) -> URL? {
         guard let url = URL.web(raw), let host = url.host, !host.isEmpty else { return nil }
         return url
@@ -546,6 +596,7 @@ struct Modified: ViewModifier {
         case "rotate": view.rotationEffect(.degrees(Double(number(value) ?? 0)))
         case "rotate-3d": view.rotation3DEffect(.degrees(Double(number(value) ?? 0)), axis: (x: 0, y: 1, z: 0))
         case "zoom": view.scaleEffect(number(value) ?? 1)
+        case "transform": if let affine = Self.transform(value) { view.transformEffect(affine) } else { view }
         case "hidden": if value == "false" { view } else { view.hidden() }
         case "disabled": view.disabled(value != "false")
         case "badge": view.badge(value)
@@ -555,6 +606,12 @@ struct Modified: ViewModifier {
         case "input-labels":
             let labels = Self.inputLabels(value)
             if labels.isEmpty { view } else { view.accessibilityInputLabels(labels) }
+        case "custom-content":
+            if let content = Self.customContent(value) {
+                view.accessibilityCustomContent(Text(content.label), Text(content.value))
+            } else {
+                view
+            }
         case "heading": view.accessibilityAddTraits(.isHeader)
         case "decorative": view.accessibilityHidden(true)
         case "id": view.accessibilityIdentifier(value)
@@ -598,6 +655,15 @@ struct Modified: ViewModifier {
             #endif
         case "draggable": view.draggable(value)
         case "navigation-document": if let url = Self.navigationDocumentURL(value) { view.navigationDocument(url) } else { view }
+        case "user-activity":
+            if let spec = Self.userActivity(value) {
+                let title = spec.title
+                view.userActivity(spec.type) { activity in
+                    activity.title = title
+                }
+            } else {
+                view
+            }
         case "subtitle": if #available(iOS 26, macOS 11, *) { view.navigationSubtitle(value) } else { view }
         case "scheme": view.environment(\.colorScheme, value == "dark" ? .dark : .light)
         case "keyboard": keyboard(view, value)

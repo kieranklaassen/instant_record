@@ -109,10 +109,10 @@ class LettersScreen < InstantRecord::Native::Screen
         signature_pad "sign"
         settings_form { secure_field "pin" }
         copy_button "Copy", "text"
-        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("input-labels", "Set, Configure").styled("on-appear", "appeared").styled("on-disappear", "disappeared")
+        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("transform", "1 0 0 1 4 0").styled("on-appear", "appeared").styled("on-disappear", "disappeared")
         field("mail").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send").styled("dismiss-keyboard", "interactively")
         button("Save", action: "save").styled("shortcut", "s")
-        scroll { text "Last" }.styled("anchor", "bottom").styled("subtitle", "3 letters")
+        scroll("vertical", to: "last") { text("Last").keyed("last") }.styled("anchor", "bottom").styled("subtitle", "3 letters")
         local_value "open", "false"
         local_value "page", "0"
         button "More", action: local_toggle("open")
@@ -165,6 +165,12 @@ class LettersScreen < InstantRecord::Native::Screen
           card { text "One" }
         end
         disclosure("More") { text "Two" }
+        outline do
+          outline_branch "Boxes", id: "boxes", image: "inbox" do
+            outline_branch "Inbox", id: "inbox"
+            outline_branch "Archive", id: "archive", image: "archive"
+          end
+        end
         pages { scroll("horizontal") { text "Three" } }
         swift "LetterCount" do
           number "count", @box.letters.size
@@ -200,7 +206,7 @@ class LettersScreen < InstantRecord::Native::Screen
           item "About", sheet: "letters", params: place
         end
       end
-    end.styled("navigation-document", "https://example.com/letters")
+    end.styled("navigation-document", "https://example.com/letters").styled("user-activity", "com.example.letters.view Letters")
   end
 
   # Where this screen is, built from its own params as a real screen does.
