@@ -661,4 +661,147 @@ final class WidgetTests: XCTestCase {
             XCTAssertEqual(setCalls, [WidgetSnapshots.classCProtection])
         }
     }
+
+    func testDrawDueWidgetsRetainsRetryWhenUnavailableAndRedrawsOnceSyncEnds() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "widgets-unavailable-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let supportDB = dir.appending(path: "support.sqlite3").path(percentEncoded: false)
+        let sqliteBytes = Data("SQLite format 3\0payload".utf8)
+        let fp = "fp-widget-unavailable"
+
+        engine.bootstrapped = false
+        engine.shellFingerprint = fp
+        engine.cursorValue = 0
+        engine.onOpen = { path in
+            if path.contains(".shell.") {
+                self.engine.bootstrapped = true
+                self.engine.cursorValue = 999 // mismatches grant cursor 42 to force rollback
+                return true
+            }
+            if path == supportDB {
+                return false // fail reopen to transition AppHost into .unavailable
+            }
+            return true
+        }
+
+        let w = widgets(wait: 60)
+        let host = AppHost(
+            engine: engine,
+            root: Route("mailbox"),
+            views: views,
+            store: { _ in AppHost.Store(database: supportDB, endpoint: "http://example.test") },
+            exchange: { request in
+                if request.contains("/shell?fingerprint=\(fp)") {
+                    return "200\n{\"cursor\":42,\"path\":\"/shell/file?token=signed\"}"
+                }
+                return "200\n"
+            },
+            download: { _ in (200, sqliteBytes) },
+            clock: clock,
+            reachability: ManualReachability()
+        )
+        host.widgets = w
+        host.start()
+        host.settle()
+
+        // First sync pass transitions AppHost into .unavailable while widgetsDue is still true.
+        clock.fire()
+        host.settle()
+        XCTAssertTrue(host.status.error.contains("Could not reopen local database"), "expected unavailable state, got: \(host.status.error)")
+
+        // drawDueWidgets() while unavailable must not render and must convert widgetsDue into widgetsRetryNeeded.
+        engine.calls = []
+        reloaded = []
+        host.drawWidgets()
+        host.settle()
+        XCTAssertEqual(drawn, [], "must not render widgets while database is unavailable")
+        XCTAssertNil(w.snapshots.read(widget: "stock", size: .small))
+
+        // Another sync pass while still unavailable runs ended() -> drawDueWidgets() and must retain widgetsRetryNeeded.
+        host.sync()
+        clock.fire()
+        host.settle()
+        XCTAssertEqual(drawn, [], "ended() while unavailable must not render widgets")
+
+        // Once the database is open again (without waiting for the 60s timer), the next sync completion
+        // must immediately redraw widgets via the retained widgetsRetryNeeded flag.
+        engine.bootstrapped = true
+        engine.shellFingerprint = ""
+        engine.cursorValue = 7
+        engine.onOpen = nil
+        host.start()
+        host.settle()
+        XCTAssertEqual(drawn, [], "start() schedules deferred draw without rendering immediately")
+
+        clock.fire()
+        host.settle()
+        XCTAssertEqual(drawn, both, "retained widgetsRetryNeeded must redraw widgets once available and sync ends")
+        XCTAssertEqual(reloaded, ["stock"])
+        XCTAssertNotNil(w.snapshots.read(widget: "stock", size: .small))
+
+        // After succeeding, widgetsRetryNeeded is cleared so a subsequent sync does not redraw redundantly.
+        engine.calls = []
+        reloaded = []
+        host.sync()
+        clock.fire()
+        host.settle()
+        XCTAssertEqual(drawn, [])
+        XCTAssertEqual(reloaded, [])
+    }
+
+    func testClearWidgetsHandlesFailingAndSucceedingForgetWithoutRedrawingSignedOutWidgets() throws {
+        let w = widgets(wait: 60)
+        let host = host(w)
+        host.front(true)
+        host.drawWidgets()
+        host.settle()
+        XCTAssertTrue(w.snapshots.belongs(to: "/tmp/support.sqlite3"))
+        XCTAssertNotNil(w.snapshots.read(widget: "stock", size: .small))
+
+        // Queue a pending widget draw, then make forget() fail by locking a snapshot file.
+        engine.noticeAfter = ["action": "records_changed"]
+        host.perform("archive", on: Route("mailbox"))
+        host.settle()
+
+        let stockFile = folder.appending(path: "InstantRecordWidgets/stock.small.json").path(percentEncoded: false)
+        XCTAssertEqual(Darwin.chflags(stockFile, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = Darwin.chflags(stockFile, 0) }
+
+        reloaded = []
+        engine.calls = []
+        host.clearWidgets()
+        host.settle()
+        XCTAssertEqual(reloaded, ["stock"], "clearWidgets() must still reload widget timelines when forget() returns false")
+        XCTAssertEqual(drawn, [])
+
+        // Pending draw flags were cleared, so neither drawWidgets() nor leaving the foreground redraws signed-out widgets.
+        reloaded = []
+        engine.calls = []
+        host.drawWidgets()
+        host.front(false)
+        host.settle()
+        XCTAssertEqual(drawn, [], "signed-out widgets must not be redrawn after a failing clearWidgets()")
+        XCTAssertEqual(reloaded, [])
+
+        // Unlocking and calling clearWidgets() again succeeds cleanly and still does not redraw.
+        XCTAssertEqual(Darwin.chflags(stockFile, 0), 0)
+        reloaded = []
+        engine.calls = []
+        host.clearWidgets()
+        host.settle()
+        XCTAssertEqual(reloaded, ["stock"])
+        XCTAssertNil(w.snapshots.read(widget: "stock", size: .small))
+        XCTAssertFalse(w.snapshots.belongs(to: "/tmp/support.sqlite3"))
+
+        host.drawWidgets()
+        host.settle()
+        XCTAssertEqual(drawn, [])
+
+        // Clearing with no widgets attached is a clean no-op.
+        let plain = self.host(nil)
+        plain.clearWidgets()
+        plain.settle()
+    }
 }

@@ -1,3 +1,5 @@
+require "open3"
+require "rbconfig"
 require "test_helper"
 require "rails"
 require "rails/generators/test_case"
@@ -514,6 +516,45 @@ class IosGeneratorTest < Rails::Generators::TestCase
       assert_match(/mount_path/i, error.message)
     end
     assert_no_file "native/ios/Shop/Shop/Info.plist"
+  end
+
+  test "loading ios_generator.rb under ruby -w emits no duplicated-range regex warnings and mount_path rejects whitespace, control chars, and unsafe punctuation" do
+    lib_dir = File.expand_path("../lib", __dir__)
+    args = [RbConfig.ruby, "-w"]
+    args << "-rbundler/setup" if defined?(Bundler)
+    args.push("-I#{lib_dir}", "-e", 'require "generators/instant_record/ios/ios_generator"')
+
+    _stdout, stderr, status = Open3.capture3(*args)
+    assert status.success?, "expected ios_generator.rb to load cleanly under ruby -w, stderr:\n#{stderr}"
+    generator_warnings = stderr.lines.select { |line| line.include?("ios_generator.rb") }
+    assert_empty generator_warnings, "expected no warnings from ios_generator.rb under ruby -w, got:\n#{generator_warnings.join}"
+
+    [
+      "/bad space",
+      "/bad\ttab",
+      "/bad\rcr",
+      "/bad\nlf",
+      "/bad\vvt",
+      "/bad\fff",
+      "/bad\u00a0nbsp",
+      "/bad\x00null",
+      "/bad\x01soh",
+      "/bad\x1fus",
+      "/bad\x7fdel",
+      '/bad"quote',
+      '/bad\\slash',
+      "/bad?query",
+      "/bad#frag"
+    ].each do |bad_mount|
+      ir = Struct.new(:mount_path).new(bad_mount)
+      fake_app = Struct.new(:config).new(Struct.new(:instant_record).new(ir))
+      error = assert_raises(Thor::Error, "expected mount_path #{bad_mount.inspect} to fail") do
+        with_rails_application(fake_app) do
+          run_generator %w[Shop --screen catalog]
+        end
+      end
+      assert_match(/mount_path/i, error.message)
+    end
   end
 
   private
