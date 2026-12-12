@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module InstantRecord
   module Native
     # One element of a screen. Every element is this class with these fields,
@@ -15,18 +17,33 @@ module InstantRecord
       # @rbs @args: Hash[String, String]
       # @rbs @props: Hash[String, String]
 
-      attr_reader :kind, :props, :children
-      attr_accessor :id, :text, :action, :link_params, :args
+      attr_reader :kind
+      attr_accessor :id, :text, :action
+      attr_writer :link_params, :args
+
+      # Shared frozen sentinels for freshly constructed nodes: most nodes never
+      # populate link_params or args, and leaf nodes never populate children.
+      # Accessors and mutators copy on demand so the public API stays mutable
+      # and Spinel still types each hash field as Hash[String, String].
+      EMPTY_STRINGS = begin
+        none = { "" => "" }
+        none.clear
+        none.freeze
+      end
+      private_constant :EMPTY_STRINGS
+
+      EMPTY_CHILDREN = [].freeze
+      private_constant :EMPTY_CHILDREN
 
       def initialize(kind)
         @kind = kind
         @id = ""
         @text = ""
         @action = ""
-        @link_params = Node.strings
-        @args = Node.strings
-        @props = Node.strings
-        @children = []
+        @link_params = EMPTY_STRINGS
+        @args = EMPTY_STRINGS
+        @props = EMPTY_STRINGS
+        @children = EMPTY_CHILDREN
       end
 
       # An empty hash of strings by name. Not `{}`: the phone's compiler types
@@ -35,13 +52,34 @@ module InstantRecord
       # another kind of hash.
       #: () -> Hash[String, String]
       def self.strings
-        none = { "" => "" }
-        none.clear
-        none
+        EMPTY_STRINGS.dup
+      end
+
+      def props
+        @props = EMPTY_STRINGS.dup if @props.equal?(EMPTY_STRINGS)
+        @props
+      end
+
+      def link_params
+        @link_params = EMPTY_STRINGS.dup if @link_params.equal?(EMPTY_STRINGS)
+        @link_params
+      end
+
+      def args
+        @args = EMPTY_STRINGS.dup if @args.equal?(EMPTY_STRINGS)
+        @args
+      end
+
+      def children
+        @children = [] if @children.equal?(EMPTY_CHILDREN)
+        @children
       end
 
       def set(name, value)
-        @props[name] = value if value.length > 0
+        return if value.empty?
+
+        @props = EMPTY_STRINGS.dup if @props.equal?(EMPTY_STRINGS)
+        @props[name] = value
       end
 
       # One of SwiftUI's modifiers, in the order they are given:
@@ -51,9 +89,10 @@ module InstantRecord
       # docs/ios/elements.md lists them. One the app does not know does nothing,
       # and in development it is told of (InstantRecord::Native::Vocabulary).
       def styled(name, value = "")
-        line = value.length > 0 ? name + " " + value.gsub("\n", " ") : name
-        had = @props.fetch("with", "")
-        @props["with"] = had.length > 0 ? had + "\n" + line : line
+        line = value.empty? ? name : "#{name} #{value.include?("\n") ? value.gsub("\n", " ") : value}"
+        @props = EMPTY_STRINGS.dup if @props.equal?(EMPTY_STRINGS)
+        had = @props["with"]
+        @props["with"] = had && !had.empty? ? "#{had}\n#{line}" : line
         self
       end
 
@@ -117,7 +156,7 @@ module InstantRecord
       # A pull on a `list` or a `scroll`, in place of `refreshable`. The app
       # syncs after it.
       def on_pull(action, args: Node.strings, label: "")
-        @props.delete("refresh")
+        @props.delete("refresh") unless @props.equal?(EMPTY_STRINGS)
         add_gesture(gesture_node("pull", action, args, label))
       end
 
@@ -145,45 +184,101 @@ module InstantRecord
       end
 
       def write(out)
-        out << "{\"kind\":" << Node.quote(@kind)
-        out << ",\"id\":" << Node.quote(@id)
-        out << ",\"text\":" << Node.quote(@text)
-        out << ",\"action\":" << Node.quote(@action)
+        out << '{"kind":"'
+        Node.write_escaped(out, @kind)
+
+        if @id.empty?
+          if @text.empty?
+            out << '","id":"","text":""'
+          else
+            out << '","id":"","text":"'
+            Node.write_escaped(out, @text)
+            out << '"'
+          end
+        else
+          out << '","id":"'
+          Node.write_escaped(out, @id)
+          if @text.empty?
+            out << '","text":""'
+          else
+            out << '","text":"'
+            Node.write_escaped(out, @text)
+            out << '"'
+          end
+        end
+
         # Three loops and not one method called three times: the phone's
         # compiler gives each hash the type of what it was handed, and a
         # shared method would have to convert between them.
-        out << ",\"params\":{"
-        first = true
-        @link_params.each do |name, value|
-          out << "," unless first
-          first = false
-          out << Node.quote(name.to_s) << ":" << Node.quote(value.to_s)
+        if @action.empty? && @link_params.empty? && @args.empty?
+          out << ',"action":"","params":{},"args":{}'
+        else
+          if @action.empty?
+            out << ',"action":""'
+          else
+            out << ',"action":"'
+            Node.write_escaped(out, @action)
+            out << '"'
+          end
+
+          if @link_params.empty?
+            out << ',"params":{}'
+          else
+            out << ',"params":{'
+            sep = '"'
+            @link_params.each do |name, value|
+              out << sep
+              sep = '","'
+              Node.write_escaped(out, name.to_s)
+              out << '":"'
+              Node.write_escaped(out, value.to_s)
+            end
+            out << '"}'
+          end
+
+          if @args.empty?
+            out << ',"args":{}'
+          else
+            out << ',"args":{'
+            sep = '"'
+            @args.each do |name, value|
+              out << sep
+              sep = '","'
+              Node.write_escaped(out, name.to_s)
+              out << '":"'
+              Node.write_escaped(out, value.to_s)
+            end
+            out << '"}'
+          end
         end
-        out << "}"
-        out << ",\"args\":{"
-        first = true
-        @args.each do |name, value|
-          out << "," unless first
-          first = false
-          out << Node.quote(name.to_s) << ":" << Node.quote(value.to_s)
+
+        if @props.empty?
+          out << ',"props":{}'
+        else
+          out << ',"props":{'
+          sep = '"'
+          @props.each do |name, value|
+            out << sep
+            sep = '","'
+            Node.write_escaped(out, name.to_s)
+            out << '":"'
+            Node.write_escaped(out, value.to_s)
+          end
+          out << '"}'
         end
-        out << "}"
-        out << ",\"props\":{"
-        first = true
-        @props.each do |name, value|
-          out << "," unless first
-          first = false
-          out << Node.quote(name.to_s) << ":" << Node.quote(value.to_s)
+
+        if @children.empty?
+          out << ',"children":[]}'
+        else
+          out << ',"children":['
+          first = true
+          @children.each do |child|
+            out << "," unless first
+            first = false
+            child.write(out)
+          end
+          out << "]}"
         end
-        out << "}"
-        out << ",\"children\":["
-        first = true
-        @children.each do |child|
-          out << "," unless first
-          first = false
-          child.write(out)
-        end
-        out << "]}"
       end
 
       HEX = "0123456789abcdef".freeze
@@ -191,10 +286,52 @@ module InstantRecord
       # What JSON does not take as it is.
       ESCAPED = /["\\\x00-\x1f]/
 
+      ESCAPE_MAP = {
+        "\"" => "\\\"",
+        "\\" => "\\\\",
+        "\n" => "\\n",
+        "\r" => "\\r",
+        "\t" => "\\t",
+        "\x00" => "\\u0000", "\x01" => "\\u0001", "\x02" => "\\u0002", "\x03" => "\\u0003",
+        "\x04" => "\\u0004", "\x05" => "\\u0005", "\x06" => "\\u0006", "\x07" => "\\u0007",
+        "\x08" => "\\u0008", "\x0b" => "\\u000b", "\x0c" => "\\u000c", "\x0e" => "\\u000e",
+        "\x0f" => "\\u000f", "\x10" => "\\u0010", "\x11" => "\\u0011", "\x12" => "\\u0012",
+        "\x13" => "\\u0013", "\x14" => "\\u0014", "\x15" => "\\u0015", "\x16" => "\\u0016",
+        "\x17" => "\\u0017", "\x18" => "\\u0018", "\x19" => "\\u0019", "\x1a" => "\\u001a",
+        "\x1b" => "\\u001b", "\x1c" => "\\u001c", "\x1d" => "\\u001d", "\x1e" => "\\u001e",
+        "\x1f" => "\\u001f"
+      }.freeze
+      private_constant :ESCAPE_MAP
+
+      # Appends the escaped JSON body of `value` (without outer quotes) directly
+      # into `out`, avoiding temporary string allocations on clean strings.
+      def self.write_escaped(out, value)
+        return out if value.empty?
+
+        if value.valid_encoding? && !ESCAPED.match?(value)
+          out << value
+        else
+          write_escaped_slow(out, value)
+        end
+      end
+
+      def self.write_escaped_slow(out, value)
+        if value.valid_encoding?
+          out << value.gsub(ESCAPED, ESCAPE_MAP)
+        else
+          value.each_char { |char| out << escape(char) }
+          out
+        end
+      end
+
       # Broken UTF-8 goes through character by character: the compiled app
       # writes it as it is, and a regular expression refuses it.
       def self.quote(value)
-        return "\"" + value.gsub(ESCAPED) { |char| escape(char) } + "\"" if value.valid_encoding?
+        if value.valid_encoding?
+          return "\"" + value + "\"" if value.empty? || !ESCAPED.match?(value)
+
+          return "\"" + value.gsub(ESCAPED, ESCAPE_MAP) + "\""
+        end
 
         out = +"\""
         value.each_char { |char| out << escape(char) }

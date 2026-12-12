@@ -785,4 +785,90 @@ class NativeScreenTest < ActiveSupport::TestCase
   ensure
     InstantRecord::Native::Vocabulary.unwatch
   end
+
+  test "Node#json and Node.quote handle empty, plain, escaped, C0 control and multi-byte UTF-8 strings" do
+    c0_all = (0..0x1f).map(&:chr).join
+    plain = "Plain ASCII 123 / <> & 'ok'"
+    utf8 = "café ☕ 👋 — résumé \u2028\u2029"
+    special = "a\"b\\c\nd\re\tf\x00g\x1fh"
+
+    assert_equal '""', InstantRecord::Native::Node.quote("")
+    assert_equal "\"#{plain}\"", InstantRecord::Native::Node.quote(plain)
+    assert_equal "\"#{utf8}\"", InstantRecord::Native::Node.quote(utf8)
+    assert_equal '"a\\"b\\\\c\\nd\\re\\tf\\u0000g\\u001fh"', InstantRecord::Native::Node.quote(special)
+
+    root = InstantRecord::Native::Node.new("row")
+    root.id = "r\"1"
+    root.text = special
+    root.action = "go\\now"
+    root.link_params = { "empty" => "", "plain" => plain }
+    root.args = { "c0" => c0_all }
+    root.set("utf8", utf8)
+    root.set("ignored", "")
+
+    child = InstantRecord::Native::Node.new("text")
+    child.text = plain
+    root.children << child
+
+    out = +""
+    returned = root.write(out)
+    assert_same out, returned
+    assert_equal root.json, out
+
+    parsed = JSON.parse(out)
+    assert_equal "row", parsed["kind"]
+    assert_equal "r\"1", parsed["id"]
+    assert_equal special, parsed["text"]
+    assert_equal "go\\now", parsed["action"]
+    assert_equal({ "empty" => "", "plain" => plain }, parsed["params"])
+    assert_equal({ "c0" => c0_all }, parsed["args"])
+    assert_equal({ "utf8" => utf8 }, parsed["props"])
+    assert_equal [plain], parsed["children"].map { |c| c["text"] }
+    assert_equal({ "kind" => "text", "id" => "", "text" => plain, "action" => "", "params" => {}, "args" => {}, "props" => {}, "children" => [] }, parsed["children"].sole)
+  end
+
+  test "Node#json and Node.quote handle invalid UTF-8 byte sequences consistently" do
+    invalid = "a\xffb".dup.force_encoding(Encoding::UTF_8)
+    assert_raises(ArgumentError) { InstantRecord::Native::Node.quote(invalid) }
+
+    node = InstantRecord::Native::Node.new("text")
+    node.text = invalid
+    assert_raises(ArgumentError) { node.json }
+
+    broken = +"\"\xff\n"
+    byte = +"\xff"
+    byte.define_singleton_method(:ord) { 255 }
+    broken.define_singleton_method(:each_char) { |&block| ["\"", byte, "\n"].each(&block) }
+
+    assert_equal "\"\\\"\xff\\n\"".b, InstantRecord::Native::Node.quote(broken).b
+
+    broken_node = InstantRecord::Native::Node.new("text")
+    broken_node.text = broken
+    assert_equal "{\"kind\":\"text\",\"id\":\"\",\"text\":\"\\\"\xff\\n\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]}".b, broken_node.json.b
+  end
+
+  test "fresh nodes keep mutable, isolated props, link_params, args and children" do
+    first = InstantRecord::Native::Node.new("text")
+    second = InstantRecord::Native::Node.new("text")
+
+    first.props["tone"] = "secondary"
+    first.link_params["id"] = "1"
+    first.args["ok"] = "yes"
+    first.children << InstantRecord::Native::Node.new("spacer")
+
+    assert_equal({ "tone" => "secondary" }, first.props)
+    assert_equal({ "id" => "1" }, first.link_params)
+    assert_equal({ "ok" => "yes" }, first.args)
+    assert_equal 1, first.children.size
+
+    assert_equal({}, second.props)
+    assert_equal({}, second.link_params)
+    assert_equal({}, second.args)
+    assert_equal [], second.children
+    assert_equal '{"kind":"text","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[]}', second.json
+
+    fresh = InstantRecord::Native::Node.new("list")
+    fresh.on_pull("refresh")
+    assert_equal "gesture ", fresh.props["with"][0, 8]
+  end
 end

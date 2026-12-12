@@ -30,6 +30,8 @@ module InstantRecord
       def set: (String name, String value) -> nil
       def json: () -> String
       def write: (String out) -> String
+      def self.write_escaped: (String out, String value) -> String
+      def self.write_escaped_slow: (String out, String value) -> String
       def self.quote: (String value) -> String
       def self.escape: (String char) -> String
     end
