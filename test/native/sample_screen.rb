@@ -73,8 +73,8 @@ class LettersScreen < InstantRecord::Native::Screen
             rename_button
           end
         end.styled("on-rename", "rename")
-        confirm "Delete", title: "Sure?", yes: "Delete", action: "gone", role: "destructive"
-        alert("Erase", title: "Erase all?", yes: "Erase", action: "erase", note: "Cannot be undone", role: "destructive", cancel: "Keep").styled("dialog-icon", "trash")
+        confirm "Delete", title: "Sure?", yes: "Delete", action: "gone", role: "destructive", suppress: "skip_delete", suppress_label: "Don't ask again"
+        alert("Erase", title: "Erase all?", yes: "Erase", action: "erase", note: "Cannot be undone", role: "destructive", cancel: "Keep", suppress: "skip_erase").styled("dialog-icon", "trash")
         popover("More", image: "info") { text "Inside" }
         empty_state("None", image: "inbox") { button "Add", action: "add" }
         group_box("Box") { labeled_value "Size", "3" }
@@ -95,6 +95,11 @@ class LettersScreen < InstantRecord::Native::Screen
           first_pane { text "Left" }
           second_pane { text "Right" }
         end
+        split_navigation(visibility: "all") do
+          split_sidebar { text "Sidebar" }
+          split_content { text "Middle" }
+          split_detail { text "Detail" }
+        end
         first_that_fits { text "Wide" }
         control_group { button "One", action: "one" }
         photo_picker "photo"
@@ -109,7 +114,7 @@ class LettersScreen < InstantRecord::Native::Screen
         signature_pad "sign"
         settings_form { secure_field "pin" }
         copy_button "Copy", "text"
-        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("transform", "1 0 0 1 4 0").styled("on-appear", "appeared").styled("on-disappear", "disappeared")
+        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("transform", "1 0 0 1 4 0").styled("on-appear", "appeared").styled("on-disappear", "disappeared").styled("on-hover", "hover_in; hover_out").styled("on-key-press", "return activate")
         field("mail").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send").styled("dismiss-keyboard", "interactively")
         button("Save", action: "save").styled("shortcut", "s")
         scroll("vertical", to: "last") { text("Last").keyed("last") }.styled("anchor", "bottom").styled("subtitle", "3 letters")
@@ -206,7 +211,7 @@ class LettersScreen < InstantRecord::Native::Screen
           item "About", sheet: "letters", params: place
         end
       end
-    end.styled("navigation-document", "https://example.com/letters").styled("user-activity", "com.example.letters.view Letters")
+    end.styled("navigation-document", "https://example.com/letters").styled("user-activity", "com.example.letters.view Letters").styled("on-continue-user-activity", "com.example.letters.view open_handoff")
   end
 
   # Where this screen is, built from its own params as a real screen does.

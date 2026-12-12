@@ -26,6 +26,7 @@ module InstantRecord
       CONTAINER_SHAPES = %w[capsule circle rectangle rounded].freeze
       LINE_HEIGHT_PRESETS = %w[normal tight loose variable].freeze
       DETENTS = %w[medium large].freeze
+      KEY_PRESS_KEYS = %w[return escape space tab delete delete-forward up down left right home end page-up page-down].freeze
       # What a style is while `when` does not hold. One that is not here
       # needs an `else`.
       RESTS = {
@@ -53,6 +54,7 @@ module InstantRecord
         input_labels: "one or more labels with commas between",
         custom_content: "a label and value with `:` between (such as `Author: Ada`)",
         user_activity: "a reverse-DNS activity type (such as `com.example.view`), with an optional title after a space",
+        continue_user_activity: "a reverse-DNS activity type (such as `com.example.view`) and an action's name",
         transform: "six numbers (`a b c d tx ty`) for an affine transform",
         web_url: "an `http` or `https` URL",
         curve: "`default`, `#{CURVES.join("`, `")}`, then seconds, bounce and `delay` with seconds",
@@ -64,6 +66,8 @@ module InstantRecord
         shown: "a local's name, then the value it must have, or `!` and one it must not",
         when: "a local's name, its value, a style and its value, and `else` with another",
         key: "one character, pressed with Command, or `return` or `escape`",
+        hover: "an action's name, two with `;` between for enter and leave, or `$` and a local's name",
+        key_press: "a key (one character or `#{KEY_PRESS_KEYS.join("`, `")}`) and an action's name",
         gesture: "written by the `on_` methods",
         given: "values in order, with `-` for Swift's own",
         words: "one of"
@@ -121,6 +125,7 @@ module InstantRecord
         when :input_labels then input_labels?(value)
         when :custom_content then custom_content?(value)
         when :user_activity then user_activity?(value)
+        when :continue_user_activity then continue_user_activity?(value)
         when :transform then transform?(value)
         when :web_url then web_url?(value)
         when :words then (style.words + [style.usual].compact).include?(value)
@@ -133,6 +138,8 @@ module InstantRecord
         when :shown then value.match?(/\A\S+( \S.*)?\z/)
         when :gesture then gesture?(value)
         when :key then value.length == 1 || %w[return escape].include?(value)
+        when :hover then hover?(value)
+        when :key_press then key_press?(value)
         when :given then given?(style.values, value)
         end
       end
@@ -251,9 +258,33 @@ module InstantRecord
         REVERSE_DNS.match?(type.to_s) && (title.nil? || !title.strip.empty?)
       end
 
+      def continue_user_activity?(value)
+        return false if value.empty? || value.strip != value
+
+        type, action = value.split(" ", 2)
+        REVERSE_DNS.match?(type.to_s) && !action.nil? && !action.strip.empty?
+      end
+
       def transform?(value)
         parts = value.split
         parts.size == 6 && parts.all? { |one| finite_number?(one) }
+      end
+
+      def hover?(value)
+        return false if value.empty? || value.strip != value
+        return value.match?(/\A\$[^\s;]+\z/) if value.start_with?("$")
+
+        parts = value.split(";", -1)
+        parts.size <= 2 && parts.all? { |one| !one.strip.empty? }
+      end
+
+      def key_press?(value)
+        return false if value.empty? || value.strip != value
+
+        key, action = value.split(" ", 2)
+        return false if key.nil? || action.nil? || action.strip.empty?
+
+        KEY_PRESS_KEYS.include?(key) || (key.length == 1 && !key.match?(/\A[\s\x00-\x1f\x7f]\z/))
       end
 
       def web_url?(value)
@@ -391,6 +422,8 @@ module InstantRecord
         add.call "Look", :words, "rendering", words: "hierarchical palette multicolor", usual: "monochrome"
 
         add.call "Behaviour", :action, "tap long-press on-appear on-disappear on-rename"
+        add.call "Behaviour", :hover, "on-hover"
+        add.call "Behaviour", :key_press, "on-key-press"
         add.call "Behaviour", :words, "button", words: "prominent bordered plain glass glass-prominent", usual: "borderless", says: "`glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before)"
         add.call "Behaviour", :words, "size", words: "mini small large extraLarge", usual: "regular"
         add.call "Behaviour", :flag, "disabled hidden"
@@ -446,6 +479,7 @@ module InstantRecord
         add.call "Other", :text, "draggable"
         add.call "Other", :web_url, "navigation-document", says: "on `navigation`, the document URL for sharing and drag-and-drop"
         add.call "Other", :user_activity, "user-activity", says: "advertises an `NSUserActivity` for Handoff while on show"
+        add.call "Other", :continue_user_activity, "on-continue-user-activity", says: "handles an incoming Handoff or Spotlight `NSUserActivity`"
         add.call "Other", :text, "subtitle", says: "on `navigation`, from iOS 26 (macOS 11)"
         add.call "Other", :words, "scheme", words: "dark", usual: "light"
         add.call "Other", :none, "safe redacted private"

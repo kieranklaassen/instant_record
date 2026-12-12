@@ -567,24 +567,32 @@ module InstantRecord
         inside(add("menu")) { yield }
       end
 
-      # A button that asks first.
-      def confirm(label, title:, yes:, action:, args: Node.strings, note: "", role: "")
+      # A button that asks first. With `suppress:` naming a local, the dialog
+      # shows a "Do not ask again" toggle (labelled `suppress_label:` when
+      # given) and skips asking while that local is "true".
+      def confirm(label, title:, yes:, action:, args: Node.strings, note: "", role: "", suppress: "", suppress_label: "")
         node = add("confirm")
         act(node, label, action, args, role)
         node.set("title", title)
         node.set("yes", yes)
         node.set("note", note)
+        node.set("suppress", suppress)
+        node.set("suppress_label", suppress_label)
         node
       end
 
-      # A button that asks first, in an alert.
-      def alert(label, title:, yes:, action:, args: Node.strings, note: "", role: "", cancel: "")
+      # A button that asks first, in an alert. With `suppress:` naming a local,
+      # the alert shows a "Do not ask again" toggle (labelled `suppress_label:`
+      # when given) and skips asking while that local is "true".
+      def alert(label, title:, yes:, action:, args: Node.strings, note: "", role: "", cancel: "", suppress: "", suppress_label: "")
         node = add("alert")
         act(node, label, action, args, role)
         node.set("title", title)
         node.set("yes", yes)
         node.set("note", note)
         node.set("cancel", cancel)
+        node.set("suppress", suppress)
+        node.set("suppress_label", suppress_label)
         node
       end
 
@@ -710,6 +718,34 @@ module InstantRecord
 
       def second_pane
         inside(add("secondary")) { yield }
+      end
+
+      # A two- or three-column NavigationSplitView: `split_sidebar` and
+      # `split_detail`, with an optional `split_content` column between them.
+      # `visibility` is "automatic", "all", "double" or "detail".
+      def split_navigation(visibility: "")
+        node = add("split-navigation")
+        node.set("visibility", visibility)
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      def split_sidebar
+        node = add("split-sidebar")
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      def split_content
+        node = add("split-content")
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      def split_detail
+        node = add("split-detail")
+        inside(node) { yield } if block_given?
+        node
       end
 
       # The first of its children that fits.

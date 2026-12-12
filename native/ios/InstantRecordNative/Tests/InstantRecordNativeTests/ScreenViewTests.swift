@@ -1300,5 +1300,48 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(seen.values.count, 2)
         XCTAssertTrue(seen.values.allSatisfy { $0 == firstID }, "NodeView must preserve child @State when styled container values change")
     }
+
+    @MainActor
+    func testPageNodeViewTreatsSplitNavigationAsFullBleedAndDetectsRootSplitScreens() {
+        for kind in ["list", "navigation", "swift", "web", "scroll", "split", "split-navigation", "form", "empty"] {
+            XCTAssertTrue(PageNodeView.fullBleed(kind), "Expected \(kind) to be full-bleed")
+        }
+        for kind in ["text", "button", "stack", "group", "card"] {
+            XCTAssertFalse(PageNodeView.fullBleed(kind), "Expected \(kind) not to be full-bleed")
+        }
+
+        let splitNode = Self.makeNode("split-navigation", props: ["visibility": "all"], children: [
+            Self.makeNode("split-sidebar", children: [Self.makeNode("text", text: "Sidebar")]),
+            Self.makeNode("split-detail", children: [Self.makeNode("text", text: "Detail")]),
+        ])
+        let directRoot = Self.makeNode("screen", children: [splitNode])
+        let navigationWrappedRoot = Self.makeNode("screen", children: [
+            Self.makeNode("navigation", props: ["title": "Mail"], children: [splitNode]),
+        ])
+        let toolbarRoot = Self.makeNode("screen", children: [
+            splitNode,
+            Self.makeNode("toolbar", children: [Self.makeNode("button", text: "New", action: "new")]),
+        ])
+        let mixedRoot = Self.makeNode("screen", children: [Self.makeNode("text", text: "Header"), splitNode])
+        let plainRoot = Self.makeNode("screen", children: [Self.makeNode("navigation", props: ["title": "Inbox"], children: [Self.makeNode("list")])])
+        let tabsRoot = Self.makeNode("screen", children: [Self.makeNode("tabs", props: ["name": "tab"])])
+
+        XCTAssertTrue(SplitNavigation.isRoot(directRoot))
+        XCTAssertTrue(SplitNavigation.isRoot(navigationWrappedRoot))
+        XCTAssertTrue(SplitNavigation.isRoot(toolbarRoot))
+        XCTAssertFalse(SplitNavigation.isRoot(mixedRoot))
+        XCTAssertFalse(SplitNavigation.isRoot(plainRoot))
+        XCTAssertFalse(SplitNavigation.isRoot(tabsRoot))
+        XCTAssertFalse(SplitNavigation.isRoot(nil))
+
+        let host = makeHost()
+        let (window, hosting) = hostInWindow(
+            NodeView(node: directRoot, route: host.root, host: host, first: true),
+            width: 640,
+            height: 400
+        )
+        defer { window.orderOut(nil) }
+        XCTAssertGreaterThan(hosting.fittingSize.width, 0)
+    }
     #endif
 }
