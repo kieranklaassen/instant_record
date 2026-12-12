@@ -213,14 +213,14 @@ private struct NodeBodyView: View {
         if !node.props.isEmpty, let with = node.props["with"], !with.isEmpty {
             ModifiedNodeView(with: with, node: node, context: context)
         } else {
-            drawn(hasWith: false)
+            drawn(parsedWith: nil)
         }
     }
 
-    @ViewBuilder fileprivate func drawn(hasWith: Bool) -> some View {
+    @ViewBuilder fileprivate func drawn(parsedWith: ParsedStyle?) -> some View {
         switch node.kind {
         case "text":
-            let resolved = TextNodeStyle.resolve(node: node, styled: context.styled, hasWith: hasWith, renderTheme: context.renderTheme)
+            let resolved = TextNodeStyle.resolve(node: node, styled: context.styled, parsedWith: parsedWith, renderTheme: context.renderTheme)
             if let lines = resolved.lines {
                 resolved.words.lineLimit(lines)
             } else {
@@ -244,7 +244,7 @@ private struct NodeBodyView: View {
         case "date":
             DateNodeStyle.view(node: node, renderTheme: context.renderTheme)
         case "image":
-            ImageNodeStyle.view(node: node, hasWith: hasWith, renderTheme: context.renderTheme)
+            ImageNodeStyle.view(node: node, parsedWith: parsedWith, renderTheme: context.renderTheme)
         case "spacer":
             Spacer(minLength: 8)
         default:
@@ -277,16 +277,64 @@ private struct ModifiedNodeView: View {
     let node: Node
     let context: RenderContext
 
-    var body: some View {
-        let base = NodeBodyView(node: node, context: context).drawn(hasWith: true)
-        let list = Modified.parse(with)
-        if list.contains(where: { Motion.names.contains($0.name) }) {
-            base.modifier(Moving(list: list, node: node, route: context.route, host: context.host))
+    @ViewBuilder var body: some View {
+        let parsed = ParsedStyle.of(with)
+        if parsed.isEmpty {
+            NodeBodyView(node: node, context: context).drawn(parsedWith: nil)
+        } else if parsed.hasMotion {
+            NodeBodyView(node: node, context: context).drawn(parsedWith: parsed)
+                .modifier(Moving(list: parsed.entries, node: node, route: context.route, host: context.host))
+        } else if node.kind == "text" {
+            let resolved = TextNodeStyle.resolve(node: node, styled: context.styled, parsedWith: parsed, consume: true, renderTheme: context.renderTheme)
+            let remaining = parsed.entries[resolved.consumedCount...]
+            if remaining.isEmpty {
+                if let lines = resolved.lines {
+                    resolved.words.lineLimit(lines)
+                } else {
+                    resolved.words
+                }
+            } else if context.styled.isEmpty, resolved.consumedCount == parsed.textTailStart, let boxSpec = parsed.textTailBoxSpec {
+                if let lines = resolved.lines {
+                    resolved.words.lineLimit(lines).modifier(boxSpec.resolve(theme: context.theme))
+                } else {
+                    resolved.words.modifier(boxSpec.resolve(theme: context.theme))
+                }
+            } else if let lines = resolved.lines {
+                styled(resolved.words.lineLimit(lines), remaining: remaining, parsed: parsed)
+            } else {
+                styled(resolved.words, remaining: remaining, parsed: parsed)
+            }
+        } else if node.kind == "image" {
+            let resolved = ImageNodeStyle.resolve(node: node, parsedWith: parsed, consume: true, renderTheme: context.renderTheme)
+            let remaining = parsed.entries[resolved.consumedCount...]
+            if remaining.isEmpty {
+                ImageNodeStyle.render(resolved)
+            } else {
+                styled(ImageNodeStyle.render(resolved), remaining: remaining, parsed: parsed)
+            }
+        } else if let boxSpec = parsed.boxSpec {
+            NodeBodyView(node: node, context: context).drawn(parsedWith: parsed)
+                .modifier(boxSpec.resolve(theme: context.theme))
+        } else if let typographySpec = parsed.typographySpec {
+            NodeBodyView(node: node, context: context).drawn(parsedWith: parsed)
+                .modifier(typographySpec.resolve(face: parsed.resolvedFace, theme: context.theme))
         } else {
-            let route = context.route
-            let host = context.host
-            base.modifier(Modified(list: list, act: { host.perform($0, args: node.args, on: route) }, node: node))
+            styled(NodeBodyView(node: node, context: context).drawn(parsedWith: parsed), remaining: parsed.entries[...], parsed: parsed, skipFastPaths: true)
         }
+    }
+
+    private func styled<V: View>(_ base: V, remaining: ArraySlice<(name: String, value: String)>, parsed: ParsedStyle, skipFastPaths: Bool = false) -> some View {
+        let route = context.route
+        let host = context.host
+        return base.modifier(StyleListModifier(
+            list: remaining,
+            fullList: parsed.entries,
+            act: { host.perform($0, args: node.args, on: route) },
+            node: node,
+            theme: context.theme,
+            resolvedFace: parsed.resolvedFace,
+            skipFastPaths: skipFastPaths
+        ))
     }
 }
 

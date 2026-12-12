@@ -13,10 +13,9 @@ struct Modified: ViewModifier {
     /// The element, whose every change `animate` is for. A widget has none.
     var node: Node?
     @Environment(\.theme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduced
 
     /// What an animated element is drawn from.
-    private struct Drawn: Equatable {
+    fileprivate struct Drawn: Equatable {
         let styles: [String]
         let node: Node?
     }
@@ -32,24 +31,52 @@ struct Modified: ViewModifier {
     /// "name value" a line, as Node#styled writes them.
     nonisolated static func parse(_ text: String) -> [(name: String, value: String)] {
         guard !text.isEmpty else { return [] }
-        return text.split(separator: "\n").compactMap { line in
-            let parts = line.split(separator: " ", maxSplits: 1)
-            return parts.first.map { (String($0), parts.count > 1 ? String(parts[1]) : "") }
+        if let parsed = text.utf8.withContiguousStorageIfAvailable({ Self.parseUTF8($0) }) {
+            return parsed
         }
+        var copy = text
+        return copy.withUTF8 { Self.parseUTF8($0) }
+    }
+
+    private nonisolated static func parseUTF8(_ buffer: UnsafeBufferPointer<UInt8>) -> [(name: String, value: String)] {
+        guard let base = buffer.baseAddress else { return [] }
+        let count = buffer.count
+        var out: [(name: String, value: String)] = []
+        out.reserveCapacity(4)
+        var i = 0
+        while i < count {
+            var lineEnd = i
+            while lineEnd < count && base[lineEnd] != 0x0A { lineEnd += 1 }
+            var nameStart = i
+            while nameStart < lineEnd && base[nameStart] == 0x20 { nameStart += 1 }
+            if nameStart < lineEnd {
+                var nameEnd = nameStart
+                while nameEnd < lineEnd && base[nameEnd] != 0x20 { nameEnd += 1 }
+                let name = String(decoding: UnsafeBufferPointer(start: base.advanced(by: nameStart), count: nameEnd - nameStart), as: UTF8.self)
+                let valStart = nameEnd < lineEnd ? nameEnd + 1 : lineEnd
+                let value = valStart < lineEnd
+                    ? String(decoding: UnsafeBufferPointer(start: base.advanced(by: valStart), count: lineEnd - valStart), as: UTF8.self)
+                    : ""
+                out.append((name, value))
+            }
+            i = lineEnd < count ? lineEnd + 1 : count
+        }
+        return out
     }
 
     func body(content: Content) -> some View {
-        list.reduce(AnyView(content)) { view, one in AnyView(apply(one.name, one.value, to: view)) }
+        content.modifier(StyleListModifier(list: list[...], fullList: list, act: act, node: node, theme: theme))
     }
 
     /// Which of the theme's faces the element asks for, if it asks.
-    private var face: String? {
-        guard let value = list.last(where: { $0.name == "face" })?.value else { return nil }
-        return (value == "title" || value == "ui" || value == "reading") ? value : nil
+    static func resolvedFace(in list: [(name: String, value: String)]) -> String? {
+        for one in list.reversed() where one.name == "face" {
+            return (one.value == "title" || one.value == "ui" || one.value == "reading") ? one.value : nil
+        }
+        return nil
     }
 
-    private nonisolated static func number<S: StringProtocol>(_ text: S) -> CGFloat? { Double(text).flatMap { $0.isFinite ? CGFloat($0) : nil } }
-    private func number(_ text: String) -> CGFloat? { Self.number(text) }
+    nonisolated static func number<S: StringProtocol>(_ text: S) -> CGFloat? { Double(text).flatMap { $0.isFinite ? CGFloat($0) : nil } }
 
     static func color(_ text: String, theme: Theme) -> Color? {
         switch text {
@@ -117,7 +144,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func weight(_ text: String) -> Font.Weight? {
+    static func weight(_ text: String) -> Font.Weight? {
         switch text {
         case "ultraLight": .ultraLight
         case "thin": .thin
@@ -358,7 +385,7 @@ struct Modified: ViewModifier {
         return url
     }
 
-    private func fontDesign(_ text: String) -> Font.Design {
+    static func fontDesign(_ text: String) -> Font.Design {
         switch text {
         case "serif": .serif
         case "rounded": .rounded
@@ -367,7 +394,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func textAlignment(_ text: String) -> TextAlignment {
+    static func textAlignment(_ text: String) -> TextAlignment {
         switch text {
         case "leading": .leading
         case "trailing": .trailing
@@ -375,7 +402,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func textCase(_ text: String) -> Text.Case? {
+    static func textCase(_ text: String) -> Text.Case? {
         switch text {
         case "upper": .uppercase
         case "lower": .lowercase
@@ -383,7 +410,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func fontWidth(_ text: String) -> Font.Width {
+    static func fontWidth(_ text: String) -> Font.Width {
         switch text {
         case "compressed": .compressed
         case "condensed": .condensed
@@ -392,7 +419,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func truncationMode(_ text: String) -> Text.TruncationMode {
+    static func truncationMode(_ text: String) -> Text.TruncationMode {
         switch text {
         case "head": .head
         case "middle": .middle
@@ -400,7 +427,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func blendMode(_ text: String) -> BlendMode {
+    static func blendMode(_ text: String) -> BlendMode {
         switch text {
         case "multiply": .multiply
         case "screen": .screen
@@ -409,7 +436,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func controlSize(_ text: String) -> ControlSize {
+    static func controlSize(_ text: String) -> ControlSize {
         switch text {
         case "mini": .mini
         case "small": .small
@@ -419,7 +446,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func symbolRendering(_ text: String) -> SymbolRenderingMode {
+    static func symbolRendering(_ text: String) -> SymbolRenderingMode {
         switch text {
         case "hierarchical": .hierarchical
         case "palette": .palette
@@ -428,7 +455,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func scrollAnchor(_ text: String) -> UnitPoint {
+    static func scrollAnchor(_ text: String) -> UnitPoint {
         switch text {
         case "top": .top
         case "bottom": .bottom
@@ -438,7 +465,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func dismissKeyboardMode(_ text: String) -> ScrollDismissesKeyboardMode {
+    static func dismissKeyboardMode(_ text: String) -> ScrollDismissesKeyboardMode {
         switch text {
         case "immediately": .immediately
         case "never": .never
@@ -446,7 +473,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    private func submitLabelValue(_ text: String) -> SubmitLabel {
+    static func submitLabelValue(_ text: String) -> SubmitLabel {
         switch text {
         case "done": .done
         case "go": .go
@@ -459,61 +486,575 @@ struct Modified: ViewModifier {
         default: .return
         }
     }
+}
 
-    @ViewBuilder private func apply(_ name: String, _ value: String, to view: AnyView) -> some View {
+/// Pre-parsed and pre-scanned representation of a `with` modifier string,
+/// cached by raw string on the main actor so repeated rows in a list pay
+/// parse, scan, and fast-path matching cost once instead of per node per pass.
+struct ParsedStyle {
+    struct Scan {
+        var font = false
+        var design = false
+        var color = false
+        var lines = false
+        var face: String?
+        var hasMotion = false
+    }
+
+    struct BoxSpec {
+        let insets: EdgeInsets
+        let backgroundToken: String?
+        let corner: RectangleCornerRadii?
+        let opacity: Double
+        let lines: Int??
+        let badge: String?
+
+        static func match(_ list: ArraySlice<(name: String, value: String)>) -> BoxSpec? {
+            guard !list.isEmpty else { return nil }
+            var stage = 0
+            var top: CGFloat = 0
+            var leading: CGFloat = 0
+            var bottom: CGFloat = 0
+            var trailing: CGFloat = 0
+            var backgroundToken: String?
+            var corner: RectangleCornerRadii?
+            var opacity: Double = 1
+            var lines: Int??
+            var badge: String?
+
+            for one in list {
+                switch one.name {
+                case "padding":
+                    guard stage <= 1, let n = Modified.number(one.value) else { return nil }
+                    stage = 1
+                    top += n; leading += n; bottom += n; trailing += n
+                case "padding-x":
+                    guard stage <= 1, let n = Modified.number(one.value) else { return nil }
+                    stage = 1
+                    leading += n; trailing += n
+                case "padding-y":
+                    guard stage <= 1, let n = Modified.number(one.value) else { return nil }
+                    stage = 1
+                    top += n; bottom += n
+                case "padding-top":
+                    guard stage <= 1, let n = Modified.number(one.value) else { return nil }
+                    stage = 1
+                    top += n
+                case "padding-bottom":
+                    guard stage <= 1, let n = Modified.number(one.value) else { return nil }
+                    stage = 1
+                    bottom += n
+                case "background":
+                    guard stage < 2 else { return nil }
+                    stage = 2
+                    backgroundToken = one.value
+                case "corner":
+                    guard stage < 3 else { return nil }
+                    stage = 3
+                    let radius = max(0, Modified.number(one.value) ?? 12)
+                    corner = Modified.corners(one.value) ?? RectangleCornerRadii(
+                        topLeading: radius, bottomLeading: radius, bottomTrailing: radius, topTrailing: radius
+                    )
+                case "opacity":
+                    guard stage < 4 else { return nil }
+                    stage = 4
+                    opacity = Double(min(max(Modified.number(one.value) ?? 1, 0), 1))
+                case "lines":
+                    guard stage < 5 else { return nil }
+                    stage = 5
+                    lines = .some(Int(one.value))
+                case "badge":
+                    guard stage < 6 else { return nil }
+                    stage = 6
+                    badge = one.value
+                default:
+                    return nil
+                }
+            }
+
+            return BoxSpec(
+                insets: EdgeInsets(top: top, leading: leading, bottom: bottom, trailing: trailing),
+                backgroundToken: backgroundToken,
+                corner: corner,
+                opacity: opacity,
+                lines: lines,
+                badge: badge
+            )
+        }
+
+        @MainActor
+        func resolve(theme: Theme) -> StyledBox {
+            StyledBox(
+                insets: insets,
+                background: backgroundToken.flatMap { Modified.color($0, theme: theme) },
+                corner: corner,
+                opacity: opacity,
+                lines: lines,
+                badge: badge
+            )
+        }
+    }
+
+    struct TypographySpec {
+        let fontToken: String?
+        let weight: Font.Weight??
+        let bold: Bool?
+        let colorToken: String?
+        let monospaced: Bool
+        let lines: Int??
+
+        @MainActor
+        static func match(_ list: ArraySlice<(name: String, value: String)>) -> TypographySpec? {
+            guard list.count >= 2 else { return nil }
+            var seen: UInt8 = 0
+            var fontToken: String?
+            var weight: Font.Weight??
+            var bold: Bool?
+            var colorToken: String?
+            var monospaced = false
+            var lines: Int??
+
+            for one in list {
+                switch one.name {
+                case "font":
+                    guard (seen & (1 << 0)) == 0 else { return nil }
+                    seen |= 1 << 0
+                    fontToken = one.value
+                case "weight":
+                    guard (seen & (1 << 1)) == 0 else { return nil }
+                    seen |= 1 << 1
+                    weight = .some(Modified.weight(one.value))
+                case "bold":
+                    // `weight` and `bold` are order-sensitive in SwiftUI, so sharing bit 1
+                    // sends combinations to the exact-order StyleStep chain.
+                    guard (seen & (1 << 1)) == 0 else { return nil }
+                    seen |= 1 << 1
+                    bold = one.value != "false"
+                case "color":
+                    guard (seen & (1 << 3)) == 0 else { return nil }
+                    seen |= 1 << 3
+                    colorToken = one.value
+                case "monospaced":
+                    guard (seen & (1 << 4)) == 0 else { return nil }
+                    seen |= 1 << 4
+                    monospaced = true
+                case "lines":
+                    guard (seen & (1 << 5)) == 0 else { return nil }
+                    seen |= 1 << 5
+                    lines = .some(Int(one.value))
+                default:
+                    return nil
+                }
+            }
+            return TypographySpec(fontToken: fontToken, weight: weight, bold: bold, colorToken: colorToken, monospaced: monospaced, lines: lines)
+        }
+
+        @MainActor
+        func resolve(face: String?, theme: Theme) -> StyledTypography {
+            let font = fontToken.flatMap { token in
+                Modified.style(token).flatMap { theme.font($0, face: face) } ?? Modified.font(token)
+            }
+            let color = colorToken.flatMap { Modified.color($0, theme: theme) }
+            return StyledTypography(font: font, weight: weight, bold: bold, color: color, monospaced: monospaced, lines: lines)
+        }
+    }
+
+    let entries: [(name: String, value: String)]
+    let scan: Scan
+    let resolvedFace: String?
+    let boxSpec: BoxSpec?
+    let typographySpec: TypographySpec?
+    let textTailStart: Int
+    let textTailBoxSpec: BoxSpec?
+
+    var isEmpty: Bool { entries.isEmpty }
+    var hasMotion: Bool { scan.hasMotion }
+
+    @MainActor
+    static func of(_ raw: String) -> ParsedStyle {
+        StyleCache.resolve(raw)
+    }
+
+    @MainActor
+    static func build(from entries: [(name: String, value: String)]) -> ParsedStyle {
+        var scan = Scan()
+        for one in entries {
+            switch one.name {
+            case "font": scan.font = true
+            case "design": scan.design = true
+            case "color": scan.color = true
+            case "lines": scan.lines = true
+            case "face": scan.face = one.value
+            case "when":
+                scan.hasMotion = true
+                let parts = one.value.split(separator: " ", maxSplits: 3)
+                if parts.count > 2 {
+                    switch parts[2] {
+                    case "font": scan.font = true
+                    case "design": scan.design = true
+                    case "color": scan.color = true
+                    case "lines": scan.lines = true
+                    default: break
+                    }
+                }
+            default:
+                if Motion.names.contains(one.name) { scan.hasMotion = true }
+            }
+        }
+        let face: String? = (scan.face == "title" || scan.face == "ui" || scan.face == "reading") ? scan.face : nil
+        let boxSpec = scan.hasMotion ? nil : BoxSpec.match(entries[...])
+        let typographySpec = (scan.hasMotion || boxSpec != nil) ? nil : TypographySpec.match(entries[...])
+        let consumed = scan.hasMotion ? 0 : TextNodeStyle.countConsumed(entries)
+        let tailBox = (!scan.hasMotion && consumed > 0 && consumed < entries.count) ? BoxSpec.match(entries[consumed...]) : nil
+        return ParsedStyle(
+            entries: entries,
+            scan: scan,
+            resolvedFace: face,
+            boxSpec: boxSpec,
+            typographySpec: typographySpec,
+            textTailStart: consumed,
+            textTailBoxSpec: tailBox
+        )
+    }
+}
+
+@MainActor
+private enum StyleCache {
+    private static let limit = 256
+    private static var entries: [String: ParsedStyle] = [:]
+
+    static func resolve(_ raw: String) -> ParsedStyle {
+        if let hit = entries[raw] { return hit }
+        let parsed = ParsedStyle.build(from: Modified.parse(raw))
+        if entries.count >= limit { entries.removeAll(keepingCapacity: true) }
+        entries[raw] = parsed
+        return parsed
+    }
+}
+
+/// Applies a parsed modifier slice in exact order without per-modifier `AnyView` boxing.
+struct StyleListModifier: ViewModifier {
+    let list: ArraySlice<(name: String, value: String)>
+    let fullList: [(name: String, value: String)]
+    let act: (String) -> Void
+    let node: Node?
+    let theme: Theme
+    var resolvedFace: String? = nil
+    var skipFastPaths: Bool = false
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if list.isEmpty {
+            content
+        } else if !skipFastPaths, let box = ParsedStyle.BoxSpec.match(list) {
+            content.modifier(box.resolve(theme: theme))
+        } else if !skipFastPaths, let typography = ParsedStyle.TypographySpec.match(list) {
+            content.modifier(typography.resolve(face: resolvedFace ?? Modified.resolvedFace(in: fullList), theme: theme))
+        } else {
+            let face = resolvedFace ?? Modified.resolvedFace(in: fullList)
+            let i0 = list.startIndex
+            switch list.count {
+            case 1:
+                content.modifier(step(list[i0], face: face))
+            case 2:
+                let i1 = list.index(after: i0)
+                content
+                    .modifier(step(list[i0], face: face))
+                    .modifier(step(list[i1], face: face))
+            case 3:
+                let i1 = list.index(after: i0)
+                let i2 = list.index(after: i1)
+                content
+                    .modifier(step(list[i0], face: face))
+                    .modifier(step(list[i1], face: face))
+                    .modifier(step(list[i2], face: face))
+            case 4:
+                let i1 = list.index(after: i0)
+                let i2 = list.index(after: i1)
+                let i3 = list.index(after: i2)
+                content
+                    .modifier(step(list[i0], face: face))
+                    .modifier(step(list[i1], face: face))
+                    .modifier(step(list[i2], face: face))
+                    .modifier(step(list[i3], face: face))
+            default:
+                StyleChain(
+                    content: content,
+                    list: list,
+                    endIndex: list.endIndex,
+                    fullList: fullList,
+                    act: act,
+                    node: node,
+                    theme: theme,
+                    face: face
+                )
+            }
+        }
+    }
+
+    private func step(_ one: (name: String, value: String), face: String?) -> StyleStep {
+        StyleStep(name: one.name, value: one.value, fullList: fullList, act: act, node: node, theme: theme, face: face)
+    }
+}
+
+/// Fast path for strictly canonical container modifiers (`padding*` -> `background` -> `corner` -> `opacity` -> `lines` -> `badge`).
+/// Only matches when modifiers appear in exact non-decreasing stage order so order-sensitive combinations
+/// (such as `background` before `padding`) always take the general per-step chain.
+struct StyledBox: ViewModifier {
+    let insets: EdgeInsets
+    let background: Color?
+    let corner: RectangleCornerRadii?
+    let opacity: Double
+    let lines: Int??
+    let badge: String?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        let padded = content.padding(insets)
+        let backed = applyBackground(padded)
+        let clipped = applyCorner(backed)
+        let faded = clipped.opacity(opacity)
+        let limited = applyLines(faded)
+        if let badge {
+            limited.badge(badge)
+        } else {
+            limited
+        }
+    }
+
+    @ViewBuilder private func applyBackground<V: View>(_ view: V) -> some View {
+        if let background {
+            view.background(background)
+        } else {
+            view
+        }
+    }
+
+    @ViewBuilder private func applyCorner<V: View>(_ view: V) -> some View {
+        if let corner {
+            view.clipShape(UnevenRoundedRectangle(cornerRadii: corner, style: .continuous))
+        } else {
+            view
+        }
+    }
+
+    @ViewBuilder private func applyLines<V: View>(_ view: V) -> some View {
+        if let lines {
+            view.lineLimit(lines)
+        } else {
+            view
+        }
+    }
+}
+
+/// Fast path for non-text elements carrying only orthogonal typography modifiers
+/// (`font`, `weight`, `bold`, `color`, `monospaced`, `lines`), each at most once.
+struct StyledTypography: ViewModifier {
+    let font: Font?
+    let weight: Font.Weight??
+    let bold: Bool?
+    let color: Color?
+    let monospaced: Bool
+    let lines: Int??
+
+    @ViewBuilder func body(content: Content) -> some View {
+        let weighted = applyWeight(content)
+        let fonted = applyFont(weighted)
+        let bolded = applyBold(fonted)
+        let colored = applyColor(bolded)
+        let mono = applyMonospaced(colored)
+        if let lines {
+            mono.lineLimit(lines)
+        } else {
+            mono
+        }
+    }
+
+    @ViewBuilder private func applyWeight(_ view: Content) -> some View {
+        if let weight { view.fontWeight(weight) } else { view }
+    }
+
+    @ViewBuilder private func applyFont<V: View>(_ view: V) -> some View {
+        if let font { view.font(font) } else { view }
+    }
+
+    @ViewBuilder private func applyBold<V: View>(_ view: V) -> some View {
+        if let bold { view.bold(bold) } else { view }
+    }
+
+    @ViewBuilder private func applyColor<V: View>(_ view: V) -> some View {
+        if let color { view.foregroundStyle(color) } else { view }
+    }
+
+    @ViewBuilder private func applyMonospaced<V: View>(_ view: V) -> some View {
+        if monospaced { view.monospacedDigit() } else { view }
+    }
+}
+
+/// Arbitrary-length recursive modifier chain without `AnyView` boxing.
+private struct StyleChain<Content: View>: View {
+    let content: Content
+    let list: ArraySlice<(name: String, value: String)>
+    let endIndex: Int
+    let fullList: [(name: String, value: String)]
+    let act: (String) -> Void
+    let node: Node?
+    let theme: Theme
+    let face: String?
+
+    @ViewBuilder var body: some View {
+        if endIndex <= list.startIndex {
+            content
+        } else {
+            let prev = list.index(before: endIndex)
+            let one = list[prev]
+            StyleChain(
+                content: content,
+                list: list,
+                endIndex: prev,
+                fullList: fullList,
+                act: act,
+                node: node,
+                theme: theme,
+                face: face
+            )
+            .modifier(StyleStep(name: one.name, value: one.value, fullList: fullList, act: act, node: node, theme: theme, face: face))
+        }
+    }
+}
+
+private struct ReducedSymbolEffect: ViewModifier {
+    let value: String
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if reduced {
+            content
+        } else {
+            switch value {
+            case "pulse": content.symbolEffect(.pulse)
+            case "variable": content.symbolEffect(.variableColor)
+            case "bounce": if #available(iOS 18, macOS 15, *) { content.symbolEffect(.bounce) } else { content }
+            case "wiggle": if #available(iOS 18, macOS 15, *) { content.symbolEffect(.wiggle) } else { content }
+            case "rotate": if #available(iOS 18, macOS 15, *) { content.symbolEffect(.rotate) } else { content }
+            case "breathe": if #available(iOS 18, macOS 15, *) { content.symbolEffect(.breathe) } else { content }
+            default: content
+            }
+        }
+    }
+}
+
+private struct ReducedAnimateEffect: ViewModifier {
+    let value: String
+    let drawn: Modified.Drawn
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    func body(content: Content) -> some View {
+        content.animation(reduced ? nil : Motion.curve(value), value: drawn)
+    }
+}
+
+private struct StyleStep: ViewModifier {
+    let name: String
+    let value: String
+    let fullList: [(name: String, value: String)]
+    let act: (String) -> Void
+    let node: Node?
+    let theme: Theme
+    let face: String?
+
+    private func number(_ text: String) -> CGFloat? { Modified.number(text) }
+    private func color(_ text: String) -> Color? { Modified.color(text, theme: theme) }
+
+    func body(content: Content) -> some View {
+        apply(name, value, to: content)
+    }
+
+    // Hot modifiers live in a small switch so common steps avoid constructing the full modifier enum.
+    @ViewBuilder private func apply(_ name: String, _ value: String, to view: Content) -> some View {
+        switch name {
+        case "font": if let font = Modified.style(value).flatMap({ theme.font($0, face: face) }) ?? Modified.font(value) { view.font(font) } else { view }
+        case "weight": view.fontWeight(Modified.weight(value))
+        case "bold": view.bold(value != "false")
+        case "lines": view.lineLimit(Int(value))
+        case "monospaced": view.monospacedDigit()
+        case "padding": if let n = number(value) { view.padding(n) } else { view.padding() }
+        case "padding-x": view.padding(.horizontal, number(value))
+        case "padding-y": view.padding(.vertical, number(value))
+        case "color": if let color = color(value) { view.foregroundStyle(color) } else { view }
+        case "background": if let color = color(value) { view.background(color) } else { view }
+        case "corner":
+            let radius = max(0, number(value) ?? 12)
+            let radii = Modified.corners(value) ?? RectangleCornerRadii(topLeading: radius, bottomLeading: radius, bottomTrailing: radius, topTrailing: radius)
+            view.clipShape(UnevenRoundedRectangle(cornerRadii: radii, style: .continuous))
+        case "opacity": view.opacity(Double(min(max(number(value) ?? 1, 0), 1)))
+        case "badge": view.badge(value)
+        case "fill-width": view.frame(maxWidth: .infinity, alignment: Modified.alignment(value))
+        default:
+            view.modifier(RareStyleStep(name: name, value: value, fullList: fullList, act: act, node: node, theme: theme, face: face))
+        }
+    }
+}
+
+private struct RareStyleStep: ViewModifier {
+    let name: String
+    let value: String
+    let fullList: [(name: String, value: String)]
+    let act: (String) -> Void
+    let node: Node?
+    let theme: Theme
+    let face: String?
+
+    private func number(_ text: String) -> CGFloat? { Modified.number(text) }
+    private func color(_ text: String) -> Color? { Modified.color(text, theme: theme) }
+
+    func body(content: Content) -> some View {
+        apply(name, value, to: content)
+    }
+
+    @ViewBuilder private func apply(_ name: String, _ value: String, to view: Content) -> some View {
         switch name {
         // Text
-        case "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "monospaced-text", "selectable", "scale", "truncate", "line-spacing", "line-height", "font-width", "type-size", "face":
+        case "design", "italic", "underline", "strike", "align", "tracking", "case", "monospaced-text", "selectable", "scale", "truncate", "line-spacing", "line-height", "font-width", "type-size", "face":
             text(name, value, view)
         // Room
-        case "padding", "padding-x", "padding-y", "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-width", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z":
+        case "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z":
             room(name, value, view)
         // Look
-        case "color", "background", "tint", "corner", "border", "shadow", "opacity", "blur", "glass", "material", "clip", "mask", "container-shape", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient":
+        case "tint", "border", "shadow", "blur", "glass", "material", "clip", "mask", "container-shape", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient":
             look(name, value, view)
         default: behave(name, value, view)
         }
     }
 
-    @ViewBuilder private func text(_ name: String, _ value: String, _ view: AnyView) -> some View {
+    @ViewBuilder private func text(_ name: String, _ value: String, _ view: Content) -> some View {
         switch name {
-        case "font": if let font = Self.style(value).flatMap({ theme.font($0, face: face) }) ?? Self.font(value) { view.font(font) } else { view }
         case "face": view  // the text, or "font", sets it: it needs the style
-        case "weight": view.fontWeight(weight(value))
-        case "design": view.fontDesign(fontDesign(value))
-        case "bold": view.bold(value != "false")
+        case "design": view.fontDesign(Modified.fontDesign(value))
         case "italic": view.italic(value != "false")
         case "underline": view.underline(value != "false")
         case "strike": view.strikethrough(value != "false")
-        case "lines": view.lineLimit(Int(value))
-        case "align": view.multilineTextAlignment(textAlignment(value))
+        case "align": view.multilineTextAlignment(Modified.textAlignment(value))
         case "tracking": view.tracking(number(value) ?? 0)
-        case "case": view.textCase(textCase(value))
-        case "monospaced": view.monospacedDigit()
+        case "case": view.textCase(Modified.textCase(value))
         case "monospaced-text": view.monospaced(value != "false")
         case "selectable": view.textSelection(.enabled)
         case "line-spacing": view.lineSpacing(max(0, number(value) ?? 0))
         case "line-height": lineHeight(view, value)
-        case "font-width": view.fontWidth(fontWidth(value))
-        case "type-size": if let size = Self.typeSize(value) { view.dynamicTypeSize(...size) } else { view }
+        case "font-width": view.fontWidth(Modified.fontWidth(value))
+        case "type-size": if let size = Modified.typeSize(value) { view.dynamicTypeSize(...size) } else { view }
         case "scale": view.minimumScaleFactor(min(max(number(value) ?? 1, 0.1), 1))
-        default: view.truncationMode(truncationMode(value))
+        default: view.truncationMode(Modified.truncationMode(value))
         }
     }
 
-    @ViewBuilder private func room(_ name: String, _ value: String, _ view: AnyView) -> some View {
+    @ViewBuilder private func room(_ name: String, _ value: String, _ view: Content) -> some View {
         switch name {
-        case "padding": if let n = number(value) { view.padding(n) } else { view.padding() }
-        case "padding-x": view.padding(.horizontal, number(value))
-        case "padding-y": view.padding(.vertical, number(value))
         case "padding-top": view.padding(.top, number(value))
         case "padding-bottom": view.padding(.bottom, number(value))
         case "width": view.frame(width: number(value).map { max(0, $0) })
         case "height": view.frame(height: number(value).map { max(0, $0) })
         case "max-width": view.frame(maxWidth: number(value).map { max(0, $0) })
-        case "fill": view.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: Self.alignment(value))
-        case "fill-width": view.frame(maxWidth: .infinity, alignment: Self.alignment(value))
-        case "fill-height": view.frame(maxHeight: .infinity, alignment: Self.alignment(value))
+        case "fill": view.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: Modified.alignment(value))
+        case "fill-height": view.frame(maxHeight: .infinity, alignment: Modified.alignment(value))
         case "fixed": view.fixedSize()
         case "ratio": if let n = number(value), n > 0 { view.aspectRatio(n, contentMode: .fit) } else { view }
         case "offset-x": view.offset(x: number(value) ?? 0)
@@ -523,36 +1064,29 @@ struct Modified: ViewModifier {
         }
     }
 
-    @ViewBuilder private func look(_ name: String, _ value: String, _ view: AnyView) -> some View {
+    @ViewBuilder private func look(_ name: String, _ value: String, _ view: Content) -> some View {
         switch name {
-        case "color": if let color = color(value) { view.foregroundStyle(color) } else { view }
-        case "background": if let color = color(value) { view.background(color) } else { view }
         case "tint": view.tint(color(value))
-        case "corner":
-            let radius = max(0, number(value) ?? 12)
-            let radii = Self.corners(value) ?? RectangleCornerRadii(topLeading: radius, bottomLeading: radius, bottomTrailing: radius, topTrailing: radius)
-            view.clipShape(UnevenRoundedRectangle(cornerRadii: radii, style: .continuous))
         case "border":
-            let spec = Self.borderSpec(value, theme: theme)
+            let spec = Modified.borderSpec(value, theme: theme)
             let stroke = spec.color ?? theme.hairline ?? .gray.opacity(0.3)
             view
                 .border(spec.rectangular ? stroke : .clear, width: spec.rectangular ? spec.width : 0)
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(spec.rectangular ? .clear : stroke, lineWidth: spec.rectangular ? 0 : spec.width))
         case "shadow": view.shadow(color: .black.opacity(0.18), radius: max(0, number(value) ?? 6), y: 2)
-        case "opacity": view.opacity(Double(min(max(number(value) ?? 1, 0), 1)))
         case "blur": view.blur(radius: max(0, number(value) ?? 0))
         case "glass": glass(view)
         case "material": view.background(.regularMaterial)
         case "clip": if value == "capsule" { view.clipShape(Capsule()) } else if value == "circle" { view.clipShape(Circle()) } else { view.clipped() }
         case "mask":
-            switch Self.maskShape(value) {
+            switch Modified.maskShape(value) {
             case .capsule: view.mask { Capsule() }
             case .circle: view.mask { Circle() }
             case .rounded(let radius): view.mask { RoundedRectangle(cornerRadius: radius, style: .continuous) }
             case nil: view
             }
         case "container-shape":
-            switch Self.containerShape(value) {
+            switch Modified.containerShape(value) {
             case .capsule: view.containerShape(Capsule())
             case .circle: view.containerShape(Circle())
             case .rectangle: view.containerShape(Rectangle())
@@ -565,18 +1099,18 @@ struct Modified: ViewModifier {
         case "grayscale": view.grayscale(Double(number(value) ?? 1))
         case "hue": view.hueRotation(.degrees(Double(number(value) ?? 0)))
         case "invert": view.colorInvert()
-        case "blend": view.blendMode(blendMode(value))
+        case "blend": view.blendMode(Modified.blendMode(value))
         default:
             view.background(LinearGradient(colors: value.split(separator: " ").compactMap { color(String($0)) }, startPoint: .topLeading, endPoint: .bottomTrailing))
         }
     }
 
-    @ViewBuilder private func glass(_ view: AnyView) -> some View {
+    @ViewBuilder private func glass(_ view: Content) -> some View {
         if #available(iOS 26, macOS 26, *) { view.glassEffect() } else { view.background(.ultraThinMaterial, in: Capsule()) }
     }
 
-    @ViewBuilder private func lineHeight(_ view: AnyView, _ value: String) -> some View {
-        if #available(iOS 26, macOS 26, *), let spec = Self.lineHeight(value) {
+    @ViewBuilder private func lineHeight(_ view: Content, _ value: String) -> some View {
+        if #available(iOS 26, macOS 26, *), let spec = Modified.lineHeight(value) {
             switch spec {
             case .normal: view.lineHeight(.normal)
             case .tight: view.lineHeight(.tight)
@@ -591,23 +1125,22 @@ struct Modified: ViewModifier {
         }
     }
 
-    @ViewBuilder private func behave(_ name: String, _ value: String, _ view: AnyView) -> some View {
+    @ViewBuilder private func behave(_ name: String, _ value: String, _ view: Content) -> some View {
         switch name {
         case "rotate": view.rotationEffect(.degrees(Double(number(value) ?? 0)))
         case "rotate-3d": view.rotation3DEffect(.degrees(Double(number(value) ?? 0)), axis: (x: 0, y: 1, z: 0))
         case "zoom": view.scaleEffect(number(value) ?? 1)
-        case "transform": if let affine = Self.transform(value) { view.transformEffect(affine) } else { view }
+        case "transform": if let affine = Modified.transform(value) { view.transformEffect(affine) } else { view }
         case "hidden": if value == "false" { view } else { view.hidden() }
         case "disabled": view.disabled(value != "false")
-        case "badge": view.badge(value)
         case "label": view.accessibilityLabel(value)
         case "hint": view.accessibilityHint(value)
         case "value": view.accessibilityValue(value)
         case "input-labels":
-            let labels = Self.inputLabels(value)
+            let labels = Modified.inputLabels(value)
             if labels.isEmpty { view } else { view.accessibilityInputLabels(labels) }
         case "custom-content":
-            if let content = Self.customContent(value) {
+            if let content = Modified.customContent(value) {
                 view.accessibilityCustomContent(Text(content.label), Text(content.value))
             } else {
                 view
@@ -619,14 +1152,14 @@ struct Modified: ViewModifier {
         case "private": view.privacySensitive()
         case "tap": view.contentShape(Rectangle()).onTapGesture { act(value) }.accessibilityAddTraits(.isButton)
         case "long-press": view.onLongPressGesture { act(value) }
-        case "on-appear": if let action = Self.actionName(value) { view.onAppear { act(action) } } else { view }
-        case "on-disappear": if let action = Self.actionName(value) { view.onDisappear { act(action) } } else { view }
-        case "on-rename": if let action = Self.actionName(value) { view.renameAction { act(action) } } else { view }
+        case "on-appear": if let action = Modified.actionName(value) { view.onAppear { act(action) } } else { view }
+        case "on-disappear": if let action = Modified.actionName(value) { view.onDisappear { act(action) } } else { view }
+        case "on-rename": if let action = Modified.actionName(value) { view.renameAction { act(action) } } else { view }
         case "button": button(view, value)
-        case "size": view.controlSize(controlSize(value))
-        case "symbol": if reduced { view } else { symbol(view, value) }
-        case "rendering": view.symbolRenderingMode(symbolRendering(value))
-        case "animate": view.animation(reduced ? nil : Motion.curve(value), value: Drawn(styles: list.map { $0.name + " " + $0.value }, node: node))
+        case "size": view.controlSize(Modified.controlSize(value))
+        case "symbol": view.modifier(ReducedSymbolEffect(value: value))
+        case "rendering": view.symbolRenderingMode(Modified.symbolRendering(value))
+        case "animate": view.modifier(ReducedAnimateEffect(value: value, drawn: Modified.Drawn(styles: fullList.map { $0.name + " " + $0.value }, node: node)))
         case "number": view.contentTransition(.numericText())
         case "separator": view.listRowSeparator(value == "hidden" ? .hidden : .visible)
         case "row-background": view.listRowBackground(color(value))
@@ -635,10 +1168,10 @@ struct Modified: ViewModifier {
         case "labels": if value == "hidden" { view.labelsHidden() } else { view }
         case "indicators": view.scrollIndicators(value == "hidden" ? .hidden : .automatic)
         case "snap": view.scrollTargetBehavior(.viewAligned)
-        case "anchor": view.defaultScrollAnchor(scrollAnchor(value))
-        case "dismiss-keyboard": view.scrollDismissesKeyboard(dismissKeyboardMode(value))
+        case "anchor": view.defaultScrollAnchor(Modified.scrollAnchor(value))
+        case "dismiss-keyboard": view.scrollDismissesKeyboard(Modified.dismissKeyboardMode(value))
         case "autocorrect": view.autocorrectionDisabled(value == "false")
-        case "submit": view.submitLabel(submitLabelValue(value))
+        case "submit": view.submitLabel(Modified.submitLabelValue(value))
         case "content-type": contentType(view, value)
         case "shortcut": shortcut(view, value)
         case "copyable":
@@ -649,14 +1182,14 @@ struct Modified: ViewModifier {
             }
         case "dialog-icon":
             #if !os(visionOS)
-            view.dialogIcon(Self.dialogIconSymbol(value).map { Image(systemName: $0) })
+            view.dialogIcon(Modified.dialogIconSymbol(value).map { Image(systemName: $0) })
             #else
             view
             #endif
         case "draggable": view.draggable(value)
-        case "navigation-document": if let url = Self.navigationDocumentURL(value) { view.navigationDocument(url) } else { view }
+        case "navigation-document": if let url = Modified.navigationDocumentURL(value) { view.navigationDocument(url) } else { view }
         case "user-activity":
-            if let spec = Self.userActivity(value) {
+            if let spec = Modified.userActivity(value) {
                 let title = spec.title
                 view.userActivity(spec.type) { activity in
                     activity.title = title
@@ -669,14 +1202,19 @@ struct Modified: ViewModifier {
         case "keyboard": keyboard(view, value)
         case "safe": view.ignoresSafeArea()
         case "detents":
-            let parsed = Self.detents(value)
+            let parsed = Modified.detents(value)
             if parsed.isEmpty { view } else { view.presentationDetents(parsed) }
         case "help": view.help(value)
-        default: GeneratedModifiers.apply(name, value, to: view, theme: theme)
+        default:
+            if GeneratedModifiers.names.contains(name) {
+                GeneratedModifiers.apply(name, value, to: AnyView(view), theme: theme)
+            } else {
+                view
+            }
         }
     }
 
-    @ViewBuilder private func button(_ view: AnyView, _ value: String) -> some View {
+    @ViewBuilder private func button(_ view: Content, _ value: String) -> some View {
         switch value {
         case "prominent": view.buttonStyle(.borderedProminent)
         case "bordered": view.buttonStyle(.bordered)
@@ -687,19 +1225,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    @ViewBuilder private func symbol(_ view: AnyView, _ value: String) -> some View {
-        switch value {
-        case "pulse": view.symbolEffect(.pulse)
-        case "variable": view.symbolEffect(.variableColor)
-        case "bounce": if #available(iOS 18, macOS 15, *) { view.symbolEffect(.bounce) } else { view }
-        case "wiggle": if #available(iOS 18, macOS 15, *) { view.symbolEffect(.wiggle) } else { view }
-        case "rotate": if #available(iOS 18, macOS 15, *) { view.symbolEffect(.rotate) } else { view }
-        case "breathe": if #available(iOS 18, macOS 15, *) { view.symbolEffect(.breathe) } else { view }
-        default: view
-        }
-    }
-
-    @ViewBuilder private func list(_ view: AnyView, _ value: String) -> some View {
+    @ViewBuilder private func list(_ view: Content, _ value: String) -> some View {
         switch value {
         case "plain": view.listStyle(.plain)
         case "sidebar": view.listStyle(.sidebar)
@@ -712,7 +1238,7 @@ struct Modified: ViewModifier {
     }
 
     // What the field is for, so that the phone can fill it in.
-    @ViewBuilder private func contentType(_ view: AnyView, _ value: String) -> some View {
+    @ViewBuilder private func contentType(_ view: Content, _ value: String) -> some View {
         #if os(iOS)
         let type: UITextContentType? = switch value {
         case "name": .name
@@ -737,7 +1263,7 @@ struct Modified: ViewModifier {
     }
 
     // With Command held, on a keyboard. "return" and "escape" stand alone.
-    @ViewBuilder private func shortcut(_ view: AnyView, _ value: String) -> some View {
+    @ViewBuilder private func shortcut(_ view: Content, _ value: String) -> some View {
         switch value {
         case "return": view.keyboardShortcut(.defaultAction)
         case "escape": view.keyboardShortcut(.cancelAction)
@@ -745,7 +1271,7 @@ struct Modified: ViewModifier {
         }
     }
 
-    @ViewBuilder private func keyboard(_ view: AnyView, _ value: String) -> some View {
+    @ViewBuilder private func keyboard(_ view: Content, _ value: String) -> some View {
         #if os(iOS)
         let type: UIKeyboardType = switch value {
         case "email": .emailAddress
