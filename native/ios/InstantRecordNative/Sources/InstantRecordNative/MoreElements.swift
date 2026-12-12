@@ -4,8 +4,8 @@ import SwiftUI
 
 /// Elements that bring a presentation, a gesture or a picker with them.
 struct MoreElementView: View {
-    static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "popover", "empty", "group", "labeled", "web-link", "layers",
-                                     "shape", "gradient", "clock", "table", "days", "paste", "reorder", "split", "fit", "controls", "form",
+    static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "alert", "popover", "empty", "group", "labeled", "web-link", "layers",
+                                     "shape", "gradient", "mesh", "clock", "table", "days", "paste", "reorder", "split", "fit", "controls", "form",
                                      "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit"]
     let node: Node
     let route: Route
@@ -40,6 +40,7 @@ struct MoreElementView: View {
             .background(theme.fill ?? .gray.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         case "context": part("content").contextMenu { part("menu") }
         case "confirm": Confirm(node: node, act: act)
+        case "alert": AlertButton(node: node, act: act)
         case "popover": Popover(label: node.text, image: node.prop("image")) { children }
         case "empty":
             ContentUnavailableView { Label(node.text, systemImage: Icons.symbol(node.prop("image"))) } description: { Text(node.prop("note")) } actions: { children }
@@ -49,6 +50,7 @@ struct MoreElementView: View {
         case "layers": ZStack(alignment: Modified.alignment(node.prop("align"))) { children }
         case "shape": shape.frame(width: side("width"), height: side("height"))
         case "gradient": gradient.frame(height: side("height"))
+        case "mesh": mesh.frame(height: side("height"))
         case "clock":
             TimelineView(.periodic(from: .now, by: 1)) { Text($0.date, style: .time).monospacedDigit() }
         case "countdown":
@@ -121,6 +123,12 @@ struct MoreElementView: View {
         case "ellipse": Ellipse().fill(fill)
         case "rounded": RoundedRectangle(cornerRadius: 16, style: .continuous).fill(fill)
         case "container": ContainerRelativeShape().fill(fill)
+        case "concentric":
+            if #available(iOS 26, macOS 26, *) {
+                ConcentricRectangle().fill(fill)
+            } else {
+                RoundedRectangle(cornerRadius: 16, style: .continuous).fill(fill)
+            }
         default: Rectangle().fill(fill)
         }
     }
@@ -132,6 +140,22 @@ struct MoreElementView: View {
         case "elliptical": EllipticalGradient(colors: colors)
         case "angular": AngularGradient(colors: colors, center: .center)
         default: LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+    }
+
+    @ViewBuilder private var mesh: some View {
+        let palette = Self.gradientColors(node.prop("colors"), theme: theme)
+        if #available(iOS 18, macOS 15, *),
+           let spec = MeshSpec.parse(
+               columns: node.prop("columns"),
+               rows: node.prop("rows"),
+               palette: palette,
+               smooth: node.prop("smooth"),
+               fallback: theme.tint
+           ) {
+            MeshGradient(width: spec.columns, height: spec.rows, points: spec.points, colors: spec.colors, smoothsColors: spec.smooth)
+        } else {
+            LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing)
         }
     }
 
@@ -190,6 +214,70 @@ private struct Confirm: View {
             .confirmationDialog(node.prop("title"), isPresented: $asking, titleVisibility: .visible) {
                 Button(node.prop("yes"), role: role, action: act)
             } message: { if !node.prop("note").isEmpty { Text(node.prop("note")) } }
+    }
+}
+
+struct AlertButton: View {
+    let node: Node
+    let act: () -> Void
+    @State private var asking = false
+
+    nonisolated static func cancelLabel(_ raw: String) -> String {
+        raw.isEmpty ? "Cancel" : raw
+    }
+
+    nonisolated static func role(_ raw: String) -> ButtonRole? {
+        raw == "destructive" ? .destructive : nil
+    }
+
+    var body: some View {
+        let buttonRole = Self.role(node.prop("role"))
+        Button(role: buttonRole) { asking = true } label: { Text(node.text) }
+            .alert(node.prop("title"), isPresented: $asking) {
+                Button(node.prop("yes"), role: buttonRole, action: act)
+                Button(Self.cancelLabel(node.prop("cancel")), role: .cancel) {}
+            } message: {
+                if !node.prop("note").isEmpty { Text(node.prop("note")) }
+            }
+    }
+}
+
+struct MeshSpec: Equatable, Sendable {
+    let columns: Int
+    let rows: Int
+    let points: [SIMD2<Float>]
+    let colors: [Color]
+    let smooth: Bool
+
+    static let maxDimension = 16
+
+    nonisolated static func parse(
+        columns rawColumns: String,
+        rows rawRows: String,
+        palette base: [Color],
+        smooth rawSmooth: String,
+        fallback: Color = .accentColor
+    ) -> MeshSpec? {
+        guard let parsedColumns = Int(rawColumns.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let parsedRows = Int(rawRows.trimmingCharacters(in: .whitespacesAndNewlines)),
+              parsedColumns >= 2, parsedRows >= 2 else {
+            return nil
+        }
+        let cols = min(parsedColumns, maxDimension)
+        let rows = min(parsedRows, maxDimension)
+        let palette = base.isEmpty ? [fallback] : base
+        let count = cols * rows
+        let gridColors = (0..<count).map { palette[$0 % palette.count] }
+        var points: [SIMD2<Float>] = []
+        points.reserveCapacity(count)
+        for row in 0..<rows {
+            let y = Float(row) / Float(rows - 1)
+            for col in 0..<cols {
+                let x = Float(col) / Float(cols - 1)
+                points.append(SIMD2<Float>(x, y))
+            }
+        }
+        return MeshSpec(columns: cols, rows: rows, points: points, colors: gridColors, smooth: rawSmooth != "false")
     }
 }
 

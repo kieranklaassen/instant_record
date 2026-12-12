@@ -130,6 +130,23 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert Vocabulary.problem("line-height", "leading -1")
   end
 
+  test "dialog-icon accepts a symbol or nothing and OS availability is documented in the styles table" do
+    assert_nil Vocabulary.problem("dialog-icon", "trash")
+    assert_nil Vocabulary.problem("dialog-icon", "archive")
+    assert_nil Vocabulary.problem("dialog-icon", "")
+    assert_nil Vocabulary.problem("dialog-icon")
+
+    table = Vocabulary.table
+    assert_includes table, "| `copyable` | from iOS 27 (macOS 13): words |"
+    assert_includes table, "| `line-height` | from iOS 26 (macOS 26):"
+    assert_includes table, "| `subtitle` | on `navigation`, from iOS 26 (macOS 11): words |"
+    assert_includes table, "| `glass` | from iOS 26 (macOS 26; ultra-thin material capsule before): no value |"
+    assert_includes table, "| `button` | `glass` and `glass-prominent` from iOS 26"
+    assert_includes table, "| `symbol` | without end (`bounce`, `wiggle`, `rotate`, `breathe` from iOS 18):"
+    assert_includes table, "| `symbol-change` | each time `trigger` changes (`wiggle`, `rotate`, `breathe` from iOS 18; `bounce` before):"
+    assert_includes table, "| `dialog-icon` | on `alert` or `confirm`, an icon name or SF Symbol: words, or nothing |"
+  end
+
   test "the table and the Swift hold the same names" do
     assert_empty InstantRecord::Native::SdkAudit::Sources.new(ROOT).vocabulary
   end

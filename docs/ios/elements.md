@@ -9,6 +9,8 @@ card { text "Hi" }.styled("padding", "8").styled("shadow", "6")
 
 A name the app does not know does nothing, so newer Ruby is drawn by an older app. In development a name or a value that is not below is told of in the log, once, with the line that wrote it. [Motion](motion.md) has the motion styles, gestures and locals by example.
 
+The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their minimum version below (and any fallback drawn on older versions); without a listed fallback they safely do nothing on older releases. Styles in the generated `SwiftUI` section follow SwiftUI's own minimum OS and safely do nothing where unavailable.
+
 <!-- styles: written by rake native:audit from lib/instant_record/native/vocabulary.rb -->
 
 ### Text
@@ -26,7 +28,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `align` | `leading`, `trailing`, `center` |
 | `tracking` | a number |
 | `line-spacing` | a number |
-| `line-height` | `normal`, `tight`, `loose`, `variable`, `multiple` with a positive factor, `exact` with positive points, or `leading` with a non-negative increase |
+| `line-height` | from iOS 26 (macOS 26): `normal`, `tight`, `loose`, `variable`, `multiple` with a positive factor, `exact` with positive points, or `leading` with a non-negative increase |
 | `case` | `upper`, `lower` |
 | `monospaced` | no value |
 | `selectable` | no value |
@@ -71,7 +73,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `shadow` | a number, or nothing |
 | `blur` | a number, or nothing |
 | `opacity` | a number |
-| `glass` | no value |
+| `glass` | from iOS 26 (macOS 26; ultra-thin material capsule before): no value |
 | `material` | no value |
 | `clip` | `capsule`, `circle`, or nothing |
 | `mask` | `capsule`, `circle`, or `rounded` with an optional corner radius |
@@ -95,7 +97,7 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 |---|---|
 | `tap` | an action's name |
 | `long-press` | an action's name |
-| `button` | `prominent`, `bordered`, `plain`, `glass`, `glass-prominent`, `borderless` |
+| `button` | `glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before): `prominent`, `bordered`, `plain`, `glass`, `glass-prominent`, `borderless` |
 | `size` | `mini`, `small`, `large`, `extraLarge`, `regular` |
 | `disabled` | nothing, `true` or `false` |
 | `hidden` | nothing, `true` or `false` |
@@ -122,8 +124,8 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | `phases` | phases with `;` between, each a list of `scale`, `opacity`, `rotate`, `x`, `y`, `blur` with a number |
 | `keyframes` | each time `trigger` changes: frames with `;` between, each its seconds and a list as for `phases` |
 | `keyframes-loop` | frames with `;` between, each its seconds and a list as for `phases` |
-| `symbol` | without end: `pulse`, `variable`, `bounce`, `wiggle`, `rotate`, `breathe` |
-| `symbol-change` | each time `trigger` changes: `pulse`, `variable`, `bounce`, `wiggle`, `rotate`, `breathe` |
+| `symbol` | without end (`bounce`, `wiggle`, `rotate`, `breathe` from iOS 18): `pulse`, `variable`, `bounce`, `wiggle`, `rotate`, `breathe` |
+| `symbol-change` | each time `trigger` changes (`wiggle`, `rotate`, `breathe` from iOS 18; `bounce` before): `pulse`, `variable`, `bounce`, `wiggle`, `rotate`, `breathe` |
 | `haptic` | each time `trigger` changes: `success`, `warning`, `error`, `selection`, `impact`, `light`, `heavy`, `increase`, `decrease`, `alignment` |
 | `trigger` | or `$` and a local's name: words, or nothing |
 | `shown` | a local's name, then the value it must have, or `!` and one it must not |
@@ -169,9 +171,10 @@ A name the app does not know does nothing, so newer Ruby is drawn by an older ap
 | Name | Value |
 |---|---|
 | `anchor` | `top`, `bottom`, `leading`, `trailing`, `center` |
-| `copyable` | words |
+| `copyable` | from iOS 27 (macOS 13): words |
+| `dialog-icon` | on `alert` or `confirm`, an icon name or SF Symbol: words, or nothing |
 | `draggable` | words |
-| `subtitle` | words |
+| `subtitle` | on `navigation`, from iOS 26 (macOS 11): words |
 | `scheme` | `dark`, `light` |
 | `safe` | no value |
 | `redacted` | no value |

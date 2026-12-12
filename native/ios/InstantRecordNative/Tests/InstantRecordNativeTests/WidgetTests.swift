@@ -346,7 +346,7 @@ final class WidgetTests: XCTestCase {
     }
 
     @MainActor func testEveryElementAndABadValueOfEachIsDrawnWithoutStoppingTheWidget() throws {
-        let kinds = ["row", "stack", "spacer", "text", "date", "image", "label", "labeled", "gauge", "progress", "divider", "grid", "layers", "fit", "card", "shape", "gradient", "chart", "countdown", "countup", "table", "avatar", "toggle", "web", "swift", "unheard"]
+        let kinds = ["row", "stack", "spacer", "text", "date", "image", "label", "labeled", "gauge", "progress", "divider", "grid", "layers", "fit", "card", "shape", "gradient", "mesh", "chart", "countdown", "countup", "table", "avatar", "toggle", "web", "swift", "unheard"]
         for value in ["", "0.5", "-1", "nan", "inf", "1e999", "2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"] {
             let props = ["value", "total", "width", "height", "colors", "link"].map { "\"\($0)\":\"\(value)\"" }.joined(separator: ",")
             let inside = node("point", text: "a", props: "{\(props)}")
@@ -396,6 +396,17 @@ final class WidgetTests: XCTestCase {
         XCTAssertTrue(WidgetNodeView.modifiers.contains("border"))
         XCTAssertTrue(WidgetNodeView.modifiers.contains("line-height"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("copyable"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("dialog-icon"))
+    }
+
+    @MainActor func testConcentricShapeAndMeshGradientDrawInWidget() throws {
+        let concentric = node("shape", props: #"{"style":"concentric","color":"tint","width":"48","height":"48"}"#)
+        let smoothMesh = node("mesh", props: #"{"colors":"red orange yellow blue","columns":"2","rows":"2","height":"48"}"#)
+        let invalidMesh = node("mesh", props: #"{"colors":"mint teal","columns":"1","rows":"0","smooth":"false","height":"32"}"#)
+        let widget = try Node(json: node("screen", children: [concentric, smoothMesh, invalidMesh]))
+
+        let renderer = ImageRenderer(content: WidgetNodeView(node: widget, size: .medium, scheme: "s").frame(width: 240, height: 158))
+        XCTAssertNotNil(renderer.cgImage)
     }
 
     func testDrawAfreshNonSteadfastEarlyReturnStillReloadsAllKindsWithoutDuplicates() {

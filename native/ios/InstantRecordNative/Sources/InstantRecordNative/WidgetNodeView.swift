@@ -55,6 +55,7 @@ struct WidgetNodeView: View {
         case "card", "group": VStack(alignment: .leading, spacing: 4) { children }.padding(8).background(.gray.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
         case "shape": shape.frame(width: side("width"), height: side("height"))
         case "gradient": WidgetColors(colors: node.prop("colors"), style: node.prop("style"), theme: theme).frame(height: side("height"))
+        case "mesh": mesh.frame(height: side("height"))
         case "chart": chart
         case "countdown": countdown
         case "countup": if let from = Moment.date(node.prop("value")) { Text(min(from, .now), style: .timer).monospacedDigit() }
@@ -184,7 +185,28 @@ struct WidgetNodeView: View {
         case "ellipse": Ellipse().fill(fill)
         case "rounded": RoundedRectangle(cornerRadius: 12, style: .continuous).fill(fill)
         case "container": ContainerRelativeShape().fill(fill)
+        case "concentric":
+            if #available(iOS 26, macOS 26, *) {
+                ConcentricRectangle().fill(fill)
+            } else {
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(fill)
+            }
         default: Rectangle().fill(fill)
+        }
+    }
+
+    @ViewBuilder private var mesh: some View {
+        if #available(iOS 18, macOS 15, *),
+           let spec = MeshSpec.parse(
+               columns: node.prop("columns"),
+               rows: node.prop("rows"),
+               palette: WidgetColors.palette(node.prop("colors"), theme: theme),
+               smooth: node.prop("smooth"),
+               fallback: theme.tint
+           ) {
+            MeshGradient(width: spec.columns, height: spec.rows, points: spec.points, colors: spec.colors, smoothsColors: spec.smooth)
+        } else {
+            WidgetColors(colors: node.prop("colors"), theme: theme)
         }
     }
 
@@ -214,12 +236,17 @@ struct WidgetColors: View {
     let theme: Theme
 
     var body: some View {
-        let colors = colors.split(separator: " ").map { Self.color(String($0), theme: theme) }
+        let colors = Self.palette(colors, theme: theme)
         switch style {
         case "radial": RadialGradient(colors: colors, center: .center, startRadius: 0, endRadius: 200)
         case "angular": AngularGradient(colors: colors, center: .center)
         default: LinearGradient(colors: colors.count == 1 ? colors + colors : colors, startPoint: .topLeading, endPoint: .bottomTrailing)
         }
+    }
+
+    static func palette(_ raw: String, theme: Theme) -> [Color] {
+        let parsed = raw.split(whereSeparator: \.isWhitespace).map { Self.color(String($0), theme: theme) }
+        return parsed.isEmpty ? [theme.tint] : parsed
     }
 
     static func color(_ name: String, theme: Theme) -> Color {

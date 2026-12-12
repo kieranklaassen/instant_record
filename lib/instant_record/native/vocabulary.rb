@@ -292,7 +292,7 @@ module InstantRecord
         add.call "Text", :whole, "lines", says: "at most so many"
         add.call "Text", :words, "align", words: "leading trailing", usual: "center"
         add.call "Text", :number, "tracking line-spacing"
-        add.call "Text", :line_height, "line-height"
+        add.call "Text", :line_height, "line-height", says: "from iOS 26 (macOS 26)"
         add.call "Text", :words, "case", words: "upper lower"
         add.call "Text", :none, "monospaced selectable"
         add.call "Text", :flag, "monospaced-text"
@@ -314,7 +314,8 @@ module InstantRecord
         add.call "Look", :corners, "corner", optional: true
         add.call "Look", :number, "shadow blur", optional: true
         add.call "Look", :number, "opacity"
-        add.call "Look", :none, "glass material"
+        add.call "Look", :none, "glass", says: "from iOS 26 (macOS 26; ultra-thin material capsule before)"
+        add.call "Look", :none, "material"
         add.call "Look", :words, "clip", words: "capsule circle", optional: true
         add.call "Look", :mask, "mask"
         add.call "Look", :container_shape, "container-shape"
@@ -328,7 +329,7 @@ module InstantRecord
         add.call "Look", :words, "rendering", words: "hierarchical palette multicolor", usual: "monochrome"
 
         add.call "Behaviour", :action, "tap long-press"
-        add.call "Behaviour", :words, "button", words: "prominent bordered plain glass glass-prominent", usual: "borderless"
+        add.call "Behaviour", :words, "button", words: "prominent bordered plain glass glass-prominent", usual: "borderless", says: "`glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before)"
         add.call "Behaviour", :words, "size", words: "mini small large extraLarge", usual: "regular"
         add.call "Behaviour", :flag, "disabled hidden"
         add.call "Behaviour", :words, "keyboard", words: "email number decimal phone url", usual: "default"
@@ -349,8 +350,8 @@ module InstantRecord
         add.call "Motion", :phases, "phases"
         add.call "Motion", :frames, "keyframes", says: "each time `trigger` changes"
         add.call "Motion", :frames, "keyframes-loop"
-        add.call "Motion", :words, "symbol", words: "pulse variable bounce wiggle rotate breathe", says: "without end"
-        add.call "Motion", :words, "symbol-change", words: "pulse variable bounce wiggle rotate breathe", says: "each time `trigger` changes"
+        add.call "Motion", :words, "symbol", words: "pulse variable bounce wiggle rotate breathe", says: "without end (`bounce`, `wiggle`, `rotate`, `breathe` from iOS 18)"
+        add.call "Motion", :words, "symbol-change", words: "pulse variable bounce wiggle rotate breathe", says: "each time `trigger` changes (`wiggle`, `rotate`, `breathe` from iOS 18; `bounce` before)"
         add.call "Motion", :words, "haptic", words: "success warning error selection impact light heavy increase decrease alignment", says: "each time `trigger` changes"
         add.call "Motion", :text, "trigger", optional: true, says: "or `$` and a local's name"
         add.call "Motion", :shown, "shown"
@@ -376,7 +377,10 @@ module InstantRecord
         add.call "Typing", :key, "shortcut"
 
         add.call "Other", :words, "anchor", words: "top bottom leading trailing", usual: "center"
-        add.call "Other", :text, "copyable draggable subtitle"
+        add.call "Other", :text, "copyable", says: "from iOS 27 (macOS 13)"
+        add.call "Other", :text, "dialog-icon", optional: true, says: "on `alert` or `confirm`, an icon name or SF Symbol"
+        add.call "Other", :text, "draggable"
+        add.call "Other", :text, "subtitle", says: "on `navigation`, from iOS 26 (macOS 11)"
         add.call "Other", :words, "scheme", words: "dark", usual: "light"
         add.call "Other", :none, "safe redacted private"
         add.call "Other", :detents, "detents", says: "on a sheet"

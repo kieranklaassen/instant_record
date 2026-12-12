@@ -754,5 +754,42 @@ final class ScreenViewTests: XCTestCase {
         defer { window.orderOut(nil) }
         XCTAssertGreaterThan(hosting.fittingSize.height, 0)
     }
+
+    func testSearchableBarPromptAndClearPredicate() {
+        XCTAssertEqual(SearchableBar.prompt(""), "Search")
+        XCTAssertEqual(SearchableBar.prompt("Search catalog"), "Search catalog")
+
+        XCTAssertTrue(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "mug", action: "find"))
+        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "", action: "find"))
+        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "", to: "", committed: "mug", action: "find"))
+        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "mug", to: "mu", committed: "mug", action: "find"))
+        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "mug", action: ""))
+    }
+
+    @MainActor
+    func testNavigationScreenWithSearchBarRendersCleanly() {
+        let host = makeHost()
+        let route = Route("catalog")
+        let fullBleedTree = Self.makeNode("screen", children: [
+            Self.makeNode("navigation", props: ["title": "Catalog"], children: [
+                Self.makeNode("search-bar", text: "Search catalog", action: "find", props: ["name": "q", "value": "mug"]),
+                Self.makeNode("list", children: [
+                    Self.makeNode("row", id: "1", children: [Self.makeNode("text", text: "Ceramic mug")]),
+                ]),
+            ]),
+        ])
+        XCTAssertNotNil(render(NodeView(node: fullBleedTree, route: route, host: host, first: true), height: 400))
+
+        let paddedTree = Self.makeNode("navigation", props: ["title": "Catalog"], children: [
+            Self.makeNode("search-bar", text: "Search catalog", action: "find", props: ["name": "q"]),
+            Self.makeNode("text", text: "Ceramic mug"),
+        ])
+        let (window, hosting) = hostInWindow(
+            NodeView(node: paddedTree, route: route, host: host, first: false),
+            height: 400
+        )
+        defer { window.orderOut(nil) }
+        XCTAssertGreaterThan(hosting.fittingSize.height, 0)
+    }
     #endif
 }

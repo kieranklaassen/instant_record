@@ -530,6 +530,12 @@ module InstantRecord
         control("search", name, label, value, action, args)
       end
 
+      # A search field in the navigation bar, over a screen or list.
+      # What is typed is performed when it is sent, and again when cleared.
+      def search_bar(name, label: "Search", value: "", action: "", args: Node.strings)
+        control("search-bar", name, label, value, action, args)
+      end
+
       # Held down, `held_content` shows the buttons of `held_menu`.
       def context_menu
         inside(add("context")) { yield }
@@ -550,6 +556,17 @@ module InstantRecord
         node.set("title", title)
         node.set("yes", yes)
         node.set("note", note)
+        node
+      end
+
+      # A button that asks first, in an alert.
+      def alert(label, title:, yes:, action:, args: Node.strings, note: "", role: "", cancel: "")
+        node = add("alert")
+        act(node, label, action, args, role)
+        node.set("title", title)
+        node.set("yes", yes)
+        node.set("note", note)
+        node.set("cancel", cancel)
         node
       end
 
@@ -591,7 +608,7 @@ module InstantRecord
         inside(node) { yield }
       end
 
-      # "rectangle", "rounded", "circle", "capsule", "ellipse" or "container".
+      # "rectangle", "rounded", "circle", "capsule", "ellipse", "container" or "concentric" (from iOS 26; rounded before).
       def shape_view(style = "rectangle", color: "tint", width: "", height: "")
         node = add("shape")
         node.set("style", style)
@@ -607,6 +624,18 @@ module InstantRecord
         node = add("gradient")
         node.set("colors", colors)
         node.set("style", style)
+        node.set("height", height)
+        node
+      end
+
+      # A 2D colour mesh on a `columns` by `rows` grid (from iOS 18; linear gradient before).
+      # `colors` is their names with spaces between.
+      def mesh_gradient(colors, columns: "2", rows: "2", smooth: true, height: "")
+        node = add("mesh")
+        node.set("colors", colors)
+        node.set("columns", columns)
+        node.set("rows", rows)
+        node.set("smooth", "false") unless smooth
         node.set("height", height)
         node
       end

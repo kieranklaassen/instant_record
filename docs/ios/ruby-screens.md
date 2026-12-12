@@ -38,7 +38,7 @@ end
 | `stack`, `spacer` | things side by side or one under another |
 | `text`, `date`, `image` | words, a moment, an icon |
 | `button`, `item`, `swipe` | a button, a menu's line, a row's swipe action |
-| `toolbar`, `bottom`, `field` | bar buttons, a pinned bar, a text box |
+| `toolbar`, `bottom`, `field`, `search_bar` | bar buttons, a pinned bar, a text box, a navigation search bar |
 | `tab_view` with `tab` | the system's tab bar under the whole app, each tab a navigation stack of its own (the first screen's body) |
 | `more` | the next page of a long list |
 | `toggle`, `slider`, `stepper`, `picker`, `date_picker`, `color_picker` | controls |
@@ -47,9 +47,9 @@ end
 | `chart` with `point`, `map_view` with `pin` | a chart, a map |
 | `scroll`, `grid`, `card`, `pages`, `disclosure` | arrangements outside a list |
 | `secure_field`, `text_editor`, `search_field`, `days_picker`, `star_rating`, `photo_picker`, `signature_pad`, `paste_button`, `copy_button` | more controls |
-| `confirm`, `popover`, `context_menu` with `held_content` and `held_menu`, `reorderable` | asking, showing, holding, dragging |
+| `confirm`, `alert`, `popover`, `context_menu` with `held_content` and `held_menu`, `reorderable` | asking, alerting, showing, holding, dragging |
 | `empty_state`, `notice_banner`, `skeleton`, `chip`, `avatar_image`, `qr_code`, `audio_player`, `clock_text`, `countdown`, `labeled_value`, `web_link` | small ready-made parts |
-| `group_box`, `settings_form`, `control_group`, `layers`, `data_table` with `table_line`, `two_panes`, `first_that_fits`, `shape_view`, `gradient` | more arrangements |
+| `group_box`, `settings_form`, `control_group`, `layers`, `data_table` with `table_line`, `two_panes`, `first_that_fits`, `shape_view`, `gradient`, `mesh_gradient` | more arrangements (`shape_view "concentric"` from iOS 26, `mesh_gradient` from iOS 18, `two_panes` `ArrangementView` from iOS 27.1; each falls back cleanly before) |
 | `write_standing` | [how a record's write stands](../guides/write-status.md), with Amend, Retry and Let go |
 | `glass_group` | things `styled("glass")`, drawn as one piece of glass from iOS 26 |
 | `local_value`, `local_text`, `carousel`, `carousel_dots`, `drag_order` | [state the view keeps](motion.md#local-state), pages and an order under a finger |

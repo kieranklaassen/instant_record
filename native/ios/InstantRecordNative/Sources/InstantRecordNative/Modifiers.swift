@@ -287,6 +287,11 @@ struct Modified: ViewModifier {
         }
     }
 
+    nonisolated static func dialogIconSymbol(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : Icons.symbol(trimmed)
+    }
+
     private func fontDesign(_ text: String) -> Font.Design {
         switch text {
         case "serif": .serif
@@ -563,6 +568,12 @@ struct Modified: ViewModifier {
             } else {
                 view
             }
+        case "dialog-icon":
+            #if !os(visionOS)
+            view.dialogIcon(Self.dialogIconSymbol(value).map { Image(systemName: $0) })
+            #else
+            view
+            #endif
         case "draggable": view.draggable(value)
         case "subtitle": if #available(iOS 26, macOS 11, *) { view.navigationSubtitle(value) } else { view }
         case "scheme": view.environment(\.colorScheme, value == "dark" ? .dark : .light)
