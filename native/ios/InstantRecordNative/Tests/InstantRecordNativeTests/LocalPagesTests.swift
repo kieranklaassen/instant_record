@@ -16,7 +16,38 @@ private final class PageEngine: Engine {
     func error() -> String { "" }
     func onExchange(_ answer: @escaping (String) -> String) {}
     func call(_ entry: String, _ input: String) -> String? {
-        if entry == "routes" { return "GET /orders\nPATCH /orders\nGET /orders/:id\nPOST /pay\nPOST /out\nPOST /redirect-file\nPOST /redirect-js\nPOST /redirect-blank\nGET /cookies/set\nGET /cookies/clear-space\nGET /cookies/clear-neg\nGET /cookies/echo" }
+        if entry == "routes" {
+            return [
+                "GET /orders",
+                "PATCH /orders",
+                "GET /orders/:id",
+                "POST /pay",
+                "POST /out",
+                "POST /redirect-file",
+                "POST /redirect-js",
+                "POST /redirect-blank",
+                "POST /redirect-307-server",
+                "POST /redirect-308-server",
+                "POST /redirect-307-get-only",
+                "POST /redirect-308-get-only",
+                "POST /redirect-307-local",
+                "POST /redirect-308-local",
+                "POST /redirect-307-chain",
+                "POST /step2",
+                "POST /step2-303",
+                "GET /redirect-307-server",
+                "GET /redirect-308-local",
+                "GET /compiled-only",
+                "POST /ota-to-compiled",
+                "POST /ota-to-release",
+                "GET /head-rack",
+                "GET /head-body",
+                "GET /cookies/set",
+                "GET /cookies/clear-space",
+                "GET /cookies/clear-neg",
+                "GET /cookies/echo",
+            ].joined(separator: "\n")
+        }
         if entry == "notices" {
             lock.withLock { kept.append("notices " + input) }
             return input.contains("blank") ? "{\"ok\":false,\"error\":\"Title can't be blank\"}" : "{\"ok\":true,\"notices\":[]}"
@@ -24,6 +55,7 @@ private final class PageEngine: Engine {
         guard entry == "request" else { return "" }
         lock.withLock { kept.append(input) }
         let line = input.components(separatedBy: "\r\n")[0]
+        let body = input.components(separatedBy: "\r\n\r\n").dropFirst().joined(separator: "\r\n\r\n")
         switch line {
         case "GET /orders HTTP/1.1": return "200\nContent-Type: text/html\n\n<title>Orders</title><body><h1>two orders</h1><div data-native='{\"navbar\":{\"title\":\"Orders\",\"pullToRefresh\":true,\"buttons\":[],\"segments\":[]}}'></div><form method=\"post\" action=\"/orders\"><input name=\"name\" value=\"tea &amp; milk\"><input type=\"hidden\" name=\"_method\" value=\"patch\"><button id=\"go\">Go</button></form></body>"
         case "PATCH /orders HTTP/1.1": lock.withLock { note = "records_changed" }; return "302\nLocation: /orders/1\nSet-Cookie: s=1; path=/\n\n"
@@ -32,6 +64,22 @@ private final class PageEngine: Engine {
         case "POST /redirect-file HTTP/1.1": return "303\nLocation: file:///orders\n\n"
         case "POST /redirect-js HTTP/1.1": return "303\nLocation: javascript:alert(1)\n\n"
         case "POST /redirect-blank HTTP/1.1": return "303\nLocation: about:blank\n\n"
+        case "POST /redirect-307-server HTTP/1.1": return "307\nLocation: /account\n\n"
+        case "POST /redirect-308-server HTTP/1.1": return "308\nLocation: /account\n\n"
+        case "POST /redirect-307-get-only HTTP/1.1": return "307\nLocation: /orders/1\n\n"
+        case "POST /redirect-308-get-only HTTP/1.1": return "308\nLocation: /orders/1\n\n"
+        case "POST /redirect-307-local HTTP/1.1": return "307\nLocation: /step2\n\n"
+        case "POST /redirect-308-local HTTP/1.1": return "308\nLocation: /step2\n\n"
+        case "POST /redirect-307-chain HTTP/1.1": return "307\nLocation: /step2-303\n\n"
+        case "POST /step2 HTTP/1.1": return "200\nContent-Type: text/plain\n\nstep2:\(body)"
+        case "POST /step2-303 HTTP/1.1": return "303\nLocation: /orders/1\n\n"
+        case "GET /redirect-307-server HTTP/1.1": return "307\nLocation: /account\n\n"
+        case "GET /redirect-308-local HTTP/1.1": return "308\nLocation: /orders/1\n\n"
+        case "GET /compiled-only HTTP/1.1": return "200\nContent-Type: text/html\n\n<h1>compiled only</h1>"
+        case "POST /ota-to-compiled HTTP/1.1": return "303\nLocation: /compiled-only\n\n"
+        case "POST /ota-to-release HTTP/1.1": return "303\nLocation: /release-only\n\n"
+        case "HEAD /head-rack HTTP/1.1": return "200\nContent-Type: text/html; charset=utf-8\nContent-Length: 42\n\n"
+        case "HEAD /head-body HTTP/1.1": return "200\nContent-Type: text/html\n\n<p>hello</p>"
         case "GET /orders/1 HTTP/1.1": return "200\n\n<title>One</title><h1>order one</h1>"
         case "GET /cookies/set HTTP/1.1": return "200\r\nSet-Cookie:  sess = a=b ; HttpOnly; Secure; Path=/\r\nSet-Cookie: keep=yes; Max-Age=abc\r\nSet-Cookie:  =ignored\r\nSet-Cookie: ; Path=/\r\n\r\nset"
         case "GET /cookies/clear-space HTTP/1.1": return "200\r\nSet-Cookie: sess=gone; max-age = 0\r\n\r\ncleared"
@@ -806,5 +854,202 @@ final class LocalPagesTests: XCTestCase {
         let escapedRegex = try NSRegularExpression(pattern: escaped.pattern)
         XCTAssertTrue(matches(escapedRegex, "/v1.0/a+b"))
         XCTAssertFalse(matches(escapedRegex, "/v1X0/aaab"))
+    }
+
+    func test307And308RedirectsToServerOnlyPathsSendAwayToRemoteServer() async {
+        for path in ["/redirect-307-server", "/redirect-308-server"] {
+            for turbo in [false, true] {
+                let before = engine.asked.count
+                let answer = await send(path, turbo: turbo, body: Data("k=v".utf8))
+                XCTAssertEqual(answer.status, 200, "\(path) turbo=\(turbo)")
+                XCTAssertEqual(answer.headers[LocalPages.elsewhere], "http://localhost:1/account", "\(path) turbo=\(turbo)")
+                XCTAssertFalse(engine.asked.dropFirst(before).contains { $0.contains("/account") },
+                               "server-only target must not be dispatched locally for \(path) turbo=\(turbo)")
+            }
+        }
+
+        let beforeGet = engine.asked.count
+        let getRedirect = await pages.answer(URLRequest(url: URL(string: "instant-record://app/redirect-307-server")!))
+        XCTAssertEqual(getRedirect.status, 200)
+        XCTAssertEqual(getRedirect.headers[LocalPages.elsewhere], "http://localhost:1/account")
+        XCTAssertFalse(engine.asked.dropFirst(beforeGet).contains { $0.contains("/account") })
+    }
+
+    func test307And308RedirectsCheckRedirectedMethodAgainstLocalRoutes() async {
+        // Target route accepts POST: follows locally and preserves method and body (both plain and Turbo).
+        for path in ["/redirect-307-local", "/redirect-308-local"] {
+            for turbo in [false, true] {
+                let before = engine.asked.count
+                let answer = await send(path, turbo: turbo, body: Data("item=tea".utf8))
+                XCTAssertEqual(answer.status, 200, "\(path) turbo=\(turbo)")
+                XCTAssertNil(answer.headers[LocalPages.elsewhere], "\(path) turbo=\(turbo) must follow locally")
+                XCTAssertEqual(String(decoding: answer.body, as: UTF8.self), "step2:item=tea", "\(path) turbo=\(turbo)")
+                XCTAssertTrue(engine.asked.dropFirst(before).contains { $0.hasPrefix("POST /step2 HTTP/1.1") && $0.hasSuffix("item=tea") })
+            }
+        }
+
+        // Turbo POST -> 307 to matching POST route -> 303 to local GET route: follows 307 locally, hands off 303 to Turbo.
+        let beforeChain = engine.asked.count
+        let chain = await send("/redirect-307-chain", turbo: true, body: Data("item=coffee".utf8))
+        XCTAssertEqual(chain.status, 200)
+        XCTAssertEqual(chain.headers[LocalPages.elsewhere], "instant-record://app/orders/1")
+        XCTAssertTrue(engine.asked.dropFirst(beforeChain).contains { $0.hasPrefix("POST /step2-303 HTTP/1.1") && $0.hasSuffix("item=coffee") })
+        XCTAssertFalse(engine.asked.dropFirst(beforeChain).contains { $0.hasPrefix("GET /orders/1") })
+
+        // GET -> 308 to local GET route: follows locally.
+        let getLocal = await pages.answer(URLRequest(url: URL(string: "instant-record://app/redirect-308-local")!))
+        XCTAssertEqual(getLocal.status, 200)
+        XCTAssertNil(getLocal.headers[LocalPages.elsewhere])
+        XCTAssertTrue(String(decoding: getLocal.body, as: UTF8.self).contains("order one"))
+
+        // Target route only accepts GET, not POST: sends away to remote server instead of local 404 or local GET visit.
+        for path in ["/redirect-307-get-only", "/redirect-308-get-only"] {
+            for turbo in [false, true] {
+                let before = engine.asked.count
+                let answer = await send(path, turbo: turbo, body: Data("item=milk".utf8))
+                XCTAssertEqual(answer.status, 200, "\(path) turbo=\(turbo)")
+                XCTAssertEqual(answer.headers[LocalPages.elsewhere], "http://localhost:1/orders/1", "\(path) turbo=\(turbo)")
+                XCTAssertFalse(engine.asked.dropFirst(before).contains { $0.contains("/orders/1") },
+                               "GET-only local route must not receive POST after \(path) turbo=\(turbo)")
+            }
+        }
+    }
+
+    func testOTAFormRedirectsUseCompiledRoutesForLocalFollowAndReleaseRoutesForTurboHandoff() async throws {
+        let releaseFolder = folder.appending(path: "release-ota")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        try Data("<!doctype html><h1>release shell</h1>".utf8).write(to: releaseFolder.appending(path: "index.html"))
+        let list = Releases.List(number: 2, requires: 1, routes: ["GET /release-only"], files: [:])
+        pages.turn(to: (folder: releaseFolder, list: list))
+
+        // Non-Turbo form redirecting to a compiled-only route follows locally on the compiled library.
+        let plainToCompiled = await post("/ota-to-compiled", "a=1")
+        XCTAssertEqual(plainToCompiled.status, 200)
+        XCTAssertNil(plainToCompiled.headers[LocalPages.elsewhere])
+        XCTAssertEqual(String(decoding: plainToCompiled.body, as: UTF8.self), "<h1>compiled only</h1>")
+
+        // Non-Turbo form redirecting to a release-only route must not dispatch to the compiled library (which would 404).
+        let beforeRelease = engine.asked.count
+        let plainToRelease = await post("/ota-to-release", "a=1")
+        XCTAssertEqual(plainToRelease.status, 200)
+        XCTAssertEqual(plainToRelease.headers[LocalPages.elsewhere], "http://localhost:1/release-only")
+        XCTAssertFalse(engine.asked.dropFirst(beforeRelease).contains { $0.contains("/release-only") })
+
+        // Turbo form GET-redirecting checks the release route table that the WebView will load next.
+        let turboToRelease = await post("/ota-to-release", "a=1", turbo: true)
+        XCTAssertEqual(turboToRelease.status, 200)
+        XCTAssertEqual(turboToRelease.headers[LocalPages.elsewhere], "instant-record://app/release-only")
+
+        let turboToCompiled = await post("/ota-to-compiled", "a=1", turbo: true)
+        XCTAssertEqual(turboToCompiled.status, 200)
+        XCTAssertEqual(turboToCompiled.headers[LocalPages.elsewhere], "http://localhost:1/compiled-only")
+
+        // Turbo form 307-redirecting to a compiled POST route follows locally against the compiled library.
+        let turbo307 = await post("/redirect-307-local", "k=ota", turbo: true)
+        XCTAssertEqual(turbo307.status, 200)
+        XCTAssertNil(turbo307.headers[LocalPages.elsewhere])
+        XCTAssertEqual(String(decoding: turbo307.body, as: UTF8.self), "step2:k=ota")
+
+        // WriteForm while OTA release is active: plain follows compiled routes; Turbo checks release routes.
+        let plainWriteToCompiled = await post("/instant_record/sync_notices/writes/amend", "record_type=Order&record_id=o-1&return_to=%2Fcompiled-only")
+        XCTAssertEqual(plainWriteToCompiled.status, 200)
+        XCTAssertNil(plainWriteToCompiled.headers[LocalPages.elsewhere])
+        XCTAssertEqual(String(decoding: plainWriteToCompiled.body, as: UTF8.self), "<h1>compiled only</h1>")
+
+        let beforeWriteRelease = engine.asked.count
+        let plainWriteToRelease = await post("/instant_record/sync_notices/writes/amend", "record_type=Order&record_id=o-1&return_to=%2Frelease-only")
+        XCTAssertEqual(plainWriteToRelease.status, 200)
+        XCTAssertEqual(plainWriteToRelease.headers[LocalPages.elsewhere], "http://localhost:1/release-only")
+        XCTAssertFalse(engine.asked.dropFirst(beforeWriteRelease).contains { $0.contains("/release-only") })
+
+        let turboWriteToRelease = await post("/instant_record/sync_notices/writes/amend", "record_type=Order&record_id=o-1&return_to=%2Frelease-only", turbo: true)
+        XCTAssertEqual(turboWriteToRelease.status, 200)
+        XCTAssertEqual(turboWriteToRelease.headers[LocalPages.elsewhere], "instant-record://app/release-only")
+
+        let turboWriteToCompiled = await post("/instant_record/sync_notices/writes/amend", "record_type=Order&record_id=o-1&return_to=%2Fcompiled-only", turbo: true)
+        XCTAssertEqual(turboWriteToCompiled.status, 200)
+        XCTAssertEqual(turboWriteToCompiled.headers[LocalPages.elsewhere], "http://localhost:1/compiled-only")
+    }
+
+    func testHeadRequestsServeBundledFilesAssetsReleasePagesAndCompiledPagesWithEmptyBodies() async throws {
+        func headRequest(_ path: String, method: String = "HEAD") -> URLRequest {
+            var request = URLRequest(url: URL(string: "instant-record://app" + path)!)
+            request.httpMethod = method
+            return request
+        }
+
+        // 1. Bundled file (including lowercase method).
+        for method in ["HEAD", "head"] {
+            let bundled = await pages.answer(headRequest("/assets/a.css", method: method))
+            XCTAssertEqual(bundled.status, 200, method)
+            XCTAssertEqual(bundled.headers["Content-Type"], "text/css; charset=utf-8", method)
+            XCTAssertEqual(bundled.headers["Content-Length"], String("body{}".utf8.count), method)
+            XCTAssertTrue(bundled.body.isEmpty, method)
+        }
+
+        // 2. Remote/cached asset: accurate headers, empty body, and full body still cached for GET.
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        StubURLProtocol.use { request in
+            (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("h1{color:red}".utf8))
+        }
+        let assetPages = LocalPages(app: app, server: server, bundled: nil, copies: folder.appending(path: "head-asset-copies"), session: session)
+        let headAsset = await assetPages.answer(headRequest("/assets/app-1234abcd.css"))
+        XCTAssertEqual(headAsset.status, 200)
+        XCTAssertEqual(headAsset.headers["Content-Type"], "text/css; charset=utf-8")
+        XCTAssertEqual(headAsset.headers["Content-Length"], String("h1{color:red}".utf8.count))
+        XCTAssertTrue(headAsset.body.isEmpty)
+
+        let getAsset = await assetPages.answer(URLRequest(url: URL(string: "instant-record://app/assets/app-1234abcd.css")!))
+        XCTAssertEqual(getAsset.status, 200)
+        XCTAssertEqual(String(decoding: getAsset.body, as: UTF8.self), "h1{color:red}")
+
+        // 3. Compiled pages: preserves Content-Length when engine strips body (Rack::Head), and computes it & strips body otherwise.
+        let headRack = await pages.answer(headRequest("/head-rack"))
+        XCTAssertEqual(headRack.status, 200)
+        XCTAssertEqual(headRack.headers["content-type"], "text/html; charset=utf-8")
+        XCTAssertEqual(headRack.headers["content-length"], "42")
+        XCTAssertTrue(headRack.body.isEmpty)
+
+        let headWithBody = await pages.answer(headRequest("/head-body", method: "head"))
+        XCTAssertEqual(headWithBody.status, 200)
+        XCTAssertEqual(headWithBody.headers["content-type"], "text/html")
+        XCTAssertEqual(headWithBody.headers["content-length"], String("<p>hello</p>".utf8.count))
+        XCTAssertTrue(headWithBody.body.isEmpty)
+
+        // Un-drawn route on HEAD goes away to server with empty body, not 404.
+        let headMissing = await pages.answer(headRequest("/elsewhere"))
+        XCTAssertEqual(headMissing.status, 200)
+        XCTAssertEqual(headMissing.headers[LocalPages.elsewhere], "http://localhost:1/elsewhere")
+        XCTAssertTrue(headMissing.body.isEmpty)
+
+        // 4. Release pages and release bundled files.
+        let releaseFolder = folder.appending(path: "release-head")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        let shell = "<!doctype html><main>release</main>"
+        let script = "console.log('hi')"
+        try Data(shell.utf8).write(to: releaseFolder.appending(path: "index.html"))
+        try Data(script.utf8).write(to: releaseFolder.appending(path: "app.js"))
+        let list = Releases.List(number: 3, requires: 1, routes: ["GET /release-page"], files: [:])
+        pages.turn(to: (folder: releaseFolder, list: list))
+
+        let headReleasePage = await pages.answer(headRequest("/release-page"))
+        XCTAssertEqual(headReleasePage.status, 200)
+        XCTAssertEqual(headReleasePage.headers["Content-Type"], "text/html; charset=utf-8")
+        XCTAssertEqual(headReleasePage.headers["Content-Length"], String(shell.utf8.count))
+        XCTAssertTrue(headReleasePage.body.isEmpty)
+
+        let headReleaseFile = await pages.answer(headRequest("/app.js"))
+        XCTAssertEqual(headReleaseFile.status, 200)
+        XCTAssertEqual(headReleaseFile.headers["Content-Type"], "text/javascript; charset=utf-8")
+        XCTAssertEqual(headReleaseFile.headers["Content-Length"], String(script.utf8.count))
+        XCTAssertTrue(headReleaseFile.body.isEmpty)
+
+        let headReleaseMissing = await pages.answer(headRequest("/not-in-release"))
+        XCTAssertEqual(headReleaseMissing.status, 200)
+        XCTAssertEqual(headReleaseMissing.headers[LocalPages.elsewhere], "http://localhost:1/not-in-release")
+        XCTAssertTrue(headReleaseMissing.body.isEmpty)
     }
 }
