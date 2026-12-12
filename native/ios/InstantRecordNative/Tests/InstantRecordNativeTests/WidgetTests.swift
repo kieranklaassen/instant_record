@@ -1,3 +1,4 @@
+import Darwin
 @testable import InstantRecordNative
 import SwiftUI
 import WidgetKit
@@ -395,5 +396,258 @@ final class WidgetTests: XCTestCase {
         XCTAssertTrue(WidgetNodeView.modifiers.contains("border"))
         XCTAssertTrue(WidgetNodeView.modifiers.contains("line-height"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("copyable"))
+    }
+
+    func testDrawAfreshNonSteadfastEarlyReturnStillReloadsAllKindsWithoutDuplicates() {
+        let allFail = widgets(kinds: ["gamma": [.small], "alpha": [.small, .medium], "beta": [.small]])
+        allFail.snapshots.give(to: "old-owner")
+        allFail.snapshots.write(screen, widget: "alpha", size: .small)
+        allFail.snapshots.write(screen, widget: "beta", size: .small)
+        allFail.snapshots.write(screen, widget: "gamma", size: .small)
+
+        var renderCalls: [String] = []
+        allFail.draw(owner: "new-owner", steadfast: false) { route in
+            renderCalls.append("\(route.screen):\(route.params["family"] ?? "")")
+            return nil
+        }
+
+        XCTAssertEqual(renderCalls, ["alpha_widget:small"])
+        XCTAssertNil(allFail.snapshots.read(widget: "alpha", size: .small))
+        XCTAssertNil(allFail.snapshots.read(widget: "beta", size: .small))
+        XCTAssertNil(allFail.snapshots.read(widget: "gamma", size: .small))
+        XCTAssertEqual(reloaded, ["alpha", "beta", "gamma"])
+
+        reloaded = []
+        let midFail = widgets(kinds: ["gamma": [.small], "alpha": [.small], "beta": [.small, .medium]])
+        midFail.draw(owner: "third-owner", steadfast: false) { route in
+            if route.screen == "beta_widget", route.params["family"] == "medium" { return nil }
+            return self.screen
+        }
+        XCTAssertEqual(reloaded, ["alpha", "beta", "gamma"])
+        XCTAssertNotNil(midFail.snapshots.read(widget: "alpha", size: .small))
+        XCTAssertNotNil(midFail.snapshots.read(widget: "beta", size: .small))
+        XCTAssertNil(midFail.snapshots.read(widget: "gamma", size: .small))
+
+        reloaded = []
+        let updated = node("screen", children: [node("text", text: "Updated")])
+        let partial = widgets(kinds: ["alpha": [.small, .medium], "beta": [.small]])
+        partial.snapshots.give(to: "same-owner")
+        partial.snapshots.write(screen, widget: "alpha", size: .small)
+        partial.draw(owner: "same-owner", steadfast: false) { route in
+            route.params["family"] == "small" ? updated : nil
+        }
+        XCTAssertEqual(reloaded, ["alpha"])
+
+        reloaded = []
+        partial.draw(owner: "same-owner", steadfast: false) { _ in nil }
+        XCTAssertEqual(reloaded, [])
+    }
+
+    func testWidgetsWaitSanitizesNegativeAndNonFiniteIntervals() {
+        for invalid: TimeInterval in [-10, -0.001, .nan, .infinity, -.infinity] {
+            XCTAssertEqual(widgets(wait: invalid).wait, 2, "Expected default 2 for \(invalid)")
+        }
+        XCTAssertEqual(widgets(wait: 0).wait, 0)
+        let negativeZero = widgets(wait: -0.0).wait
+        XCTAssertEqual(negativeZero, 0)
+        XCTAssertFalse(negativeZero.sign == .minus)
+        XCTAssertEqual(widgets(wait: 0.25).wait, 0.25)
+        XCTAssertEqual(widgets(wait: 15).wait, 15)
+    }
+
+    func testWidgetSnapshotsRejectsSymlinksNonRegularFilesAndSymlinkedFolder() throws {
+        let snapshots = WidgetSnapshots(folder: folder)
+        let widgetsDir = folder.appending(path: "InstantRecordWidgets", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: widgetsDir, withIntermediateDirectories: true)
+
+        let outsideFile = folder.appending(path: "outside.json")
+        try Data(screen.utf8).write(to: outsideFile)
+        let symlinkSnapshot = widgetsDir.appending(path: "stock.small.json")
+        try FileManager.default.createSymbolicLink(at: symlinkSnapshot, withDestinationURL: outsideFile)
+
+        XCTAssertNil(snapshots.read(widget: "stock", size: .small))
+        let replacement = node("screen", children: [node("text", text: "Replaced")])
+        XCTAssertEqual(snapshots.write(replacement, widget: "stock", size: .small), .refused)
+        XCTAssertEqual(try Data(contentsOf: outsideFile), Data(screen.utf8))
+
+        let dirSnapshot = widgetsDir.appending(path: "orders.small.json")
+        try FileManager.default.createDirectory(at: dirSnapshot, withIntermediateDirectories: true)
+        XCTAssertNil(snapshots.read(widget: "orders", size: .small))
+        XCTAssertEqual(snapshots.write(screen, widget: "orders", size: .small), .refused)
+
+        let fifoSnapshot = widgetsDir.appending(path: "pipe.small.json")
+        XCTAssertEqual(Darwin.mkfifo(fifoSnapshot.path(percentEncoded: false), 0o600), 0)
+        XCTAssertNil(snapshots.read(widget: "pipe", size: .small))
+        XCTAssertEqual(snapshots.write(screen, widget: "pipe", size: .small), .refused)
+
+        let outsideOwner = folder.appending(path: "outside-owner")
+        try Data("untouched".utf8).write(to: outsideOwner)
+        let ownerPath = widgetsDir.appending(path: "owner")
+        try FileManager.default.createSymbolicLink(at: ownerPath, withDestinationURL: outsideOwner)
+        XCTAssertFalse(snapshots.belongs(to: "alice"))
+        XCTAssertFalse(snapshots.give(to: "alice"))
+        XCTAssertEqual(try Data(contentsOf: outsideOwner), Data("untouched".utf8))
+        try FileManager.default.removeItem(at: ownerPath)
+        try FileManager.default.createDirectory(at: ownerPath, withIntermediateDirectories: true)
+        XCTAssertFalse(snapshots.belongs(to: "alice"))
+        XCTAssertFalse(snapshots.give(to: "alice"))
+
+        let linkedBase = FileManager.default.temporaryDirectory.appending(path: "widgets-link-base-\(UUID().uuidString)")
+        let realTarget = FileManager.default.temporaryDirectory.appending(path: "widgets-link-target-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: linkedBase, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: linkedBase)
+            try? FileManager.default.removeItem(at: realTarget)
+        }
+        let targetFile = realTarget.appending(path: "stock.small.json")
+        try Data(screen.utf8).write(to: targetFile)
+        let symlinkFolder = linkedBase.appending(path: "InstantRecordWidgets")
+        try FileManager.default.createSymbolicLink(at: symlinkFolder, withDestinationURL: realTarget)
+
+        let linkedSnapshots = WidgetSnapshots(folder: linkedBase)
+        XCTAssertNil(linkedSnapshots.read(widget: "stock", size: .small))
+        XCTAssertEqual(linkedSnapshots.write(replacement, widget: "stock", size: .small), .refused)
+        XCTAssertFalse(linkedSnapshots.belongs(to: "alice"))
+        XCTAssertFalse(linkedSnapshots.give(to: "alice"))
+        XCTAssertEqual(try Data(contentsOf: targetFile), Data(screen.utf8))
+
+        XCTAssertTrue(linkedSnapshots.clear())
+        var st = stat()
+        XCTAssertEqual(Darwin.lstat(symlinkFolder.path(percentEncoded: false), &st), -1)
+        XCTAssertEqual(errno, ENOENT)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: targetFile.path), "clear() must unlink the symlink without deleting its target")
+    }
+
+    func testFailedClearDuringAccountSwitchDoesNotWriteNewOwnerOverSurvivingFiles() throws {
+        let w = widgets()
+        let host = host(w)
+        host.front(true)
+        host.drawWidgets()
+        host.settle()
+        XCTAssertTrue(w.snapshots.belongs(to: "/tmp/support.sqlite3"))
+        XCTAssertNotNil(w.snapshots.read(widget: "stock", size: .small))
+
+        // Lock one surviving snapshot with UF_IMMUTABLE so snapshots.clear() fails
+        // while InstantRecordWidgets itself remains writable (so an ungated give(to:)
+        // would have overwritten the owner marker with the new account).
+        let stockFile = folder.appending(path: "InstantRecordWidgets/stock.small.json").path(percentEncoded: false)
+        XCTAssertEqual(Darwin.chflags(stockFile, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = Darwin.chflags(stockFile, 0) }
+
+        reloaded = []
+        host.replace(with: Route("mailbox", ["inbox": "billing"]))
+        host.settle()
+
+        XCTAssertEqual(reloaded, ["stock"], "forget() must still reload all widget kinds when clear() fails")
+        XCTAssertNotNil(w.snapshots.read(widget: "stock", size: .small), "surviving file stays when clear() fails")
+        XCTAssertFalse(
+            w.snapshots.belongs(to: "/tmp/billing.sqlite3"),
+            "Failed clear() during account switch must not stamp the new owner over surviving snapshots"
+        )
+        XCTAssertFalse(w.forget(), "forget() must report false when clear() fails")
+
+        // While clear() still fails, Widgets.draw(owner:) must skip rendering and ownership
+        // transfer and still reload all widget kinds via its defer guard.
+        engine.calls = []
+        reloaded = []
+        host.drawWidgets()
+        host.settle()
+        XCTAssertEqual(drawn, [], "Widgets.draw(owner:) must not render widgets when clear() fails")
+        XCTAssertFalse(w.snapshots.belongs(to: "/tmp/billing.sqlite3"))
+        XCTAssertEqual(reloaded, ["stock"], "Widgets.draw(owner:) must still reload all widget kinds when clear() fails")
+
+        // Unlocking and backgrounding (front(false)) must retry clearing/claiming
+        // widget ownership automatically without waiting for another data mutation.
+        XCTAssertEqual(Darwin.chflags(stockFile, 0), 0)
+        engine.raises = ["render"]
+        host.front(false)
+        host.settle()
+        XCTAssertNil(w.snapshots.read(widget: "stock", size: .small))
+        XCTAssertTrue(w.snapshots.belongs(to: "/tmp/billing.sqlite3"))
+    }
+
+    func testDrawSkipsRenderAndStillReloadsAllKindsWhenGiveToFailsAfterClearSucceeds() throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let parentPath = folder.path(percentEncoded: false)
+        // Lock the empty parent folder so snapshots.clear() succeeds (ENOENT on InstantRecordWidgets)
+        // while snapshots.give(to:) fails because InstantRecordWidgets cannot be created inside it.
+        XCTAssertEqual(Darwin.chflags(parentPath, UInt32(UF_IMMUTABLE)), 0)
+        defer { _ = Darwin.chflags(parentPath, 0) }
+
+        let w = widgets(kinds: ["orders": [.small], "stock": [.small]])
+        XCTAssertTrue(w.snapshots.clear(), "clear() must succeed when InstantRecordWidgets does not exist")
+        XCTAssertFalse(w.snapshots.give(to: "alice"), "give(to:) must fail when parent folder is not writable")
+
+        reloaded = []
+        var rendered: [Route] = []
+        let ok = w.draw(owner: "alice") { route in
+            rendered.append(route)
+            return self.screen
+        }
+
+        XCTAssertFalse(ok, "Widgets.draw(owner:) must return false when give(to:) fails")
+        XCTAssertEqual(rendered, [], "Widgets.draw(owner:) must skip render when give(to:) fails")
+        XCTAssertFalse(w.snapshots.belongs(to: "alice"))
+        XCTAssertEqual(reloaded, ["orders", "stock"], "Widgets.draw(owner:) must still reload all widget kinds via defer when give(to:) fails")
+    }
+
+    func testEnsureClassCProtectionSkipsWhenAlreadyClassCToleratesUnsupportedAndFailsOnOtherErrors() {
+        var setCalls: [Int32] = []
+        XCTAssertTrue(
+            WidgetSnapshots.ensureClassCProtection(
+                getClass: { WidgetSnapshots.classCProtection },
+                setClass: { setCalls.append($0); return 0 },
+                lastError: { 0 }
+            )
+        )
+        XCTAssertEqual(setCalls, [], "Must skip F_SETPROTECTIONCLASS when F_GETPROTECTIONCLASS already returns Class C")
+
+        setCalls = []
+        XCTAssertTrue(
+            WidgetSnapshots.ensureClassCProtection(
+                getClass: { 1 },
+                setClass: { setCalls.append($0); return 0 },
+                lastError: { 0 }
+            )
+        )
+        XCTAssertEqual(setCalls, [WidgetSnapshots.classCProtection])
+
+        for unsupported in [ENOTSUP, EOPNOTSUPP] {
+            setCalls = []
+            XCTAssertTrue(
+                WidgetSnapshots.ensureClassCProtection(
+                    getClass: { -1 },
+                    setClass: { setCalls.append($0); return -1 },
+                    lastError: { unsupported }
+                ),
+                "Expected getClass unsupported errno \(unsupported) to be tolerated"
+            )
+            XCTAssertEqual(setCalls, [])
+
+            setCalls = []
+            XCTAssertTrue(
+                WidgetSnapshots.ensureClassCProtection(
+                    getClass: { 1 },
+                    setClass: { setCalls.append($0); return -1 },
+                    lastError: { unsupported }
+                ),
+                "Expected setClass unsupported errno \(unsupported) to be tolerated"
+            )
+            XCTAssertEqual(setCalls, [WidgetSnapshots.classCProtection])
+        }
+
+        for fatal in [EPERM, EACCES, EIO] {
+            setCalls = []
+            XCTAssertFalse(
+                WidgetSnapshots.ensureClassCProtection(
+                    getClass: { 1 },
+                    setClass: { setCalls.append($0); return -1 },
+                    lastError: { fatal }
+                ),
+                "Expected setClass error \(fatal) to fail on supported volumes"
+            )
+            XCTAssertEqual(setCalls, [WidgetSnapshots.classCProtection])
+        }
     }
 }

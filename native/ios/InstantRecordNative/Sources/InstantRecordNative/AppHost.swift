@@ -161,6 +161,7 @@ public final class AppHost: ObservableObject {
     private var prepared: [String: String]?
     private var unanswered = false
     private var widgetsDue = false
+    private var widgetsRetryNeeded = false
     private var keptWidgets: Widgets?
 
     deinit {
@@ -454,6 +455,7 @@ public final class AppHost: ObservableObject {
     public func clearWidgets() {
         thread.run {
             self.widgetsDue = false
+            self.widgetsRetryNeeded = false
             self.widgets?.forget()
         }
     }
@@ -472,11 +474,14 @@ public final class AppHost: ObservableObject {
     }
 
     private func drawDueWidgets() {
-        guard widgetsDue, let widgets else { return }
+        guard widgetsDue || widgetsRetryNeeded, let widgets else { return }
         widgetsDue = false
+        widgetsRetryNeeded = false
         guard databaseState.unavailableMessage == nil else { return }
         // A server that does not answer is not asked for each.
-        widgets.draw(owner: databaseState.store?.database ?? "", steadfast: engine.syncs) { engine.call("render", $0.input()) }
+        if !widgets.draw(owner: databaseState.store?.database ?? "", steadfast: engine.syncs, render: { engine.call("render", $0.input()) }) {
+            widgetsRetryNeeded = true
+        }
     }
 
     /// What the device can do, for this app's screens and pages.
@@ -1114,6 +1119,7 @@ public final class AppHost: ObservableObject {
 
     private func ended(_ outcome: Outcome) {
         draw()
+        if widgetsRetryNeeded { drawDueWidgets() }
         DispatchQueue.main.async {
             self.fetchingFirst = false
             self.status.pending = outcome.pending
@@ -1138,8 +1144,10 @@ public final class AppHost: ObservableObject {
             pagesUnsettled = [:]
             // What another account's widgets showed goes at once.
             widgetsDue = false
-            widgets?.forget()
-            widgets?.snapshots.give(to: databaseState.store?.database ?? "")
+            widgetsRetryNeeded = false
+            if widgets?.forget() == true {
+                widgets?.snapshots.give(to: databaseState.store?.database ?? "")
+            }
             widgetsChanged()
         }
         DispatchQueue.main.async {

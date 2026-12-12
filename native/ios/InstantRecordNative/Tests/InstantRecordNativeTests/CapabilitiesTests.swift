@@ -1,5 +1,7 @@
+import CoreLocation
 import CoreMedia
 @testable import InstantRecordNative
+import Security
 import UserNotifications
 import WebKit
 import XCTest
@@ -329,6 +331,502 @@ final class CapabilitiesTests: XCTestCase {
         XCTAssertEqual(ElementView.written(0.5), "0.5")
         XCTAssertNil(URL(string: "file:///etc/hosts")?.web)
     }
+
+    func testLocatorCurrentSuccessErrorDeniedAndAuthorizationTransitionClearDelegateAndReleaseSelf() async throws {
+        let dummyManager = CLLocationManager()
+
+        let okClient = FakeLocationClient(status: .authorizedAlways)
+        weak var weakOk: Locator?
+        let received: CLLocation = try await {
+            let locator = Locator(client: okClient)
+            weakOk = locator
+            let task = Task { @MainActor in try await locator.current() }
+            try await wait("location requested") { okClient.requestLocationCount == 1 }
+            XCTAssertNotNil(okClient.delegate)
+            okClient.delegate?.locationManager?(dummyManager, didUpdateLocations: [])
+            let expected = CLLocation(latitude: 37.7749, longitude: -122.4194)
+            okClient.delegate?.locationManager?(dummyManager, didUpdateLocations: [expected])
+            return try await task.value
+        }()
+        XCTAssertEqual(received.coordinate.latitude, 37.7749, accuracy: 0.0001)
+        XCTAssertNil(okClient.delegate)
+        XCTAssertEqual(okClient.cancelLocationCount, 1)
+        XCTAssertNil(weakOk)
+
+        struct FakeLocationError: Error, Equatable {}
+        let authClient = FakeLocationClient(status: .notDetermined)
+        weak var weakAuth: Locator?
+        do {
+            let locator = Locator(client: authClient)
+            weakAuth = locator
+            let task = Task { @MainActor in try await locator.current() }
+            try await wait("auth requested") { authClient.requestAuthCount == 1 }
+            XCTAssertEqual(authClient.requestLocationCount, 0)
+            authClient.authorizationStatus = .authorizedAlways
+            authClient.delegate?.locationManagerDidChangeAuthorization?(dummyManager)
+            XCTAssertEqual(authClient.requestLocationCount, 1)
+            authClient.delegate?.locationManager?(dummyManager, didFailWithError: FakeLocationError())
+            _ = try await task.value
+            XCTFail("Expected location error")
+        } catch is FakeLocationError {}
+        XCTAssertNil(authClient.delegate)
+        XCTAssertEqual(authClient.cancelLocationCount, 1)
+        XCTAssertNil(weakAuth)
+
+        for status in [CLAuthorizationStatus.denied, .restricted] {
+            let deniedClient = FakeLocationClient(status: status)
+            weak var weakDenied: Locator?
+            do {
+                let locator = Locator(client: deniedClient)
+                weakDenied = locator
+                _ = try await locator.current()
+                XCTFail("Expected denied failure for \(status)")
+            } catch {
+                XCTAssertEqual(error as? Capabilities.Failure, .init("Location is not allowed"))
+            }
+            XCTAssertNil(deniedClient.delegate)
+            XCTAssertEqual(deniedClient.requestLocationCount, 0)
+            XCTAssertNil(weakDenied)
+        }
+    }
+
+    func testLocatorCurrentTaskCancellationCleansUpDelegateCancelsLocationAndReleasesSelf() async throws {
+        let dummyManager = CLLocationManager()
+        let client = FakeLocationClient(status: .authorizedAlways)
+        weak var weakLocator: Locator?
+
+        let task: Task<CLLocation, Error> = {
+            let locator = Locator(client: client)
+            weakLocator = locator
+            return Task { @MainActor in try await locator.current() }
+        }()
+
+        try await wait("location requested") { client.requestLocationCount == 1 }
+        XCTAssertNotNil(client.delegate)
+        var retainedDelegate = client.delegate
+
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+
+        XCTAssertNil(client.delegate)
+        XCTAssertEqual(client.cancelLocationCount, 1)
+
+        retainedDelegate?.locationManager?(dummyManager, didUpdateLocations: [CLLocation(latitude: 1, longitude: 2)])
+        retainedDelegate?.locationManager?(dummyManager, didFailWithError: Capabilities.Failure("late"))
+        XCTAssertEqual(client.cancelLocationCount, 1)
+
+        retainedDelegate = nil
+        XCTAssertNil(weakLocator)
+
+        let preClient = FakeLocationClient(status: .authorizedAlways)
+        var reachedLocator = false
+        let preTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 10_000_000)
+            XCTAssertTrue(Task.isCancelled)
+            reachedLocator = true
+            return try await Locator(client: preClient).current()
+        }
+        preTask.cancel()
+        do {
+            _ = try await preTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {}
+        XCTAssertTrue(reachedLocator)
+        XCTAssertEqual(preClient.attachCount, 0)
+        XCTAssertEqual(preClient.requestLocationCount, 0)
+        XCTAssertEqual(preClient.cancelLocationCount, 0)
+
+        let syncClient = FakeLocationClient(status: .authorizedAlways)
+        let syncExpected = CLLocation(latitude: 51.5074, longitude: -0.1278)
+        syncClient.onAttach = { delegate in
+            delegate?.locationManagerDidChangeAuthorization?(dummyManager)
+        }
+        syncClient.onRequestLocation = { delegate in
+            delegate?.locationManager?(dummyManager, didUpdateLocations: [syncExpected])
+        }
+        let syncResult = try await Locator(client: syncClient).current()
+        XCTAssertEqual(syncResult.coordinate.latitude, 51.5074, accuracy: 0.0001)
+        XCTAssertEqual(syncClient.requestLocationCount, 1)
+        XCTAssertNil(syncClient.delegate)
+
+        let dupAuthClient = FakeLocationClient(status: .authorizedAlways)
+        let dupTask = Task { @MainActor in try await Locator(client: dupAuthClient).current() }
+        try await wait("initial requestLocation") { dupAuthClient.requestLocationCount == 1 }
+        dupAuthClient.delegate?.locationManagerDidChangeAuthorization?(dummyManager)
+        XCTAssertEqual(dupAuthClient.requestLocationCount, 1)
+        dupAuthClient.delegate?.locationManager?(dummyManager, didUpdateLocations: [syncExpected])
+        _ = try await dupTask.value
+    }
+
+    func testSoundRecordRejectsOverlappingConcurrentCallsAndHandlesCancellationSafely() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("sound-record-concurrent-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var permissionContinuations: [CheckedContinuation<Bool, Never>] = []
+        var recorders: [StubRecorder] = []
+        let sound = Sound(
+            requestAudioAccess: {
+                await withCheckedContinuation { continuation in
+                    permissionContinuations.append(continuation)
+                }
+            },
+            makeRecorder: { url, _ in
+                try Data("rec-\(recorders.count)".utf8).write(to: url)
+                let recorder = StubRecorder(url: url, shouldStart: true)
+                recorders.append(recorder)
+                return recorder
+            },
+            temporaryDirectory: { tempDir }
+        )
+
+        let first = Task { @MainActor in try await sound.record() }
+        try await wait("first permission prompt") { permissionContinuations.count == 1 }
+
+        do {
+            try await sound.record()
+            XCTFail("Expected overlapping record() call to fail")
+        } catch {
+            XCTAssertEqual(error as? Capabilities.Failure, .init("Recording is already starting"))
+        }
+        XCTAssertEqual(permissionContinuations.count, 1)
+        XCTAssertEqual(recorders.count, 0)
+
+        permissionContinuations.removeFirst().resume(returning: true)
+        try await first.value
+        XCTAssertEqual(recorders.count, 1)
+        let activeRecorder = recorders[0]
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeRecorder.url.path))
+
+        let cancelledCall = Task { @MainActor in try await sound.record() }
+        try await wait("second permission prompt") { permissionContinuations.count == 1 }
+        cancelledCall.cancel()
+        permissionContinuations.removeFirst().resume(returning: false)
+        do {
+            try await cancelledCall.value
+            XCTFail("Expected cancelled record() to throw CancellationError")
+        } catch is CancellationError {}
+
+        XCTAssertEqual(recorders.count, 1)
+        XCTAssertFalse(activeRecorder.stopped)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeRecorder.url.path))
+
+        let grantedCancelledCall = Task { @MainActor in try await sound.record() }
+        try await wait("granted cancelled permission prompt") { permissionContinuations.count == 1 }
+        grantedCancelledCall.cancel()
+        permissionContinuations.removeFirst().resume(returning: true)
+        do {
+            try await grantedCancelledCall.value
+            XCTFail("Expected cancelled record() to throw CancellationError even when permission is granted")
+        } catch is CancellationError {}
+
+        XCTAssertEqual(recorders.count, 1)
+        XCTAssertFalse(activeRecorder.stopped)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeRecorder.url.path))
+
+        var preCancelledReached = false
+        let preCancelledRecord = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000)
+            XCTAssertTrue(Task.isCancelled)
+            preCancelledReached = true
+            try await sound.record()
+        }
+        preCancelledRecord.cancel()
+        do {
+            try await preCancelledRecord.value
+            XCTFail("Expected pre-cancelled record() to throw CancellationError")
+        } catch is CancellationError {}
+        XCTAssertTrue(preCancelledReached)
+        XCTAssertTrue(permissionContinuations.isEmpty)
+        XCTAssertFalse(activeRecorder.stopped)
+
+        let deniedCall = Task { @MainActor in try await sound.record() }
+        try await wait("denied permission prompt") { permissionContinuations.count == 1 }
+        permissionContinuations.removeFirst().resume(returning: false)
+        do {
+            try await deniedCall.value
+            XCTFail("Expected permission denial to fail")
+        } catch {
+            XCTAssertEqual(error as? Capabilities.Failure, .init("The microphone is not allowed"))
+        }
+        XCTAssertEqual(recorders.count, 1)
+        XCTAssertFalse(activeRecorder.stopped)
+
+        let third = Task { @MainActor in try await sound.record() }
+        try await wait("third permission prompt") { permissionContinuations.count == 1 }
+        permissionContinuations.removeFirst().resume(returning: true)
+        try await third.value
+        XCTAssertEqual(recorders.count, 2)
+        XCTAssertTrue(activeRecorder.stopped)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: activeRecorder.url.path))
+        XCTAssertEqual(sound.finish(), recorders[1].url)
+    }
+
+    func testKeychainSetUpdatesInPlaceWithoutDeletingAndPreservesExistingValueOnFailure() throws {
+        var storage: [String: Data] = [:]
+        var deleteCount = 0
+        var failUpdateWith: OSStatus?
+        var failAddWith: OSStatus?
+        var failCopyWith: OSStatus?
+
+        let store = Keychain.Store(
+            add: { item in
+                if let status = failAddWith { return status }
+                guard let account = item[kSecAttrAccount] as? String,
+                      let data = item[kSecValueData] as? Data else { return errSecParam }
+                if storage[account] != nil { return errSecDuplicateItem }
+                storage[account] = data
+                return errSecSuccess
+            },
+            update: { query, attributes in
+                XCTAssertNil(attributes[kSecClass])
+                XCTAssertNotNil(attributes[kSecValueData])
+                XCTAssertNotNil(attributes[kSecAttrAccessible])
+                if let status = failUpdateWith { return status }
+                guard let account = query[kSecAttrAccount] as? String,
+                      storage[account] != nil,
+                      let data = attributes[kSecValueData] as? Data else { return errSecItemNotFound }
+                storage[account] = data
+                return errSecSuccess
+            },
+            copyMatching: { query in
+                if let status = failCopyWith { return (status, nil) }
+                guard let account = query[kSecAttrAccount] as? String,
+                      let data = storage[account] else { return (errSecItemNotFound, nil) }
+                return (errSecSuccess, data)
+            },
+            delete: { query in
+                deleteCount += 1
+                guard let account = query[kSecAttrAccount] as? String else { return errSecParam }
+                return storage.removeValue(forKey: account) == nil ? errSecItemNotFound : errSecSuccess
+            }
+        )
+
+        try Keychain.set("token", "v1", store: store)
+        XCTAssertEqual(try Keychain.get("token", store: store), "v1")
+        XCTAssertEqual(deleteCount, 0)
+
+        try Keychain.set("token", "v2", store: store)
+        XCTAssertEqual(try Keychain.get("token", store: store), "v2")
+        XCTAssertEqual(deleteCount, 0)
+
+        failCopyWith = errSecInteractionNotAllowed
+        XCTAssertThrowsError(try Keychain.get("token", store: store)) { error in
+            XCTAssertEqual(error as? Capabilities.Failure, .init("The keychain answered \(errSecInteractionNotAllowed)"))
+        }
+        failCopyWith = nil
+
+        failUpdateWith = errSecInteractionNotAllowed
+        XCTAssertThrowsError(try Keychain.set("token", "v3", store: store)) { error in
+            XCTAssertEqual(error as? Capabilities.Failure, .init("The keychain answered \(errSecInteractionNotAllowed)"))
+        }
+        failUpdateWith = nil
+        XCTAssertEqual(try Keychain.get("token", store: store), "v2")
+        XCTAssertEqual(deleteCount, 0)
+
+        failAddWith = errSecAuthFailed
+        XCTAssertThrowsError(try Keychain.set("other", "secret", store: store)) { error in
+            XCTAssertEqual(error as? Capabilities.Failure, .init("The keychain answered \(errSecAuthFailed)"))
+        }
+        failAddWith = nil
+        XCTAssertNil(try Keychain.get("other", store: store))
+        XCTAssertEqual(deleteCount, 0)
+
+        storage["raced"] = nil
+        var forceDuplicateOnce = true
+        let raceStore = Keychain.Store(
+            add: { item in
+                if forceDuplicateOnce {
+                    forceDuplicateOnce = false
+                    storage["raced"] = Data("concurrent".utf8)
+                    return errSecDuplicateItem
+                }
+                return store.add(item)
+            },
+            update: store.update,
+            copyMatching: store.copyMatching,
+            delete: store.delete
+        )
+        try Keychain.set("raced", "final", store: raceStore)
+        XCTAssertEqual(try Keychain.get("raced", store: raceStore), "final")
+        XCTAssertEqual(deleteCount, 0)
+
+        try Keychain.delete("token", store: store)
+        XCTAssertNil(try Keychain.get("token", store: store))
+        try Keychain.delete("token", store: store)
+        XCTAssertEqual(deleteCount, 2)
+    }
+
+    func testNotificationsCancelRejectsMissingEmptyOrWhitespaceIDAndScheduleNormalizesID() async {
+        let capabilities = Capabilities(standard: false).allow(.notifications)
+        for args: Capabilities.Arguments in [[:], ["id": ""], ["id": "   \n\t  "]] {
+            do {
+                _ = try await capabilities.call("notifications.cancel", args)
+                XCTFail("Expected notifications.cancel to reject \(args)")
+            } catch {
+                XCTAssertEqual(error as? Capabilities.Failure, .init("notifications.cancel needs an id"))
+            }
+        }
+        XCTAssertEqual(try? Capabilities.cancelNotificationID("reminder-1"), "reminder-1")
+
+        XCTAssertEqual(Capabilities.scheduleNotificationID("custom-id"), "custom-id")
+        XCTAssertFalse(Capabilities.scheduleNotificationID(nil).isEmpty)
+        XCTAssertFalse(Capabilities.scheduleNotificationID("").isEmpty)
+        XCTAssertFalse(Capabilities.scheduleNotificationID("   ").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    func testNetworkStatusCleansUpOnValueCancellationAndErrors() async throws {
+        let activeCancelled = LockedFlag()
+        let activeStream = AsyncStream<Network.Snapshot> { continuation in
+            continuation.yield(Network.Snapshot(satisfied: true, kind: "wifi", expensive: false))
+        }
+        let active = try await Network.status(stream: activeStream) { activeCancelled.mark() }
+        XCTAssertEqual(active["online"] as? Bool, true)
+        XCTAssertEqual(active["kind"] as? String, "wifi")
+        XCTAssertEqual(active["expensive"] as? Bool, false)
+        XCTAssertTrue(activeCancelled.isMarked)
+
+        let emptyCancelled = LockedFlag()
+        let emptyStream = AsyncStream<Network.Snapshot> { continuation in
+            continuation.finish()
+        }
+        let empty = try await Network.status(stream: emptyStream) { emptyCancelled.mark() }
+        XCTAssertEqual(empty["online"] as? Bool, false)
+        XCTAssertEqual(empty["kind"] as? String, "other")
+        XCTAssertEqual(empty["expensive"] as? Bool, false)
+        XCTAssertTrue(emptyCancelled.isMarked)
+
+        let cancelledFlag = LockedFlag()
+        let startedFlag = LockedFlag()
+        let gate = StreamGate()
+        let pendingStream = AsyncStream<Network.Snapshot> {
+            startedFlag.mark()
+            return await gate.wait()
+        }
+        let task = Task { @MainActor () async throws -> Void in
+            _ = try await Network.status(stream: pendingStream) {
+                cancelledFlag.mark()
+                gate.finish()
+            }
+        }
+        try await wait("network stream suspended") { startedFlag.isMarked }
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("Expected CancellationError when cancelled mid-flight")
+        } catch is CancellationError {}
+        XCTAssertTrue(cancelledFlag.isMarked)
+
+        let preStreamCancelled = LockedFlag()
+        let preStream = AsyncStream<Network.Snapshot> { _ in }
+        let preCancelled = Task { @MainActor () -> (Bool, Bool) in
+            try? await Task.sleep(nanoseconds: 5_000_000)
+            XCTAssertTrue(Task.isCancelled)
+            let liveThrewCancellation: Bool
+            do {
+                _ = try await Network.status()
+                liveThrewCancellation = false
+            } catch is CancellationError {
+                liveThrewCancellation = true
+            } catch {
+                liveThrewCancellation = false
+            }
+            let streamThrewCancellation: Bool
+            do {
+                _ = try await Network.status(stream: preStream) { preStreamCancelled.mark() }
+                streamThrewCancellation = false
+            } catch is CancellationError {
+                streamThrewCancellation = true
+            } catch {
+                streamThrewCancellation = false
+            }
+            return (liveThrewCancellation, streamThrewCancellation)
+        }
+        preCancelled.cancel()
+        let (liveThrewCancellation, streamThrewCancellation) = await preCancelled.value
+        XCTAssertTrue(liveThrewCancellation)
+        XCTAssertTrue(streamThrewCancellation)
+        XCTAssertTrue(preStreamCancelled.isMarked)
+
+        struct StreamFailure: Error, Equatable {}
+        let errorCancelled = LockedFlag()
+        let failingStream = AsyncThrowingStream<Network.Snapshot, Error> { continuation in
+            continuation.finish(throwing: StreamFailure())
+        }
+        do {
+            _ = try await Network.status(stream: failingStream) { errorCancelled.mark() }
+            XCTFail("Expected stream error to propagate")
+        } catch {
+            XCTAssertEqual(error as? StreamFailure, StreamFailure())
+        }
+        XCTAssertTrue(errorCancelled.isMarked)
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var marked = false
+    func mark() { lock.withLock { marked = true } }
+    var isMarked: Bool { lock.withLock { marked } }
+}
+
+private final class StreamGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var continuation: CheckedContinuation<Network.Snapshot?, Never>?
+
+    func wait() async -> Network.Snapshot? {
+        await withCheckedContinuation { continuation in
+            let resumeNow = lock.withLock { () -> Bool in
+                if finished { return true }
+                self.continuation = continuation
+                return false
+            }
+            if resumeNow { continuation.resume(returning: nil) }
+        }
+    }
+
+    func finish() {
+        let pending = lock.withLock { () -> CheckedContinuation<Network.Snapshot?, Never>? in
+            finished = true
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        pending?.resume(returning: nil)
+    }
+}
+
+@MainActor
+private final class FakeLocationClient: Locator.Client {
+    var authorizationStatus: CLAuthorizationStatus
+    weak var delegate: CLLocationManagerDelegate?
+    var onAttach: ((CLLocationManagerDelegate?) -> Void)?
+    var onRequestLocation: ((CLLocationManagerDelegate?) -> Void)?
+    private(set) var attachCount = 0
+    private(set) var requestAuthCount = 0
+    private(set) var requestLocationCount = 0
+    private(set) var cancelLocationCount = 0
+
+    init(status: CLAuthorizationStatus) {
+        self.authorizationStatus = status
+    }
+
+    func attach(_ delegate: CLLocationManagerDelegate?) {
+        attachCount += 1
+        self.delegate = delegate
+        if delegate != nil { onAttach?(delegate) }
+    }
+
+    func requestWhenInUseAuthorization() { requestAuthCount += 1 }
+    func requestLocation() {
+        requestLocationCount += 1
+        onRequestLocation?(delegate)
+    }
+    func cancelLocation() { cancelLocationCount += 1 }
 }
 
 @MainActor

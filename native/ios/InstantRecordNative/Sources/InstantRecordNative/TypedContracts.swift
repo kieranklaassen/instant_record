@@ -71,7 +71,9 @@ public enum NativeWire {
 
     public static func encode(_ value: String) -> String { value }
     public static func encode(_ value: Int) -> String { String(value) }
-    public static func encode(_ value: Double) -> String { String(value) }
+    public static func encode(_ value: Double) -> String {
+        value == 0 ? "0.0" : String(value)
+    }
     public static func encode(_ value: Bool) -> String { value ? "true" : "false" }
 
     public static func encode(_ value: Date) -> String {
@@ -81,7 +83,7 @@ public enum NativeWire {
 
 /// Raised when a `Props` payload cannot be coerced to the target `Codable`
 /// contract (for example, a malformed number or date string).
-public enum PropsDecodingError: Error, LocalizedError, Equatable {
+public enum PropsDecodingError: Error, LocalizedError, Equatable, Sendable {
     case invalidValue(name: String, expected: String, actual: String)
 
     public var errorDescription: String? {
@@ -97,15 +99,26 @@ public extension Props {
     /// for decoding any generated `Codable` props struct.
     func jsonObject() throws -> [String: Any] {
         var object: [String: Any] = [:]
+        object.reserveCapacity(values.count + nestedObjects.count + lists.count + scalarLists.count)
 
         for (name, value) in values {
             object[name] = try Self.wireValue(value, name: name)
         }
         for (name, nested) in nestedObjects {
-            object[name] = try nested.jsonObject()
+            do {
+                object[name] = try nested.jsonObject()
+            } catch let PropsDecodingError.invalidValue(childName, expected, actual) {
+                throw PropsDecodingError.invalidValue(name: "\(name).\(childName)", expected: expected, actual: actual)
+            }
         }
         for (name, records) in lists {
-            object[name] = try records.map { try $0.jsonObject() }
+            object[name] = try records.enumerated().map { index, record in
+                do {
+                    return try record.jsonObject()
+                } catch let PropsDecodingError.invalidValue(childName, expected, actual) {
+                    throw PropsDecodingError.invalidValue(name: "\(name)[\(index)].\(childName)", expected: expected, actual: actual)
+                }
+            }
         }
         for (name, items) in scalarLists {
             object[name] = try items.enumerated().map { index, item in
@@ -150,20 +163,20 @@ public extension Props {
         return try Self.sharedDecoder.decode(T.self, from: data)
     }
 
-    private static func wireValue(_ value: Value, name: String) throws -> Any {
+    private static func wireValue(_ value: Value, name: @autoclosure () -> String) throws -> Any {
         switch value.type {
         case "bool":
             if value.text == "true" { return true }
             if value.text == "false" { return false }
-            throw PropsDecodingError.invalidValue(name: name, expected: "bool", actual: value.text)
+            throw PropsDecodingError.invalidValue(name: name(), expected: "bool", actual: value.text)
         case "int":
             guard let parsed = Int(value.text) else {
-                throw PropsDecodingError.invalidValue(name: name, expected: "int", actual: value.text)
+                throw PropsDecodingError.invalidValue(name: name(), expected: "int", actual: value.text)
             }
             return parsed
         case "float":
             guard let parsed = Double(value.text), parsed.isFinite else {
-                throw PropsDecodingError.invalidValue(name: name, expected: "float", actual: value.text)
+                throw PropsDecodingError.invalidValue(name: name(), expected: "float", actual: value.text)
             }
             return parsed
         case "date", "string", "":
@@ -222,6 +235,11 @@ private struct TypedPropsView<P: NativeProps, Content: View>: View {
 }
 
 private struct TypedStateView<S: NativePropsState, Content: View>: View {
+    private struct HostRouteID: Hashable {
+        let host: ObjectIdentifier?
+        let route: Route
+    }
+
     private struct Payload: @unchecked Sendable {
         let props: Props
         let actions: Actions
@@ -238,30 +256,33 @@ private struct TypedStateView<S: NativePropsState, Content: View>: View {
         switch Result(catching: { try payload.props.decode(S.Props.self) }) {
         case let .success(decoded):
             NativeStateHost(decoded: decoded, actions: TypedActions(payload.actions), content: payload.content)
-                .id(payload.actions.route)
+                .id(HostRouteID(host: payload.actions.host.map(ObjectIdentifier.init), route: payload.actions.route))
         case let .failure(error):
             ContractDecodeFailureView(component: S.Props.componentName, error: error)
         }
     }
 }
 
-/// Keeps the `@Observable` state instance alive in `@State` across redraws and
-/// applies new decoded `NativeProps` snapshots in-place.
 private struct NativeStateHost<S: NativePropsState, Content: View>: View {
+    private final class StateBox: ObservableObject {
+        let state: S
+        init(_ state: S) { self.state = state }
+    }
+
     let decoded: S.Props
     let content: (S) -> Content
-    @State private var state: S
+    @StateObject private var box: StateBox
 
     init(decoded: S.Props, actions: TypedActions<S.Props.Action>, content: @escaping (S) -> Content) {
         self.decoded = decoded
         self.content = content
-        _state = State(initialValue: S(props: decoded, actions: actions))
+        _box = StateObject(wrappedValue: StateBox(S(props: decoded, actions: actions)))
     }
 
     var body: some View {
-        content(state)
+        content(box.state)
             .onChange(of: decoded) { _, next in
-                state.apply(next)
+                box.state.apply(next)
             }
     }
 }
