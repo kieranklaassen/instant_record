@@ -113,6 +113,26 @@ class TryTest < ActiveSupport::TestCase
     end
   end
 
+  test "answered POSTs drain cleanly without resetting the connection, and half-open clients get EOF immediately" do
+    serve
+    headers = { "Content-Type" => "application/json" }
+    50.times do |i|
+      body = i.even? ? "{}" : ("x" * 200_000)
+      response = Net::HTTP.post(URI("#{@server.url}index.html"), body, headers)
+      assert_equal "405", response.code
+      assert_equal "GET and HEAD only\n", response.body
+    end
+
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    5.times do
+      response = raw("/index.html")
+      assert_match(/\AHTTP\/1\.1 200 OK\r\n/, response)
+      assert_includes response, "<p>shell</p>"
+    end
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    assert_operator elapsed, :<, 0.4, "half-open raw requests stalled waiting for drain (#{elapsed.round(3)}s)"
+  end
+
   test "a port in use gives way to a free one, on this machine only" do
     taken = TCPServer.new("127.0.0.1", 0)
     @server = Try::Server.new(root: @site, port: taken.addr[1])

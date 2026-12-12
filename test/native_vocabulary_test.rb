@@ -204,10 +204,13 @@ class NativeVocabularyTest < ActiveSupport::TestCase
 
     assert_nil Vocabulary.problem("transform", "1 0 0 1 0 0")
     assert_nil Vocabulary.problem("transform", "1 0.25 0 1 -8 12.5")
+    assert_nil Vocabulary.problem("transform", "1 0 0 1 1.7976931348623157e308 0e9999")
     assert Vocabulary.problem("transform", "")
     assert Vocabulary.problem("transform", "1 0 0 1")
     assert Vocabulary.problem("transform", "1 0 0 1 nan 0")
     assert Vocabulary.problem("transform", "1 0 0 1 1e309 0")
+    assert Vocabulary.problem("transform", "1 0 0 1 -1e309 0")
+    assert Vocabulary.problem("transform", "1 0 0 1 1.7976931348623159e308 0")
 
     table = Vocabulary.table
     assert_includes table, "| `custom-content` | extra detail VoiceOver reads on demand: a label and value with `:` between (such as `Author: Ada`) |"
