@@ -19,6 +19,46 @@ enum Moment {
         }
     }
 
+    struct Epoch: Equatable, Sendable {
+        let dayStart: Date
+        let dayEnd: Date
+        let locale: Locale
+        let timeZone: TimeZone
+        let calendarID: Calendar.Identifier
+        fileprivate let token: CacheToken?
+
+        fileprivate final class CacheToken: Sendable {}
+
+        init(dayStart: Date, dayEnd: Date? = nil, locale: Locale, timeZone: TimeZone, calendarID: Calendar.Identifier) {
+            self.dayStart = dayStart
+            self.dayEnd = dayEnd ?? dayStart.addingTimeInterval(86_400)
+            self.locale = locale
+            self.timeZone = timeZone
+            self.calendarID = calendarID
+            self.token = nil
+        }
+
+        fileprivate init(dayStart: Date, dayEnd: Date, locale: Locale, timeZone: TimeZone, calendarID: Calendar.Identifier, token: CacheToken?) {
+            self.dayStart = dayStart
+            self.dayEnd = dayEnd
+            self.locale = locale
+            self.timeZone = timeZone
+            self.calendarID = calendarID
+            self.token = token
+        }
+
+        static func == (lhs: Epoch, rhs: Epoch) -> Bool {
+            if let l = lhs.token, let r = rhs.token, l === r {
+                return true
+            }
+            return lhs.dayStart == rhs.dayStart
+                && lhs.dayEnd == rhs.dayEnd
+                && lhs.calendarID == rhs.calendarID
+                && lhs.timeZone == rhs.timeZone
+                && lhs.locale == rhs.locale
+        }
+    }
+
     private final class Formatters: @unchecked Sendable {
         private let lock = NSLock()
         private var sameDay = Date.FormatStyle(date: .omitted, time: .shortened)
@@ -28,11 +68,9 @@ enum Moment {
         private var calendarID: Calendar.Identifier?
         private var dayStart = Date.distantFuture
         private var dayEnd = Date.distantPast
+        private var cachedEpoch: Epoch?
 
-        func format(_ date: Date, now: Date, calendar: Calendar) -> String {
-            lock.lock()
-            defer { lock.unlock() }
-
+        private func refreshLocked(now: Date, calendar: Calendar) -> (hasInterval: Bool, epoch: Epoch) {
             let resolvedLocale = calendar.locale ?? Locale.current
             let resolvedTimeZone = calendar.timeZone
             let resolvedCalendarID = calendar.identifier
@@ -44,19 +82,98 @@ enum Moment {
                 otherDay = Date.FormatStyle(locale: resolvedLocale, calendar: calendar, timeZone: resolvedTimeZone).month(.abbreviated).day()
                 dayStart = .distantFuture
                 dayEnd = .distantPast
+                cachedEpoch = nil
             }
 
-            let isSameDay: Bool
             if now >= dayStart, now < dayEnd {
-                isSameDay = date >= dayStart && date < dayEnd
-            } else if let interval = calendar.dateInterval(of: .day, for: now) {
+                if let cachedEpoch {
+                    return (true, cachedEpoch)
+                }
+                let epoch = Epoch(
+                    dayStart: dayStart,
+                    dayEnd: dayEnd,
+                    locale: resolvedLocale,
+                    timeZone: resolvedTimeZone,
+                    calendarID: resolvedCalendarID,
+                    token: Epoch.CacheToken()
+                )
+                cachedEpoch = epoch
+                return (true, epoch)
+            }
+            if let interval = calendar.dateInterval(of: .day, for: now) {
                 dayStart = interval.start
                 dayEnd = interval.end
-                isSameDay = date >= interval.start && date < interval.end
+                let epoch = Epoch(
+                    dayStart: interval.start,
+                    dayEnd: interval.end,
+                    locale: resolvedLocale,
+                    timeZone: resolvedTimeZone,
+                    calendarID: resolvedCalendarID,
+                    token: Epoch.CacheToken()
+                )
+                cachedEpoch = epoch
+                return (true, epoch)
+            }
+            cachedEpoch = nil
+            let start = calendar.startOfDay(for: now)
+            return (
+                false,
+                Epoch(
+                    dayStart: start,
+                    dayEnd: start.addingTimeInterval(86_400),
+                    locale: resolvedLocale,
+                    timeZone: resolvedTimeZone,
+                    calendarID: resolvedCalendarID,
+                    token: nil
+                )
+            )
+        }
+
+        func epoch(now: Date, calendar: Calendar) -> Epoch {
+            lock.lock()
+            defer { lock.unlock() }
+            return refreshLocked(now: now, calendar: calendar).epoch
+        }
+
+        func format(_ date: Date, now: Date, calendar: Calendar) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+
+            let state = refreshLocked(now: now, calendar: calendar)
+            let isSameDay: Bool
+            if state.hasInterval {
+                isSameDay = date >= dayStart && date < dayEnd
             } else {
                 isSameDay = calendar.isDate(date, inSameDayAs: now)
             }
 
+            return isSameDay ? sameDay.format(date) : otherDay.format(date)
+        }
+
+        func format(_ date: Date, in epoch: Epoch) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+
+            if let token = epoch.token, let cachedToken = cachedEpoch?.token, token === cachedToken {
+                let isSameDay = date >= dayStart && date < dayEnd
+                return isSameDay ? sameDay.format(date) : otherDay.format(date)
+            }
+
+            if epoch.locale != locale || epoch.timeZone != timeZone || epoch.calendarID != calendarID {
+                var calendar = Calendar(identifier: epoch.calendarID)
+                calendar.locale = epoch.locale
+                calendar.timeZone = epoch.timeZone
+                locale = epoch.locale
+                timeZone = epoch.timeZone
+                calendarID = epoch.calendarID
+                sameDay = Date.FormatStyle(date: .omitted, time: .shortened, locale: epoch.locale, calendar: calendar, timeZone: epoch.timeZone)
+                otherDay = Date.FormatStyle(locale: epoch.locale, calendar: calendar, timeZone: epoch.timeZone).month(.abbreviated).day()
+                dayStart = .distantFuture
+                dayEnd = .distantPast
+                cachedEpoch = nil
+            }
+
+            let isSameDay = date >= epoch.dayStart && date < epoch.dayEnd
             return isSameDay ? sameDay.format(date) : otherDay.format(date)
         }
     }
@@ -69,9 +186,18 @@ enum Moment {
         return fallback.date(from: iso8601)
     }
 
+    static func dayEpoch(now: Date = Date(), calendar: Calendar = .current) -> Epoch {
+        formatters.epoch(now: now, calendar: calendar)
+    }
+
     static func written(_ iso8601: String, now: Date = Date(), calendar: Calendar = .current) -> String {
         guard let date = date(iso8601) else { return iso8601 }
         return formatters.format(date, now: now, calendar: calendar)
+    }
+
+    static func written(_ iso8601: String, in epoch: Epoch) -> String {
+        guard let date = date(iso8601) else { return iso8601 }
+        return formatters.format(date, in: epoch)
     }
 
     private static func parseASCII(_ iso8601: String) -> Date? {

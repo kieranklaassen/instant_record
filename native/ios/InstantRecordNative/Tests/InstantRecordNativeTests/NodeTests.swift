@@ -432,5 +432,176 @@ final class NodeTests: XCTestCase {
         XCTAssertTrue(updatedFields.contains { $0.stringValue == "Hello there" }, "FieldNodeView should reactively reflect host.typed changes")
         XCTAssertGreaterThan(bottomDraws, drawsBefore, "BottomBarView should reactively re-render when host.typed changes from blank to non-blank")
     }
+
+    func testNodeEqualityShortCircuitsAndMatchesEveryField() {
+        let base = Node(
+            kind: "row",
+            id: "r1",
+            text: "Hello",
+            action: "open",
+            params: ["id": "1"],
+            args: ["a": "b"],
+            props: ["link": "thread"],
+            children: [Node(kind: "text", id: "", text: "Child", action: "", params: [:], args: [:], props: [:], children: [])]
+        )
+        XCTAssertEqual(base, base)
+        XCTAssertNotEqual(base, Node(kind: "stack", id: base.id, text: base.text, action: base.action, params: base.params, args: base.args, props: base.props, children: base.children))
+        XCTAssertNotEqual(base, Node(kind: base.kind, id: "r2", text: base.text, action: base.action, params: base.params, args: base.args, props: base.props, children: base.children))
+        XCTAssertNotEqual(base, Node(kind: base.kind, id: base.id, text: "Other", action: base.action, params: base.params, args: base.args, props: base.props, children: base.children))
+        XCTAssertNotEqual(base, Node(kind: base.kind, id: base.id, text: base.text, action: "close", params: base.params, args: base.args, props: base.props, children: base.children))
+        XCTAssertNotEqual(base, Node(kind: base.kind, id: base.id, text: base.text, action: base.action, params: ["id": "2"], args: base.args, props: base.props, children: base.children))
+        XCTAssertNotEqual(base, Node(kind: base.kind, id: base.id, text: base.text, action: base.action, params: base.params, args: ["a": "c"], props: base.props, children: base.children))
+        XCTAssertNotEqual(base, Node(kind: base.kind, id: base.id, text: base.text, action: base.action, params: base.params, args: base.args, props: ["link": "other"], children: base.children))
+        XCTAssertNotEqual(base, Node(kind: base.kind, id: base.id, text: base.text, action: base.action, params: base.params, args: base.args, props: base.props, children: []))
+    }
+
+    private struct StateProbeView: View {
+        final class Recorder {
+            var tokens: [UUID] = []
+        }
+
+        let recorder: Recorder
+        @State private var token = UUID()
+
+        var body: some View {
+            let _ = recorder.tokens.append(token)
+            Text("probe")
+        }
+    }
+
+    @MainActor
+    func testUnkeyedContainersPreserveChildStateAcrossSiblingCountChanges() throws {
+        let recorder = StateProbeView.Recorder()
+        var views = Screens()
+        views.register("StateProbe") { _, _ in StateProbeView(recorder: recorder) }
+        let host = host(views)
+
+        func makeContainer(kind: String, props: [String: String], siblingCount: Int) -> Node {
+            var children = [
+                Node(kind: "swift", id: "", text: "StateProbe", action: "", params: [:], args: [:], props: [:], children: []),
+            ]
+            for i in 0..<siblingCount {
+                children.append(Node(kind: "text", id: "", text: "Sibling \(i)", action: "", params: [:], args: [:], props: [:], children: []))
+            }
+            return Node(kind: kind, id: "", text: "", action: "", params: [:], args: [:], props: props, children: children)
+        }
+
+        for (label, kind, props) in [
+            ("horizontal stack", "stack", ["axis": "horizontal"]),
+            ("vertical stack", "stack", [:]),
+            ("row", "row", [:]),
+        ] {
+            recorder.tokens.removeAll()
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 140), styleMask: [.titled], backing: .buffered, defer: false)
+            defer { window.orderOut(nil) }
+
+            let hosting = NSHostingView(
+                rootView: AnyView(
+                    NodeView(node: makeContainer(kind: kind, props: props, siblingCount: 0), route: host.root, host: host)
+                        .frame(width: 390, height: 140)
+                )
+            )
+            hosting.frame = NSRect(x: 0, y: 0, width: 390, height: 140)
+            window.contentView = hosting
+            pump(hosting)
+
+            let initialToken = try XCTUnwrap(recorder.tokens.last, "Expected initial render for \(label)")
+
+            for siblingCount in [1, 2, 4, 5, 1, 0] {
+                hosting.rootView = AnyView(
+                    NodeView(node: makeContainer(kind: kind, props: props, siblingCount: siblingCount), route: host.root, host: host)
+                        .frame(width: 390, height: 140)
+                )
+                pump(hosting)
+                XCTAssertEqual(
+                    recorder.tokens.last,
+                    initialToken,
+                    "@State token must survive sibling count change to \(siblingCount + 1) children inside unkeyed \(label)"
+                )
+            }
+            XCTAssertTrue(recorder.tokens.allSatisfy { $0 == initialToken }, "Every render of \(label) must keep the same @State identity")
+        }
+    }
+
+    @MainActor
+    func testVerticalStackOfRowsPreservesChildStateWhenSiblingChanges() throws {
+        let recorder = StateProbeView.Recorder()
+        var views = Screens()
+        views.register("StateProbe") { _, _ in StateProbeView(recorder: recorder) }
+        let host = host(views)
+
+        let probeRow = Node(
+            kind: "row",
+            id: "probe-row",
+            text: "",
+            action: "",
+            params: [:],
+            args: [:],
+            props: [:],
+            children: [
+                Node(kind: "swift", id: "", text: "StateProbe", action: "", params: [:], args: [:], props: [:], children: []),
+            ]
+        )
+        let plainRow = Node(
+            kind: "row",
+            id: "other-row",
+            text: "",
+            action: "",
+            params: [:],
+            args: [:],
+            props: ["link": "letter"],
+            children: [
+                Node(kind: "text", id: "", text: "Other", action: "", params: [:], args: [:], props: [:], children: []),
+                Node(kind: "text", id: "", text: "Sub", action: "", params: [:], args: [:], props: [:], children: []),
+            ]
+        )
+        let modifiedRow = Node(
+            kind: "row",
+            id: "other-row",
+            text: "",
+            action: "",
+            params: [:],
+            args: [:],
+            props: ["with": "padding 4"],
+            children: [
+                Node(kind: "text", id: "", text: "Other", action: "", params: [:], args: [:], props: [:], children: []),
+            ]
+        )
+        let footerText = Node(kind: "text", id: "footer", text: "More", action: "", params: [:], args: [:], props: [:], children: [])
+
+        func makeStack(_ children: [Node]) -> Node {
+            Node(kind: "stack", id: "", text: "", action: "", params: [:], args: [:], props: [:], children: children)
+        }
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+
+        let hosting = NSHostingView(
+            rootView: AnyView(
+                NodeView(node: makeStack([probeRow, plainRow]), route: host.root, host: host)
+                    .frame(width: 390, height: 180)
+            )
+        )
+        hosting.frame = NSRect(x: 0, y: 0, width: 390, height: 180)
+        window.contentView = hosting
+        pump(hosting)
+
+        let initialToken = try XCTUnwrap(recorder.tokens.last)
+
+        for (label, children) in [
+            ("non-row sibling added", [probeRow, plainRow, footerText]),
+            ("non-row sibling removed", [probeRow, plainRow]),
+            ("sibling row gains modifier", [probeRow, modifiedRow]),
+            ("sibling row loses modifier", [probeRow, plainRow]),
+        ] {
+            hosting.rootView = AnyView(
+                NodeView(node: makeStack(children), route: host.root, host: host)
+                    .frame(width: 390, height: 180)
+            )
+            pump(hosting)
+            XCTAssertEqual(recorder.tokens.last, initialToken, "@State token must survive when \(label)")
+        }
+        XCTAssertTrue(recorder.tokens.allSatisfy { $0 == initialToken }, "Every render must keep the same @State identity across sibling changes")
+    }
     #endif
 }
