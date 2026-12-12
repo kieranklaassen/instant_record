@@ -38,10 +38,10 @@ enum HybridNavigation: Equatable {
     /// What becomes of a request the page or a native element makes.
     static func decide(_ url: URL, server: URL, mainFrame: Bool = true, method: String = "GET") -> HybridNavigation {
         guard mainFrame else { return .stay }
-        if url.absoluteString == "about:blank" { return .stay }
+        if url.absoluteString.lowercased() == "about:blank" { return .stay }
         if let origin = Origin(url) {
             if Origin.matches(origin, Origin(server)) { return .stay }
-            return method == "GET" ? .outside : .refuse
+            return method.uppercased() == "GET" ? .outside : .refuse
         }
         return ["mailto", "tel", "sms", "facetime"].contains(url.scheme?.lowercased() ?? "") ? .outside : .refuse
     }

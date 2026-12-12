@@ -29,7 +29,7 @@ struct ElementView: View {
         case "colors":
             ColorPicker(node.text, selection: Binding(get: { Color(hex: value) ?? .accentColor }, set: { put($0.hex) }), supportsOpacity: false)
         case "progress":
-            if node.prop("value").isEmpty { ProgressView(node.text) } else { ProgressView(node.text, value: min(max(amount("value"), 0), total), total: total) }
+            if node.prop("value").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { ProgressView(node.text) } else { ProgressView(node.text, value: min(max(amount("value"), 0), total), total: total) }
         case "gauge":
             Gauge(value: min(max(amount("value"), 0), total), in: 0...total) { Text(node.text) } currentValueLabel: { Text(node.prop("value")) }
                 .gaugeStyle(.accessoryCircularCapacity)
@@ -84,7 +84,7 @@ struct ElementView: View {
     }
 
     private func amount(_ name: String) -> Double {
-        let number = Double(node.prop(name)) ?? 0
+        let number = Double(node.prop(name).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         return number.isFinite ? number : 0
     }
 
@@ -231,6 +231,10 @@ private struct Film: View {
     var body: some View {
         VideoPlayer(player: player)
             .onAppear { if player == nil { player = AVPlayer(url: url) } }
+            .onChange(of: url) { _, next in
+                player?.pause()
+                player = AVPlayer(url: next)
+            }
             .onDisappear { player?.pause() }
     }
 }
@@ -278,7 +282,11 @@ struct Model: View {
 
 extension URL {
     /// Itself when it is the web's. A screen names no file of the phone's.
-    var web: URL? { ["http", "https"].contains(scheme?.lowercased() ?? "") ? self : nil }
+    var web: URL? {
+        guard ["http", "https"].contains(scheme?.lowercased() ?? ""),
+              let host, !host.isEmpty else { return nil }
+        return self
+    }
 
     /// Resolves a trimmed string (optionally against `base`) and accepts only http/https URLs.
     static func web(_ raw: String, relativeTo base: URL? = nil) -> URL? {
@@ -296,7 +304,7 @@ extension Color {
 
     var hex: String {
         let parts = resolve(in: EnvironmentValues())
-        let byte = { (part: Float) in Int((min(max(part, 0), 1) * 255).rounded()) }
+        let byte = { (part: Float) in part.isNaN ? 0 : Int((min(max(part, 0), 1) * 255).rounded()) }
         return String(format: "#%02X%02X%02X", byte(parts.red), byte(parts.green), byte(parts.blue))
     }
 }

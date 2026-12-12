@@ -140,4 +140,54 @@ final class HTTPEngineTests: XCTestCase {
         XCTAssertEqual(engine.error(), "The server at http://example.test/instant_record did not answer.")
         #endif
     }
+
+    func testTrimsWhitespaceAndNewlinesAroundServerBeforeStrippingSlashes() {
+        var sent: [String] = []
+        let engine = HTTPEngine(server: " \n http://localhost:3000/instant_record/// \t\n ") { request in
+            sent.append(request)
+            return Transport.offline
+        }
+
+        XCTAssertNil(engine.call("render", "{}"))
+        XCTAssertEqual(sent, ["POST http://localhost:3000/instant_record/native/render\n{}"])
+        XCTAssertEqual(engine.error(), "The server at http://localhost:3000/instant_record did not answer.")
+    }
+
+    func testEmptyOrMalformedReplyReportsUnreachableServer() {
+        var replies = ["", "not-a-status\nsome body"]
+        let engine = HTTPEngine(server: "http://localhost:3000/instant_record") { _ in
+            replies.removeFirst()
+        }
+
+        XCTAssertNil(engine.call("render", "{}"))
+        XCTAssertEqual(engine.error(), "The server at http://localhost:3000/instant_record did not answer.")
+
+        XCTAssertNil(engine.call("action", "{}"))
+        XCTAssertEqual(engine.error(), "The server at http://localhost:3000/instant_record did not answer.")
+    }
+
+    func testConcurrentCallAndErrorAccessIsThreadSafe() async {
+        final class Box: @unchecked Sendable {
+            let engine: HTTPEngine
+            init(_ engine: HTTPEngine) { self.engine = engine }
+        }
+        let box = Box(HTTPEngine(server: "http://localhost:3000/instant_record") { request in
+            request.contains("\"fail\"") ? "500\nBoom" : "200\n{\"ok\":true}"
+        })
+
+        let validErrors: Set<String> = ["", "Boom"]
+        await withTaskGroup(of: Bool.self) { group in
+            for i in 0..<80 {
+                group.addTask {
+                    if i.isMultiple(of: 2) {
+                        _ = box.engine.call("render", i.isMultiple(of: 4) ? "{\"fail\":true}" : "{}")
+                    }
+                    return validErrors.contains(box.engine.error())
+                }
+            }
+            for await ok in group {
+                XCTAssertTrue(ok)
+            }
+        }
+    }
 }

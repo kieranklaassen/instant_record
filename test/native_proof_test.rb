@@ -18,6 +18,7 @@ class NativeProofTest < Minitest::Test
     sh = Proof::Sh.singleton_class
     kept = %i[say run run!].to_h { |name| [name, Proof::Sh.method(name)] }
     asked = []
+    kept.each_key { |name| sh.remove_method(name) }
     sh.define_method(:say) { |*_command, **_rest| "0" * 8 + "-0000-0000-0000-" + "0" * 12 }
     sh.define_method(:run) { |*command, **_rest| asked << command[2] }
     sh.define_method(:run!) { |*_command, **_rest| raise Proof::Trouble, "bootstatus took longer than 600 seconds" }
@@ -25,7 +26,10 @@ class NativeProofTest < Minitest::Test
     assert_match(/\ANot run: the simulator did not start/, error.message)
     assert_includes asked, "delete", "and is not left behind"
   ensure
-    kept&.each { |name, method| sh.define_method(name, method) }
+    kept&.each do |name, method|
+      sh.remove_method(name) if sh.method_defined?(name, false)
+      sh.define_method(name, method)
+    end
   end
 
   def runner(keys, **given)

@@ -547,6 +547,147 @@ final class StreamClientTests: XCTestCase {
         await fulfillment(of: [cancelled, invalidated], timeout: 5)
     }
 
+    func testExchangeRejectsNewlineAddressAndFiltersUnsafeHeadersWhileKeepingValidAndEmptyHeaders() async {
+        XCTAssertNil(StreamClient.exchange(address: "", headers: [:]))
+        XCTAssertNil(StreamClient.exchange(address: "http://example.test/events\nX-Evil: 1", headers: [:]))
+        XCTAssertNil(StreamClient.exchange(address: "http://example.test/events\rX-Evil: 1", headers: [:]))
+        XCTAssertNil(StreamClient.exchange(address: "http://example.test/events\r\nAuthorization: Bearer evil", headers: [:]))
+        XCTAssertNil(StreamClient.exchange(address: "http://example.test/events\0tail", headers: [:]))
+        XCTAssertEqual(
+            StreamClient.exchange(
+                address: "http://example.test/events?after=0",
+                headers: [
+                    "X-Instant-Record-Partition": "team:1",
+                    "X-Empty": "",
+                    "X-CRLF": "ok\r\nAuthorization: Bearer evil",
+                    "X-LF": "line1\nline2",
+                    "X-NUL": "a\0b",
+                    "Bad Name": "value",
+                    "": "value",
+                ]
+            ),
+            "GET http://example.test/events?after=0\nX-Empty: \nX-Instant-Record-Partition: team:1\n\n"
+        )
+
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(
+            database: "/tmp/sanitized-headers.sqlite3",
+            endpoint: "http://\(host)/instant_record",
+            headers: [
+                "X-Instant-Record-Partition": "mailbox:ops",
+                "X-Empty": "",
+                "X-Injected": "ok\r\nAuthorization: Bearer evil",
+                "Bad Header": "ignored",
+            ]
+        )
+        let captured = Locked<URLRequest?>(nil)
+        let done = expectation(description: "sanitized request captured")
+
+        StreamStubURLProtocol.register(id: host) { request, stub in
+            captured.withLock { $0 = request }
+            stub.sendResponse(statusCode: 200)
+            stub.finish()
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { _, _ in },
+            session: makeSession(),
+            sleep: { _ in
+                done.fulfill()
+                try await Self.waitForCancellation()
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [done], timeout: 5)
+        client.stop()
+
+        let request = captured.current
+        XCTAssertEqual("mailbox:ops", request?.value(forHTTPHeaderField: "X-Instant-Record-Partition"))
+        XCTAssertEqual("", request?.value(forHTTPHeaderField: "X-Empty"))
+        XCTAssertNil(request?.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(request?.value(forHTTPHeaderField: "X-Injected"))
+        XCTAssertNil(request?.value(forHTTPHeaderField: "Bad Header"))
+    }
+
+    func testStopCalledInsideFeedPreventsFurtherEventsAndPostStreamSleep() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/reentrant-stop.sqlite3", endpoint: "http://\(host)/instant_record")
+        let delivered = Locked<[String]>([])
+        let sleepCalls = Locked(0)
+        let firstFed = expectation(description: "first event fed and stop invoked")
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            stub.sendResponse(statusCode: 200)
+            stub.send("id: 1\ndata: {\"n\":1}\n\nid: 2\ndata: {\"n\":2}\n\n")
+            stub.finish()
+        }
+
+        let clientBox = Locked<StreamClient?>(nil)
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+                clientBox.current?.stop()
+                firstFed.fulfill()
+            },
+            session: makeSession(),
+            sleep: { _ in
+                sleepCalls.withLock { $0 += 1 }
+                try await Self.waitForCancellation()
+            }
+        )
+        clientBox.withLock { $0 = client }
+        defer {
+            client.stop()
+            clientBox.withLock { $0 = nil }
+        }
+
+        client.start()
+        await fulfillment(of: [firstFed], timeout: 5)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(["id: 1\ndata: {\"n\":1}\n\n"], delivered.current)
+        XCTAssertEqual(0, sleepCalls.current)
+    }
+
+    func testConcurrentStartAndStopCallsAreThreadSafe() async {
+        final class Box: @unchecked Sendable {
+            let client: StreamClient
+            init(_ client: StreamClient) { self.client = client }
+        }
+        let client = StreamClient(
+            transport: Transport(),
+            address: { nil },
+            feed: { _, _ in },
+            session: makeSession(),
+            sleep: { _ in try await Self.waitForCancellation() }
+        )
+        let box = Box(client)
+        defer { client.stop() }
+
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<40 {
+                group.addTask {
+                    if i.isMultiple(of: 2) {
+                        box.client.start()
+                    } else {
+                        box.client.stop()
+                    }
+                }
+            }
+        }
+        client.stop()
+    }
+
     // MARK: - Helpers
 
     private func uniqueHost() -> String {

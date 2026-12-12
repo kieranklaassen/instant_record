@@ -795,6 +795,140 @@ final class HybridTabTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
         #endif
     }
+
+    func testRecordsChangedProtectsEditedSingleSelectAndMultiSelectWithoutBlockingUntouchedSelects() async throws {
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        try await waitForLocalRoutes(harness.site)
+
+        let tab = HybridTab(site: harness.site, path: "/selects")
+        tab.load()
+        try await wait("selects committed") {
+            tab.web.url?.path == "/selects" && tab.signals?.navbar?.title == "Selects"
+        }
+
+        _ = try await js(tab, "window.refreshes = 0; window.Turbo = { session: { refresh: () => window.refreshes++ } }")
+
+        // 1. Untouched selects (explicit selected, implicit first option, leading disabled option, and multiple)
+        //    must NOT block background refresh.
+        tab.recordsChanged()
+        try await wait("untouched selects allow refresh") {
+            try await self.js(tab, "return window.refreshes") as? Int == 1
+        }
+
+        // 2. Changing a single-select with explicit defaultSelected must block refresh even when not focused.
+        _ = try await js(tab, "const s = document.querySelector('#explicit'); s.value = 'b'; s.blur()")
+        tab.recordsChanged()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        var refreshes = try await js(tab, "return window.refreshes") as? Int
+        XCTAssertEqual(refreshes, 1, "edited explicit single-select must block background refresh")
+
+        // Reverting to default allows refresh again.
+        _ = try await js(tab, "document.querySelector('#explicit').value = 'a'")
+        tab.recordsChanged()
+        try await wait("reverted explicit single-select allows refresh") {
+            try await self.js(tab, "return window.refreshes") as? Int == 2
+        }
+
+        // 3. Changing a single-select with no selected attribute (implicit default first option) must block refresh.
+        _ = try await js(tab, "const s = document.querySelector('#implicit'); s.value = 'y'; s.blur()")
+        tab.recordsChanged()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        refreshes = try await js(tab, "return window.refreshes") as? Int
+        XCTAssertEqual(refreshes, 2, "edited implicit-default single-select must block background refresh")
+
+        _ = try await js(tab, "document.querySelector('#implicit').value = 'x'")
+        tab.recordsChanged()
+        try await wait("reverted implicit single-select allows refresh") {
+            try await self.js(tab, "return window.refreshes") as? Int == 3
+        }
+
+        // 4. Changing a single-select with a leading disabled option must block refresh; reverting allows it.
+        _ = try await js(tab, "const s = document.querySelector('#disabled-first'); s.value = 'n'; s.blur()")
+        tab.recordsChanged()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        refreshes = try await js(tab, "return window.refreshes") as? Int
+        XCTAssertEqual(refreshes, 3, "edited single-select with leading disabled option must block background refresh")
+
+        _ = try await js(tab, "document.querySelector('#disabled-first').value = 'm'")
+        tab.recordsChanged()
+        try await wait("reverted disabled-first single-select allows refresh") {
+            try await self.js(tab, "return window.refreshes") as? Int == 4
+        }
+
+        // 5. Changing a multi-select must block refresh; reverting allows it.
+        _ = try await js(tab, "const s = document.querySelector('#multi'); s.options[1].selected = true; s.blur()")
+        tab.recordsChanged()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        refreshes = try await js(tab, "return window.refreshes") as? Int
+        XCTAssertEqual(refreshes, 4, "edited multi-select must block background refresh")
+
+        _ = try await js(tab, "document.querySelector('#multi').options[1].selected = false")
+        tab.recordsChanged()
+        try await wait("reverted multi-select allows refresh") {
+            try await self.js(tab, "return window.refreshes") as? Int == 5
+        }
+    }
+
+    func testStaleNavigationCallbacksDoNotClobberActiveProvisionalNavigation() async throws {
+        let tab = HybridTab(site: site, path: "/")
+        let firstNav = try XCTUnwrap(tab.web.loadSimulatedRequest(
+            URLRequest(url: URL(string: "http://localhost:3999/orders/1")!),
+            responseHTML: "<body><p>one</p></body>"
+        ))
+        try await wait("first page loaded") { tab.signals != nil }
+
+        let secondNav = try XCTUnwrap(tab.web.loadSimulatedRequest(
+            URLRequest(url: URL(string: "http://localhost:3999/orders/2")!),
+            responseHTML: "<body><p>two</p></body>"
+        ))
+        try await wait("second page loaded") { tab.web.url?.path == "/orders/2" && tab.failure == nil }
+        XCTAssertFalse(firstNav === secondNav)
+
+        // Simulate secondNav currently active as provisional navigation.
+        tab.webView(tab.web, didStartProvisionalNavigation: secondNav)
+
+        // Stale callbacks for firstNav must be ignored and must not set failure or clear secondNav.
+        tab.webView(tab.web, didFailProvisionalNavigation: firstNav, withError: URLError(.timedOut))
+        XCTAssertNil(tab.failure)
+
+        tab.webView(tab.web, didFail: firstNav, withError: URLError(.networkConnectionLost))
+        XCTAssertNil(tab.failure)
+
+        tab.webView(tab.web, didFinish: firstNav)
+        XCTAssertNil(tab.failure)
+
+        // Now a failure for the active secondNav IS recorded.
+        tab.webView(tab.web, didFailProvisionalNavigation: secondNav, withError: URLError(.notConnectedToInternet))
+        XCTAssertNotNil(tab.failure)
+    }
+
+    func testOnceAnswerGuaranteesExactlyOnceFallbackAcrossAnswerAndDeinit() async throws {
+        // 1. Explicit answer runs once and suppresses later answers and deinit fallback.
+        var answered = 0
+        var fallbacks = 0
+        do {
+            let once = HybridTab.OnceAnswer(otherwise: { fallbacks += 1 })
+            once.answer { answered += 1 }
+            once.answer { answered += 1 }
+        }
+        await Task.yield()
+        XCTAssertEqual(answered, 1)
+        XCTAssertEqual(fallbacks, 0)
+
+        // 2. Deallocating unanswered fires fallback once via MainActor task.
+        let deinitFired = expectation(description: "unanswered deinit fires fallback once")
+        var deinitFallbacks = 0
+        do {
+            _ = HybridTab.OnceAnswer(otherwise: {
+                deinitFallbacks += 1
+                deinitFired.fulfill()
+            })
+        }
+        await fulfillment(of: [deinitFired], timeout: 2)
+        XCTAssertEqual(deinitFallbacks, 1)
+    }
 }
 
 @MainActor
@@ -886,6 +1020,7 @@ private final class LocalTestEngine: Engine {
                 "GET /slow-fetch",
                 "GET /slow-page",
                 "GET /account-page",
+                "GET /selects",
             ].joined(separator: "\n")
         }
         guard entry == "request" else { return "" }
@@ -921,6 +1056,18 @@ private final class LocalTestEngine: Engine {
             return "200\nContent-Type: text/plain; charset=utf-8\n\nalive"
         case "/slow-page":
             return "200\nContent-Type: text/html; charset=utf-8\n\n<title>Slow</title><div data-native='{\"navbar\":{\"title\":\"Slow\",\"pullToRefresh\":true,\"buttons\":[],\"segments\":[]}}'></div><p>slow</p>"
+        case "/selects":
+            return """
+            200
+            Content-Type: text/html; charset=utf-8
+
+            <title>Selects</title>
+            <div data-native='{"navbar":{"title":"Selects","pullToRefresh":true,"buttons":[],"segments":[]}}'></div>
+            <select id="explicit"><option value="a" selected>A</option><option value="b">B</option></select>
+            <select id="implicit"><option value="x">X</option><option value="y">Y</option></select>
+            <select id="disabled-first"><option value="" disabled>Pick</option><option value="m">M</option><option value="n">N</option></select>
+            <select id="multi" multiple><option value="1" selected>1</option><option value="2">2</option></select>
+            """
         default:
             return "200\nContent-Type: text/html; charset=utf-8\n\n<title>Page</title><p>\(path)</p>"
         }
