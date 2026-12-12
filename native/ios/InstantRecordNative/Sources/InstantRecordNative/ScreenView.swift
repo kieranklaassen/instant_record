@@ -253,7 +253,7 @@ private struct NodeBodyView: View {
     }
 }
 
-struct KeyedIndex: Identifiable, Equatable {
+struct KeyedIndex: Identifiable, Equatable, Sendable {
     let id: String
     let index: Int
 
@@ -294,36 +294,7 @@ private struct ModifiedNodeView: View {
 // `link` the row is a navigation link to that screen, opened with the
 // params the row carries.
 enum RowNodeView {
-    struct SwipePartition: Equatable {
-        var content: [KeyedIndex]
-        var trailing: [KeyedIndex]
-        var leading: [KeyedIndex]
-    }
-
-    nonisolated static func partition(_ children: [Node]) -> SwipePartition? {
-        var content: [KeyedIndex]?
-        var trailing: [KeyedIndex] = []
-        var leading: [KeyedIndex] = []
-        for index in children.indices {
-            let child = children[index]
-            if child.kind == "swipe" {
-                if content == nil {
-                    var prefix: [KeyedIndex] = []
-                    prefix.reserveCapacity(children.count - 1)
-                    for prior in 0..<index { prefix.append(KeyedIndex.make(children[prior], at: prior)) }
-                    content = prefix
-                }
-                let entry = KeyedIndex.make(child, at: index)
-                if child.props["edge"] == "leading" { leading.append(entry) } else { trailing.append(entry) }
-            } else if content != nil {
-                content?.append(KeyedIndex.make(child, at: index))
-            }
-        }
-        guard let content else { return nil }
-        return SwipePartition(content: content, trailing: trailing, leading: leading)
-    }
-
-    private struct ContentIndices: RandomAccessCollection {
+    struct ContentIndices: RandomAccessCollection {
         let nodes: [Node]
         let prefixCount: Int
         let filtered: [KeyedIndex]?
@@ -334,7 +305,7 @@ enum RowNodeView {
         }
     }
 
-    private struct EdgeSwipes {
+    struct EdgeSwipes: Equatable, Sendable {
         var first = -1
         var count = 0
         var multiple: [KeyedIndex]?
@@ -351,15 +322,19 @@ enum RowNodeView {
         }
     }
 
-    private struct SwipeScan {
+    struct SwipeScan: Equatable, Sendable {
         var hasSwipes = false
         var contentPrefixCount = 0
         var interleaved: [KeyedIndex]?
         var trailing = EdgeSwipes()
         var leading = EdgeSwipes()
+
+        nonisolated func contentIndices(in children: [Node]) -> ContentIndices {
+            ContentIndices(nodes: children, prefixCount: contentPrefixCount, filtered: interleaved)
+        }
     }
 
-    private static func scanSwipes(_ children: [Node]) -> SwipeScan {
+    nonisolated static func scanSwipes(_ children: [Node]) -> SwipeScan {
         var scan = SwipeScan()
         for index in children.indices {
             let child = children[index]
@@ -390,7 +365,7 @@ enum RowNodeView {
     @MainActor @ViewBuilder fileprivate static func view(node: Node, context: RenderContext) -> some View {
         let children = node.children
         let scan = scanSwipes(children)
-        let entries = ContentIndices(nodes: children, prefixCount: scan.contentPrefixCount, filtered: scan.interleaved)
+        let entries = scan.contentIndices(in: children)
         let base = rowBody(node: node, entries: entries, nodes: children, context: context)
         if !scan.hasSwipes {
             base
@@ -539,6 +514,9 @@ private struct PageNodeView: View {
                 BottomBarView(under: under, host: context.host, context: context)
             }
         }
+        // `.searchable` has no off switch in SwiftUI, so attach it only when the
+        // page carries a `search-bar` node (page-level `with` modifiers belong on
+        // the surrounding `navigation` node, not on `search-bar`).
         if let searchBar {
             page.modifier(SearchableBar(node: searchBar, route: context.route, host: context.host))
         } else {
@@ -742,16 +720,71 @@ private struct Titled: ViewModifier {
 /// submitting performs `node.action`, and clearing an active query performs
 /// `node.action` with an empty value.
 struct SearchableBar: ViewModifier {
+    struct Submission: Equatable, Sendable {
+        var submitted = false
+        var route: Route?
+
+        nonisolated init(submitted: Bool = false, route: Route? = nil) {
+            self.submitted = submitted
+            self.route = route
+        }
+
+        nonisolated mutating func sync(route current: Route) {
+            if route != current {
+                route = current
+                submitted = false
+            }
+        }
+
+        nonisolated mutating func sync(text currentText: String, on current: Route) {
+            sync(route: current)
+            if currentText.isEmpty { submitted = false }
+        }
+
+        nonisolated mutating func submit(text: String, action: String, on current: Route) -> Bool {
+            sync(route: current)
+            guard !action.isEmpty else { return false }
+            submitted = !text.isEmpty
+            return true
+        }
+
+        nonisolated mutating func change(
+            from previous: String,
+            to next: String,
+            committed: String,
+            action: String,
+            on current: Route
+        ) -> Bool {
+            sync(route: current)
+            let perform = SearchableBar.shouldPerformOnClear(
+                from: previous,
+                to: next,
+                committed: committed,
+                submitted: submitted,
+                action: action
+            )
+            if next.isEmpty { submitted = false }
+            return perform
+        }
+    }
+
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
+    @State private var submission = Submission()
 
     nonisolated static func prompt(_ raw: String) -> String {
         raw.isEmpty ? "Search" : raw
     }
 
-    nonisolated static func shouldPerformOnClear(from previous: String, to next: String, committed: String, action: String) -> Bool {
-        next.isEmpty && !previous.isEmpty && !committed.isEmpty && !action.isEmpty
+    nonisolated static func shouldPerformOnClear(
+        from previous: String,
+        to next: String,
+        committed: String,
+        submitted: Bool = false,
+        action: String
+    ) -> Bool {
+        next.isEmpty && !previous.isEmpty && !action.isEmpty && (submitted || !committed.isEmpty)
     }
 
     private var name: String { node.prop("name") }
@@ -763,7 +796,7 @@ struct SearchableBar: ViewModifier {
             set: { next in
                 let previous = currentText
                 host.typed[route, default: [:]][name] = next
-                if Self.shouldPerformOnClear(from: previous, to: next, committed: node.prop("value"), action: node.action) {
+                if submission.change(from: previous, to: next, committed: node.prop("value"), action: node.action, on: route) {
                     host.perform(node.action, args: node.args, values: name.isEmpty ? [:] : [name: ""], on: route)
                 }
             }
@@ -774,8 +807,15 @@ struct SearchableBar: ViewModifier {
         content
             .searchable(text: text, prompt: Text(Self.prompt(node.text)))
             .onSubmit(of: .search) {
-                guard !node.action.isEmpty else { return }
-                host.perform(node.action, args: node.args, values: name.isEmpty ? [:] : [name: currentText], on: route)
+                if submission.submit(text: currentText, action: node.action, on: route) {
+                    host.perform(node.action, args: node.args, values: name.isEmpty ? [:] : [name: currentText], on: route)
+                }
+            }
+            .onChange(of: route) { _, nextRoute in
+                submission.sync(route: nextRoute)
+            }
+            .onChange(of: currentText) { _, nextText in
+                submission.sync(text: nextText, on: route)
             }
     }
 }
