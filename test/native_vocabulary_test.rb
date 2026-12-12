@@ -22,11 +22,15 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     input_labels: ["Save", "Save, Keep", "Save Changes, Store Draft"],
     custom_content: ["Author: Ada", "Updated: 12:30 PM", "Status:Open"],
     user_activity: ["com.example.view", "com.example.app.view-letter Night shift", "io.instantrecord.note_1 Draft #4"],
+    continue_user_activity: ["com.example.view open_handoff", "com.example.app.view-letter local:toggle opened"],
     transform: ["1 0 0 1 0 0", "1 0.2 0 1 12 -6.5", "-1 0 0 1 .5 1e2"],
     web_url: ["https://example.com", "http://example.com/notes/1?a=1"],
     curve: ["spring", "spring 0.4 0.2 delay 0.1", "ease-in 1", "default", "delay 1"], effects: ["fade", "fade bottom", "none"], stagger: ["3", "3 0.08"], matched: ["hero", "hero follow"],
     phases: ["scale 1; scale 1.1 opacity 0.8"], frames: ["0.1 scale 1.3; 0.2 scale 1"], shown: ["open", "tab 2", "tab !2"],
-    when: ["liked true zoom 1.3", "liked true zoom 1.3 else 0.9", "tab 1 color tint else muted"], gesture: ['{"kind":"drag"}', '{"kind":"swipe","props":{"edge":"top"}}'], key: %w[s return], none: [""]
+    when: ["liked true zoom 1.3", "liked true zoom 1.3 else 0.9", "tab 1 color tint else muted"], gesture: ['{"kind":"drag"}', '{"kind":"swipe","props":{"edge":"top"}}'], key: %w[s return],
+    hover: ["preview", "hover_in; hover_out", "local:set hovered true; local:set hovered false", "$hovered"],
+    key_press: ["return send", "escape cancel", "space local:toggle playing", "up move_up", "j next_item", "/ focus_search"],
+    none: [""]
   }.freeze
   BAD = {
     flag: ["yes"], number: ["", "12pt", "1_000", "nan", "."], whole: ["-1", "1.5"], text: [""], action: [""], color: ["", "reddish", "#12345"], colors: ["", "red reddish"],
@@ -39,11 +43,15 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     input_labels: ["", "   ", ",", ", ,", "Save, ", ", Save", "Save,,Keep"],
     custom_content: ["", "   ", "Author", ":", ": Value", "   : Value", "Author:", "Author:   "],
     user_activity: ["", "   ", "view", ".com.example", "com..example", "com.example.", "com.example/bad", " com.example.view", "com.example.view ", "com.-bad.view"],
+    continue_user_activity: ["", "   ", "com.example.view", "com.example.view   ", "view open", "com..example open", " com.example.view open", "com.example.view open "],
     transform: ["", "1 0 0 1", "1 0 0 1 0 0 0", "1 0 0 1 nan 0", "1 0 0 1 inf 0", "1 0 0 1 1e309 0", "1 0 0 1 a b"],
     web_url: ["", "   ", "/relative", "https://", "http:", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/a", " https://example.com ", "not a url"],
     curve: ["wobble", "spring fast", "spring 1 2 3", "spring delay", "spring delay -1"], effects: ["spin", "fade none"], stagger: ["x", "-1", "1 2 3"], matched: ["", "hero leads"],
     phases: ["scale 1", "scale; scale 1", "size 1; size 2"], frames: ["scale 1", "0.1", "-1 scale 2"], shown: [""],
-    when: ["", "liked true", "liked true zoom big", "liked true zoom 1 else big", "tab 1 color tint", "liked true font", "liked true shadow 3", "liked true gesture {}"], gesture: ["{}", "not json", "[1]", '{"kind":"swipe","props":{"edge":"left"}}', '{"kind":"drag","props":{"axis":"x"}}'], key: ["", "abc"], none: ["x"]
+    when: ["", "liked true", "liked true zoom big", "liked true zoom 1 else big", "tab 1 color tint", "liked true font", "liked true shadow 3", "liked true gesture {}"], gesture: ["{}", "not json", "[1]", '{"kind":"swipe","props":{"edge":"left"}}', '{"kind":"drag","props":{"axis":"x"}}'], key: ["", "abc"],
+    hover: ["", "   ", "$", "$a b", "$a;b", "; leave", "enter;", "enter;   ", "a; b; c", " preview", "preview "],
+    key_press: ["", "   ", "return", "return   ", "enter send", "ab send", " return send", "return send ", "\x01 send"],
+    none: ["x"]
   }.freeze
 
   # The good and bad values of one style.
@@ -218,6 +226,41 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_includes table, "| `transform` | six numbers (`a b c d tx ty`) for an affine transform |"
   end
 
+  test "on-hover, on-key-press and on-continue-user-activity are checked by the vocabulary" do
+    assert_nil Vocabulary.problem("on-hover", "preview")
+    assert_nil Vocabulary.problem("on-hover", "hover_in; hover_out")
+    assert_nil Vocabulary.problem("on-hover", "$hovered")
+    assert Vocabulary.problem("on-hover", "")
+    assert Vocabulary.problem("on-hover", "$")
+    assert Vocabulary.problem("on-hover", "$two words")
+    assert Vocabulary.problem("on-hover", "enter;")
+    assert Vocabulary.problem("on-hover", "; leave")
+    assert Vocabulary.problem("on-hover", "a; b; c")
+
+    assert_nil Vocabulary.problem("on-key-press", "return send")
+    assert_nil Vocabulary.problem("on-key-press", "escape cancel")
+    assert_nil Vocabulary.problem("on-key-press", "space local:toggle playing")
+    assert_nil Vocabulary.problem("on-key-press", "down select_next")
+    assert_nil Vocabulary.problem("on-key-press", "j next_item")
+    assert Vocabulary.problem("on-key-press", "")
+    assert Vocabulary.problem("on-key-press", "return")
+    assert Vocabulary.problem("on-key-press", "unknown send")
+    assert Vocabulary.problem("on-key-press", "ab send")
+
+    assert_nil Vocabulary.problem("on-continue-user-activity", "com.example.view open_handoff")
+    assert_nil Vocabulary.problem("on-continue-user-activity", "com.example.app.view-letter local:toggle opened")
+    assert Vocabulary.problem("on-continue-user-activity", "")
+    assert Vocabulary.problem("on-continue-user-activity", "com.example.view")
+    assert Vocabulary.problem("on-continue-user-activity", "com.example.view   ")
+    assert Vocabulary.problem("on-continue-user-activity", "singleword open")
+    assert Vocabulary.problem("on-continue-user-activity", "com..example open")
+
+    table = Vocabulary.table
+    assert_includes table, "| `on-hover` | an action's name, two with `;` between for enter and leave, or `$` and a local's name |"
+    assert_includes table, "| `on-key-press` | a key (one character or `return`, `escape`, `space`, `tab`, `delete`, `delete-forward`, `up`, `down`, `left`, `right`, `home`, `end`, `page-up`, `page-down`) and an action's name |"
+    assert_includes table, "| `on-continue-user-activity` | handles an incoming Handoff or Spotlight `NSUserActivity`: a reverse-DNS activity type (such as `com.example.view`) and an action's name |"
+  end
+
   test "the table and the Swift hold the same names" do
     assert_empty InstantRecord::Native::SdkAudit::Sources.new(ROOT).vocabulary
   end
@@ -234,6 +277,7 @@ class NativeVocabularyTest < ActiveSupport::TestCase
       "a container shape" => Vocabulary::CONTAINER_SHAPES,
       "a line height" => Vocabulary::LINE_HEIGHT_PRESETS + %w[multiple exact leading],
       "a border" => %w[rectangle],
+      "a key press" => Vocabulary::KEY_PRESS_KEYS,
       "when" => Vocabulary::SWAPPED
     }.flat_map { |name, list| list.map { |word| [name, word] } }
     assert_empty words.reject { |_, word| swift.include?("\"#{word}\"") }

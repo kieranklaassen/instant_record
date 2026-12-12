@@ -5,7 +5,7 @@ import SwiftUI
 /// Elements that bring a presentation, a gesture or a picker with them.
 struct MoreElementView: View {
     static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "alert", "popover", "empty", "group", "labeled", "web-link", "layers",
-                                     "shape", "gradient", "mesh", "clock", "table", "days", "paste", "reorder", "split", "fit", "controls", "form",
+                                     "shape", "gradient", "mesh", "clock", "table", "days", "paste", "reorder", "split", "split-navigation", "split-sidebar", "split-content", "split-detail", "fit", "controls", "form",
                                      "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit", "rename", "outline", "outline-branch"]
     let node: Node
     let route: Route
@@ -39,9 +39,10 @@ struct MoreElementView: View {
             .padding(10)
             .background(theme.fill ?? .gray.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         case "context": part("content").contextMenu { part("menu") }
-        case "confirm": Confirm(node: node, act: act)
-        case "alert": AlertButton(node: node, act: act)
+        case "confirm": Confirm(node: node, route: route, host: host, act: act)
+        case "alert": AlertButton(node: node, route: route, host: host, act: act)
         case "popover": Popover(label: node.text, image: node.prop("image")) { children }
+        case "split-sidebar", "split-content", "split-detail": splitColumn
         case "empty":
             ContentUnavailableView { Label(node.text, systemImage: Icons.symbol(node.prop("image"))) } description: { Text(node.prop("note")) } actions: { children }
         case "group": GroupBox(node.text) { VStack(alignment: .leading, spacing: 8) { children }.frame(maxWidth: .infinity, alignment: .leading) }
@@ -63,6 +64,7 @@ struct MoreElementView: View {
         case "paste": PasteButton(payloadType: String.self) { words in DispatchQueue.main.async { put(words.joined(separator: "\n")) } }
         case "reorder": Reorder(node: node, route: route, host: host)
         case "split": Split { part("primary") } secondary: { part("secondary") }
+        case "split-navigation": SplitNavigation(node: node, route: route, host: host)
         case "fit": ViewThatFits { children }
         case "controls": ControlGroup { children }
         case "form": Form { children }.formStyle(.grouped)
@@ -122,6 +124,16 @@ struct MoreElementView: View {
     // Glass that stands together is drawn together.
     @ViewBuilder private var glass: some View {
         if #available(iOS 26, macOS 26, *) { GlassEffectContainer { HStack(spacing: 12) { children } } } else { HStack(spacing: 12) { children } }
+    }
+
+    @ViewBuilder private var splitColumn: some View {
+        if node.children.isEmpty {
+            EmptyView()
+        } else if SplitNavigation.shouldUnwrapColumnChildren(node.children), let only = node.children.first {
+            NodeView(node: only, route: route, host: host)
+        } else {
+            VStack(alignment: .leading, spacing: 8) { children }
+        }
     }
 
     private func side(_ name: String) -> CGFloat? { amount(name) > 0 ? amount(name) : nil }
@@ -251,21 +263,71 @@ struct OutlineEntry: Identifiable, Equatable, Sendable {
     }
 }
 
+struct DialogSuppression: ViewModifier {
+    let key: String
+    let label: String
+    let route: Route
+    @ObservedObject var host: AppHost
+
+    nonisolated static func key(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    nonisolated static func label(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    @MainActor
+    static func isSuppressed(_ node: Node, on route: Route, host: AppHost) -> Bool {
+        guard let key = Self.key(node.prop("suppress")) else { return false }
+        return host.local(key, on: route) == "true"
+    }
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let key = Self.key(key) {
+            let suppressed = Binding<Bool>(
+                get: { host.local(key, on: route) == "true" },
+                set: { host.write($0 ? "true" : "false", to: key, on: route) }
+            )
+            if let custom = Self.label(label) {
+                content.dialogSuppressionToggle(custom, isSuppressed: suppressed)
+            } else {
+                content.dialogSuppressionToggle(isSuppressed: suppressed)
+            }
+        } else {
+            content
+        }
+    }
+}
+
 private struct Confirm: View {
     let node: Node
+    let route: Route
+    @ObservedObject var host: AppHost
     let act: () -> Void
     @State private var asking = false
     var body: some View {
         let role: ButtonRole? = node.prop("role") == "destructive" ? .destructive : nil
-        Button(role: role) { asking = true } label: { Text(node.text) }
+        Button(role: role) {
+            if DialogSuppression.isSuppressed(node, on: route, host: host) {
+                act()
+            } else {
+                asking = true
+            }
+        } label: { Text(node.text) }
             .confirmationDialog(node.prop("title"), isPresented: $asking, titleVisibility: .visible) {
                 Button(node.prop("yes"), role: role, action: act)
             } message: { if !node.prop("note").isEmpty { Text(node.prop("note")) } }
+            .modifier(DialogSuppression(key: node.prop("suppress"), label: node.prop("suppress_label"), route: route, host: host))
     }
 }
 
 struct AlertButton: View {
     let node: Node
+    let route: Route
+    @ObservedObject var host: AppHost
     let act: () -> Void
     @State private var asking = false
 
@@ -279,13 +341,295 @@ struct AlertButton: View {
 
     var body: some View {
         let buttonRole = Self.role(node.prop("role"))
-        Button(role: buttonRole) { asking = true } label: { Text(node.text) }
+        Button(role: buttonRole) {
+            if DialogSuppression.isSuppressed(node, on: route, host: host) {
+                act()
+            } else {
+                asking = true
+            }
+        } label: { Text(node.text) }
             .alert(node.prop("title"), isPresented: $asking) {
                 Button(node.prop("yes"), role: buttonRole, action: act)
                 Button(Self.cancelLabel(node.prop("cancel")), role: .cancel) {}
             } message: {
                 if !node.prop("note").isEmpty { Text(node.prop("note")) }
             }
+            .modifier(DialogSuppression(key: node.prop("suppress"), label: node.prop("suppress_label"), route: route, host: host))
+    }
+}
+
+private struct SplitNavigationConsumesHostPathKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var splitNavigationConsumesHostPath: Bool {
+        get { self[SplitNavigationConsumesHostPathKey.self] }
+        set { self[SplitNavigationConsumesHostPathKey.self] = newValue }
+    }
+}
+
+/// Tracks routes pushed inside a `SplitNavigation`'s detail stack and any
+/// navigable sidebar/content destinations so `AppHost` opens, draws, and
+/// cleans them up.
+@MainActor
+final class SplitTokens: ObservableObject {
+    final class StackEntry {
+        private(set) var routes: [Route] = []
+        var id: ObjectIdentifier { ObjectIdentifier(self) }
+
+        func record(_ routes: [Route], on host: AppHost, opening: Bool = true) {
+            self.routes = routes
+            host.visited(routes, in: id, opening: opening)
+        }
+
+        func clear(from host: AppHost) {
+            host.visited([], in: id)
+        }
+
+        func restore(to host: AppHost) {
+            if !routes.isEmpty {
+                host.visited(routes, in: id, opening: false)
+            }
+        }
+    }
+
+    final class DestinationTracker {
+        private var active: [(id: UUID, route: Route)] = []
+        var id: ObjectIdentifier { ObjectIdentifier(self) }
+        var routes: [Route] { active.map(\.route) }
+
+        func enter(_ token: UUID, route: Route, on host: AppHost, opening: Bool = true) {
+            if let existing = active.first(where: { $0.id == token }) {
+                if existing.route != route { replace(token, with: route, on: host) }
+                return
+            }
+            active.append((token, route))
+            host.visited(routes, in: id, opening: opening)
+        }
+
+        func replace(_ token: UUID, with route: Route, on host: AppHost) {
+            guard let index = active.firstIndex(where: { $0.id == token }) else {
+                enter(token, route: route, on: host)
+                return
+            }
+            guard active[index].route != route else { return }
+            active.remove(at: index)
+            host.visited(routes, in: id, opening: false)
+            active.append((token, route))
+            host.visited(routes, in: id)
+        }
+
+        func leave(_ token: UUID, on host: AppHost) {
+            let before = active.count
+            active.removeAll { $0.id == token }
+            guard active.count != before else { return }
+            host.visited(routes, in: id)
+        }
+
+        func clear(from host: AppHost) {
+            host.visited([], in: id)
+        }
+
+        func reset(from host: AppHost) {
+            active.removeAll()
+            host.visited([], in: id)
+        }
+
+        func restore(to host: AppHost) {
+            if !active.isEmpty {
+                host.visited(routes, in: id, opening: false)
+            }
+        }
+    }
+
+    let detail = StackEntry()
+    private var columns: [String: DestinationTracker] = [:]
+
+    func tracker(for column: String) -> DestinationTracker {
+        if let existing = columns[column] { return existing }
+        let created = DestinationTracker()
+        columns[column] = created
+        return created
+    }
+
+    func clearColumn(_ column: String, from host: AppHost) {
+        if let removed = columns.removeValue(forKey: column) {
+            removed.reset(from: host)
+        }
+    }
+
+    func clear(from host: AppHost) {
+        detail.clear(from: host)
+        for tracker in columns.values {
+            tracker.clear(from: host)
+        }
+    }
+
+    func restore(to host: AppHost) {
+        detail.restore(to: host)
+        for tracker in columns.values {
+            tracker.restore(to: host)
+        }
+    }
+}
+
+struct SplitColumnDestination: View {
+    let route: Route
+    let host: AppHost
+    let tracker: SplitTokens.DestinationTracker
+    @State private var token = UUID()
+    @State private var openedRoute: Route?
+
+    var body: some View {
+        PlaceView(route: route, host: host, site: host.site, views: host.views)
+            .modifier(ZoomArrival(route: route))
+            .onAppear {
+                tracker.enter(token, route: route, on: host, opening: openedRoute != route)
+                openedRoute = route
+            }
+            .onChange(of: route) { _, next in
+                openedRoute = next
+                tracker.replace(token, with: next, on: host)
+            }
+            .onDisappear { tracker.leave(token, on: host) }
+    }
+}
+
+struct SplitNavigation: View {
+    let node: Node
+    let route: Route
+    @ObservedObject var host: AppHost
+    @State private var visibility: NavigationSplitViewVisibility
+    @State private var compactColumn: NavigationSplitViewColumn
+    @State private var detailPath: [Route] = []
+    @StateObject private var tokens = SplitTokens()
+    @Environment(\.opens) private var outerOpens
+    @Environment(\.splitNavigationConsumesHostPath) private var consumesHostPath
+
+    init(node: Node, route: Route, host: AppHost) {
+        self.node = node
+        self.route = route
+        self.host = host
+        let initial = Self.visibility(node.prop("visibility"))
+        _visibility = State(initialValue: initial)
+        _compactColumn = State(initialValue: initial == .detailOnly ? .detail : .sidebar)
+    }
+
+    nonisolated static func visibility(_ raw: String) -> NavigationSplitViewVisibility {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "all": .all
+        case "double", "doubleColumn": .doubleColumn
+        case "detail", "detailOnly": .detailOnly
+        default: .automatic
+        }
+    }
+
+    nonisolated static func hasContentColumn(_ node: Node) -> Bool {
+        !node.children(of: "split-content").isEmpty
+    }
+
+    nonisolated static func isRoot(_ screen: Node?) -> Bool {
+        guard let screen else { return false }
+        let content = screen.children.filter { $0.kind != "toolbar" && $0.kind != "bottom" && $0.kind != "search-bar" }
+        guard content.count == 1 else { return false }
+        let first = content[0]
+        if first.kind == "split-navigation" { return true }
+        if first.kind == "navigation" {
+            let inner = first.children.filter { $0.kind != "toolbar" && $0.kind != "bottom" && $0.kind != "search-bar" }
+            return inner.count == 1 && inner[0].kind == "split-navigation"
+        }
+        return false
+    }
+
+    nonisolated static func shouldUnwrapColumnChildren(_ children: [Node]) -> Bool {
+        children.count == 1 && PageNodeView.fullBleed(children[0].kind)
+    }
+
+    private var columnOpens: Opens {
+        Opens(
+            push: { target in
+                compactColumn = .detail
+                detailPath.append(target)
+            },
+            sheet: outerOpens.sheet ?? { host.sheet = $0 },
+            replace: outerOpens.replace
+        )
+    }
+
+    var body: some View {
+        let hasContent = Self.hasContentColumn(node)
+        Group {
+            if hasContent {
+                NavigationSplitView(columnVisibility: $visibility, preferredCompactColumn: $compactColumn) {
+                    column("split-sidebar")
+                } content: {
+                    column("split-content")
+                } detail: {
+                    detailColumn
+                }
+            } else {
+                NavigationSplitView(columnVisibility: $visibility, preferredCompactColumn: $compactColumn) {
+                    column("split-sidebar")
+                } detail: {
+                    detailColumn
+                }
+            }
+        }
+        .environment(\.opens, columnOpens)
+        .onAppear { tokens.restore(to: host) }
+        .onDisappear { tokens.clear(from: host) }
+        .onChange(of: hasContent) { _, present in
+            if !present { tokens.clearColumn("split-content", from: host) }
+        }
+        .onChange(of: detailPath) { _, now in
+            tokens.detail.record(now, on: host)
+        }
+        .onChange(of: host.path, initial: true) { _, now in
+            guard consumesHostPath, !now.isEmpty else { return }
+            compactColumn = .detail
+            detailPath = now
+            tokens.detail.record(now, on: host, opening: false)
+            host.path = []
+        }
+        .onChange(of: node.prop("visibility")) { _, next in
+            let resolved = Self.visibility(next)
+            visibility = resolved
+            if resolved == .detailOnly { compactColumn = .detail }
+        }
+    }
+
+    @ViewBuilder private func columnContent(_ kind: String) -> some View {
+        let parts = node.children(of: kind)
+        if parts.isEmpty {
+            EmptyView()
+        } else if parts.count == 1 {
+            NodeView(node: parts[0], route: route, host: host)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Node.keyed(parts)) { NodeView(node: $0.node, route: route, host: host) }
+            }
+        }
+    }
+
+    private func column(_ kind: String) -> some View {
+        columnContent(kind)
+            .environment(\.splitNavigationConsumesHostPath, false)
+            .navigationDestination(for: Route.self) {
+                SplitColumnDestination(route: $0, host: host, tracker: tokens.tracker(for: kind))
+            }
+    }
+
+    private var detailColumn: some View {
+        NavigationStack(path: $detailPath) {
+            columnContent("split-detail")
+                .environment(\.splitNavigationConsumesHostPath, false)
+                .navigationDestination(for: Route.self) {
+                    PlaceView(route: $0, host: host, site: host.site, views: host.views)
+                        .modifier(ZoomArrival(route: $0))
+                }
+        }
+        .modifier(ZoomStack())
     }
 }
 

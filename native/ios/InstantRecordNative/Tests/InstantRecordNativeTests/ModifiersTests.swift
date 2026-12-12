@@ -383,6 +383,110 @@ final class ModifiersTests: XCTestCase {
         }
     }
 
+    // MARK: - hoverSpec & keyPress
+
+    func testHoverSpecParsesSingleEnterLeaveAndLocalShorthandAndDispatches() throws {
+        let single = try XCTUnwrap(Modified.hoverSpec("preview"))
+        XCTAssertEqual(single, Modified.HoverSpec(enter: "preview", leave: nil))
+        var fired: [String] = []
+        single.handle(hovering: true) { fired.append($0) }
+        single.handle(hovering: false) { fired.append($0) }
+        XCTAssertEqual(fired, ["preview"])
+
+        let pair = try XCTUnwrap(Modified.hoverSpec("  hover_in ;  hover_out  "))
+        XCTAssertEqual(pair, Modified.HoverSpec(enter: "hover_in", leave: "hover_out"))
+        fired = []
+        pair.handle(hovering: true) { fired.append($0) }
+        pair.handle(hovering: false) { fired.append($0) }
+        XCTAssertEqual(fired, ["hover_in", "hover_out"])
+
+        let local = try XCTUnwrap(Modified.hoverSpec("$hovered"))
+        XCTAssertEqual(local, Modified.HoverSpec(enter: "local:set hovered true", leave: "local:set hovered false"))
+        fired = []
+        local.handle(hovering: true) { fired.append($0) }
+        local.handle(hovering: false) { fired.append($0) }
+        XCTAssertEqual(fired, ["local:set hovered true", "local:set hovered false"])
+
+        for bad in ["", "   ", "$", "$a b", "$a;b", "; leave", "enter;", "enter;   ", "a; b; c"] {
+            XCTAssertNil(Modified.hoverSpec(bad), "Expected nil hoverSpec for \(bad)")
+        }
+    }
+
+    func testKeyPressParsesNamedKeysAndSingleCharsAndReturnsHandledOrIgnored() throws {
+        let named: [(String, KeyEquivalent)] = [
+            ("return", .return),
+            ("escape", .escape),
+            ("space", .space),
+            ("tab", .tab),
+            ("delete", .delete),
+            ("delete-forward", .deleteForward),
+            ("up", .upArrow),
+            ("down", .downArrow),
+            ("left", .leftArrow),
+            ("right", .rightArrow),
+            ("home", .home),
+            ("end", .end),
+            ("page-up", .pageUp),
+            ("page-down", .pageDown),
+        ]
+        for (token, expected) in named {
+            XCTAssertEqual(Modified.keyEquivalent(token), expected, "Key mismatch for \(token)")
+        }
+        XCTAssertEqual(Modified.keyEquivalent("j"), KeyEquivalent("j"))
+        XCTAssertEqual(Modified.keyEquivalent("/"), KeyEquivalent("/"))
+
+        let spec = try XCTUnwrap(Modified.keyPress("  return   local:toggle playing  "))
+        XCTAssertEqual(spec, Modified.KeyPressSpec(key: .return, action: "local:toggle playing"))
+
+        var fired: [String] = []
+        XCTAssertEqual(spec.handle(.return) { fired.append($0) }, .handled)
+        XCTAssertEqual(spec.handle(.escape) { fired.append($0) }, .ignored)
+        XCTAssertEqual(fired, ["local:toggle playing"])
+
+        let charSpec = try XCTUnwrap(Modified.keyPress("j next_item"))
+        XCTAssertEqual(charSpec.handle(KeyEquivalent("j")) { fired.append($0) }, .handled)
+        XCTAssertEqual(charSpec.handle(KeyEquivalent("k")) { fired.append($0) }, .ignored)
+        XCTAssertEqual(fired, ["local:toggle playing", "next_item"])
+
+        for bad in ["", "   ", "return", "return   ", "enter send", "ab send", "\u{0001} send", "\u{007F} send"] {
+            XCTAssertNil(Modified.keyPress(bad), "Expected nil keyPress for \(bad)")
+        }
+    }
+
+    func testKeyPressIgnoresCommandControlAndOptionModifiersWhileAllowingShiftAndNumericPad() throws {
+        let searchSpec = try XCTUnwrap(Modified.keyPress("s search"))
+        let helpSpec = try XCTUnwrap(Modified.keyPress("? help"))
+        let digitSpec = try XCTUnwrap(Modified.keyPress("1 select_first"))
+
+        var fired: [String] = []
+        XCTAssertEqual(searchSpec.handle(KeyEquivalent("s"), modifiers: .command) { fired.append($0) }, .ignored)
+        XCTAssertEqual(searchSpec.handle(KeyEquivalent("s"), modifiers: .control) { fired.append($0) }, .ignored)
+        XCTAssertEqual(searchSpec.handle(KeyEquivalent("s"), modifiers: .option) { fired.append($0) }, .ignored)
+        XCTAssertEqual(searchSpec.handle(KeyEquivalent("s"), modifiers: [.command, .shift]) { fired.append($0) }, .ignored)
+        XCTAssertEqual(searchSpec.handle(KeyEquivalent("s"), modifiers: [.control, .option]) { fired.append($0) }, .ignored)
+        XCTAssertEqual(fired, [])
+
+        XCTAssertEqual(searchSpec.handle(KeyEquivalent("s"), modifiers: []) { fired.append($0) }, .handled)
+        XCTAssertEqual(helpSpec.handle(KeyEquivalent("?"), modifiers: .shift) { fired.append($0) }, .handled)
+        XCTAssertEqual(digitSpec.handle(KeyEquivalent("1"), modifiers: .numericPad) { fired.append($0) }, .handled)
+        XCTAssertEqual(fired, ["search", "help", "select_first"])
+    }
+
+    func testContinueUserActivityParsesReverseDNSTypeAndActionAndRejectsInvalidInputs() {
+        XCTAssertEqual(
+            Modified.continueUserActivity("com.example.view open_handoff"),
+            Modified.ContinueUserActivitySpec(type: "com.example.view", action: "open_handoff")
+        )
+        XCTAssertEqual(
+            Modified.continueUserActivity("  io.instantrecord.note_1   local:toggle opened  "),
+            Modified.ContinueUserActivitySpec(type: "io.instantrecord.note_1", action: "local:toggle opened")
+        )
+
+        for bad in ["", "   ", "com.example.view", "com.example.view   ", "singleword open", "com..example open", "com.example/bad open"] {
+            XCTAssertNil(Modified.continueUserActivity(bad), "Expected nil continueUserActivity for \(bad)")
+        }
+    }
+
     // MARK: - Rendering edge cases
 
     func testModifiedBodyAppliesDetentsUnevenCornersMonospacedTextAndMasksSafely() {
@@ -803,6 +907,15 @@ final class ModifiersTests: XCTestCase {
         navigation-document file:///etc/passwd
         user-activity com.example.view Sample
         user-activity invalid
+        on-continue-user-activity com.example.view open_handoff
+        on-continue-user-activity invalid
+        on-hover preview
+        on-hover hover_in; hover_out
+        on-hover $hovered
+        on-hover $
+        on-key-press return send
+        on-key-press j next_item
+        on-key-press unknown send
         unknown-future-modifier whatever
         """)
 

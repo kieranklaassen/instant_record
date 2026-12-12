@@ -786,6 +786,52 @@ class NativeScreenTest < ActiveSupport::TestCase
     InstantRecord::Native::Vocabulary.unwatch
   end
 
+  test "split_navigation, dialog suppression, on-hover, on-key-press and on-continue-user-activity build their nodes cleanly" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        local_value "skip_delete", "false"
+        split_navigation(visibility: "all") do
+          split_sidebar { text "Boxes" }.styled("navigation-split-view-column-width", "- 240 -")
+          split_content { text "List" }
+          split_detail do
+            alert("Erase", title: "Erase all?", yes: "Erase", action: "erase", suppress: "skip_delete", suppress_label: "Don't ask again")
+            confirm("Delete", title: "Delete item?", yes: "Delete", action: "delete", suppress: "skip_delete")
+            text("Shortcut target")
+              .styled("focusable", "true automatic")
+              .styled("on-hover", "$hovered")
+              .styled("on-hover", "hover_in; hover_out")
+              .styled("on-key-press", "return open_selected")
+              .styled("on-key-press", "j next_item")
+              .styled("on-continue-user-activity", "com.example.letters.view open_handoff")
+          end
+        end
+        split_navigation do
+          split_sidebar { text "Only two" }
+          split_detail { text "Columns" }
+        end
+      end
+    end
+
+    three_col, two_col = screen.new.render.children
+    sidebar, content, detail = three_col.children
+    suppressed_alert, suppressed_confirm, target = detail.children
+
+    assert_empty told
+    assert_equal ["split-navigation", { "visibility" => "all" }], [three_col.kind, three_col.props]
+    assert_equal ["split-sidebar", { "with" => "navigation-split-view-column-width - 240 -" }], [sidebar.kind, sidebar.props]
+    assert_equal ["split-content", "List"], [content.kind, content.children.sole.text]
+    assert_equal ["split-navigation", {}], [two_col.kind, two_col.props]
+    assert_equal %w[split-sidebar split-detail], two_col.children.map(&:kind)
+
+    assert_equal({ "title" => "Erase all?", "yes" => "Erase", "suppress" => "skip_delete", "suppress_label" => "Don't ask again" }, suppressed_alert.props)
+    assert_equal({ "title" => "Delete item?", "yes" => "Delete", "suppress" => "skip_delete" }, suppressed_confirm.props)
+    assert_equal "focusable true automatic\non-hover $hovered\non-hover hover_in; hover_out\non-key-press return open_selected\non-key-press j next_item\non-continue-user-activity com.example.letters.view open_handoff", target.props["with"]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
+
   test "Node#json and Node.quote handle empty, plain, escaped, C0 control and multi-byte UTF-8 strings" do
     c0_all = (0..0x1f).map(&:chr).join
     plain = "Plain ASCII 123 / <> & 'ok'"

@@ -101,6 +101,8 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `on-appear` | an action's name |
 | `on-disappear` | an action's name |
 | `on-rename` | an action's name |
+| `on-hover` | an action's name, two with `;` between for enter and leave, or `$` and a local's name |
+| `on-key-press` | a key (one character or `return`, `escape`, `space`, `tab`, `delete`, `delete-forward`, `up`, `down`, `left`, `right`, `home`, `end`, `page-up`, `page-down`) and an action's name |
 | `button` | `glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before): `prominent`, `bordered`, `plain`, `glass`, `glass-prominent`, `borderless` |
 | `size` | `mini`, `small`, `large`, `extraLarge`, `regular` |
 | `disabled` | nothing, `true` or `false` |
@@ -182,6 +184,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `draggable` | words |
 | `navigation-document` | on `navigation`, the document URL for sharing and drag-and-drop: an `http` or `https` URL |
 | `user-activity` | advertises an `NSUserActivity` for Handoff while on show: a reverse-DNS activity type (such as `com.example.view`), with an optional title after a space |
+| `on-continue-user-activity` | handles an incoming Handoff or Spotlight `NSUserActivity`: a reverse-DNS activity type (such as `com.example.view`) and an action's name |
 | `subtitle` | on `navigation`, from iOS 26 (macOS 11): words |
 | `scheme` | `dark`, `light` |
 | `safe` | no value |

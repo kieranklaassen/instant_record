@@ -37,6 +37,10 @@ public struct AppView: View {
             AppBanners(host: host, theme: theme)
             if let tabs = RootTabs.of(host.screens[host.root]) {
                 RootTabs(host: host, tabs: tabs).id(host.root)
+            } else if SplitNavigation.isRoot(host.screens[host.root]) {
+                ScreenView(route: host.root, host: host, first: true, waiting: waiting)
+                    .id(host.root)
+                    .environment(\.splitNavigationConsumesHostPath, true)
             } else {
                 NavigationStack(path: $host.path) {
                     // A first screen put in another's place starts afresh.
@@ -524,7 +528,7 @@ private struct OtherNodeView: View {
 
 // The screen itself, or its navigation: content, with a title and bar
 // buttons when it names them, and a bar pinned under it when it has one.
-private struct PageNodeView: View {
+struct PageNodeView: View {
     let node: Node
     let context: RenderContext
     private var theme: Theme { context.theme }
@@ -576,9 +580,9 @@ private struct PageNodeView: View {
         ForEach(items) { NodeBodyView(node: $0.node, context: context) }
     }
 
-    private static func fullBleed(_ kind: String) -> Bool {
+    nonisolated static func fullBleed(_ kind: String) -> Bool {
         switch kind {
-        case "list", "navigation", "swift", "web", "scroll", "split", "form", "empty": true
+        case "list", "navigation", "swift", "web", "scroll", "split", "split-navigation", "form", "empty": true
         default: false
         }
     }

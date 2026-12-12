@@ -348,6 +348,11 @@ struct Modified: ViewModifier {
         let title: String?
     }
 
+    struct ContinueUserActivitySpec: Equatable, Sendable {
+        let type: String
+        let action: String
+    }
+
     nonisolated static func userActivity(_ raw: String) -> UserActivitySpec? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -357,6 +362,18 @@ struct Modified: ViewModifier {
         guard isReverseDNS(type) else { return nil }
         let title = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
         return UserActivitySpec(type: type, title: title.isEmpty ? nil : title)
+    }
+
+    nonisolated static func continueUserActivity(_ raw: String) -> ContinueUserActivitySpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+        guard parts.count == 2 else { return nil }
+        let type = String(parts[0])
+        guard isReverseDNS(type) else { return nil }
+        let action = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !action.isEmpty else { return nil }
+        return ContinueUserActivitySpec(type: type, action: action)
     }
 
     private nonisolated static func isReverseDNS(_ value: String) -> Bool {
@@ -378,6 +395,87 @@ struct Modified: ViewModifier {
               let tx = Self.number(parts[4]),
               let ty = Self.number(parts[5]) else { return nil }
         return CGAffineTransform(a: a, b: b, c: c, d: d, tx: tx, ty: ty)
+    }
+
+    struct HoverSpec: Equatable, Sendable {
+        let enter: String
+        let leave: String?
+
+        nonisolated func handle(hovering: Bool, perform: (String) -> Void) {
+            if hovering {
+                perform(enter)
+            } else if let leave {
+                perform(leave)
+            }
+        }
+    }
+
+    nonisolated static func hoverSpec(_ raw: String) -> HoverSpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("$") {
+            let local = String(trimmed.dropFirst())
+            guard !local.isEmpty, !local.contains(where: \.isWhitespace), !local.contains(";") else { return nil }
+            return HoverSpec(enter: "local:set \(local) true", leave: "local:set \(local) false")
+        }
+        let parts = trimmed.split(separator: ";", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
+        let enter = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !enter.isEmpty else { return nil }
+        if parts.count == 1 {
+            return HoverSpec(enter: enter, leave: nil)
+        }
+        let leave = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !leave.isEmpty else { return nil }
+        return HoverSpec(enter: enter, leave: leave)
+    }
+
+    struct KeyPressSpec: Equatable, Sendable {
+        let key: KeyEquivalent
+        let action: String
+
+        nonisolated func handle(_ pressed: KeyEquivalent, modifiers: EventModifiers = [], perform: (String) -> Void) -> KeyPress.Result {
+            guard pressed == key, modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
+            perform(action)
+            return .handled
+        }
+    }
+
+    nonisolated static func keyEquivalent(_ raw: String) -> KeyEquivalent? {
+        switch raw {
+        case "return": return .return
+        case "escape": return .escape
+        case "space": return .space
+        case "tab": return .tab
+        case "delete": return .delete
+        case "delete-forward": return .deleteForward
+        case "up": return .upArrow
+        case "down": return .downArrow
+        case "left": return .leftArrow
+        case "right": return .rightArrow
+        case "home": return .home
+        case "end": return .end
+        case "page-up": return .pageUp
+        case "page-down": return .pageDown
+        default:
+            guard raw.count == 1,
+                  let char = raw.first,
+                  !char.isWhitespace,
+                  !char.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+                return nil
+            }
+            return KeyEquivalent(char)
+        }
+    }
+
+    nonisolated static func keyPress(_ raw: String) -> KeyPressSpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+        guard parts.count == 2, let key = keyEquivalent(String(parts[0])) else { return nil }
+        let action = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !action.isEmpty else { return nil }
+        return KeyPressSpec(key: key, action: action)
     }
 
     nonisolated static func navigationDocumentURL(_ raw: String) -> URL? {
@@ -1155,6 +1253,22 @@ private struct RareStyleStep: ViewModifier {
         case "on-appear": if let action = Modified.actionName(value) { view.onAppear { act(action) } } else { view }
         case "on-disappear": if let action = Modified.actionName(value) { view.onDisappear { act(action) } } else { view }
         case "on-rename": if let action = Modified.actionName(value) { view.renameAction { act(action) } } else { view }
+        case "on-hover":
+            if let spec = Modified.hoverSpec(value) {
+                view.onHover { hovering in
+                    spec.handle(hovering: hovering, perform: act)
+                }
+            } else {
+                view
+            }
+        case "on-key-press":
+            if let spec = Modified.keyPress(value) {
+                view.onKeyPress(keys: [spec.key]) { press in
+                    spec.handle(press.key, modifiers: press.modifiers, perform: act)
+                }
+            } else {
+                view
+            }
         case "button": button(view, value)
         case "size": view.controlSize(Modified.controlSize(value))
         case "symbol": view.modifier(ReducedSymbolEffect(value: value))
@@ -1193,6 +1307,14 @@ private struct RareStyleStep: ViewModifier {
                 let title = spec.title
                 view.userActivity(spec.type) { activity in
                     activity.title = title
+                }
+            } else {
+                view
+            }
+        case "on-continue-user-activity":
+            if let spec = Modified.continueUserActivity(value) {
+                view.onContinueUserActivity(spec.type) { _ in
+                    act(spec.action)
                 }
             } else {
                 view

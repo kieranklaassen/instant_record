@@ -47,9 +47,9 @@ end
 | `chart` with `point`, `map_view` with `pin` | a chart, a map |
 | `scroll` (with optional `to:` target id), `grid`, `card`, `pages`, `disclosure`, `outline` with `outline_branch` | arrangements outside a list |
 | `secure_field`, `text_editor`, `search_field`, `days_picker`, `star_rating`, `photo_picker`, `signature_pad`, `paste_button`, `copy_button` | more controls |
-| `confirm`, `alert`, `popover`, `context_menu` with `held_content` and `held_menu`, `reorderable` | asking, alerting, showing, holding, dragging |
+| `confirm`, `alert` (with optional `suppress:` local and `suppress_label:`), `popover`, `context_menu` with `held_content` and `held_menu`, `reorderable` | asking, alerting, showing, holding, dragging |
 | `empty_state`, `notice_banner`, `skeleton`, `chip`, `avatar_image`, `qr_code`, `audio_player`, `clock_text`, `countdown`, `labeled_value`, `web_link` | small ready-made parts |
-| `group_box`, `settings_form`, `control_group`, `layers`, `data_table` with `table_line`, `two_panes`, `first_that_fits`, `shape_view`, `gradient`, `mesh_gradient` | more arrangements (`shape_view "concentric"` from iOS 26, `mesh_gradient` from iOS 18, `two_panes` `ArrangementView` from iOS 27.1; each falls back cleanly before) |
+| `group_box`, `settings_form`, `control_group`, `layers`, `data_table` with `table_line`, `two_panes`, `split_navigation` (with `split_sidebar`, optional `split_content`, and `split_detail`), `first_that_fits`, `shape_view`, `gradient`, `mesh_gradient` | more arrangements (`shape_view "concentric"` from iOS 26, `mesh_gradient` from iOS 18, `two_panes` `ArrangementView` from iOS 27.1; each falls back cleanly before) |
 | `write_standing` | [how a record's write stands](../guides/write-status.md), with Amend, Retry and Let go |
 | `glass_group` | things `styled("glass")`, drawn as one piece of glass from iOS 26 |
 | `local_value`, `local_text`, `carousel`, `carousel_dots`, `drag_order` | [state the view keeps](motion.md#local-state), pages and an order under a finger |
@@ -94,11 +94,14 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `dismiss-keyboard` | `interactively`, `immediately`, `never` |
 | `draggable` | the text a drag carries |
 | `on-appear`, `on-disappear`, `on-rename` | an action performed when the view appears, disappears, or a `rename_button` fires |
+| `on-hover` | an action on pointer enter, two separated by `;` for enter and leave, or `$local` to track hover state in a local |
+| `on-key-press` | a key (`return`, `escape`, `space`, `tab`, `delete`, `up`, `down`, `left`, `right`, or one character) and an action (pair with `styled("focusable", "true automatic")` on non-interactive views) |
 | `input-labels` | comma-separated spoken names for Voice Control |
 | `custom-content` | `Label: Value` detail VoiceOver reads on demand |
 | `transform` | six numbers (`a b c d tx ty`) for a 2D affine transform |
 | `navigation-document` | on `navigation`, an `http` or `https` URL for sharing and drag-and-drop |
 | `user-activity` | a reverse-DNS `NSUserActivity` type with an optional title after a space |
+| `on-continue-user-activity` | a reverse-DNS `NSUserActivity` type and an action to run when continuing an incoming activity |
 | `subtitle` | on `navigation`, the words under its title, from iOS 26 |
 
 ## Where a link goes

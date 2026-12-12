@@ -334,8 +334,9 @@ final class MoreElementsTests: XCTestCase {
                 node("menu", children: [node("button", text: "Delete", action: "del")]),
             ]),
             node("confirm", text: "Delete", action: "del", props: ["title": "Sure?", "yes": "Yes", "note": "Cannot undo", "role": "destructive"]),
+            node("confirm", text: "Quiet Delete", action: "del", props: ["title": "Sure?", "yes": "Yes", "suppress": "skip_delete", "suppress_label": "Don't ask again"]),
             node("alert", text: "Erase", action: "erase", props: ["title": "Erase all?", "yes": "Erase", "note": "Cannot be undone", "role": "destructive", "cancel": "Keep"]),
-            node("alert", text: "Reset", action: "reset", props: ["title": "Reset?", "yes": "Reset"]),
+            node("alert", text: "Reset", action: "reset", props: ["title": "Reset?", "yes": "Reset", "suppress": "skip_reset"]),
             node("popover", text: "Info", props: ["image": "info.circle"], children: [node("text", text: "Details")]),
             node("popover", text: "Plain", children: [node("text", text: "Details")]),
             node("empty", text: "Nothing here", props: ["image": "inbox", "note": "All caught up"], children: [node("button", text: "Reload", action: "reload")]),
@@ -376,6 +377,19 @@ final class MoreElementsTests: XCTestCase {
                 node("primary", children: [node("text", text: "Left")]),
                 node("secondary", children: [node("text", text: "Right")]),
             ]),
+            node("split-navigation", props: ["visibility": "all"], children: [
+                node("split-sidebar", children: [node("text", text: "Sidebar")]),
+                node("split-content", children: [node("text", text: "Middle")]),
+                node("split-detail", children: [node("text", text: "Detail")]),
+            ]),
+            node("split-navigation", children: [
+                node("split-sidebar", children: [node("text", text: "Two Sidebar")]),
+                node("split-detail", children: [node("text", text: "Two Detail")]),
+            ]),
+            node("split-navigation"),
+            node("split-sidebar", children: [node("text", text: "Standalone Sidebar")]),
+            node("split-content", children: [node("text", text: "Standalone Content")]),
+            node("split-detail", children: [node("text", text: "Standalone Detail")]),
             node("fit", children: [node("text", text: "Long version"), node("text", text: "Short")]),
             node("controls", children: [node("button", text: "One", action: "a"), node("button", text: "Two", action: "b")]),
             node("form", children: [node("text", text: "Setting")]),
@@ -579,6 +593,504 @@ final class MoreElementsTests: XCTestCase {
         )
         defer { listWindow.orderOut(nil) }
         XCTAssertGreaterThan(listHosting.fittingSize.height, 0)
+    }
+
+    @MainActor
+    func testSplitNavigationAndDialogSuppressionHostSafelyInWindow() {
+        let host = makeHost()
+        let route = Route("split")
+        host.locals.of(route).declare("skip_delete true")
+
+        let split3 = node("split-navigation", props: ["visibility": "all"], children: [
+            node("split-sidebar", props: ["with": "navigation-split-view-column-width - 180 -"], children: [node("text", text: "Sidebar")]),
+            node("split-content", children: [node("text", text: "Middle")]),
+            node("split-detail", children: [
+                node("alert", text: "Erase", action: "erase", props: ["title": "Erase?", "yes": "Erase", "suppress": "skip_delete", "suppress_label": "Don't ask again"]),
+                node("confirm", text: "Delete", action: "delete", props: ["title": "Delete?", "yes": "Delete", "suppress": "skip_delete"]),
+            ]),
+        ])
+
+        let (window, hosting) = hostInWindow(
+            MoreElementView(node: split3, route: route, host: host),
+            width: 640,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+        XCTAssertGreaterThan(hosting.fittingSize.width, 0)
+
+        let split2 = node("split-navigation", props: ["visibility": "double"], children: [
+            node("split-sidebar", children: [node("text", text: "Sidebar")]),
+            node("split-detail", children: [node("text", text: "Detail")]),
+        ])
+        let (window2, hosting2) = hostInWindow(
+            MoreElementView(node: split2, route: route, host: host),
+            width: 480,
+            height: 280,
+            fixedHeight: true
+        )
+        defer { window2.orderOut(nil) }
+        XCTAssertGreaterThan(hosting2.fittingSize.width, 0)
+    }
+    #endif
+
+    // MARK: - SplitNavigation & DialogSuppression Helpers
+
+    @MainActor
+    func testSplitNavigationAndDialogSuppressionHelpers() {
+        XCTAssertEqual(SplitNavigation.visibility(""), .automatic)
+        XCTAssertEqual(SplitNavigation.visibility("automatic"), .automatic)
+        XCTAssertEqual(SplitNavigation.visibility("all"), .all)
+        XCTAssertEqual(SplitNavigation.visibility("  double  "), .doubleColumn)
+        XCTAssertEqual(SplitNavigation.visibility("doubleColumn"), .doubleColumn)
+        XCTAssertEqual(SplitNavigation.visibility("detail"), .detailOnly)
+        XCTAssertEqual(SplitNavigation.visibility("detailOnly"), .detailOnly)
+        XCTAssertEqual(SplitNavigation.visibility("unknown"), .automatic)
+
+        let twoCol = node("split-navigation", children: [
+            node("split-sidebar", children: [node("text", text: "Side")]),
+            node("split-detail", children: [node("text", text: "Detail")]),
+        ])
+        let threeCol = node("split-navigation", children: [
+            node("split-sidebar", children: [node("text", text: "Side")]),
+            node("split-content", children: [node("text", text: "Middle")]),
+            node("split-detail", children: [node("text", text: "Detail")]),
+        ])
+        XCTAssertFalse(SplitNavigation.hasContentColumn(twoCol))
+        XCTAssertTrue(SplitNavigation.hasContentColumn(threeCol))
+
+        XCTAssertEqual(DialogSuppression.key("skip_delete"), "skip_delete")
+        XCTAssertEqual(DialogSuppression.key("  skip_delete  "), "skip_delete")
+        XCTAssertNil(DialogSuppression.key(""))
+        XCTAssertNil(DialogSuppression.key("  \n "))
+        XCTAssertEqual(DialogSuppression.label("Don't ask again"), "Don't ask again")
+        XCTAssertNil(DialogSuppression.label(""))
+        XCTAssertNil(DialogSuppression.label("   "))
+
+        let host = makeHost()
+        let route = Route("alerts")
+        let unsuppressed = node("alert", text: "Erase", action: "erase", props: ["title": "Erase?", "yes": "Erase"])
+        let suppressible = node("alert", text: "Erase", action: "erase", props: ["title": "Erase?", "yes": "Erase", "suppress": "skip_erase"])
+        XCTAssertFalse(DialogSuppression.isSuppressed(unsuppressed, on: route, host: host))
+        XCTAssertFalse(DialogSuppression.isSuppressed(suppressible, on: route, host: host))
+
+        host.write("true", to: "skip_erase", on: route, moving: false)
+        XCTAssertFalse(DialogSuppression.isSuppressed(unsuppressed, on: route, host: host))
+        XCTAssertTrue(DialogSuppression.isSuppressed(suppressible, on: route, host: host))
+
+        host.write("false", to: "skip_erase", on: route, moving: false)
+        XCTAssertFalse(DialogSuppression.isSuppressed(suppressible, on: route, host: host))
+
+        // F5: single full-bleed column child stays unwrapped; multiple or non-full-bleed children wrap in VStack.
+        XCTAssertFalse(SplitNavigation.shouldUnwrapColumnChildren([]))
+        for fullBleedKind in ["list", "scroll", "form", "empty", "navigation", "split", "split-navigation", "swift", "web"] {
+            XCTAssertTrue(SplitNavigation.shouldUnwrapColumnChildren([node(fullBleedKind)]), "Single \(fullBleedKind) should remain unwrapped")
+        }
+        XCTAssertFalse(SplitNavigation.shouldUnwrapColumnChildren([node("text", text: "Single")]))
+        XCTAssertFalse(SplitNavigation.shouldUnwrapColumnChildren([node("text", text: "One"), node("text", text: "Two")]))
+        XCTAssertFalse(SplitNavigation.shouldUnwrapColumnChildren([node("list"), node("text", text: "Footer")]))
+    }
+
+    #if os(macOS)
+    private final class SplitScreenEngine: Engine {
+        private let base = FakeEngine()
+        private let lock = NSLock()
+        private var screens: [String: String] = [:]
+
+        var calls: [String] {
+            get { base.calls }
+            set { base.calls = newValue }
+        }
+
+        func serve(_ screen: String, json: String) {
+            lock.withLock { screens[screen] = json }
+        }
+
+        func boot(database: String) -> Bool { base.boot(database: database) }
+        func open(database: String) -> Bool { base.open(database: database) }
+        func notice() -> String { base.notice() }
+        func error() -> String { base.error() }
+        func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+
+        func call(_ entry: String, _ input: String) -> String? {
+            let fallback = base.call(entry, input)
+            guard entry == "render",
+                  let object = (try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? [String: Any],
+                  let screen = object["screen"] as? String,
+                  let custom = lock.withLock({ screens[screen] }) else {
+                return fallback
+            }
+            return custom
+        }
+    }
+
+    private struct SplitOpensProbe: View {
+        @Environment(\.opens) private var opens
+        let capture: (Opens) -> Void
+
+        var body: some View {
+            Color.clear
+                .frame(width: 10, height: 10)
+                .onAppear { capture(opens) }
+                .task { capture(opens) }
+        }
+    }
+
+    private struct SplitDismissProbe: View {
+        @Environment(\.dismiss) private var dismiss
+        let capture: (@escaping @MainActor () -> Void) -> Void
+
+        var body: some View {
+            Color.clear
+                .frame(width: 10, height: 10)
+                .onAppear { capture { dismiss() } }
+        }
+    }
+
+    private static func jsonNode(
+        _ kind: String,
+        text: String = "",
+        props: [String: String] = [:],
+        _ children: [String] = []
+    ) -> String {
+        let encodedProps = String(decoding: (try? JSONSerialization.data(withJSONObject: props, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
+        let quoted = [kind, text].map {
+            String(decoding: (try? JSONSerialization.data(withJSONObject: [$0])) ?? Data(), as: UTF8.self).dropFirst().dropLast()
+        }
+        return "{\"kind\":\(quoted[0]),\"id\":\"\",\"text\":\(quoted[1]),\"action\":\"\",\"params\":{},\"args\":{},\"props\":\(encodedProps),\"children\":[\(children.joined(separator: ","))]}"
+    }
+
+    private static func splitScreenJSON(
+        sidebarProbe: String? = nil,
+        contentProbe: String? = nil,
+        detailProbe: String? = nil
+    ) -> String {
+        let sidebarChild = sidebarProbe.map { [jsonNode("swift", text: $0)] } ?? [jsonNode("text", text: "Sidebar")]
+        let detailChild = detailProbe.map { [jsonNode("swift", text: $0)] } ?? [jsonNode("text", text: "Detail")]
+        var columns = [jsonNode("split-sidebar", sidebarChild)]
+        if let contentProbe {
+            columns.append(jsonNode("split-content", [jsonNode("swift", text: contentProbe)]))
+        }
+        columns.append(jsonNode("split-detail", detailChild))
+        return jsonNode("screen", [
+            jsonNode("split-navigation", props: ["visibility": "all"], columns),
+        ])
+    }
+
+    @MainActor
+    private func makeSplitHost(engine: SplitScreenEngine, views: Screens = Screens(), root: Route = Route("home")) -> AppHost {
+        AppHost(
+            engine: engine,
+            root: root,
+            views: views,
+            store: { route in AppHost.Store(database: "/tmp/\(route.screen).sqlite3", endpoint: "http://example.test/\(route.screen)") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+    }
+
+    @MainActor
+    private func pump(_ host: AppHost, rounds: Int = 6) {
+        for _ in 0..<rounds {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            host.settle()
+        }
+    }
+
+    @MainActor
+    func testSplitNavigationPushesPopAndDisappearTrackVisitedRoutesAndOpenActions() throws {
+        let engine = SplitScreenEngine()
+        engine.serve("home", json: Self.splitScreenJSON(sidebarProbe: "SidebarProbe", detailProbe: "DetailProbe"))
+        engine.serve("thread", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Thread"], [Self.jsonNode("swift", text: "DismissProbe")]),
+        ]))
+        engine.serve("other", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Other"], [Self.jsonNode("text", text: "Plain")]),
+        ]))
+
+        var sidebarOpens: Opens?
+        var detailOpens: Opens?
+        var dismissDestination: (@MainActor () -> Void)?
+        var views = Screens()
+        views.register("SidebarProbe") { _, _ in SplitOpensProbe { sidebarOpens = $0 } }
+        views.register("DetailProbe") { _, _ in SplitOpensProbe { detailOpens = $0 } }
+        views.register("DismissProbe") { _, _ in SplitDismissProbe { dismissDestination = $0 } }
+
+        let host = makeSplitHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+
+        let (window, _) = hostInWindow(AppView(host: host), width: 640, height: 420, fixedHeight: true)
+        defer { window.orderOut(nil) }
+        pump(host)
+
+        let pushedFromDetail = Route("thread", ["id": "1"])
+        let detail = try XCTUnwrap(detailOpens, "detail column should expose overridden Opens")
+        engine.calls = []
+        try XCTUnwrap(detail.push)(pushedFromDetail)
+        pump(host)
+
+        XCTAssertNotNil(host.screens[pushedFromDetail], "pushing from detail must register and draw the route")
+        XCTAssertTrue(engine.calls.contains("action thread id=1 open"), "pushing must invoke open: \(engine.calls)")
+        XCTAssertEqual([], host.path, "SplitNavigation push must stay inside its managed column stack")
+
+        // Sheet opening continues to work through preserved outer Opens.
+        let compose = Route("compose")
+        try XCTUnwrap(detail.sheet)(compose)
+        pump(host)
+        XCTAssertEqual(compose, host.sheet)
+        host.sheet = nil
+        pump(host)
+
+        // Popping via dismiss clears the visited route from AppHost.
+        let pop = try XCTUnwrap(dismissDestination, "pushed destination should mount DismissProbe")
+        pop()
+        pump(host, rounds: 8)
+        XCTAssertNil(host.screens[pushedFromDetail], "popping from SplitNavigation must evict visited route")
+
+        // Pushing from sidebar also opens and registers in the detail stack, then clears on disappear.
+        let pushedFromSidebar = Route("thread", ["id": "2"])
+        let sidebar = try XCTUnwrap(sidebarOpens, "sidebar column should expose overridden Opens")
+        engine.calls = []
+        try XCTUnwrap(sidebar.push)(pushedFromSidebar)
+        pump(host)
+        XCTAssertNotNil(host.screens[pushedFromSidebar])
+        XCTAssertTrue(engine.calls.contains("action thread id=2 open"), "sidebar push must invoke open: \(engine.calls)")
+
+        host.replace(with: Route("other"))
+        pump(host, rounds: 8)
+        engine.calls = []
+        host.perform("ping", on: host.root)
+        pump(host)
+        XCTAssertNil(host.screens[pushedFromSidebar], "replacing root split-navigation must clear visited routes on disappear")
+        XCTAssertFalse(engine.calls.contains("render thread id=2"), "evicted split route must stop rendering: \(engine.calls)")
+    }
+
+    @MainActor
+    func testRootSplitNavigationAbsorbsDeepLinksAndInitialHostPath() throws {
+        let engine = SplitScreenEngine()
+        engine.serve("home", json: Self.splitScreenJSON(detailProbe: "DetailProbe"))
+
+        var views = Screens()
+        views.register("DetailProbe") { _, _ in Text("Detail") }
+
+        // Initial non-empty host.path is absorbed on mount.
+        let initialHost = makeSplitHost(engine: engine, views: views)
+        initialHost.start()
+        initialHost.settle()
+
+        let initialLink = Route("thread", ["id": "42"])
+        initialHost.go(to: initialLink)
+        XCTAssertEqual([initialLink], initialHost.path)
+
+        let (initialWindow, _) = hostInWindow(AppView(host: initialHost), width: 640, height: 420, fixedHeight: true)
+        defer { initialWindow.orderOut(nil) }
+        pump(initialHost)
+
+        XCTAssertEqual([], initialHost.path, "root split-navigation must absorb initial host.path")
+        XCTAssertNotNil(initialHost.screens[initialLink], "absorbed initial deep link must stay drawn")
+
+        // Subsequent deep link while mounted absorbs host.path and fires open with from=link once.
+        let liveLink = Route("thread", ["id": "99"])
+        engine.calls = []
+        initialHost.go(to: liveLink)
+        pump(initialHost)
+
+        XCTAssertEqual([], initialHost.path)
+        XCTAssertNotNil(initialHost.screens[liveLink])
+        XCTAssertNil(initialHost.screens[initialLink], "replacing detail path with deep link evicts previous route")
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action thread id=99 open") }, ["action thread id=99 open from=link"])
+    }
+
+    @MainActor
+    func testSplitTokensAndDestinationTrackerManageLifecycleAndPreserveOuterReplace() {
+        let engine = SplitScreenEngine()
+        let host = makeSplitHost(engine: engine)
+        host.start()
+        host.settle()
+
+        let tokens = SplitTokens()
+        let first = Route("thread", ["id": "10"])
+        let second = Route("thread", ["id": "11"])
+        let tracker = tokens.tracker(for: "split-sidebar")
+        let instance = UUID()
+
+        engine.calls = []
+        tracker.enter(instance, route: first, on: host)
+        host.settle()
+        XCTAssertNotNil(host.screens[first])
+        XCTAssertTrue(engine.calls.contains("action thread id=10 open"), "\(engine.calls)")
+
+        engine.calls = []
+        tracker.replace(instance, with: second, on: host)
+        host.settle()
+        XCTAssertNil(host.screens[first])
+        XCTAssertNotNil(host.screens[second])
+        XCTAssertTrue(engine.calls.contains("action thread id=11 open"), "\(engine.calls)")
+
+        tracker.leave(instance, on: host)
+        host.settle()
+        XCTAssertNil(host.screens[second])
+
+        // Re-entering with opening: false restores host.screens without re-firing open.
+        engine.calls = []
+        tracker.enter(instance, route: second, on: host, opening: false)
+        host.settle()
+        XCTAssertNotNil(host.screens[second])
+        XCTAssertFalse(engine.calls.contains("action thread id=11 open"), "\(engine.calls)")
+
+        tracker.leave(instance, on: host)
+        host.settle()
+        XCTAssertNil(host.screens[second])
+
+        // Live SplitColumnDestination re-appearing after onDisappear (e.g. tab switch)
+        // restores host.screens without re-firing perform("open").
+        final class TabDriver: ObservableObject {
+            @Published var route: Route
+            @Published var tab = 0
+
+            init(route: Route) { self.route = route }
+        }
+        struct TabbedDestinationHost: View {
+            @ObservedObject var driver: TabDriver
+            let host: AppHost
+            let tracker: SplitTokens.DestinationTracker
+
+            var body: some View {
+                TabView(selection: $driver.tab) {
+                    SplitColumnDestination(route: driver.route, host: host, tracker: tracker)
+                        .tabItem { Text("One") }
+                        .tag(0)
+                    Text("Other")
+                        .tabItem { Text("Two") }
+                        .tag(1)
+                }
+            }
+        }
+        let reenterRoute = Route("thread", ["id": "13"])
+        let reenterTracker = tokens.tracker(for: "split-reenter")
+        let driver = TabDriver(route: reenterRoute)
+        engine.calls = []
+        let (reenterWindow, _) = hostInWindow(
+            TabbedDestinationHost(driver: driver, host: host, tracker: reenterTracker),
+            width: 320,
+            height: 200,
+            fixedHeight: true
+        )
+        defer { reenterWindow.orderOut(nil) }
+        pump(host)
+        XCTAssertEqual(reenterTracker.routes, [reenterRoute])
+        XCTAssertNotNil(host.screens[reenterRoute])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=13 open" }.count, 1)
+
+        // Switch away (triggers onDisappear) then switch back (triggers onAppear on the same destination).
+        engine.calls = []
+        driver.tab = 1
+        pump(host)
+        XCTAssertEqual(reenterTracker.routes, [], "switching away must trigger onDisappear")
+        driver.tab = 0
+        pump(host)
+        XCTAssertEqual(reenterTracker.routes, [reenterRoute])
+        XCTAssertNotNil(host.screens[reenterRoute])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=13 open" }.count, 0, "\(engine.calls)")
+
+        // Changing route on the same mounted destination still opens the new route once.
+        let changedRoute = Route("thread", ["id": "14"])
+        engine.calls = []
+        driver.route = changedRoute
+        pump(host)
+        XCTAssertNotNil(host.screens[changedRoute])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=14 open" }.count, 1, "\(engine.calls)")
+
+        // Removing a column clears its tracked destinations.
+        let contentRoute = Route("thread", ["id": "12"])
+        let contentTracker = tokens.tracker(for: "split-content")
+        contentTracker.enter(UUID(), route: contentRoute, on: host)
+        host.settle()
+        XCTAssertNotNil(host.screens[contentRoute])
+
+        tokens.clearColumn("split-content", from: host)
+        host.settle()
+        XCTAssertNil(host.screens[contentRoute])
+
+        // Preserves outer Opens.sheet and Opens.replace (e.g., inside a sheet).
+        var replaced: Route?
+        var sheeted: Route?
+        var captured: Opens?
+        var views = Screens()
+        views.register("Probe") { _, _ in SplitOpensProbe { captured = $0 } }
+        let sheetHost = makeSplitHost(engine: engine, views: views)
+        sheetHost.start()
+        sheetHost.settle()
+
+        let splitNode = node("split-navigation", props: ["visibility": "all"], children: [
+            node("split-sidebar", children: [node("swift", text: "Probe")]),
+            node("split-detail", children: [node("text", text: "Detail")]),
+        ])
+        let (window, _) = hostInWindow(
+            SplitNavigation(node: splitNode, route: sheetHost.root, host: sheetHost)
+                .environment(\.opens, Opens(push: { _ in }, sheet: { sheeted = $0 }, replace: { replaced = $0 })),
+            width: 520,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+        pump(sheetHost)
+
+        let target = Route("compose")
+        captured?.sheet?(target)
+        captured?.replace?(target)
+        XCTAssertEqual(sheeted, target)
+        XCTAssertEqual(replaced, target)
+    }
+
+    @MainActor
+    func testSplitColumnWrapsMultipleChildrenSoStylesApplyToContainerOnce() throws {
+        let host = makeHost()
+        let route = Route("split")
+
+        let styledMulti = node("split-detail", props: ["with": "padding 12\nbackground blue"], children: [
+            node("text", text: "First"),
+            node("text", text: "Second"),
+        ])
+        let expectedWrapped = VStack(alignment: .leading, spacing: 8) {
+            NodeView(node: node("text", text: "First"), route: route, host: host)
+            NodeView(node: node("text", text: "Second"), route: route, host: host)
+        }
+        .padding(12)
+        .background(Color.blue)
+
+        func renderColumn<V: View>(_ view: V) -> Data? {
+            let canvas = view
+                .frame(width: 180, height: 100, alignment: .topLeading)
+                .background(Color.white)
+                .environment(\.theme, .system)
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: canvas)
+            renderer.scale = 1
+            return renderer.cgImage?.dataProvider?.data as Data?
+        }
+
+        let actualPixels = try XCTUnwrap(renderColumn(NodeView(node: styledMulti, route: route, host: host)))
+        let expectedPixels = try XCTUnwrap(renderColumn(expectedWrapped))
+        XCTAssertEqual(actualPixels, expectedPixels, "Multi-child split column must wrap children in VStack so column styles apply once to the container")
+
+        // Single full-bleed child (List) renders cleanly unwrapped inside a hosted SplitNavigation.
+        let sidebarList = node("split-navigation", props: ["visibility": "all"], children: [
+            node("split-sidebar", children: [
+                node("list", children: [node("row", id: "r1", children: [node("text", text: "Inbox")])]),
+            ]),
+            node("split-detail", children: [node("text", text: "Body")]),
+        ])
+        let (window, hosting) = hostInWindow(
+            MoreElementView(node: sidebarList, route: route, host: host),
+            width: 520,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+        XCTAssertGreaterThan(hosting.fittingSize.width, 0)
     }
     #endif
 

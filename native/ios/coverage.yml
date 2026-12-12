@@ -49,6 +49,7 @@ views:
     MeshGradient: mesh_gradient
     MultiDatePicker: days_picker
     NavigationLink: row
+    NavigationSplitView: split_navigation
     NavigationStack: navigation
     OutlineGroup: outline
     PasteButton: paste_button
@@ -81,7 +82,6 @@ views:
     GeometryReader:
     InsettableShape:
     KeyframeAnimator:
-    NavigationSplitView: two_panes lays two parts side by side with no navigation between them
     Path:
     PhaseAnimator:
     RoundedRectangularShape:
@@ -245,6 +245,7 @@ modifiers:
     defersSystemGestures: styled defers-system-gestures
     deleteDisabled: styled delete-disabled
     dialogIcon: styled dialog-icon
+    dialogSuppressionToggle: alert, confirm
     disabled: styled disabled
     disclosureGroupStyle: styled disclosure-group-style
     draggable: styled draggable
@@ -346,7 +347,10 @@ modifiers:
     navigationTransition: styled opens
     offset: styled offset-x, styled offset-y
     onAppear: styled on-appear
+    onContinueUserActivity: styled on-continue-user-activity
     onDisappear: styled on-disappear
+    onHover: styled on-hover
+    onKeyPress: styled on-key-press
     onLongPressGesture: styled long-press, gesture on_hold
     onOpenURL: styled on-open-url
     onSubmit: search_field
@@ -495,7 +499,6 @@ modifiers:
     coordinateSpace:
     cuttable:
     defaultFocus:
-    dialogSuppressionToggle:
     dismissalConfirmationDialog:
     distortionEffect:
     dragConfiguration:
@@ -518,7 +521,6 @@ modifiers:
     inspector:
     layerEffect:
     onChange:
-    onContinueUserActivity:
     onContinuousHover:
     onDrag:
     onDragSessionUpdated:
@@ -526,9 +528,7 @@ modifiers:
     onDropSessionUpdated:
     onGeometryChange:
     onHingeChange:
-    onHover:
     onInteractiveResizeChange:
-    onKeyPress:
     onPencilDoubleTap:
     onPencilSqueeze:
     onScrollGeometryChange:

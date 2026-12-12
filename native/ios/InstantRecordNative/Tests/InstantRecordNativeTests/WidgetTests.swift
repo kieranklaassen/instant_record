@@ -405,12 +405,22 @@ final class WidgetTests: XCTestCase {
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-rename"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("navigation-document"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("user-activity"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-continue-user-activity"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-hover"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-key-press"))
     }
 
     @MainActor func testInputLabelsDrawsAndInteractiveLifecycleModifiersAreIgnoredInWidget() throws {
-        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\non-appear load\non-disappear close\non-rename rename\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
+        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\non-appear load\non-disappear close\non-rename rename\non-hover $hovered\non-key-press return open\non-continue-user-activity com.example.inbox open_handoff\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
         let emptyLabels = node("text", text: "Draft", props: #"{"with":"input-labels  , , \ncustom-content invalid\ntransform 1 0 0 1 nan 0"}"#)
-        let widget = try Node(json: node("screen", children: [labeled, emptyLabels]))
+        let interactiveNodes = [
+            node("split-navigation", children: [
+                node("split-sidebar", children: [node("text", text: "Side")]),
+                node("split-detail", children: [node("text", text: "Detail")]),
+            ]),
+            node("alert", text: "Erase", props: #"{"title":"Erase?","yes":"Erase","suppress":"skip_erase"}"#),
+        ]
+        let widget = try Node(json: node("screen", children: [labeled, emptyLabels] + interactiveNodes))
 
         let renderer = ImageRenderer(content: WidgetNodeView(node: widget, size: .medium, scheme: "s").frame(width: 240, height: 120))
         XCTAssertNotNil(renderer.cgImage)

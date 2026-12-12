@@ -51,8 +51,8 @@ module InstantRecord
       def text_editor: (String name, ?label: String, ?value: String, ?height: String) -> InstantRecord::Native::Node
       def search_field: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def search_bar: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
-      def confirm: (String label, title: String, yes: String, action: String, ?args: Hash[String, String], ?note: String, ?role: String) -> InstantRecord::Native::Node
-      def alert: (String label, title: String, yes: String, action: String, ?args: Hash[String, String], ?note: String, ?role: String, ?cancel: String) -> InstantRecord::Native::Node
+      def confirm: (String label, title: String, yes: String, action: String, ?args: Hash[String, String], ?note: String, ?role: String, ?suppress: String, ?suppress_label: String) -> InstantRecord::Native::Node
+      def alert: (String label, title: String, yes: String, action: String, ?args: Hash[String, String], ?note: String, ?role: String, ?cancel: String, ?suppress: String, ?suppress_label: String) -> InstantRecord::Native::Node
       def popover: (String label, ?image: String) -> InstantRecord::Native::Node
       def empty_state: (String title, image: String, ?note: String) -> InstantRecord::Native::Node
       def labeled_value: (String label, String value) -> InstantRecord::Native::Node
@@ -65,6 +65,10 @@ module InstantRecord
       def days_picker: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def paste_button: (String name, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def reorderable: (action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
+      def split_navigation: (?visibility: String) -> InstantRecord::Native::Node
+      def split_sidebar: () -> InstantRecord::Native::Node
+      def split_content: () -> InstantRecord::Native::Node
+      def split_detail: () -> InstantRecord::Native::Node
       def photo_picker: (String name, ?label: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def qr_code: (String text, ?width: String) -> InstantRecord::Native::Node
       def audio_player: (String label, url: String) -> InstantRecord::Native::Node
