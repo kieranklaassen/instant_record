@@ -583,7 +583,11 @@ public final class AppHost: ObservableObject {
                 return self.paged(key, failed: true)
             }
             self.network.async {
-                let reply = Reply(self.exchange(Self.withHeaders("GET \(store.endpoint)/records?\(query)\n", store.headers)))
+                let recordsAddress = "\(store.endpoint)/records?\(query)"
+                let answer = HTTPHeader.isAddress(recordsAddress)
+                    ? (Self.withHeaders("GET \(recordsAddress)\n", store.headers).map(self.exchange) ?? Transport.offline)
+                    : Transport.offline
+                let reply = Reply(answer)
                 self.thread.run {
                     guard reply.ok, self.databaseState == .open(store) else {
                         if let message = self.databaseState.unavailableMessage { self.report(message) }
@@ -878,18 +882,25 @@ public final class AppHost: ObservableObject {
             return hydrateFromShell(store, fingerprint: fingerprint, then: then)
         }
         let position = position()
-        var wanted: [String] = []
-        if !push.isEmpty { wanted.append("POST \(store.endpoint)/mutations\n\(push)") }
+        var wanted: [(address: String, request: String)] = []
+        if !push.isEmpty {
+            let address = "\(store.endpoint)/mutations"
+            wanted.append((address, "POST \(address)\n\(push)"))
+        }
         if needsBootstrap {
-            wanted.append("GET \(store.endpoint)/bootstrap\n")
+            let address = "\(store.endpoint)/bootstrap"
+            wanted.append((address, "GET \(address)\n"))
         } else {
-            wanted.append("GET \(store.endpoint)/events?after=\(position["cursor"] ?? "0")&window=0\(Self.who(position))\n")
+            let address = "\(store.endpoint)/events?after=\(position["cursor"] ?? "0")&window=0\(Self.who(position))"
+            wanted.append((address, "GET \(address)\n"))
         }
         network.async {
             var replies: [String: String] = [:]
             var outcome = Outcome()
-            for request in wanted {
-                let answer = self.exchange(Self.withHeaders(request, store.headers))
+            for (address, request) in wanted {
+                let answer = HTTPHeader.isAddress(address)
+                    ? (Self.withHeaders(request, store.headers).map(self.exchange) ?? Transport.offline)
+                    : Transport.offline
                 replies[request] = answer
                 let reply = Reply(answer)
                 if reply.status == 0 {
@@ -921,7 +932,8 @@ public final class AppHost: ObservableObject {
     }
 
     private func hydrateFromShell(_ store: Store, fingerprint: String, then: @escaping (Outcome) -> Void) {
-        let grantRequest = "GET \(store.endpoint)/shell?fingerprint=\(fingerprint)\n"
+        let grantAddress = "\(store.endpoint)/shell?fingerprint=\(fingerprint)"
+        let grantRequest = "GET \(grantAddress)\n"
         // On the engine's thread: no shell, so the rows are asked for.
         let bootstrap = {
             guard self.databaseState == .open(store) else { return then(Outcome()) }
@@ -929,7 +941,11 @@ public final class AppHost: ObservableObject {
         }
         network.async {
             // Whose shell it is follows from the account's headers.
-            let grantReply = Reply(self.exchange(Self.withHeaders(grantRequest, store.headers)))
+            guard HTTPHeader.isAddress(grantAddress) else {
+                return self.thread.run(bootstrap)
+            }
+            let grantAnswer = Self.withHeaders(grantRequest, store.headers).map(self.exchange) ?? Transport.offline
+            let grantReply = Reply(grantAnswer)
             if grantReply.status == 0 {
                 return self.thread.run { then(Outcome(offline: true)) }
             }
@@ -939,7 +955,9 @@ public final class AppHost: ObservableObject {
                   filePath.hasPrefix("/shell/file"),
                   let cursor = grant["cursor"] as? Int,
                   cursor >= 0,
-                  let fetched = self.download(store.headers.isEmpty ? store.endpoint + filePath : Self.withHeaders(store.endpoint + filePath + "\n", store.headers)),
+                  HTTPHeader.isAddress(store.endpoint + filePath),
+                  let downloadAddress = store.headers.isEmpty ? store.endpoint + filePath : Self.withHeaders(store.endpoint + filePath + "\n", store.headers),
+                  let fetched = self.download(downloadAddress),
                   fetched.status == 200,
                   fetched.data.count >= Self.sqliteHeader.count,
                   fetched.data.prefix(Self.sqliteHeader.count) == Self.sqliteHeader
@@ -1360,11 +1378,12 @@ public final class AppHost: ObservableObject {
         (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
     }
 
-    private static func withHeaders(_ request: String, _ headers: [String: String]) -> String {
-        guard !headers.isEmpty, let newline = request.firstIndex(of: "\n") else { return request }
+    static func withHeaders(_ request: String, _ headers: [String: String]) -> String? {
+        guard !headers.isEmpty else { return request }
+        guard let block = HTTPHeader.formattedBlock(headers),
+              let newline = request.firstIndex(of: "\n") else { return nil }
         let line = request[..<newline]
         let body = request[request.index(after: newline)...]
-        let block = headers.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: "\n")
         return "\(line)\n\(block)\n\n\(body)"
     }
 }
