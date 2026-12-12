@@ -76,6 +76,12 @@ class LettersScreen < InstantRecord::Native::Screen
         confirm "Delete", title: "Sure?", yes: "Delete", action: "gone", role: "destructive", suppress: "skip_delete", suppress_label: "Don't ask again"
         alert("Erase", title: "Erase all?", yes: "Erase", action: "erase", note: "Cannot be undone", role: "destructive", cancel: "Keep", suppress: "skip_erase").styled("dialog-icon", "trash")
         popover("More", image: "info") { text "Inside" }
+        full_screen("Preview", image: "photo") { text "Full screen" }
+        full_screen("Compose", link: "letters", params: place, image: "square.and.pencil")
+        inspector(presented: "open") do
+          text "Main"
+          inspector_content { text "Inspector" }.styled("inspector-column-width", "240 280 360")
+        end
         empty_state("None", image: "inbox") { button "Add", action: "add" }
         group_box("Box") { labeled_value "Size", "3" }
         web_link "Site", url: "https://example.com"
@@ -84,6 +90,13 @@ class LettersScreen < InstantRecord::Native::Screen
         gradient "red blue", height: "20"
         gradient "red blue", style: "elliptical", height: "20"
         mesh_gradient "red orange yellow blue", columns: "2", rows: "2", height: "40"
+        canvas(width: "120", height: "60") do
+          canvas_rect x: "4", y: "4", width: "40", height: "24", fill: "tint", corner: "6"
+          canvas_oval x: "52", y: "6", width: "24", height: "24", stroke: "blue", line_width: "2"
+          canvas_line from_x: "4", from_y: "44", to_x: "112", to_y: "44", color: "muted", line_width: "1.5"
+          canvas_path "M 84 8 L 108 8 L 96 30 Z", fill: "#112233", stroke: "red", line_width: "1"
+        end
+        path_shape "M 0 0 L 40 0 Q 50 20 40 40 Z", fill: "tint", stroke: "ink", line_width: "2", width: "60", height: "40"
         glass_group { text("Glass").styled("glass") }
         clock_text
         countdown "2026-12-01T00:00:00Z"
@@ -114,7 +127,7 @@ class LettersScreen < InstantRecord::Native::Screen
         signature_pad "sign"
         settings_form { secure_field "pin" }
         copy_button "Copy", "text"
-        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("transform", "1 0 0 1 4 0").styled("on-appear", "appeared").styled("on-disappear", "disappeared").styled("on-hover", "hover_in; hover_out").styled("on-key-press", "return activate")
+        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("transform", "1 0 0 1 4 0").styled("on-appear", "appeared").styled("on-disappear", "disappeared").styled("on-task", "load_once").styled("on-task", "v1; refresh_item").styled("on-hover", "hover_in; hover_out").styled("on-key-press", "return activate")
         field("mail").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send").styled("dismiss-keyboard", "interactively")
         button("Save", action: "save").styled("shortcut", "s")
         scroll("vertical", to: "last") { text("Last").keyed("last") }.styled("anchor", "bottom").styled("subtitle", "3 letters")

@@ -101,6 +101,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `on-appear` | an action's name |
 | `on-disappear` | an action's name |
 | `on-rename` | an action's name |
+| `on-task` | an action's name, or an id and an action with `;` between |
 | `on-hover` | an action's name, two with `;` between for enter and leave, or `$` and a local's name |
 | `on-key-press` | a key (one character or `return`, `escape`, `space`, `tab`, `delete`, `delete-forward`, `up`, `down`, `left`, `right`, `home`, `end`, `page-up`, `page-down`) and an action's name |
 | `button` | `glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before): `prominent`, `bordered`, `plain`, `glass`, `glass-prominent`, `borderless` |

@@ -1395,6 +1395,103 @@ final class ScreenViewTests: XCTestCase {
     }
 
     @MainActor
+    func testPageNodeViewTreatsFullBleedInspectorAsFullBleedAndPadsPlainInspector() throws {
+        // PageNodeView.fullBleed(kind) stays unchanged; node-aware isFullBleed delegates "inspector"
+        // to InspectorView.shouldUnwrapChildren(InspectorView.mainChildren(of:)).
+        XCTAssertFalse(PageNodeView.fullBleed("inspector"))
+
+        let listInspector = Self.makeNode("inspector", props: ["presented": "open"], children: [
+            Self.makeNode("list", children: [Self.makeNode("row", id: "r1", children: [Self.makeNode("text", text: "Row")])]),
+            Self.makeNode("inspector-content", children: [Self.makeNode("text", text: "Meta")]),
+        ])
+        let scrollInspector = Self.makeNode("inspector", props: ["presented": "open"], children: [
+            Self.makeNode("scroll", children: [Self.makeNode("text", text: "Edge to edge")]),
+            Self.makeNode("inspector-content", children: [Self.makeNode("text", text: "Meta")]),
+        ])
+        let splitInspector = Self.makeNode("inspector", props: ["presented": "open"], children: [
+            Self.makeNode("split-navigation", children: [
+                Self.makeNode("split-sidebar", children: [Self.makeNode("text", text: "Left")]),
+                Self.makeNode("split-detail", children: [Self.makeNode("text", text: "Right")]),
+            ]),
+            Self.makeNode("inspector-content", children: [Self.makeNode("text", text: "Meta")]),
+        ])
+        let plainInspector = Self.makeNode("inspector", props: ["presented": "open"], children: [
+            Self.makeNode("text", text: "Plain body"),
+            Self.makeNode("inspector-content", children: [Self.makeNode("text", text: "Meta")]),
+        ])
+        let multiChildInspector = Self.makeNode("inspector", props: ["presented": "open"], children: [
+            Self.makeNode("list"),
+            Self.makeNode("text", text: "Footer"),
+            Self.makeNode("inspector-content", children: [Self.makeNode("text", text: "Meta")]),
+        ])
+        let emptyMainInspector = Self.makeNode("inspector", props: ["presented": "open"], children: [
+            Self.makeNode("inspector-content", children: [Self.makeNode("text", text: "Meta")]),
+        ])
+        let nestedFullBleedInspector = Self.makeNode("inspector", props: ["presented": "outer"], children: [
+            listInspector,
+            Self.makeNode("inspector-content", children: [Self.makeNode("text", text: "Outer")]),
+        ])
+
+        XCTAssertTrue(PageNodeView.isFullBleed(listInspector))
+        XCTAssertTrue(PageNodeView.isFullBleed(scrollInspector))
+        XCTAssertTrue(PageNodeView.isFullBleed(splitInspector))
+        XCTAssertTrue(PageNodeView.isFullBleed(nestedFullBleedInspector))
+        XCTAssertFalse(PageNodeView.isFullBleed(plainInspector))
+        XCTAssertFalse(PageNodeView.isFullBleed(multiChildInspector))
+        XCTAssertFalse(PageNodeView.isFullBleed(emptyMainInspector))
+        XCTAssertTrue(PageNodeView.isFullBleed(Self.makeNode("list")))
+        XCTAssertFalse(PageNodeView.isFullBleed(Self.makeNode("text", text: "Plain")))
+
+        XCTAssertTrue(FullScreenCoverView.shouldUnwrapChildren([listInspector]))
+        XCTAssertFalse(FullScreenCoverView.shouldUnwrapChildren([plainInspector]))
+        XCTAssertTrue(SplitNavigation.shouldUnwrapColumnChildren([listInspector]))
+        XCTAssertFalse(SplitNavigation.shouldUnwrapColumnChildren([plainInspector]))
+
+        // Verify PageNodeView skips the padded VStack for a full-bleed inspector and preserves
+        // padding for a plain-text inspector.
+        let host = makeHost()
+        let fullBleedScreen = Self.makeNode("screen", children: [
+            Self.makeNode("inspector", props: ["presented": "open"], children: [
+                Self.makeNode("scroll", children: [
+                    Self.makeNode("shape", props: ["style": "rectangle", "color": "blue", "width": "120", "height": "40"]),
+                ]),
+                Self.makeNode("inspector-content", children: [Self.makeNode("text", text: "Details")]),
+            ]),
+        ])
+        let plainScreen = Self.makeNode("screen", children: [
+            Self.makeNode("inspector", props: ["presented": "open"], children: [
+                Self.makeNode("shape", props: ["style": "rectangle", "color": "blue", "width": "120", "height": "40"]),
+                Self.makeNode("inspector-content", children: [Self.makeNode("text", text: "Details")]),
+            ]),
+        ])
+
+        func renderPage<V: View>(_ view: V) -> Data? {
+            let canvas = view
+                .frame(width: 200, height: 100, alignment: .topLeading)
+                .background(Color.white)
+                .environment(\.theme, .system)
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: canvas)
+            renderer.scale = 1
+            return renderer.cgImage?.dataProvider?.data as Data?
+        }
+
+        let fullBleedPagePixels = try XCTUnwrap(renderPage(NodeView(node: fullBleedScreen, route: host.root, host: host)))
+        let unwrappedFullBleedPixels = try XCTUnwrap(renderPage(NodeView(node: fullBleedScreen.children[0], route: host.root, host: host)))
+        XCTAssertEqual(fullBleedPagePixels, unwrappedFullBleedPixels, "PageNodeView must render a full-bleed inspector edge-to-edge without padding")
+
+        let plainPagePixels = try XCTUnwrap(renderPage(NodeView(node: plainScreen, route: host.root, host: host)))
+        let expectedPaddedPlain = VStack(alignment: .leading, spacing: 8) {
+            NodeView(node: plainScreen.children[0], route: host.root, host: host)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        let paddedPlainPixels = try XCTUnwrap(renderPage(expectedPaddedPlain))
+        XCTAssertEqual(plainPagePixels, paddedPlainPixels, "PageNodeView must preserve standard padding for a non-full-bleed inspector")
+        XCTAssertNotEqual(fullBleedPagePixels, plainPagePixels)
+    }
+
+    @MainActor
     func testRenderThemeCachesCustomThemesAndMatchesThemeFonts() {
         XCTAssertTrue(RenderTheme.of(.system) === RenderTheme.system)
         XCTAssertTrue(RenderTheme.of(.cora) === RenderTheme.cora)

@@ -30,6 +30,7 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     when: ["liked true zoom 1.3", "liked true zoom 1.3 else 0.9", "tab 1 color tint else muted"], gesture: ['{"kind":"drag"}', '{"kind":"swipe","props":{"edge":"top"}}'], key: %w[s return],
     hover: ["preview", "hover_in; hover_out", "local:set hovered true; local:set hovered false", "$hovered"],
     key_press: ["return send", "escape cancel", "space local:toggle playing", "up move_up", "j next_item", "/ focus_search"],
+    task: ["load", "local:set loaded true", "v1; refresh", "item-2; local:toggle ready"],
     none: [""]
   }.freeze
   BAD = {
@@ -51,6 +52,7 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     when: ["", "liked true", "liked true zoom big", "liked true zoom 1 else big", "tab 1 color tint", "liked true font", "liked true shadow 3", "liked true gesture {}"], gesture: ["{}", "not json", "[1]", '{"kind":"swipe","props":{"edge":"left"}}', '{"kind":"drag","props":{"axis":"x"}}'], key: ["", "abc"],
     hover: ["", "   ", "$", "$a b", "$a;b", "; leave", "enter;", "enter;   ", "a; b; c", " preview", "preview "],
     key_press: ["", "   ", "return", "return   ", "enter send", "ab send", " return send", "return send ", "\x01 send"],
+    task: ["", "   ", "; load", "v1;", "v1;   ", "a; b; c", " load", "load "],
     none: ["x"]
   }.freeze
 
@@ -259,6 +261,23 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_includes table, "| `on-hover` | an action's name, two with `;` between for enter and leave, or `$` and a local's name |"
     assert_includes table, "| `on-key-press` | a key (one character or `return`, `escape`, `space`, `tab`, `delete`, `delete-forward`, `up`, `down`, `left`, `right`, `home`, `end`, `page-up`, `page-down`) and an action's name |"
     assert_includes table, "| `on-continue-user-activity` | handles an incoming Handoff or Spotlight `NSUserActivity`: a reverse-DNS activity type (such as `com.example.view`) and an action's name |"
+  end
+
+  test "on-task is checked by the vocabulary" do
+    assert_nil Vocabulary.problem("on-task", "load")
+    assert_nil Vocabulary.problem("on-task", "local:set loaded true")
+    assert_nil Vocabulary.problem("on-task", "v1; refresh")
+    assert_nil Vocabulary.problem("on-task", "page-2; local:toggle ready")
+    assert Vocabulary.problem("on-task", "")
+    assert Vocabulary.problem("on-task", "   ")
+    assert Vocabulary.problem("on-task", "; load")
+    assert Vocabulary.problem("on-task", "v1;")
+    assert Vocabulary.problem("on-task", "v1;   ")
+    assert Vocabulary.problem("on-task", "a; b; c")
+    assert Vocabulary.problem("on-task", " load")
+    assert Vocabulary.problem("on-task", "load ")
+
+    assert_includes Vocabulary.table, "| `on-task` | an action's name, or an id and an action with `;` between |"
   end
 
   test "the table and the Swift hold the same names" do

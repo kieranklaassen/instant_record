@@ -14,6 +14,7 @@ views:
     ArrangementView: two_panes
     AsyncImage: picture, avatar_image
     Button: button
+    Canvas: canvas
     Capsule: shape_view, styled clip
     Circle: shape_view, styled clip
     Color: styled color, styled background
@@ -53,6 +54,7 @@ views:
     NavigationStack: navigation
     OutlineGroup: outline
     PasteButton: paste_button
+    Path: path_shape
     Picker: picker
     ProgressView: progress
     RadialGradient: gradient
@@ -78,11 +80,9 @@ views:
     ViewThatFits: first_that_fits
     ZStack: layers
   view:
-    Canvas: signature_pad draws on one, and no method gives you your own
     GeometryReader:
     InsettableShape:
     KeyframeAnimator:
-    Path:
     PhaseAnimator:
     RoundedRectangularShape:
     Shape:
@@ -269,6 +269,7 @@ modifiers:
     foregroundStyle: styled color
     formStyle: styled form-style
     frame: styled width, styled height, styled max-width, styled fill, styled fill-width, styled fill-height
+    fullScreenCover: full_screen
     gaugeStyle: styled gauge-style
     gesture: gesture on_drag, gesture on_swipe_away, gesture on_pinch, drag_order
     glassEffect: styled glass
@@ -290,6 +291,7 @@ modifiers:
     ignoresSafeArea: styled safe
     imageScale: styled image-scale
     indexViewStyle: styled index-view-style
+    inspector: inspector
     inspectorColumnWidth: styled inspector-column-width
     interactiveDismissDisabled: styled interactive-dismiss-disabled
     invalidatableContent: styled invalidatable-content
@@ -440,6 +442,7 @@ modifiers:
     tableStyle: styled table-style
     tabViewSearchActivation: styled tab-view-search-activation
     tabViewStyle: pages
+    task: styled on-task
     textCase: styled case
     textContentType: styled content-type
     textEditorStyle: styled text-editor-style
@@ -514,11 +517,9 @@ modifiers:
     fileMover:
     findNavigator:
     focused:
-    fullScreenCover: "a menu item's `sheet:` is a sheet"
     glassEffectUnion:
     handlesExternalEvents:
     highPriorityGesture:
-    inspector:
     layerEffect:
     onChange:
     onContinuousHover:
@@ -550,7 +551,6 @@ modifiers:
     tabViewSidebarBottomBar:
     tabViewSidebarFooter:
     tabViewSidebarHeader:
-    task:
     textRenderer:
     toolbarOverflowMenu:
   internal:

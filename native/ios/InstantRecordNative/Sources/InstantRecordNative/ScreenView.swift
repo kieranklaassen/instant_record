@@ -400,7 +400,7 @@ struct PageNodeView: View {
         let under = node.children(of: "bottom").flatMap(\.children)
         let searchBar = node.children(of: "search-bar").last
         let page = Group {
-            if content.allSatisfy({ Self.fullBleed($0.node.kind) }) {
+            if content.allSatisfy({ Self.isFullBleed($0.node) }) {
                 each(content)
             } else {
                 VStack(alignment: .leading, spacing: 8) { each(content) }
@@ -438,6 +438,13 @@ struct PageNodeView: View {
         case "list", "navigation", "swift", "web", "scroll", "split", "split-navigation", "form", "empty": true
         default: false
         }
+    }
+
+    nonisolated static func isFullBleed(_ node: Node) -> Bool {
+        if node.kind == "inspector" {
+            return InspectorView.shouldUnwrapChildren(InspectorView.mainChildren(of: node))
+        }
+        return fullBleed(node.kind)
     }
 }
 

@@ -339,6 +339,21 @@ final class MoreElementsTests: XCTestCase {
             node("alert", text: "Reset", action: "reset", props: ["title": "Reset?", "yes": "Reset", "suppress": "skip_reset"]),
             node("popover", text: "Info", props: ["image": "info.circle"], children: [node("text", text: "Details")]),
             node("popover", text: "Plain", children: [node("text", text: "Details")]),
+            node("full-screen", text: "Cover", props: ["image": "photo", "close": "Done"], children: [node("text", text: "Cover body")]),
+            node("full-screen", text: "Linked", params: ["id": "1"], props: ["link": "compose", "presented": "cover_open"]),
+            node("inspector", props: ["presented": "inspecting"], children: [
+                node("text", text: "Main"),
+                node("inspector-content", children: [node("text", text: "Inspector panel")]),
+            ]),
+            node("inspector-content", children: [node("text", text: "Standalone panel")]),
+            node("canvas", props: ["width": "80", "height": "40"], children: [
+                node("canvas-rect", props: ["x": "2", "y": "2", "width": "20", "height": "12", "fill": "tint", "corner": "3"]),
+                node("canvas-oval", props: ["x": "26", "y": "2", "width": "14", "height": "14", "stroke": "blue", "line_width": "1.5"]),
+                node("canvas-line", props: ["from_x": "2", "from_y": "28", "to_x": "70", "to_y": "28", "color": "muted", "line_width": "1"]),
+                node("canvas-path", text: "M 46 4 L 66 4 L 56 20 Z", props: ["fill": "red"]),
+            ]),
+            node("path", text: "M 0 0 L 20 20 Q 30 0 40 20 Z", props: ["fill": "tint", "stroke": "ink", "line_width": "1.5", "width": "40", "height": "20"]),
+            node("path", text: "invalid"),
             node("empty", text: "Nothing here", props: ["image": "inbox", "note": "All caught up"], children: [node("button", text: "Reload", action: "reload")]),
             node("group", text: "Summary", children: [node("text", text: "Body")]),
             node("labeled", text: "Status", props: ["value": "Open"]),
@@ -1091,6 +1106,878 @@ final class MoreElementsTests: XCTestCase {
         )
         defer { window.orderOut(nil) }
         XCTAssertGreaterThan(hosting.fittingSize.width, 0)
+    }
+    #endif
+
+    @MainActor
+    func testPathSpecParsingValidationAndRendering() throws {
+        // Absolute and relative M/L/H/V/Q/C/Z commands plus compact syntax without spaces.
+        let full = try XCTUnwrap(PathSpec.parse("M10 20L30,40 H50 V60 Q60 70 80 60 C90 50 100 40 110 30 Z"))
+        XCTAssertEqual(full.segments, [
+            .move(CGPoint(x: 10, y: 20)),
+            .line(CGPoint(x: 30, y: 40)),
+            .line(CGPoint(x: 50, y: 40)),
+            .line(CGPoint(x: 50, y: 60)),
+            .quad(control: CGPoint(x: 60, y: 70), to: CGPoint(x: 80, y: 60)),
+            .curve(control1: CGPoint(x: 90, y: 50), control2: CGPoint(x: 100, y: 40), to: CGPoint(x: 110, y: 30)),
+            .close,
+        ])
+
+        let relative = try XCTUnwrap(PathSpec.parse("m 10 10 5 -2 l 5 10 h -4 v 6 q 2 4 6 0 c 1 2 3 4 5 6 z"))
+        XCTAssertEqual(relative.segments, [
+            .move(CGPoint(x: 10, y: 10)),
+            .line(CGPoint(x: 15, y: 8)),
+            .line(CGPoint(x: 20, y: 18)),
+            .line(CGPoint(x: 16, y: 18)),
+            .line(CGPoint(x: 16, y: 24)),
+            .quad(control: CGPoint(x: 18, y: 28), to: CGPoint(x: 22, y: 24)),
+            .curve(control1: CGPoint(x: 23, y: 26), control2: CGPoint(x: 25, y: 28), to: CGPoint(x: 27, y: 30)),
+            .close,
+        ])
+
+        // Compact negative numbers and Signature.svg output parse cleanly.
+        let compact = try XCTUnwrap(PathSpec.parse("M-5.5-10.5L.5 1e1"))
+        XCTAssertEqual(compact.segments, [
+            .move(CGPoint(x: -5.5, y: -10.5)),
+            .line(CGPoint(x: 0.5, y: 10)),
+        ])
+        XCTAssertNotNil(PathSpec.parse(Signature.svg([[CGPoint(x: 2, y: 3), CGPoint(x: 14, y: 18)]])))
+
+        // Malformed, empty, non-finite, and overflow inputs return nil with zero crashes.
+        for bad in [
+            "", "   ", "L 10 10", "Z", "M 10", "M 0 0 L 10", "M 0 0 Q 1 2 3",
+            "M 0 0 C 1 2 3 4 5", "M 0 0 Z 10", "M 0 0 X 10 10",
+            "M nan 0 L 10 10", "M 0 inf L 10 10", "M 1e309 0 L 10 10",
+            "M 1e308 0 l 1e308 0", "10 20", "M 0 0 L 1e",
+        ] {
+            XCTAssertNil(PathSpec.parse(bad), "Expected nil for malformed path '\(bad)'")
+        }
+
+        // Segment cap rejects excessive input cleanly.
+        let huge = "M 0 0 " + Array(repeating: "L 1 1", count: PathSpec.maxSegments + 5).joined(separator: " ")
+        XCTAssertNil(PathSpec.parse(huge))
+
+        // Pixel rendering differentiates filled, stroked, fill+stroke, and malformed paths.
+        func pathPixels(_ pathNode: Node) -> Data? {
+            let host = makeHost()
+            let view = MoreElementView(node: pathNode, route: Route("draw"), host: host)
+                .frame(width: 60, height: 60, alignment: .topLeading)
+                .background(Color.white)
+                .environment(\.theme, .system)
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            return renderer.cgImage?.dataProvider?.data as Data?
+        }
+
+        let emptyPixels = try XCTUnwrap(pathPixels(node("path", text: "invalid")))
+        let defaultStrokePixels = try XCTUnwrap(pathPixels(node("path", text: "M 6 6 L 54 6 L 30 54 Z", props: ["width": "60", "height": "60"])))
+        let filledPixels = try XCTUnwrap(pathPixels(node("path", text: "M 6 6 L 54 6 L 30 54 Z", props: ["fill": "#CC3322", "width": "60", "height": "60"])))
+        let fillAndStrokePixels = try XCTUnwrap(pathPixels(node("path", text: "M 6 6 L 54 6 L 30 54 Z", props: ["fill": "#CC3322", "stroke": "blue", "line_width": "4", "width": "60", "height": "60"])))
+        let badLineWidthPixels = try XCTUnwrap(pathPixels(node("path", text: "M 6 6 L 54 54", props: ["stroke": "red", "line_width": "-3"])))
+
+        XCTAssertNotEqual(emptyPixels, defaultStrokePixels)
+        XCTAssertNotEqual(defaultStrokePixels, filledPixels)
+        XCTAssertNotEqual(filledPixels, fillAndStrokePixels)
+        XCTAssertEqual(emptyPixels, badLineWidthPixels)
+    }
+
+    @MainActor
+    func testCanvasCommandParsingValidationAndRendering() throws {
+        // DrawingPaint defaults and validation.
+        let defaultFill = DrawingPaint.resolve(fill: "", stroke: "", lineWidth: "", defaultWhenBothEmpty: .fill, theme: .system)
+        XCTAssertNotNil(defaultFill?.fill)
+        XCTAssertNil(defaultFill?.stroke)
+
+        let defaultStroke = DrawingPaint.resolve(fill: "", stroke: "", lineWidth: "", defaultWhenBothEmpty: .stroke, theme: .system)
+        XCTAssertNil(defaultStroke?.fill)
+        XCTAssertNotNil(defaultStroke?.stroke)
+        XCTAssertEqual(defaultStroke?.lineWidth, 1)
+
+        let strokeOnly = DrawingPaint.resolve(fill: "", stroke: "blue", lineWidth: "3", defaultWhenBothEmpty: .fill, theme: .system)
+        XCTAssertNil(strokeOnly?.fill)
+        XCTAssertEqual(strokeOnly?.stroke, .blue)
+        XCTAssertEqual(strokeOnly?.lineWidth, 3)
+
+        XCTAssertNil(DrawingPaint.resolve(fill: "bogus", stroke: "", lineWidth: "1", defaultWhenBothEmpty: .fill, theme: .system))
+        XCTAssertNil(DrawingPaint.resolve(fill: "", stroke: "blue", lineWidth: "nan", defaultWhenBothEmpty: .fill, theme: .system))
+        XCTAssertNil(DrawingPaint.resolve(fill: "", stroke: "blue", lineWidth: "0", defaultWhenBothEmpty: .fill, theme: .system))
+
+        // Valid and invalid CanvasCommand children.
+        let canvasNode = node("canvas", props: ["width": "80", "height": "80"], children: [
+            node("canvas-rect", props: ["x": "4", "y": "4", "width": "30", "height": "20", "fill": "red", "corner": "4"]),
+            node("canvas-oval", props: ["x": "40", "y": "6", "width": "24", "height": "24", "stroke": "#2244AA", "line_width": "2"]),
+            node("canvas-line", props: ["from_x": "4", "from_y": "44", "to_x": "74", "to_y": "44", "color": "green", "line_width": "3"]),
+            node("canvas-path", text: "M 10 55 L 70 55 L 40 74 Z", props: ["fill": "tint"]),
+            // Invalid commands must be ignored cleanly:
+            node("canvas-rect", props: ["x": "nan", "y": "0", "width": "10", "height": "10", "fill": "red"]),
+            node("canvas-rect", props: ["x": "0", "y": "0", "width": "-5", "height": "10", "fill": "red"]),
+            node("canvas-rect", props: ["x": "0", "y": "0", "width": "10", "height": "10", "corner": "-1"]),
+            node("canvas-rect", props: ["x": "1e308", "y": "0", "width": "1e308", "height": "10", "fill": "red"]),
+            node("canvas-rect", props: ["x": "0", "y": "1e308", "width": "10", "height": "1e308", "fill": "red"]),
+            node("canvas-oval", props: ["x": "0", "y": "0", "width": "0", "height": "10"]),
+            node("canvas-oval", props: ["x": "1e308", "y": "0", "width": "1e308", "height": "10"]),
+            node("canvas-oval", props: ["x": "0", "y": "1e308", "width": "10", "height": "1e308"]),
+            node("canvas-line", props: ["from_x": "0", "from_y": "inf", "to_x": "10", "to_y": "10"]),
+            node("canvas-line", props: ["from_x": "0", "from_y": "0", "to_x": "10", "to_y": "10", "line_width": "-2"]),
+            node("canvas-path", text: "invalid path"),
+            node("text", text: "ignored"),
+        ])
+
+        let parsed = CanvasCommand.commands(from: canvasNode)
+        XCTAssertEqual(parsed.count, 4)
+
+        // Whitespace-padded numeric coordinates and dimensions parse cleanly across all primitives.
+        let paddedRect = CanvasCommand.parse(node("canvas-rect", props: [
+            "x": " 4 ", "y": "\t6\n", "width": " 30 ", "height": " 20 ", "corner": " 5 ", "fill": "red",
+        ]))
+        XCTAssertEqual(paddedRect, .rect(CGRect(x: 4, y: 6, width: 30, height: 20), cornerRadius: 5, fill: "red", stroke: "", lineWidth: ""))
+
+        let paddedOval = CanvasCommand.parse(node("canvas-oval", props: [
+            "x": " 10 ", "y": " 12 ", "width": " 24 ", "height": " 18 ", "stroke": "blue",
+        ]))
+        XCTAssertEqual(paddedOval, .oval(CGRect(x: 10, y: 12, width: 24, height: 18), fill: "", stroke: "blue", lineWidth: ""))
+
+        let paddedLine = CanvasCommand.parse(node("canvas-line", props: [
+            "from_x": " 1 ", "from_y": " 2 ", "to_x": " 30 ", "to_y": " 40 ", "color": "green", "line_width": " 2.5 ",
+        ]))
+        XCTAssertEqual(paddedLine, .line(from: CGPoint(x: 1, y: 2), to: CGPoint(x: 30, y: 40), color: "green", lineWidth: 2.5))
+
+        func canvasPixels(_ target: Node) -> Data? {
+            let host = makeHost()
+            let view = MoreElementView(node: target, route: Route("canvas"), host: host)
+                .frame(width: 80, height: 80, alignment: .topLeading)
+                .background(Color.white)
+                .environment(\.theme, .system)
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            return renderer.cgImage?.dataProvider?.data as Data?
+        }
+
+        let emptyCanvas = try XCTUnwrap(canvasPixels(node("canvas", props: ["width": "80", "height": "80"])))
+        let drawnCanvas = try XCTUnwrap(canvasPixels(canvasNode))
+        XCTAssertNotEqual(emptyCanvas, drawnCanvas)
+    }
+
+    @MainActor
+    func testInspectorAndFullScreenCoverHelpersAndCoverRouteTracker() {
+        XCTAssertEqual(InspectorView.presentedKey("inspecting"), "inspecting")
+        XCTAssertEqual(InspectorView.presentedKey("  inspecting  "), "inspecting")
+        XCTAssertNil(InspectorView.presentedKey(""))
+        XCTAssertNil(InspectorView.presentedKey("   "))
+
+        let inspectorNode = node("inspector", props: ["presented": "inspecting"], children: [
+            node("text", text: "Main 1"),
+            node("text", text: "Main 2"),
+            node("inspector-content", children: [node("text", text: "Meta")]),
+        ])
+        XCTAssertEqual(InspectorView.mainChildren(of: inspectorNode).map(\.text), ["Main 1", "Main 2"])
+        XCTAssertEqual(InspectorView.panelChildren(of: inspectorNode).count, 1)
+        XCTAssertFalse(InspectorView.shouldUnwrapChildren([]))
+        XCTAssertTrue(InspectorView.shouldUnwrapChildren([node("list")]))
+        XCTAssertFalse(InspectorView.shouldUnwrapChildren([node("text", text: "Single")]))
+        XCTAssertFalse(InspectorView.shouldUnwrapChildren([node("list"), node("text", text: "Footer")]))
+
+        XCTAssertEqual(FullScreenCoverView.presentedKey("cover_open"), "cover_open")
+        XCTAssertNil(FullScreenCoverView.presentedKey("  "))
+        XCTAssertEqual(FullScreenCoverView.closeLabel("Done"), "Done")
+        XCTAssertNil(FullScreenCoverView.closeLabel("   "))
+        XCTAssertEqual(
+            FullScreenCoverView.linkedRoute(of: node("full-screen", params: ["draft": "1"], props: ["link": "compose"])),
+            Route("compose", ["draft": "1"])
+        )
+        XCTAssertNil(FullScreenCoverView.linkedRoute(of: node("full-screen", props: ["link": "   "])))
+        XCTAssertTrue(FullScreenCoverView.wrapsInlineInNavigationStack([node("text", text: "Hi")]))
+        XCTAssertTrue(FullScreenCoverView.wrapsInlineInNavigationStack([node("navigation")]))
+        XCTAssertFalse(FullScreenCoverView.wrapsInlineInNavigationStack([node("split-navigation")]))
+        XCTAssertFalse(FullScreenCoverView.wrapsInlineInNavigationStack([node("swift", text: "Custom")]))
+
+        // Inline and linked cover close placement rules.
+        XCTAssertEqual(FullScreenCoverView.inlineClosePlacement(children: [node("text", text: "Hi")], close: "Close"), .toolbar("Close"))
+        XCTAssertEqual(FullScreenCoverView.inlineClosePlacement(children: [node("split-navigation")], close: "Close"), .overlay("Close"))
+        XCTAssertEqual(FullScreenCoverView.inlineClosePlacement(children: [node("swift", text: "Custom")], close: "Close"), .overlay("Close"))
+        XCTAssertEqual(FullScreenCoverView.inlineClosePlacement(children: [node("split-navigation")], close: "   "), .none)
+
+        let normalScreen = node("screen", children: [node("navigation", props: ["title": "Compose"], children: [node("text", text: "Hi")])])
+        let bareSwiftScreen = node("screen", children: [node("navigation", props: ["title": "Map"], children: [node("swift", text: "MapView")])])
+        let splitScreen = node("screen", children: [node("split-navigation", children: [node("split-sidebar"), node("split-detail")])])
+        let navSplitScreen = node("screen", children: [node("navigation", children: [node("split-navigation", children: [node("split-sidebar"), node("split-detail")])])])
+        XCTAssertFalse(SheetView.isBareScreen(normalScreen))
+        XCTAssertTrue(SheetView.isBareScreen(bareSwiftScreen))
+        XCTAssertTrue(SheetView.isBareScreen(splitScreen))
+        XCTAssertTrue(SheetView.isBareScreen(navSplitScreen))
+        XCTAssertFalse(SheetView.isBareScreen(nil))
+
+        XCTAssertEqual(SheetView.closePlacement(for: Route("compose"), screen: normalScreen, close: "Done"), .toolbar("Done"))
+        XCTAssertEqual(SheetView.closePlacement(for: Route("compose"), screen: bareSwiftScreen, close: "Done"), .overlay("Done"))
+        XCTAssertEqual(SheetView.closePlacement(for: Route("compose"), screen: splitScreen, close: "Done"), .overlay("Done"))
+        XCTAssertEqual(SheetView.closePlacement(for: Route("compose"), screen: nil, close: "Done"), .overlay("Done"))
+        XCTAssertEqual(SheetView.closePlacement(for: Route.view("MapView"), screen: nil, close: "Done"), .overlay("Done"))
+        XCTAssertEqual(SheetView.closePlacement(for: Route.page("/help"), screen: nil, close: "Done"), .toolbar("Done"))
+        XCTAssertEqual(SheetView.closePlacement(for: Route("compose"), screen: normalScreen, close: ""), .none)
+        XCTAssertEqual(SheetView.closePlacement(for: Route("compose"), screen: splitScreen, close: "  "), .none)
+
+        // ModalRouteState push / sheet / replace / routes tracking.
+        let modalState = ModalRouteState(root: Route("root"))
+        let modalOpens = modalState.opens(host: nil)
+        XCTAssertEqual(modalState.routes, [Route("root")])
+        modalOpens.push?(Route("step1"))
+        modalOpens.sheet?(Route("nested"))
+        XCTAssertEqual(modalState.routes, [Route("root"), Route("step1"), Route("nested")])
+        modalOpens.replace?(Route("step2"))
+        XCTAssertEqual(modalState.routes, [Route("root"), Route("step2"), Route("nested")])
+        modalState.path = []
+        modalOpens.replace?(Route("root2"))
+        XCTAssertEqual(modalState.routes, [Route("root2"), Route("nested")])
+
+        // CoverRouteTracker opens once, does not duplicate open on re-appear, replaces cleanly, and evicts on disappear.
+        let engine = FakeEngine()
+        let host = AppHost(
+            engine: engine,
+            root: Route("home"),
+            views: Screens(),
+            store: { _ in AppHost.Store(database: "", endpoint: "") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        host.start()
+        host.settle()
+
+        let tracker = CoverRouteTracker()
+        let first = Route("compose", ["id": "1"])
+        let second = Route("compose", ["id": "2"])
+
+        engine.calls = []
+        tracker.appear(route: first, on: host)
+        host.settle()
+        XCTAssertNotNil(host.screens[first])
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose id=1 open" }.count, 1)
+
+        // Disappear + re-appear on same route restores without re-firing open.
+        engine.calls = []
+        tracker.disappear(from: host)
+        host.settle()
+        XCTAssertNil(host.screens[first])
+
+        tracker.appear(route: first, on: host)
+        host.settle()
+        XCTAssertNotNil(host.screens[first])
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose id=1 open" }.count, 0)
+
+        // Changing to a new route evicts the old route and opens the new route once.
+        engine.calls = []
+        tracker.change(to: second, on: host)
+        host.settle()
+        XCTAssertNil(host.screens[first])
+        XCTAssertNotNil(host.screens[second])
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose id=2 open" }.count, 1)
+
+        // Final disappear cleans up completely.
+        tracker.disappear(from: host)
+        host.settle()
+        XCTAssertNil(host.screens[second])
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testInspectorHostsWithLocalPresentedBindingAndWrapsMultiChildPanel() throws {
+        let host = makeHost()
+        let route = Route("inspect")
+        var panelVisible = false
+        var views = Screens()
+        views.register("PanelProbe") { _, _ in
+            Color.clear.frame(width: 10, height: 10)
+                .onAppear { panelVisible = true }
+                .onDisappear { panelVisible = false }
+        }
+        let probeHost = makeSplitHost(engine: SplitScreenEngine(), views: views, root: route)
+        probeHost.locals.of(route).declare("inspecting false")
+
+        let inspectorNode = node("inspector", props: ["presented": "inspecting"], children: [
+            node("text", text: "Primary one"),
+            node("text", text: "Primary two"),
+            node("inspector-content", props: ["with": "inspector-column-width 220 260 320"], children: [
+                node("swift", text: "PanelProbe"),
+                node("text", text: "Detail one"),
+                node("text", text: "Detail two"),
+            ]),
+        ])
+
+        let (window, hosting) = hostInWindow(
+            NavigationStack {
+                MoreElementView(node: inspectorNode, route: route, host: probeHost)
+            },
+            width: 560,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+        pump(probeHost)
+        XCTAssertGreaterThan(hosting.fittingSize.width, 0)
+        XCTAssertEqual(probeHost.local("inspecting", on: route), "false")
+
+        probeHost.write("true", to: "inspecting", on: route, moving: false)
+        pump(probeHost, rounds: 18)
+        XCTAssertEqual(probeHost.local("inspecting", on: route), "true")
+        XCTAssertTrue(panelVisible)
+
+        probeHost.write("false", to: "inspecting", on: route, moving: false)
+        pump(probeHost, rounds: 10)
+        XCTAssertEqual(probeHost.local("inspecting", on: route), "false")
+
+        // Multi-child inspector-content wraps in VStack so styles apply once to the panel container.
+        let styledPanel = node("inspector-content", props: ["with": "padding 10\nbackground blue"], children: [
+            node("text", text: "Alpha"),
+            node("text", text: "Beta"),
+        ])
+        let expectedPanel = VStack(alignment: .leading, spacing: 8) {
+            NodeView(node: node("text", text: "Alpha"), route: route, host: host)
+            NodeView(node: node("text", text: "Beta"), route: route, host: host)
+        }
+        .padding(10)
+        .background(Color.blue)
+
+        func renderPanel<V: View>(_ view: V) -> Data? {
+            let canvas = view
+                .frame(width: 180, height: 100, alignment: .topLeading)
+                .background(Color.white)
+                .environment(\.theme, .system)
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: canvas)
+            renderer.scale = 1
+            return renderer.cgImage?.dataProvider?.data as Data?
+        }
+
+        XCTAssertEqual(
+            try XCTUnwrap(renderPanel(NodeView(node: styledPanel, route: route, host: host))),
+            try XCTUnwrap(renderPanel(expectedPanel))
+        )
+    }
+
+    @MainActor
+    func testFullScreenCoverLinkedRouteOpensOncePushesAndCleansUpOnDismiss() throws {
+        let engine = SplitScreenEngine()
+        engine.serve("compose", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Compose"], [
+                Self.jsonNode("swift", text: "CoverProbe"),
+            ]),
+        ]))
+        engine.serve("preview", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Preview"], [
+                Self.jsonNode("text", text: "Preview body"),
+            ]),
+        ]))
+
+        var coverOpens: Opens?
+        var views = Screens()
+        views.register("CoverProbe") { _, _ in SplitOpensProbe { coverOpens = $0 } }
+
+        let host = makeSplitHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+        host.locals.of(host.root).declare("show_cover false")
+
+        let coverNode = node("full-screen", text: "Compose", params: ["draft": "1"], props: ["link": "compose", "presented": "show_cover"])
+        let (window, _) = hostInWindow(
+            MoreElementView(node: coverNode, route: host.root, host: host),
+            width: 480,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+        pump(host)
+
+        let target = Route("compose", ["draft": "1"])
+        XCTAssertNil(host.screens[target])
+
+        // Present linked cover via local state: opens target once and exposes SheetView's Opens environment.
+        engine.calls = []
+        host.write("true", to: "show_cover", on: host.root, moving: false)
+        pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[target], "presenting linked full_screen must register and render target route")
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose draft=1 open" }.count, 1, "\(engine.calls)")
+
+        // Pushing inside the cover via SheetView's Opens registers and opens the pushed route.
+        let pushed = Route("preview")
+        let opens = try XCTUnwrap(coverOpens, "linked full_screen must provide SheetView's Opens environment")
+        engine.calls = []
+        try XCTUnwrap(opens.push)(pushed)
+        pump(host, rounds: 6)
+        XCTAssertNotNil(host.screens[pushed])
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action preview") && $0.hasSuffix("open") }.count, 1, "\(engine.calls)")
+
+        host.write("false", to: "show_cover", on: host.root, moving: false)
+        pump(host, rounds: 6)
+        XCTAssertEqual(host.local("show_cover", on: host.root), "false")
+
+        // Verify CoverRouteHost + SheetView teardown evicts both the cover route and any pushed route.
+        let directTarget = Route("compose", ["draft": "direct"])
+        let directPushed = Route("preview", ["from": "direct"])
+        var directOpens: Opens?
+        var directViews = Screens()
+        directViews.register("CoverProbe") { _, _ in SplitOpensProbe { directOpens = $0 } }
+        let directHost = makeSplitHost(engine: engine, views: directViews)
+        directHost.start()
+        directHost.settle()
+
+        engine.calls = []
+        let (coverWindow, coverHosting) = hostInWindow(
+            CoverRouteHost(route: directTarget, host: directHost, theme: .system),
+            width: 420,
+            height: 280,
+            fixedHeight: true
+        )
+        defer { coverWindow.orderOut(nil) }
+        pump(directHost, rounds: 6)
+        XCTAssertNotNil(directHost.screens[directTarget])
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose draft=direct open" }.count, 1, "\(engine.calls)")
+
+        let mountedOpens = try XCTUnwrap(directOpens)
+        engine.calls = []
+        try XCTUnwrap(mountedOpens.push)(directPushed)
+        pump(directHost, rounds: 6)
+        XCTAssertNotNil(directHost.screens[directPushed])
+        XCTAssertEqual(engine.calls.filter { $0 == "action preview from=direct open" }.count, 1, "\(engine.calls)")
+
+        coverHosting.rootView = AnyView(EmptyView())
+        coverHosting.layoutSubtreeIfNeeded()
+        pump(directHost, rounds: 8)
+        XCTAssertNil(directHost.screens[directTarget], "dismissing CoverRouteHost must evict linked route")
+        XCTAssertNil(directHost.screens[directPushed], "dismissing CoverRouteHost must evict nested pushed route")
+
+        // Live CoverRouteHost re-appearing after onDisappear restores without re-firing perform("open").
+        final class CoverTabDriver: ObservableObject {
+            @Published var route: Route
+            @Published var tab = 0
+            init(route: Route) { self.route = route }
+        }
+        struct TabbedCoverHost: View {
+            @ObservedObject var driver: CoverTabDriver
+            let host: AppHost
+            var body: some View {
+                TabView(selection: $driver.tab) {
+                    CoverRouteHost(route: driver.route, host: host, theme: .system)
+                        .tabItem { Text("Cover") }
+                        .tag(0)
+                    Text("Other")
+                        .tabItem { Text("Other") }
+                        .tag(1)
+                }
+            }
+        }
+        let reenterRoute = Route("compose", ["draft": "2"])
+        let driver = CoverTabDriver(route: reenterRoute)
+        engine.calls = []
+        let (reenterWindow, _) = hostInWindow(
+            TabbedCoverHost(driver: driver, host: host),
+            width: 360,
+            height: 240,
+            fixedHeight: true
+        )
+        defer { reenterWindow.orderOut(nil) }
+        pump(host, rounds: 6)
+        XCTAssertNotNil(host.screens[reenterRoute])
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose draft=2 open" }.count, 1)
+
+        engine.calls = []
+        driver.tab = 1
+        pump(host, rounds: 6)
+        driver.tab = 0
+        pump(host, rounds: 6)
+        XCTAssertNotNil(host.screens[reenterRoute])
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose draft=2 open" }.count, 0, "re-appearing CoverRouteHost must not duplicate open")
+
+        // Inline full_screen with local presented binding opens and dismisses cleanly.
+        host.locals.of(host.root).declare("inline_open false")
+        let inlineNode = node("full-screen", text: "Preview", props: ["presented": "inline_open", "image": "photo", "close": "Close"], children: [
+            node("text", text: "Inline cover body"),
+        ])
+        let (inlineWindow, _) = hostInWindow(
+            MoreElementView(node: inlineNode, route: host.root, host: host),
+            width: 400,
+            height: 260,
+            fixedHeight: true
+        )
+        defer { inlineWindow.orderOut(nil) }
+        pump(host)
+        host.write("true", to: "inline_open", on: host.root, moving: false)
+        pump(host, rounds: 6)
+        host.write("false", to: "inline_open", on: host.root, moving: false)
+        pump(host, rounds: 6)
+    }
+
+    @MainActor
+    func testFullScreenCoverCloseControlsDismissLinkedAndInlineSplitCovers() throws {
+        let engine = SplitScreenEngine()
+        engine.serve("compose", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Compose"], [
+                Self.jsonNode("text", text: "Draft body"),
+            ]),
+        ]))
+        engine.serve("split_cover", json: Self.splitScreenJSON())
+
+        var views = Screens()
+        views.register("DirectSwift") { _, _ in Text("Direct Swift View") }
+
+        let host = makeSplitHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+
+        // 1. Linked cover with regular Ruby screen attaches a .cancellationAction toolbar close
+        // control and invoking it triggers dismissal.
+        var dismissedRegular = false
+        var regularApplied = AppliedCoverClose(placement: .none, hook: nil)
+        let (regularWindow, _) = hostInWindow(
+            CoverRouteHost(
+                route: Route("compose"),
+                host: host,
+                theme: .system,
+                close: "Close",
+                onClose: { dismissedRegular = true }
+            )
+            .onPreferenceChange(AppliedCoverCloseKey.self) { regularApplied = $0 },
+            width: 480,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { regularWindow.orderOut(nil) }
+        pump(host, rounds: 8)
+        XCTAssertEqual(regularApplied.placement, .toolbar("Close"), "Linked full_screen cover with regular Ruby screen must attach toolbar close control")
+        try XCTUnwrap(regularApplied.hook).perform()
+        XCTAssertTrue(dismissedRegular, "Invoking linked cover toolbar close control must dismiss cover")
+
+        // 2. Linked cover with split-navigation root screen attaches an accessible overlay close
+        // control and invoking it triggers dismissal.
+        var dismissedLinkedSplit = false
+        var linkedSplitApplied = AppliedCoverClose(placement: .none, hook: nil)
+        let (linkedSplitWindow, _) = hostInWindow(
+            CoverRouteHost(
+                route: Route("split_cover"),
+                host: host,
+                theme: .system,
+                close: "Dismiss",
+                onClose: { dismissedLinkedSplit = true }
+            )
+            .onPreferenceChange(AppliedCoverCloseKey.self) { linkedSplitApplied = $0 },
+            width: 560,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { linkedSplitWindow.orderOut(nil) }
+        pump(host, rounds: 8)
+        XCTAssertEqual(linkedSplitApplied.placement, .overlay("Dismiss"))
+        try XCTUnwrap(linkedSplitApplied.hook).perform()
+        XCTAssertTrue(dismissedLinkedSplit, "Invoking linked split-navigation cover close control must dismiss cover")
+
+        // 3. Linked cover with direct swift: route attaches overlay close control, renders visible
+        // button pixels, and invokes onClose.
+        var dismissedDirectSwift = false
+        var swiftApplied = AppliedCoverClose(placement: .none, hook: nil)
+        let (swiftWindow, _) = hostInWindow(
+            CoverRouteHost(
+                route: Route.view("DirectSwift"),
+                host: host,
+                theme: .system,
+                close: "Done",
+                onClose: { dismissedDirectSwift = true }
+            )
+            .onPreferenceChange(AppliedCoverCloseKey.self) { swiftApplied = $0 },
+            width: 420,
+            height: 260,
+            fixedHeight: true
+        )
+        defer { swiftWindow.orderOut(nil) }
+        pump(host, rounds: 6)
+        XCTAssertEqual(swiftApplied.placement, .overlay("Done"))
+        try XCTUnwrap(swiftApplied.hook).perform()
+        XCTAssertTrue(dismissedDirectSwift)
+
+        func renderOverlayPixels(close: String?) -> Data? {
+            let closeAction: (@MainActor () -> Void)? = close.map { _ in {} }
+            let content = Text("Direct Swift View")
+                .frame(width: 240, height: 120)
+                .modifier(CoverCloseOverlay(label: close, action: closeAction))
+                .background(Color.white)
+                .environment(\.theme, .system)
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: content)
+            renderer.scale = 1
+            return renderer.cgImage?.dataProvider?.data as Data?
+        }
+        XCTAssertNotEqual(
+            try XCTUnwrap(renderOverlayPixels(close: "Done")),
+            try XCTUnwrap(renderOverlayPixels(close: nil)),
+            "CoverCloseOverlay must visibly render the dismiss button when close label is non-empty"
+        )
+
+        // 4. Linked cover with unloaded Ruby screen still exposes overlay close control so users are never trapped.
+        final class UnloadedEngine: Engine {
+            private let base = FakeEngine()
+            func boot(database: String) -> Bool { base.boot(database: database) }
+            func open(database: String) -> Bool { base.open(database: database) }
+            func notice() -> String { base.notice() }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+            func call(_ entry: String, _ input: String) -> String? {
+                if entry == "render", input.contains("\"screen\":\"unloaded_screen\"") { return nil }
+                return base.call(entry, input)
+            }
+        }
+        let unloadedHost = AppHost(
+            engine: UnloadedEngine(),
+            root: Route("home"),
+            views: views,
+            store: { _ in AppHost.Store(database: "", endpoint: "") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        XCTAssertNil(unloadedHost.screens[Route("unloaded_screen")])
+        var dismissedUnloaded = false
+        var unloadedApplied = AppliedCoverClose(placement: .none, hook: nil)
+        let (unloadedWindow, _) = hostInWindow(
+            SheetView(
+                route: Route("unloaded_screen"),
+                host: unloadedHost,
+                site: nil,
+                views: views,
+                theme: .system,
+                close: "Cancel",
+                onClose: { dismissedUnloaded = true }
+            )
+            .onPreferenceChange(AppliedCoverCloseKey.self) { unloadedApplied = $0 },
+            width: 420,
+            height: 260,
+            fixedHeight: true
+        )
+        defer { unloadedWindow.orderOut(nil) }
+        pump(unloadedHost, rounds: 4)
+        XCTAssertNil(unloadedHost.screens[Route("unloaded_screen")])
+        XCTAssertEqual(unloadedApplied.placement, .overlay("Cancel"))
+        try XCTUnwrap(unloadedApplied.hook).perform()
+        XCTAssertTrue(dismissedUnloaded)
+
+        // 5. Linked cover with empty close label attaches no close control.
+        var noCloseApplied = AppliedCoverClose(placement: .none, hook: nil)
+        let (noCloseWindow, _) = hostInWindow(
+            CoverRouteHost(
+                route: Route.view("DirectSwift"),
+                host: host,
+                theme: .system,
+                close: "",
+                onClose: { XCTFail("Empty close label should not invoke onClose") }
+            )
+            .onPreferenceChange(AppliedCoverCloseKey.self) { noCloseApplied = $0 },
+            width: 420,
+            height: 260,
+            fixedHeight: true
+        )
+        defer { noCloseWindow.orderOut(nil) }
+        pump(host, rounds: 6)
+        XCTAssertEqual(noCloseApplied.placement, .none)
+        XCTAssertNil(noCloseApplied.hook)
+
+        // 6. Non-wrapped inline split-navigation cover preserves overlay dismiss control when close is non-empty.
+        let inlineSplitNode = node("full-screen", text: "Workspace", props: ["close": "Leave"], children: [
+            node("split-navigation", props: ["visibility": "all"], children: [
+                node("split-sidebar", children: [node("text", text: "Sidebar")]),
+                node("split-detail", children: [node("text", text: "Detail")]),
+            ]),
+        ])
+        var dismissedInlineSplit = false
+        var inlineSplitApplied = AppliedCoverClose(placement: .none, hook: nil)
+        let (inlineSplitWindow, _) = hostInWindow(
+            InlineCoverHost(
+                node: inlineSplitNode,
+                route: host.root,
+                host: host,
+                theme: .system,
+                close: "Leave",
+                onClose: { dismissedInlineSplit = true }
+            )
+            .onPreferenceChange(AppliedCoverCloseKey.self) { inlineSplitApplied = $0 },
+            width: 560,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { inlineSplitWindow.orderOut(nil) }
+        pump(host, rounds: 8)
+        XCTAssertEqual(inlineSplitApplied.placement, .overlay("Leave"))
+        try XCTUnwrap(inlineSplitApplied.hook).perform()
+        XCTAssertTrue(dismissedInlineSplit, "Invoking inline split-navigation cover dismiss control must call onClose")
+
+        // 7. Non-wrapped inline split-navigation cover with empty close omits the dismiss control.
+        var inlineNoCloseApplied = AppliedCoverClose(placement: .none, hook: nil)
+        let (inlineNoCloseWindow, _) = hostInWindow(
+            InlineCoverHost(
+                node: inlineSplitNode,
+                route: host.root,
+                host: host,
+                theme: .system,
+                close: "",
+                onClose: nil
+            )
+            .onPreferenceChange(AppliedCoverCloseKey.self) { inlineNoCloseApplied = $0 },
+            width: 560,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { inlineNoCloseWindow.orderOut(nil) }
+        pump(host, rounds: 6)
+        XCTAssertEqual(inlineNoCloseApplied.placement, .none)
+        XCTAssertNil(inlineNoCloseApplied.hook)
+
+        // 8. Wrapped inline cover attaches .cancellationAction toolbar close control and invokes onClose.
+        let inlineTextNode = node("full-screen", text: "Preview", props: ["close": "Close"], children: [
+            node("text", text: "Hello cover"),
+        ])
+        var dismissedInlineText = false
+        var inlineTextApplied = AppliedCoverClose(placement: .none, hook: nil)
+        let (inlineTextWindow, _) = hostInWindow(
+            InlineCoverHost(
+                node: inlineTextNode,
+                route: host.root,
+                host: host,
+                theme: .system,
+                close: "Close",
+                onClose: { dismissedInlineText = true }
+            )
+            .onPreferenceChange(AppliedCoverCloseKey.self) { inlineTextApplied = $0 },
+            width: 420,
+            height: 260,
+            fixedHeight: true
+        )
+        defer { inlineTextWindow.orderOut(nil) }
+        pump(host, rounds: 6)
+        XCTAssertEqual(inlineTextApplied.placement, .toolbar("Close"))
+        try XCTUnwrap(inlineTextApplied.hook).perform()
+        XCTAssertTrue(dismissedInlineText)
+    }
+
+    @MainActor
+    func testInlineFullScreenCoverNavigationStackPushesSheetsAndTracksVisitedRoutes() throws {
+        let engine = SplitScreenEngine()
+        engine.serve("detail", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Detail"], [
+                Self.jsonNode("text", text: "Pushed detail"),
+            ]),
+        ]))
+        engine.serve("alternate", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Alternate"], [
+                Self.jsonNode("text", text: "Replaced detail"),
+            ]),
+        ]))
+        engine.serve("modal", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Modal"], [
+                Self.jsonNode("text", text: "Nested sheet"),
+            ]),
+        ]))
+
+        var capturedOpens: Opens?
+        var splitOpens: Opens?
+        var views = Screens()
+        views.register("InlineOpensProbe") { _, _ in SplitOpensProbe { capturedOpens = $0 } }
+        views.register("InlineSplitOpensProbe") { _, _ in SplitOpensProbe { splitOpens = $0 } }
+
+        let host = makeSplitHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+
+        // Inline cover wrapped in NavigationStack exposes Opens, pushes Route destinations,
+        // presents nested sheets, replaces pushed routes, and evicts all visited routes on disappear.
+        let inlineNode = node("full-screen", text: "Preview", props: ["close": "Done"], children: [
+            node("text", text: "Inline header"),
+            node("swift", text: "InlineOpensProbe"),
+        ])
+
+        let (window, hosting) = hostInWindow(
+            InlineCoverHost(
+                node: inlineNode,
+                route: host.root,
+                host: host,
+                theme: .system,
+                close: "Done",
+                onClose: {}
+            ),
+            width: 480,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+        pump(host, rounds: 8)
+
+        let opens = try XCTUnwrap(capturedOpens, "Inline full_screen cover must expose \\.opens environment")
+        let pushed = Route("detail", ["id": "1"])
+        let replaced = Route("alternate", ["id": "2"])
+        let nestedSheet = Route("modal", ["id": "3"])
+
+        engine.calls = []
+        try XCTUnwrap(opens.push)(pushed)
+        pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[pushed], "Pushing a Route inside inline full_screen cover must register and render it")
+        XCTAssertEqual(engine.calls.filter { $0 == "action detail id=1 open" }.count, 1, "\(engine.calls)")
+
+        engine.calls = []
+        try XCTUnwrap(opens.replace)(replaced)
+        pump(host, rounds: 8)
+        XCTAssertNil(host.screens[pushed], "Replacing pushed route in inline cover must evict the previous route")
+        XCTAssertNotNil(host.screens[replaced], "Replacing pushed route in inline cover must register and render the new route")
+
+        engine.calls = []
+        try XCTUnwrap(opens.sheet)(nestedSheet)
+        pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[nestedSheet], "Presenting a nested sheet from inline full_screen cover must register and render it")
+        XCTAssertEqual(engine.calls.filter { $0 == "action modal id=3 open" }.count, 1, "\(engine.calls)")
+
+        // Dismissing the nested sheet and tearing down the inline cover evicts all visited routes cleanly.
+        if let sheet = window.attachedSheet { window.endSheet(sheet) }
+        hosting.rootView = AnyView(EmptyView())
+        hosting.layoutSubtreeIfNeeded()
+        pump(host, rounds: 8)
+        XCTAssertNil(host.screens[replaced], "Tearing down inline cover must evict pushed routes")
+        XCTAssertNil(host.screens[nestedSheet], "Tearing down inline cover must evict nested sheet routes")
+
+        // Non-wrapped inline split-navigation cover also inherits Opens.sheet from ModalPresentation.
+        let inlineSplitNode = node("full-screen", text: "Split", props: ["close": "Done"], children: [
+            node("split-navigation", props: ["visibility": "all"], children: [
+                node("split-sidebar", children: [node("swift", text: "InlineSplitOpensProbe")]),
+                node("split-detail", children: [node("text", text: "Detail")]),
+            ]),
+        ])
+        let (splitWindow, splitHosting) = hostInWindow(
+            InlineCoverHost(
+                node: inlineSplitNode,
+                route: host.root,
+                host: host,
+                theme: .system,
+                close: "Done",
+                onClose: {}
+            ),
+            width: 560,
+            height: 320,
+            fixedHeight: true
+        )
+        defer {
+            if let sheet = splitWindow.attachedSheet { splitWindow.endSheet(sheet) }
+            splitWindow.orderOut(nil)
+        }
+        pump(host, rounds: 8)
+
+        let capturedSplitOpens = try XCTUnwrap(splitOpens)
+        let splitModal = Route("modal", ["id": "split"])
+        engine.calls = []
+        try XCTUnwrap(capturedSplitOpens.sheet)(splitModal)
+        pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[splitModal], "Nested sheet inside inline split-navigation cover must register on AppHost.visited")
+        XCTAssertEqual(engine.calls.filter { $0 == "action modal id=split open" }.count, 1, "\(engine.calls)")
+
+        if let sheet = splitWindow.attachedSheet { splitWindow.endSheet(sheet) }
+        splitHosting.rootView = AnyView(EmptyView())
+        splitHosting.layoutSubtreeIfNeeded()
+        pump(host, rounds: 8)
+        XCTAssertNil(host.screens[splitModal])
     }
     #endif
 

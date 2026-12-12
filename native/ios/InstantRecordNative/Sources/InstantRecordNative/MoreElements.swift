@@ -4,8 +4,8 @@ import SwiftUI
 
 /// Elements that bring a presentation, a gesture or a picker with them.
 struct MoreElementView: View {
-    static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "alert", "popover", "empty", "group", "labeled", "web-link", "layers",
-                                     "shape", "gradient", "mesh", "clock", "table", "days", "paste", "reorder", "split", "split-navigation", "split-sidebar", "split-content", "split-detail", "fit", "controls", "form",
+    static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "alert", "popover", "full-screen", "inspector", "inspector-content", "empty", "group", "labeled", "web-link", "layers",
+                                     "shape", "gradient", "mesh", "canvas", "path", "clock", "table", "days", "paste", "reorder", "split", "split-navigation", "split-sidebar", "split-content", "split-detail", "fit", "controls", "form",
                                      "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit", "rename", "outline", "outline-branch"]
     let node: Node
     let route: Route
@@ -42,6 +42,9 @@ struct MoreElementView: View {
         case "confirm": Confirm(node: node, route: route, host: host, act: act)
         case "alert": AlertButton(node: node, route: route, host: host, act: act)
         case "popover": Popover(label: node.text, image: node.prop("image")) { children }
+        case "full-screen": FullScreenCoverView(node: node, route: route, host: host)
+        case "inspector": InspectorView(node: node, route: route, host: host)
+        case "inspector-content": inspectorPanel
         case "split-sidebar", "split-content", "split-detail": splitColumn
         case "empty":
             ContentUnavailableView { Label(node.text, systemImage: Icons.symbol(node.prop("image"))) } description: { Text(node.prop("note")) } actions: { children }
@@ -52,6 +55,8 @@ struct MoreElementView: View {
         case "shape": shape.frame(width: side("width"), height: side("height"))
         case "gradient": gradient.frame(height: side("height"))
         case "mesh": mesh.frame(height: side("height"))
+        case "canvas": DrawingCanvas(node: node, theme: theme).frame(width: side("width"), height: side("height"))
+        case "path": PathShapeView(node: node, theme: theme).frame(width: side("width"), height: side("height"))
         case "clock":
             TimelineView(.periodic(from: .now, by: 1)) { Text($0.date, style: .time).monospacedDigit() }
         case "countdown":
@@ -130,6 +135,16 @@ struct MoreElementView: View {
         if node.children.isEmpty {
             EmptyView()
         } else if SplitNavigation.shouldUnwrapColumnChildren(node.children), let only = node.children.first {
+            NodeView(node: only, route: route, host: host)
+        } else {
+            VStack(alignment: .leading, spacing: 8) { children }
+        }
+    }
+
+    @ViewBuilder private var inspectorPanel: some View {
+        if node.children.isEmpty {
+            EmptyView()
+        } else if InspectorView.shouldUnwrapChildren(node.children), let only = node.children.first {
             NodeView(node: only, route: route, host: host)
         } else {
             VStack(alignment: .leading, spacing: 8) { children }
@@ -543,7 +558,7 @@ struct SplitNavigation: View {
     }
 
     nonisolated static func shouldUnwrapColumnChildren(_ children: [Node]) -> Bool {
-        children.count == 1 && PageNodeView.fullBleed(children[0].kind)
+        children.count == 1 && PageNodeView.isFullBleed(children[0])
     }
 
     private var columnOpens: Opens {

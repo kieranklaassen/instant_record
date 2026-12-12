@@ -5,49 +5,71 @@ import SwiftUI
 /// it is: such a view brings its own bar, and a stack inside a stack is not
 /// allowed.
 struct SheetView: View {
+    let initialRoute: Route
     let host: AppHost?
     let site: HybridSite?
     let views: Screens
     let theme: Theme
-    private final class Token: ObservableObject {}
-    @StateObject private var token = Token()
-    @State private var route: Route
-    @State private var path: [Route] = []
-    @State private var over: Route?
+    let close: String?
+    let onClose: (@MainActor () -> Void)?
 
-    init(route: Route, host: AppHost?, site: HybridSite?, views: Screens, theme: Theme) {
-        _route = State(initialValue: route)
+    init(
+        route: Route,
+        host: AppHost?,
+        site: HybridSite?,
+        views: Screens,
+        theme: Theme,
+        close: String? = nil,
+        onClose: (@MainActor () -> Void)? = nil
+    ) {
+        self.initialRoute = route
         self.host = host
         self.site = site
         self.views = views
         self.theme = theme
+        self.close = FullScreenCoverView.closeLabel(close)
+        self.onClose = onClose
+    }
+
+    private var resolvedClose: String? {
+        onClose == nil ? nil : close
+    }
+
+    nonisolated static func isBareScreen(_ screen: Node?) -> Bool {
+        guard let screen else { return false }
+        if SplitNavigation.isRoot(screen) { return true }
+        let holder = screen.children.first { $0.kind == "navigation" } ?? screen
+        return !holder.children.isEmpty && holder.children.allSatisfy { $0.kind == "swift" }
+    }
+
+    nonisolated static func closePlacement(for route: Route, screen: Node?, close: String?) -> CoverClosePlacement {
+        guard let label = FullScreenCoverView.closeLabel(close) else { return .none }
+        if route.viewName != nil { return .overlay(label) }
+        if route.isScreen {
+            guard let screen else { return .overlay(label) }
+            return isBareScreen(screen) ? .overlay(label) : .toolbar(label)
+        }
+        return .toolbar(label)
     }
 
     var body: some View {
-        Group {
-            if route.isScreen, let host {
-                RubySheet(route: route, host: host) { stack }
-            } else if route.viewName != nil {
-                place(route)
-            } else {
-                stack
+        ModalPresentation(root: initialRoute, host: host, site: site, views: views, theme: theme) { state, path in
+            let current = state.root ?? initialRoute
+            Group {
+                if current.isScreen, let host {
+                    RubySheet(route: current, host: host, close: resolvedClose, onClose: onClose) {
+                        stack(route: current, path: path)
+                    }
+                } else if current.viewName != nil {
+                    place(current)
+                        .modifier(CoverCloseOverlay(label: resolvedClose, action: onClose))
+                } else {
+                    stack(route: current, path: path)
+                }
             }
+            .modifier(SheetDetents(route: current, host: host))
+            .presentationBackground(theme.page.map(AnyShapeStyle.init) ?? AnyShapeStyle(.background))
         }
-        .tint(theme.tint)
-        .environment(\.theme, theme)
-        .environment(\.opens, Opens(push: { path.append($0) }, sheet: { over = $0 }, replace: { if path.isEmpty { route = $0 } else { path[path.count - 1] = $0 } }))
-        #if DEBUG
-        .developmentTrouble(host)
-        #endif
-        .modifier(SheetDetents(route: route, host: host))
-        .presentationBackground(theme.page.map(AnyShapeStyle.init) ?? AnyShapeStyle(.background))
-        .sheet(isPresented: Binding(get: { over != nil }, set: { if !$0 { over = nil } })) {
-            // Erased, because the view is inside itself.
-            if let over { AnyView(SheetView(route: over, host: host, site: site, views: views, theme: theme)) }
-        }
-        .onAppear { host?.visited(routes, in: ObjectIdentifier(token), opening: false) }
-        .onChange(of: routes) { _, now in host?.visited(now, in: ObjectIdentifier(token)) }
-        .onDisappear { host?.visited([], in: ObjectIdentifier(token)) }
     }
 
     nonisolated static func detents(for screen: Node?) -> Set<PresentationDetent> {
@@ -97,13 +119,17 @@ struct SheetView: View {
         }
     }
 
-    private var routes: [Route] {
-        [route] + path + (over.map { [$0] } ?? [])
-    }
-
-    private var stack: some View {
-        NavigationStack(path: $path) { place(route).navigationDestination(for: Route.self) { place($0).modifier(ZoomArrival(route: $0)) } }
-            .modifier(ZoomStack())
+    private func stack(route: Route, path: Binding<[Route]>) -> some View {
+        ModalNavigationStack(
+            path: path,
+            host: host,
+            site: site,
+            views: views,
+            close: resolvedClose,
+            onClose: onClose
+        ) {
+            place(route)
+        }
     }
 
     private func place(_ route: Route) -> some View {
@@ -172,21 +198,19 @@ private struct ObservedSheetDetents<Content: View>: View {
 private struct RubySheet<Stack: View>: View {
     let route: Route
     @ObservedObject var host: AppHost
+    let close: String?
+    let onClose: (@MainActor () -> Void)?
     @ViewBuilder let stack: () -> Stack
 
     var body: some View {
         if host.screens[route] == nil {
             Color.clear
-        } else if bare {
+                .modifier(CoverCloseOverlay(label: close, action: onClose))
+        } else if SheetView.isBareScreen(host.screens[route]) {
             ScreenView(route: route, host: host, first: false)
+                .modifier(CoverCloseOverlay(label: close, action: onClose))
         } else {
             stack()
         }
-    }
-
-    private var bare: Bool {
-        guard let screen = host.screens[route] else { return false }
-        let holder = screen.children.first { $0.kind == "navigation" } ?? screen
-        return !holder.children.isEmpty && holder.children.allSatisfy { $0.kind == "swift" }
     }
 }

@@ -602,6 +602,39 @@ module InstantRecord
         inside(node) { yield }
       end
 
+      # Presents a full-screen cover on iOS (a sheet on macOS). Give `link:`
+      # (and optional `params:`) to open another screen, Swift view or page, or
+      # give a block for inline content. With `presented:` naming a local value
+      # ("true" when open), the screen controls presentation; otherwise a button
+      # labelled `label` (with optional `image:`) opens it.
+      def full_screen(label = "", link: "", params: Node.strings, presented: "", image: "", close: "Done")
+        node = add("full-screen", label)
+        node.link_params = params
+        node.set("link", link)
+        node.set("presented", presented)
+        node.set("image", image)
+        node.set("close", close)
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # Attaches a trailing inspector panel to its content. `presented:` names a
+      # local value ("true" when open); put the panel's views inside
+      # `inspector_content` and the main content beside it.
+      def inspector(presented:)
+        node = add("inspector")
+        node.set("presented", presented)
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # The panel shown inside an `inspector`.
+      def inspector_content
+        node = add("inspector-content")
+        inside(node) { yield } if block_given?
+        node
+      end
+
       # What stands where there is nothing yet.
       def empty_state(title, image:, note: "")
         node = add("empty", title)
@@ -662,6 +695,77 @@ module InstantRecord
         node.set("columns", columns)
         node.set("rows", rows)
         node.set("smooth", "false") unless smooth
+        node.set("height", height)
+        node
+      end
+
+      # A 2D drawing surface. The block holds `canvas_rect`, `canvas_oval`,
+      # `canvas_line` and `canvas_path` primitives.
+      def canvas(width: "", height: "")
+        node = add("canvas")
+        node.set("width", width)
+        node.set("height", height)
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # A rectangle drawn inside a `canvas`.
+      def canvas_rect(x:, y:, width:, height:, fill: "", stroke: "", line_width: "1", corner: "")
+        node = add("canvas-rect")
+        node.set("x", x)
+        node.set("y", y)
+        node.set("width", width)
+        node.set("height", height)
+        node.set("fill", fill)
+        node.set("stroke", stroke)
+        node.set("line_width", line_width)
+        node.set("corner", corner)
+        node
+      end
+
+      # An ellipse drawn inside a `canvas`.
+      def canvas_oval(x:, y:, width:, height:, fill: "", stroke: "", line_width: "1")
+        node = add("canvas-oval")
+        node.set("x", x)
+        node.set("y", y)
+        node.set("width", width)
+        node.set("height", height)
+        node.set("fill", fill)
+        node.set("stroke", stroke)
+        node.set("line_width", line_width)
+        node
+      end
+
+      # A line segment drawn inside a `canvas`.
+      def canvas_line(from_x:, from_y:, to_x:, to_y:, color: "tint", line_width: "1")
+        node = add("canvas-line")
+        node.set("from_x", from_x)
+        node.set("from_y", from_y)
+        node.set("to_x", to_x)
+        node.set("to_y", to_y)
+        node.set("color", color)
+        node.set("line_width", line_width)
+        node
+      end
+
+      # A vector path drawn inside a `canvas` from SVG-like commands
+      # (`M`, `L`, `H`, `V`, `Q`, `C`, `Z`).
+      def canvas_path(commands, fill: "", stroke: "", line_width: "1")
+        node = add("canvas-path", commands)
+        node.set("fill", fill)
+        node.set("stroke", stroke)
+        node.set("line_width", line_width)
+        node
+      end
+
+      # A standalone vector `Path` view from SVG-like commands
+      # (`M`, `L`, `H`, `V`, `Q`, `C`, `Z`).
+      def path_shape(commands, fill: "", stroke: "", line_width: "1", width: "", height: "")
+        node = add("path", commands)
+        node.set("fill", fill)
+        node.set("stroke", stroke)
+        node.set("line_width", line_width)
+        node.set("width", width)
         node.set("height", height)
         node
       end
