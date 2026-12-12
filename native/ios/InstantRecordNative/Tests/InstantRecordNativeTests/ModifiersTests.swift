@@ -282,6 +282,16 @@ final class ModifiersTests: XCTestCase {
         }
     }
 
+    // MARK: - dialogIconSymbol
+
+    func testDialogIconSymbolResolvesSemanticIconsRawSymbolsAndBlank() {
+        XCTAssertEqual(Modified.dialogIconSymbol("archive"), "archivebox")
+        XCTAssertEqual(Modified.dialogIconSymbol("trash"), "trash")
+        XCTAssertEqual(Modified.dialogIconSymbol("  exclamationmark.triangle  "), "exclamationmark.triangle")
+        XCTAssertNil(Modified.dialogIconSymbol(""))
+        XCTAssertNil(Modified.dialogIconSymbol("   \n\t "))
+    }
+
     // MARK: - Rendering edge cases
 
     func testModifiedBodyAppliesDetentsUnevenCornersMonospacedTextAndMasksSafely() {
@@ -528,6 +538,9 @@ final class ModifiersTests: XCTestCase {
         number
         scheme dark
         help Tooltip
+        dialog-icon trash
+        dialog-icon archive
+        dialog-icon
         unknown-future-modifier whatever
         """)
 

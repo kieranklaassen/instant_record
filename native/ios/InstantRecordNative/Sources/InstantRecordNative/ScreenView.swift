@@ -588,13 +588,14 @@ private struct PageNodeView: View {
     private static let leadingEdge = ToolbarItemPlacement.navigation
     #endif
 
-    var body: some View {
-        let content = node.keyed.filter { $0.node.kind != "toolbar" && $0.node.kind != "bottom" }
+    @ViewBuilder var body: some View {
+        let content = node.keyed.filter { $0.node.kind != "toolbar" && $0.node.kind != "bottom" && $0.node.kind != "search-bar" }
         let controls = node.children(of: "toolbar").flatMap(\.children)
         let leading = Node.keyed(controls.filter { $0.prop("position") == "leading" })
         let trailing = Node.keyed(controls.filter { $0.prop("position") != "leading" })
         let under = node.children(of: "bottom").flatMap(\.children)
-        Group {
+        let searchBar = node.children(of: "search-bar").last
+        let page = Group {
             if content.allSatisfy({ Self.fullBleed($0.node.kind) }) {
                 each(content)
             } else {
@@ -613,6 +614,11 @@ private struct PageNodeView: View {
             if !under.isEmpty {
                 BottomBarView(under: under, route: route, host: host, first: first)
             }
+        }
+        if let searchBar {
+            page.modifier(SearchableBar(node: searchBar, route: route, host: host))
+        } else {
+            page
         }
     }
 
@@ -813,6 +819,48 @@ private struct Titled: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// A search field in the navigation bar. Typing updates `host.typed` live,
+/// submitting performs `node.action`, and clearing an active query performs
+/// `node.action` with an empty value.
+struct SearchableBar: ViewModifier {
+    let node: Node
+    let route: Route
+    @ObservedObject var host: AppHost
+
+    nonisolated static func prompt(_ raw: String) -> String {
+        raw.isEmpty ? "Search" : raw
+    }
+
+    nonisolated static func shouldPerformOnClear(from previous: String, to next: String, committed: String, action: String) -> Bool {
+        next.isEmpty && !previous.isEmpty && !committed.isEmpty && !action.isEmpty
+    }
+
+    private var name: String { node.prop("name") }
+    private var currentText: String { host.typed[route]?[name] ?? node.prop("value") }
+
+    private var text: Binding<String> {
+        Binding(
+            get: { currentText },
+            set: { next in
+                let previous = currentText
+                host.typed[route, default: [:]][name] = next
+                if Self.shouldPerformOnClear(from: previous, to: next, committed: node.prop("value"), action: node.action) {
+                    host.perform(node.action, args: node.args, values: name.isEmpty ? [:] : [name: ""], on: route)
+                }
+            }
+        )
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .searchable(text: text, prompt: Text(Self.prompt(node.text)))
+            .onSubmit(of: .search) {
+                guard !node.action.isEmpty else { return }
+                host.perform(node.action, args: node.args, values: name.isEmpty ? [:] : [name: currentText], on: route)
+            }
     }
 }
 

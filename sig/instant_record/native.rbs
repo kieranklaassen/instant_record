@@ -48,13 +48,16 @@ module InstantRecord
       def secure_field: (String name, ?label: String) -> InstantRecord::Native::Node
       def text_editor: (String name, ?label: String, ?value: String, ?height: String) -> InstantRecord::Native::Node
       def search_field: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
+      def search_bar: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def confirm: (String label, title: String, yes: String, action: String, ?args: Hash[String, String], ?note: String, ?role: String) -> InstantRecord::Native::Node
+      def alert: (String label, title: String, yes: String, action: String, ?args: Hash[String, String], ?note: String, ?role: String, ?cancel: String) -> InstantRecord::Native::Node
       def popover: (String label, ?image: String) -> InstantRecord::Native::Node
       def empty_state: (String title, image: String, ?note: String) -> InstantRecord::Native::Node
       def labeled_value: (String label, String value) -> InstantRecord::Native::Node
       def web_link: (String label, url: String) -> InstantRecord::Native::Node
       def shape_view: (?String style, ?color: String, ?width: String, ?height: String) -> InstantRecord::Native::Node
       def gradient: (String colors, ?style: String, ?height: String) -> InstantRecord::Native::Node
+      def mesh_gradient: (String colors, ?columns: String, ?rows: String, ?smooth: bool, ?height: String) -> InstantRecord::Native::Node
       def countdown: (String to) -> InstantRecord::Native::Node
       def data_table: (?head: bool) -> InstantRecord::Native::Node
       def days_picker: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node

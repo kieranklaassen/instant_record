@@ -71,13 +71,16 @@ class LettersScreen < InstantRecord::Native::Screen
           held_menu { button "Copy", action: "copy" }
         end
         confirm "Delete", title: "Sure?", yes: "Delete", action: "gone", role: "destructive"
+        alert("Erase", title: "Erase all?", yes: "Erase", action: "erase", note: "Cannot be undone", role: "destructive", cancel: "Keep").styled("dialog-icon", "trash")
         popover("More", image: "info") { text "Inside" }
         empty_state("None", image: "inbox") { button "Add", action: "add" }
         group_box("Box") { labeled_value "Size", "3" }
         web_link "Site", url: "https://example.com"
         layers { shape_view "circle", color: "red", width: "40", height: "40" }
+        shape_view "concentric", color: "tint", width: "40", height: "40"
         gradient "red blue", height: "20"
         gradient "red blue", style: "elliptical", height: "20"
+        mesh_gradient "red orange yellow blue", columns: "2", rows: "2", height: "40"
         glass_group { text("Glass").styled("glass") }
         clock_text
         countdown "2026-12-01T00:00:00Z"
@@ -176,6 +179,7 @@ class LettersScreen < InstantRecord::Native::Screen
         component("LetterMeter") { decimal "full", 0.5 }
         component "LetterFooter"
       end
+      search_bar "q", label: "Search letters", action: "find"
       bottom do
         field "body", label: "Reply", value: param("box"), multiline: true
         field "subject"

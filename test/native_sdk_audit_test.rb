@@ -73,8 +73,8 @@ class NativeSdkAuditTest < ActiveSupport::TestCase
   end
 
   test "what is called covered must be used by the renderer" do
-    found = coverage("modifiers" => { "covered" => { "searchable" => "search_field" } }).problems(ROOT)
-    assert_equal ["modifiers: searchable is called covered, and no Swift source of the renderer uses it"], found
+    found = coverage("modifiers" => { "covered" => { "inspector" => "search_field" } }).problems(ROOT)
+    assert_equal ["modifiers: inspector is called covered, and no Swift source of the renderer uses it"], found
   end
 
   test "a name in two places, an unknown status and a missing reason are told" do

@@ -18,6 +18,7 @@ views:
     Circle: shape_view, styled clip
     Color: styled color, styled background
     ColorPicker: color_picker
+    ConcentricRectangle: shape_view
     ContainerRelativeShape: shape_view
     ContentUnavailableView: empty_state
     ControlGroup: control_group
@@ -45,6 +46,7 @@ views:
     Link: web_link
     List: list
     Menu: button, item
+    MeshGradient: mesh_gradient
     MultiDatePicker: days_picker
     NavigationLink: row
     NavigationStack: navigation
@@ -73,11 +75,9 @@ views:
     ZStack: layers
   view:
     Canvas: signature_pad draws on one, and no method gives you your own
-    ConcentricRectangle:
     GeometryReader:
     InsettableShape:
     KeyframeAnimator:
-    MeshGradient:
     NavigationSplitView: two_panes lays two parts side by side with no navigation between them
     OutlineGroup:
     Path:
@@ -192,6 +192,7 @@ modifiers:
     accessibilityTextContentType: styled accessibility-text-content-type
     accessibilityValue: styled value
     accessibilityZoomAction: gesture on_pinch
+    alert: alert
     allowedDynamicRange: styled allowed-dynamic-range
     allowsHitTesting: styled touches
     allowsTightening: styled allows-tightening
@@ -241,6 +242,7 @@ modifiers:
     defaultTabBarPlacement: styled default-tab-bar-placement
     defersSystemGestures: styled defers-system-gestures
     deleteDisabled: styled delete-disabled
+    dialogIcon: styled dialog-icon
     disabled: styled disabled
     disclosureGroupStyle: styled disclosure-group-style
     draggable: styled draggable
@@ -391,6 +393,7 @@ modifiers:
     scrollTargetBehavior: styled snap, carousel
     scrollTargetLayout: scroll, styled snap
     scrollTransition: styled scroll-effect
+    searchable: search_bar
     searchCompletion: styled search-completion
     searchDictationBehavior: styled search-dictation-behavior
     searchPresentationToolbarBehavior: styled search-presentation-toolbar-behavior
@@ -478,7 +481,6 @@ modifiers:
     accessibilityRotor:
     accessibilityRotorEntry:
     accessibilityScrollAction:
-    alert: "confirm asks with a confirmation dialog"
     alignmentGuide:
     asyncImageURLSession:
     attributedTextFormattingDefinition:
@@ -487,7 +489,6 @@ modifiers:
     coordinateSpace:
     cuttable:
     defaultFocus:
-    dialogIcon:
     dialogSuppressionToggle:
     dismissalConfirmationDialog:
     distortionEffect:
@@ -538,7 +539,6 @@ modifiers:
     safeAreaBar:
     sceneAccessory:
     scrollInputBehavior: "every ScrollInputKind is watchOS- or visionOS-only"
-    searchable: "search_field draws a field in the screen, not in the bar"
     searchFocused:
     searchScopes:
     searchSelection:

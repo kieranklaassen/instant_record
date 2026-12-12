@@ -664,4 +664,43 @@ class NativeScreenTest < ActiveSupport::TestCase
   ensure
     InstantRecord::Native::Vocabulary.unwatch
   end
+
+  test "alert, search_bar, concentric shape_view, mesh_gradient and dialog-icon build their nodes cleanly" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        navigation title: "Catalog" do
+          search_bar "q", label: "Search catalog", value: "mug", action: "find", args: { "scope" => "all" }
+          alert("Erase", title: "Erase all?", yes: "Erase", action: "erase", args: { "id" => "9" }, note: "Cannot be undone", role: "destructive", cancel: "Keep")
+            .styled("dialog-icon", "trash")
+          alert("Reset", title: "Reset?", yes: "Reset", action: "reset")
+            .styled("dialog-icon")
+          shape_view("concentric", color: "tint", width: "40", height: "40")
+          mesh_gradient("red orange yellow blue", columns: "2", rows: "2", height: "120")
+          mesh_gradient("mint teal", columns: "3", rows: "2", smooth: false)
+        end
+      end
+    end
+
+    nav = screen.new.render.children.sole
+    bar, destructive_alert, plain_alert, concentric, smooth_mesh, sharp_mesh = nav.children
+
+    assert_empty told
+    assert_equal ["search-bar", "Search catalog", "find", { "scope" => "all" }, { "name" => "q", "value" => "mug" }],
+                 [bar.kind, bar.text, bar.action, bar.args, bar.props]
+    assert_equal ["alert", "Erase", "erase", { "id" => "9" },
+                  { "role" => "destructive", "title" => "Erase all?", "yes" => "Erase", "note" => "Cannot be undone", "cancel" => "Keep", "with" => "dialog-icon trash" }],
+                 [destructive_alert.kind, destructive_alert.text, destructive_alert.action, destructive_alert.args, destructive_alert.props]
+    assert_equal ["alert", "Reset", "reset", {}, { "title" => "Reset?", "yes" => "Reset", "with" => "dialog-icon" }],
+                 [plain_alert.kind, plain_alert.text, plain_alert.action, plain_alert.args, plain_alert.props]
+    assert_equal ["shape", { "style" => "concentric", "color" => "tint", "width" => "40", "height" => "40" }],
+                 [concentric.kind, concentric.props]
+    assert_equal ["mesh", { "colors" => "red orange yellow blue", "columns" => "2", "rows" => "2", "height" => "120" }],
+                 [smooth_mesh.kind, smooth_mesh.props]
+    assert_equal ["mesh", { "colors" => "mint teal", "columns" => "3", "rows" => "2", "smooth" => "false" }],
+                 [sharp_mesh.kind, sharp_mesh.props]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
 end

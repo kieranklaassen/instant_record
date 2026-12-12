@@ -334,6 +334,8 @@ final class MoreElementsTests: XCTestCase {
                 node("menu", children: [node("button", text: "Delete", action: "del")]),
             ]),
             node("confirm", text: "Delete", action: "del", props: ["title": "Sure?", "yes": "Yes", "note": "Cannot undo", "role": "destructive"]),
+            node("alert", text: "Erase", action: "erase", props: ["title": "Erase all?", "yes": "Erase", "note": "Cannot be undone", "role": "destructive", "cancel": "Keep"]),
+            node("alert", text: "Reset", action: "reset", props: ["title": "Reset?", "yes": "Reset"]),
             node("popover", text: "Info", props: ["image": "info.circle"], children: [node("text", text: "Details")]),
             node("popover", text: "Plain", children: [node("text", text: "Details")]),
             node("empty", text: "Nothing here", props: ["image": "inbox", "note": "All caught up"], children: [node("button", text: "Reload", action: "reload")]),
@@ -348,11 +350,14 @@ final class MoreElementsTests: XCTestCase {
             node("shape", props: ["style": "ellipse", "color": "green"]),
             node("shape", props: ["style": "rounded", "color": "#112233"]),
             node("shape", props: ["style": "container", "color": "tint", "width": "48", "height": "48"]),
+            node("shape", props: ["style": "concentric", "color": "green", "width": "48", "height": "48"]),
             node("shape", props: ["style": "rectangle"]),
             node("gradient", props: ["colors": "", "style": "linear", "height": "40"]),
             node("gradient", props: ["colors": "red blue", "style": "radial", "height": "40"]),
             node("gradient", props: ["colors": "mint teal", "style": "elliptical", "height": "40"]),
             node("gradient", props: ["colors": "orange purple", "style": "angular", "height": "nan"]),
+            node("mesh", props: ["colors": "red orange yellow blue", "columns": "2", "rows": "2", "height": "40"]),
+            node("mesh", props: ["colors": "red blue", "columns": "1", "rows": "0", "smooth": "false", "height": "40"]),
             node("clock"),
             node("countdown", props: ["value": "2099-01-01T00:00:00Z"]),
             node("countdown", props: ["value": "2000-01-01T00:00:00Z"]),
@@ -412,9 +417,57 @@ final class MoreElementsTests: XCTestCase {
 
         let rectPixels = shapePixels(style: "rectangle")
         let containerPixels = shapePixels(style: "container")
+        let concentricPixels = shapePixels(style: "concentric")
         XCTAssertNotNil(rectPixels)
         XCTAssertNotNil(containerPixels)
+        XCTAssertNotNil(concentricPixels)
         XCTAssertNotEqual(rectPixels, containerPixels)
+    }
+
+    // MARK: - AlertButton & MeshSpec
+
+    func testAlertButtonResolvesRoleAndCancelLabel() {
+        XCTAssertEqual(AlertButton.cancelLabel(""), "Cancel")
+        XCTAssertEqual(AlertButton.cancelLabel("Keep"), "Keep")
+        XCTAssertEqual(AlertButton.role("destructive"), .destructive)
+        XCTAssertNil(AlertButton.role(""))
+        XCTAssertNil(AlertButton.role("cancel"))
+    }
+
+    @MainActor
+    func testMeshSpecValidatesDimensionsClampsUpperBoundAndNormalizesColors() throws {
+        let theme = Theme.system
+
+        let twoByTwo = try XCTUnwrap(MeshSpec.parse(columns: "2", rows: "2", palette: MoreElementView.gradientColors("red blue", theme: theme), smooth: "", fallback: theme.tint))
+        XCTAssertEqual(twoByTwo.columns, 2)
+        XCTAssertEqual(twoByTwo.rows, 2)
+        XCTAssertEqual(twoByTwo.points, [
+            SIMD2<Float>(0, 0), SIMD2<Float>(1, 0),
+            SIMD2<Float>(0, 1), SIMD2<Float>(1, 1),
+        ])
+        XCTAssertEqual(twoByTwo.colors, [.red, .blue, .red, .blue])
+        XCTAssertTrue(twoByTwo.smooth)
+
+        let threeByTwo = try XCTUnwrap(MeshSpec.parse(columns: " 3 ", rows: " 2 ", palette: MoreElementView.gradientColors("red orange yellow green blue purple pink", theme: theme), smooth: "false", fallback: theme.tint))
+        XCTAssertEqual(threeByTwo.columns, 3)
+        XCTAssertEqual(threeByTwo.rows, 2)
+        XCTAssertEqual(threeByTwo.points.count, 6)
+        XCTAssertEqual(threeByTwo.points[1], SIMD2<Float>(0.5, 0))
+        XCTAssertEqual(threeByTwo.colors, [.red, .orange, .yellow, .green, .blue, .purple])
+        XCTAssertFalse(threeByTwo.smooth)
+
+        let emptyColors = try XCTUnwrap(MeshSpec.parse(columns: "2", rows: "2", palette: [], smooth: "true", fallback: theme.tint))
+        XCTAssertEqual(emptyColors.colors, [theme.tint, theme.tint, theme.tint, theme.tint])
+
+        let clamped = try XCTUnwrap(MeshSpec.parse(columns: "99", rows: "40", palette: [.red], smooth: "true", fallback: theme.tint))
+        XCTAssertEqual(clamped.columns, MeshSpec.maxDimension)
+        XCTAssertEqual(clamped.rows, MeshSpec.maxDimension)
+        XCTAssertEqual(clamped.points.count, MeshSpec.maxDimension * MeshSpec.maxDimension)
+        XCTAssertEqual(clamped.colors.count, MeshSpec.maxDimension * MeshSpec.maxDimension)
+
+        for (cols, rows) in [("1", "2"), ("2", "1"), ("0", "2"), ("-2", "2"), ("abc", "2"), ("", "2"), ("2", "")] {
+            XCTAssertNil(MeshSpec.parse(columns: cols, rows: rows, palette: [.red, .blue], smooth: "true", fallback: theme.tint), "Expected nil for \(cols)x\(rows)")
+        }
     }
 
     // MARK: - Helpers
