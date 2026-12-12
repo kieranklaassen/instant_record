@@ -15,7 +15,7 @@ public struct Transport {
 
     public init(timeout: TimeInterval = 10, prepare: @escaping (inout URLRequest) -> Void = { _ in }) {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForRequest = timeout.isFinite && timeout > 0 ? timeout : 10
         configuration.waitsForConnectivity = false
         session = URLSession(configuration: configuration)
         self.prepare = prepare
@@ -39,19 +39,23 @@ public struct Transport {
         guard Self.isToken(method),
               !rawURL.isEmpty,
               !rawURL.contains(where: \.isWhitespace),
-              let url = URL(string: rawURL),
-              url.scheme != nil else { return nil }
+              let url = URL(string: rawURL)?.web else { return nil }
         #if DEBUG
         if Development.offline { return nil }
         #endif
         var call = URLRequest(url: url)
         call.httpMethod = method
         var rest = afterFirstLine.map(String.init) ?? ""
-        if let parsed = Self.parseHeaders(in: rest) {
-            for (name, value) in parsed.headers {
+        switch Self.parseHeaders(in: rest) {
+        case .parsed(let headers, let body):
+            for (name, value) in headers {
                 call.setValue(value, forHTTPHeaderField: name)
             }
-            rest = parsed.body
+            rest = body
+        case .invalid:
+            return nil
+        case .none:
+            if (method == "GET" || method == "HEAD") && !rest.isEmpty { return nil }
         }
         if method != "GET" && method != "HEAD" {
             call.httpBody = Data(rest.utf8)
@@ -79,21 +83,40 @@ public struct Transport {
         return (text[..<lineEnd], text[next...])
     }
 
-    private static func parseHeaders(in text: String) -> (headers: [(String, String)], body: String)? {
+    private enum HeaderParse {
+        case none
+        case parsed([(String, String)], String)
+        case invalid
+    }
+
+    private static func parseHeaders(in text: String) -> HeaderParse {
         var remaining = text[...]
         var headers: [(String, String)] = []
+        var invalid = false
         while true {
             let (line, next) = splitLine(remaining)
-            guard let next else { return nil }
+            guard let next else { return .none }
             if line.isEmpty {
-                guard !headers.isEmpty else { return nil }
-                return (headers, String(next))
+                guard !headers.isEmpty || invalid else { return .none }
+                return invalid ? .invalid : .parsed(headers, String(next))
             }
-            guard let colon = line.range(of: ": ") else { return nil }
+            guard let colon = line.range(of: ": ") else { return .none }
             let name = String(line[..<colon.lowerBound])
-            guard isToken(name) else { return nil }
-            headers.append((name, String(line[colon.upperBound...])))
+            guard isToken(name) else { return .none }
+            let value = String(line[colon.upperBound...])
+            if isHeaderValue(value) {
+                headers.append((name, value))
+            } else {
+                invalid = true
+            }
             remaining = next
+        }
+    }
+
+    /// RFC 9110 HTTP field value: rejects C0 controls (except HTAB) and DEL.
+    private static func isHeaderValue(_ text: String) -> Bool {
+        text.utf8.allSatisfy { b in
+            (b >= 0x20 && b != 0x7F) || b == 0x09
         }
     }
 

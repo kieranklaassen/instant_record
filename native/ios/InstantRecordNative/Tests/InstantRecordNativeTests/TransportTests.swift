@@ -130,4 +130,98 @@ final class TransportTests: XCTestCase {
             XCTAssertNil(transport.request(bad), "should reject: \(bad.debugDescription)")
         }
     }
+
+    func testRejectsNonHTTPSchemesAndHostlessURLsWithoutInvokingPrepare() {
+        var prepared = 0
+        let transport = Transport(prepare: {
+            prepared += 1
+            $0.setValue("Bearer secret", forHTTPHeaderField: "Authorization")
+        })
+
+        let rejectedURLs = [
+            "file:///etc/passwd",
+            "ftp://example.test/a",
+            "data:text/plain,hi",
+            "javascript:alert(1)",
+            "http:///nohost",
+            "https://",
+            "http://",
+        ]
+
+        for url in rejectedURLs {
+            XCTAssertNil(transport.request("GET \(url)\n"), "request should reject: \(url)")
+            XCTAssertNil(transport.request("POST \(url)\n{}"), "POST should reject: \(url)")
+            XCTAssertNil(transport.download(url), "download should reject: \(url)")
+        }
+        XCTAssertEqual(0, prepared, "prepare must never run for rejected requests or downloads")
+    }
+
+    func testAcceptsUppercaseAndMixedCaseHTTPSchemes() {
+        let transport = Transport(prepare: { $0.setValue("Bearer ok", forHTTPHeaderField: "Authorization") })
+
+        for raw in [
+            "GET HTTP://example.test/events\n",
+            "GET HTTPS://example.test/events\n",
+            "POST HtTpS://example.test/mutations\n{}",
+        ] {
+            let req = transport.request(raw)
+            XCTAssertNotNil(req, raw)
+            XCTAssertEqual("Bearer ok", req?.value(forHTTPHeaderField: "Authorization"), raw)
+        }
+    }
+
+    func testRejectsControlCharactersInHeaderValuesWhileAllowingHTABAndUTF8() {
+        var prepareCalls = 0
+        let transport = Transport(prepare: {
+            prepareCalls += 1
+            $0.setValue("Bearer secret", forHTTPHeaderField: "Authorization")
+        })
+
+        for badValue in [
+            "bad\u{0000}val",
+            "bad\rval",
+            "bad\u{007F}val",
+            "bad\u{0001}val",
+            "bad\u{001F}val",
+        ] {
+            XCTAssertNil(
+                transport.request("GET http://example.test/events\nX-Good: ok\nX-Bad: \(badValue)\n\n"),
+                "GET must reject invalid header block: \(badValue.debugDescription)"
+            )
+            XCTAssertNil(
+                transport.request("POST http://example.test/m\nX-Good: ok\nX-Bad: \(badValue)\n\nbody"),
+                "POST must reject invalid header block without leaking raw headers into body: \(badValue.debugDescription)"
+            )
+            XCTAssertNil(
+                transport.download("http://127.0.0.1:9/shell/file\nX-Bad: \(badValue)\n\n"),
+                "download must reject invalid header block: \(badValue.debugDescription)"
+            )
+        }
+
+        // GET/HEAD with non-empty trailing text that is not a valid header block must also fail closed.
+        for badGet in [
+            "GET http://example.test/events\nX-Scope: anna\n",
+            "GET http://example.test/events\nnot-a-header\n\n",
+            "HEAD http://example.test/ping\nX-Scope: anna",
+        ] {
+            XCTAssertNil(transport.request(badGet), "should reject malformed GET/HEAD trailing text: \(badGet.debugDescription)")
+        }
+        XCTAssertEqual(0, prepareCalls, "prepare must not run for rejected header blocks")
+
+        let valid = transport.request("GET http://example.test/events\nX-Tab: a\tb\nX-UTF8: café-🚀\n\n")
+        XCTAssertEqual("a\tb", valid?.value(forHTTPHeaderField: "X-Tab"))
+        XCTAssertEqual("café-🚀", valid?.value(forHTTPHeaderField: "X-UTF8"))
+        XCTAssertEqual("Bearer secret", valid?.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertEqual(1, prepareCalls)
+    }
+
+    func testInvalidTimeoutsFallBackToDefaultWhilePositiveFiniteValuesArePreserved() {
+        for invalid in [0.0, -1.0, -5.0, Double.nan, Double.infinity, -Double.infinity] {
+            let transport = Transport(timeout: invalid)
+            XCTAssertEqual(10, transport.session.configuration.timeoutIntervalForRequest, "timeout \(invalid) should fall back to 10")
+        }
+
+        XCTAssertEqual(2.5, Transport(timeout: 2.5).session.configuration.timeoutIntervalForRequest)
+        XCTAssertEqual(10, Transport().session.configuration.timeoutIntervalForRequest)
+    }
 }
