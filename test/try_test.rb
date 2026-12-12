@@ -101,7 +101,8 @@ class TryTest < ActiveSupport::TestCase
     serve
     assert_equal "", raw("/instant_record/bootstrap")
     assert_equal "", raw("/instant_record")
-    assert_raises(EOFError) { Net::HTTP.post(URI("#{@server.url}instant_record/mutations"), "{}") }
+    # Closing before reading the POST body can yield RST instead of FIN on macOS loopback.
+    assert_raises(EOFError, Errno::ECONNRESET) { Net::HTTP.post(URI("#{@server.url}instant_record/mutations"), "{}") }
     assert_equal "405", Net::HTTP.post(URI("#{@server.url}index.html"), "{}").code
     assert_equal "403", get("/index.html", "Host" => "evil.example").code
     File.symlink(File.join(@dir, "secret.txt"), File.join(@site, "assets/out"))

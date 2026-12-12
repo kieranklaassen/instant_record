@@ -354,66 +354,227 @@ final class ScreenViewTests: XCTestCase {
 
     // MARK: - RowNodeView & NodeView
 
-    func testRowNodeViewPartitionHandlesSwipeFreeLeadingTrailingInterleavedAndLeadingIndexZero() {
-        // Swipe-free rows return nil (zero-allocation fast path).
-        XCTAssertNil(RowNodeView.partition([]))
-        XCTAssertNil(RowNodeView.partition([
+    func testRowNodeViewScanSwipesCoversSwipeFreeEdgesMultipleIndexZeroAndInterleaved() {
+        // Empty and swipe-free rows keep the zero-allocation prefix path (`interleaved == nil`).
+        let emptyScan = RowNodeView.scanSwipes([])
+        XCTAssertFalse(emptyScan.hasSwipes)
+        XCTAssertEqual(emptyScan.contentPrefixCount, 0)
+        XCTAssertNil(emptyScan.interleaved)
+        XCTAssertEqual(emptyScan.trailing, RowNodeView.EdgeSwipes())
+        XCTAssertEqual(emptyScan.leading, RowNodeView.EdgeSwipes())
+        XCTAssertEqual(Array(emptyScan.contentIndices(in: [])), [])
+
+        let plainChildren = [
             Self.makeNode("text", id: "a", text: "One"),
             Self.makeNode("text", text: "Two"),
-        ]))
+        ]
+        let plainScan = RowNodeView.scanSwipes(plainChildren)
+        XCTAssertFalse(plainScan.hasSwipes)
+        XCTAssertEqual(plainScan.contentPrefixCount, 2)
+        XCTAssertNil(plainScan.interleaved)
+        XCTAssertEqual(plainScan.trailing.count, 0)
+        XCTAssertEqual(plainScan.leading.count, 0)
+        XCTAssertEqual(Array(plainScan.contentIndices(in: plainChildren)), [
+            KeyedIndex(id: "a", index: 0),
+            KeyedIndex(id: "#1", index: 1),
+        ])
 
-        // Trailing-only swipe (default edge when omitted, plus explicit trailing edge).
-        let trailingOnly = RowNodeView.partition([
+        // Trailing-only single swipe (default edge when omitted) stays on the zero-allocation prefix path.
+        let trailingSingleChildren = [
             Self.makeNode("text", id: "title", text: "Subject"),
             Self.makeNode("text", text: "Preview"),
             Self.makeNode("swipe", id: "sw-archive", text: "Archive", action: "archive"),
-        ])
-        XCTAssertEqual(trailingOnly, RowNodeView.SwipePartition(
-            content: [KeyedIndex(id: "title", index: 0), KeyedIndex(id: "#1", index: 1)],
-            trailing: [KeyedIndex(id: "sw-archive", index: 2)],
-            leading: []
+        ]
+        let trailingSingle = RowNodeView.scanSwipes(trailingSingleChildren)
+        XCTAssertEqual(trailingSingle, RowNodeView.SwipeScan(
+            hasSwipes: true,
+            contentPrefixCount: 2,
+            interleaved: nil,
+            trailing: RowNodeView.EdgeSwipes(first: 2, count: 1, multiple: nil),
+            leading: RowNodeView.EdgeSwipes()
         ))
+        XCTAssertEqual(Array(trailingSingle.contentIndices(in: trailingSingleChildren)), [
+            KeyedIndex(id: "title", index: 0),
+            KeyedIndex(id: "#1", index: 1),
+        ])
 
-        // Leading-only swipe.
-        let leadingOnly = RowNodeView.partition([
+        // Trailing-only multiple swipes (2nd and 3rd transition `multiple` cleanly).
+        let trailingMultiChildren = [
+            Self.makeNode("text", id: "item", text: "Invoice"),
+            Self.makeNode("swipe", id: "sw-mute", text: "Mute", action: "mute"),
+            Self.makeNode("swipe", text: "Flag", action: "flag", props: ["edge": "trailing"]),
+            Self.makeNode("swipe", id: "sw-trash", text: "Trash", action: "trash", props: ["role": "destructive"]),
+        ]
+        let trailingMulti = RowNodeView.scanSwipes(trailingMultiChildren)
+        XCTAssertEqual(trailingMulti, RowNodeView.SwipeScan(
+            hasSwipes: true,
+            contentPrefixCount: 1,
+            interleaved: nil,
+            trailing: RowNodeView.EdgeSwipes(
+                first: 1,
+                count: 3,
+                multiple: [
+                    KeyedIndex(id: "sw-mute", index: 1),
+                    KeyedIndex(id: "#2", index: 2),
+                    KeyedIndex(id: "sw-trash", index: 3),
+                ]
+            ),
+            leading: RowNodeView.EdgeSwipes()
+        ))
+        XCTAssertEqual(Array(trailingMulti.contentIndices(in: trailingMultiChildren)), [
+            KeyedIndex(id: "item", index: 0),
+        ])
+
+        // Leading-only single and multiple swipes.
+        let leadingSingleChildren = [
             Self.makeNode("text", text: "Hello"),
             Self.makeNode("swipe", text: "Read", action: "read", props: ["edge": "leading"]),
+        ]
+        let leadingSingle = RowNodeView.scanSwipes(leadingSingleChildren)
+        XCTAssertEqual(leadingSingle, RowNodeView.SwipeScan(
+            hasSwipes: true,
+            contentPrefixCount: 1,
+            interleaved: nil,
+            trailing: RowNodeView.EdgeSwipes(),
+            leading: RowNodeView.EdgeSwipes(first: 1, count: 1, multiple: nil)
+        ))
+        XCTAssertEqual(Array(leadingSingle.contentIndices(in: leadingSingleChildren)), [
+            KeyedIndex(id: "#0", index: 0),
         ])
-        XCTAssertEqual(leadingOnly, RowNodeView.SwipePartition(
-            content: [KeyedIndex(id: "#0", index: 0)],
-            trailing: [],
-            leading: [KeyedIndex(id: "#1", index: 1)]
+
+        let leadingMultiChildren = [
+            Self.makeNode("text", id: "note", text: "Note"),
+            Self.makeNode("swipe", id: "sw-pin", text: "Pin", action: "pin", props: ["edge": "leading"]),
+            Self.makeNode("swipe", id: "sw-read", text: "Read", action: "read", props: ["edge": "leading"]),
+        ]
+        let leadingMulti = RowNodeView.scanSwipes(leadingMultiChildren)
+        XCTAssertEqual(leadingMulti, RowNodeView.SwipeScan(
+            hasSwipes: true,
+            contentPrefixCount: 1,
+            interleaved: nil,
+            trailing: RowNodeView.EdgeSwipes(),
+            leading: RowNodeView.EdgeSwipes(
+                first: 1,
+                count: 2,
+                multiple: [
+                    KeyedIndex(id: "sw-pin", index: 1),
+                    KeyedIndex(id: "sw-read", index: 2),
+                ]
+            )
         ))
 
-        // Interleaved content + both swipe edges + swipe at index 0.
-        let mixed = RowNodeView.partition([
+        // Both edges without interleaving keeps `interleaved == nil`.
+        let bothEdgesChildren = [
+            Self.makeNode("text", id: "head", text: "Subject"),
+            Self.makeNode("swipe", id: "sw-lead", text: "Pin", action: "pin", props: ["edge": "leading"]),
+            Self.makeNode("swipe", id: "sw-trail", text: "Archive", action: "archive", props: ["edge": "trailing"]),
+        ]
+        let bothEdges = RowNodeView.scanSwipes(bothEdgesChildren)
+        XCTAssertEqual(bothEdges, RowNodeView.SwipeScan(
+            hasSwipes: true,
+            contentPrefixCount: 1,
+            interleaved: nil,
+            trailing: RowNodeView.EdgeSwipes(first: 2, count: 1, multiple: nil),
+            leading: RowNodeView.EdgeSwipes(first: 1, count: 1, multiple: nil)
+        ))
+        XCTAssertEqual(Array(bothEdges.contentIndices(in: bothEdgesChildren)), [
+            KeyedIndex(id: "head", index: 0),
+        ])
+
+        // Swipe-only row at index 0 yields empty content indices without allocating `interleaved`.
+        let swipeOnlyChildren = [
+            Self.makeNode("swipe", id: "only-swipe", text: "Delete", action: "delete"),
+        ]
+        let swipeOnly = RowNodeView.scanSwipes(swipeOnlyChildren)
+        XCTAssertEqual(swipeOnly, RowNodeView.SwipeScan(
+            hasSwipes: true,
+            contentPrefixCount: 0,
+            interleaved: nil,
+            trailing: RowNodeView.EdgeSwipes(first: 0, count: 1, multiple: nil),
+            leading: RowNodeView.EdgeSwipes()
+        ))
+        XCTAssertEqual(Array(swipeOnly.contentIndices(in: swipeOnlyChildren)), [])
+
+        // Swipe at index 0 + swipes interleaved between content nodes across both edges.
+        let mixedChildren = [
             Self.makeNode("swipe", id: "lead-0", text: "Pin", action: "pin", props: ["edge": "leading"]),
             Self.makeNode("text", id: "row-head", text: "Header"),
             Self.makeNode("swipe", text: "Archive", action: "archive"),
             Self.makeNode("text", text: "Body"),
             Self.makeNode("swipe", id: "lead-4", text: "Snooze", action: "snooze", props: ["edge": "leading"]),
             Self.makeNode("swipe", id: "trail-5", text: "Mute", action: "mute", props: ["edge": "trailing"]),
-        ])
-        XCTAssertEqual(mixed, RowNodeView.SwipePartition(
-            content: [KeyedIndex(id: "row-head", index: 1), KeyedIndex(id: "#3", index: 3)],
-            trailing: [KeyedIndex(id: "#2", index: 2), KeyedIndex(id: "trail-5", index: 5)],
-            leading: [KeyedIndex(id: "lead-0", index: 0), KeyedIndex(id: "lead-4", index: 4)]
+            Self.makeNode("text", id: "row-foot", text: "Footer"),
+        ]
+        let mixed = RowNodeView.scanSwipes(mixedChildren)
+        XCTAssertEqual(mixed, RowNodeView.SwipeScan(
+            hasSwipes: true,
+            contentPrefixCount: 0,
+            interleaved: [
+                KeyedIndex(id: "row-head", index: 1),
+                KeyedIndex(id: "#3", index: 3),
+                KeyedIndex(id: "row-foot", index: 6),
+            ],
+            trailing: RowNodeView.EdgeSwipes(
+                first: 2,
+                count: 2,
+                multiple: [
+                    KeyedIndex(id: "#2", index: 2),
+                    KeyedIndex(id: "trail-5", index: 5),
+                ]
+            ),
+            leading: RowNodeView.EdgeSwipes(
+                first: 0,
+                count: 2,
+                multiple: [
+                    KeyedIndex(id: "lead-0", index: 0),
+                    KeyedIndex(id: "lead-4", index: 4),
+                ]
+            )
         ))
+        XCTAssertEqual(Array(mixed.contentIndices(in: mixedChildren)), [
+            KeyedIndex(id: "row-head", index: 1),
+            KeyedIndex(id: "#3", index: 3),
+            KeyedIndex(id: "row-foot", index: 6),
+        ])
+
+        // Prefix content followed by an interleaved swipe and trailing content preserves prefix + suffix order.
+        let interleavedMiddleChildren = [
+            Self.makeNode("text", id: "c0", text: "Line 1"),
+            Self.makeNode("text", id: "c1", text: "Line 2"),
+            Self.makeNode("swipe", id: "sw-mid", text: "Read", action: "read", props: ["edge": "leading"]),
+            Self.makeNode("text", id: "c3", text: "Line 3"),
+        ]
+        let interleavedMiddle = RowNodeView.scanSwipes(interleavedMiddleChildren)
+        XCTAssertEqual(interleavedMiddle.contentPrefixCount, 2)
+        XCTAssertEqual(interleavedMiddle.interleaved, [
+            KeyedIndex(id: "c0", index: 0),
+            KeyedIndex(id: "c1", index: 1),
+            KeyedIndex(id: "c3", index: 3),
+        ])
+        XCTAssertEqual(Array(interleavedMiddle.contentIndices(in: interleavedMiddleChildren)), [
+            KeyedIndex(id: "c0", index: 0),
+            KeyedIndex(id: "c1", index: 1),
+            KeyedIndex(id: "c3", index: 3),
+        ])
     }
 
-    func testRowNodeViewPartitionIsCallableFromNonisolatedContext() async {
+    func testRowNodeViewScanSwipesIsCallableFromNonisolatedContext() async {
         let nodes = [
+            Self.makeNode("swipe", id: "pin", text: "Pin", action: "pin", props: ["edge": "leading"]),
             Self.makeNode("text", id: "subject", text: "Hello"),
             Self.makeNode("swipe", id: "archive", text: "Archive", action: "archive"),
         ]
-        let partition = await Task.detached {
-            RowNodeView.partition(nodes)
+        let scan = await Task.detached {
+            RowNodeView.scanSwipes(nodes)
         }.value
-        XCTAssertEqual(partition, RowNodeView.SwipePartition(
-            content: [KeyedIndex(id: "subject", index: 0)],
-            trailing: [KeyedIndex(id: "archive", index: 1)],
-            leading: []
+        XCTAssertEqual(scan, RowNodeView.SwipeScan(
+            hasSwipes: true,
+            contentPrefixCount: 0,
+            interleaved: [KeyedIndex(id: "subject", index: 1)],
+            trailing: RowNodeView.EdgeSwipes(first: 2, count: 1, multiple: nil),
+            leading: RowNodeView.EdgeSwipes(first: 0, count: 1, multiple: nil)
         ))
+        XCTAssertEqual(Array(scan.contentIndices(in: nodes)), [KeyedIndex(id: "subject", index: 1)])
     }
 
     #if os(macOS)
@@ -435,9 +596,25 @@ final class ScreenViewTests: XCTestCase {
             Self.makeNode("text", text: "Trailing only"),
             Self.makeNode("swipe", text: "Archive", action: "archive", args: ["id": "1"], props: ["role": "destructive", "image": "archive"]),
         ])
+        let trailingMultiSwipeRow = Self.makeNode("row", id: "trailing-multi-swipe", children: [
+            Self.makeNode("text", text: "Trailing multi"),
+            Self.makeNode("swipe", text: "Mute", action: "mute"),
+            Self.makeNode("swipe", text: "Archive", action: "archive", props: ["role": "destructive"]),
+        ])
         let leadingSwipeRow = Self.makeNode("row", id: "leading-swipe", children: [
             Self.makeNode("text", text: "Leading only"),
             Self.makeNode("swipe", text: "Read", action: "read", args: ["id": "2"], props: ["edge": "leading", "image": "read"]),
+        ])
+        let leadingMultiSwipeRow = Self.makeNode("row", id: "leading-multi-swipe", children: [
+            Self.makeNode("text", text: "Leading multi"),
+            Self.makeNode("swipe", text: "Pin", action: "pin", props: ["edge": "leading"]),
+            Self.makeNode("swipe", text: "Read", action: "read", props: ["edge": "leading", "image": "read"]),
+        ])
+        let swipeAtZeroRow = Self.makeNode("row", id: "swipe-at-zero", children: [
+            Self.makeNode("swipe", text: "Pin", action: "pin", props: ["edge": "leading"]),
+            Self.makeNode("text", text: "First line after leading swipe"),
+            Self.makeNode("swipe", text: "Archive", action: "archive", props: ["edge": "trailing"]),
+            Self.makeNode("text", text: "Second line after trailing swipe", props: ["tone": "secondary"]),
         ])
         let bothSwipesRow = Self.makeNode("row", id: "both-swipes", children: [
             Self.makeNode("text", text: "Before swipe"),
@@ -457,7 +634,7 @@ final class ScreenViewTests: XCTestCase {
             Self.makeNode("swipe", text: "Archive", action: "archive", args: ["id": "m9"], props: ["role": "destructive", "image": "archive"]),
         ])
 
-        for row in [oneLineRow, plainRow, trailingSwipeRow, leadingSwipeRow, bothSwipesRow] {
+        for row in [oneLineRow, plainRow, trailingSwipeRow, trailingMultiSwipeRow, leadingSwipeRow, leadingMultiSwipeRow, swipeAtZeroRow, bothSwipesRow] {
             XCTAssertNotNil(render(NodeView(node: row, route: host.root, host: host)), "Expected row \(row.id) to render")
         }
 
@@ -468,12 +645,15 @@ final class ScreenViewTests: XCTestCase {
             XCTAssertGreaterThan(hosting.fittingSize.height, 0, "Expected linked row \(row.id) to lay out")
         }
 
-        // Partitioning a row with swipe children preserves content children both before and after the swipe.
+        // Scanning swipes preserves content children before and after swipes, including when index 0 is a swipe.
         let (oneWin, oneHost) = hostInWindow(NodeView(node: trailingSwipeRow, route: host.root, host: host), height: 120)
         defer { oneWin.orderOut(nil) }
         let (twoWin, twoHost) = hostInWindow(NodeView(node: bothSwipesRow, route: host.root, host: host), height: 120)
         defer { twoWin.orderOut(nil) }
+        let (zeroWin, zeroHost) = hostInWindow(NodeView(node: swipeAtZeroRow, route: host.root, host: host), height: 120)
+        defer { zeroWin.orderOut(nil) }
         XCTAssertGreaterThan(twoHost.fittingSize.height, oneHost.fittingSize.height)
+        XCTAssertGreaterThan(zeroHost.fittingSize.height, oneHost.fittingSize.height)
     }
 
     // MARK: - TextNodeView
@@ -862,11 +1042,93 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertEqual(SearchableBar.prompt(""), "Search")
         XCTAssertEqual(SearchableBar.prompt("Search catalog"), "Search catalog")
 
+        // Committed value clears even before a submit in this view instance.
+        XCTAssertTrue(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "mug", submitted: false, action: "find"))
         XCTAssertTrue(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "mug", action: "find"))
+
+        // Submitted query clears even when the screen omits `value:` (empty `committed`).
+        XCTAssertTrue(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "", submitted: true, action: "find"))
+
+        // Backspace before submit with no committed value does not perform.
+        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "", submitted: false, action: "find"))
         XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "", action: "find"))
-        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "", to: "", committed: "mug", action: "find"))
-        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "mug", to: "mu", committed: "mug", action: "find"))
-        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "mug", action: ""))
+
+        // Already-empty, non-empty edit, or missing action never perform on clear.
+        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "", to: "", committed: "mug", submitted: true, action: "find"))
+        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "mug", to: "mu", committed: "mug", submitted: true, action: "find"))
+        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "mug", submitted: true, action: ""))
+        XCTAssertFalse(SearchableBar.shouldPerformOnClear(from: "mug", to: "", committed: "", submitted: true, action: ""))
+    }
+
+    func testSearchableBarSubmissionHandlesSubmitClearWithoutValueBackspaceSuppressionAndRouteReset() async {
+        let catalog = Route("catalog")
+        let archive = Route("archive")
+        var state = SearchableBar.Submission()
+
+        // Typing and backspacing before any submit never performs `find`.
+        XCTAssertFalse(state.change(from: "", to: "m", committed: "", action: "find", on: catalog))
+        XCTAssertFalse(state.change(from: "m", to: "", committed: "", action: "find", on: catalog))
+        XCTAssertFalse(state.submitted)
+
+        // Submitting with no action does not mark the query submitted.
+        XCTAssertFalse(state.submit(text: "mug", action: "", on: catalog))
+        XCTAssertFalse(state.submitted)
+
+        // Submitting an empty query performs the action without arming clear-on-empty.
+        XCTAssertTrue(state.submit(text: "", action: "find", on: catalog))
+        XCTAssertFalse(state.submitted)
+
+        // Submitting a non-empty query when `value:` is omitted arms clear-on-empty,
+        // partial edits keep it armed, and clearing performs once and disarms it.
+        XCTAssertTrue(state.submit(text: "mug", action: "find", on: catalog))
+        XCTAssertTrue(state.submitted)
+        XCTAssertFalse(state.change(from: "mug", to: "mu", committed: "", action: "find", on: catalog))
+        XCTAssertTrue(state.submitted)
+        XCTAssertTrue(state.change(from: "mu", to: "", committed: "", action: "find", on: catalog))
+        XCTAssertFalse(state.submitted)
+
+        // After clearing, typing and backspacing before the next submit does not perform.
+        XCTAssertFalse(state.change(from: "", to: "cup", committed: "", action: "find", on: catalog))
+        XCTAssertFalse(state.change(from: "cup", to: "", committed: "", action: "find", on: catalog))
+        XCTAssertFalse(state.submitted)
+
+        // External clear of `currentText` (e.g. AppHost.perform clearing typed[route] or a server redraw
+        // clearing `value:`) resets `submitted` so a later unsubmitted edit-and-backspace does not perform.
+        XCTAssertTrue(state.submit(text: "mug", action: "find", on: catalog))
+        XCTAssertTrue(state.submitted)
+        state.sync(text: "mug", on: catalog)
+        XCTAssertTrue(state.submitted)
+        state.sync(text: "", on: catalog)
+        XCTAssertFalse(state.submitted)
+        XCTAssertFalse(state.change(from: "", to: "a", committed: "", action: "find", on: catalog))
+        XCTAssertFalse(state.change(from: "a", to: "", committed: "", action: "find", on: catalog))
+
+        // Route change via `.onChange(of: route)` resets `submitted` so a new screen starts clean.
+        XCTAssertTrue(state.submit(text: "mug", action: "find", on: catalog))
+        XCTAssertTrue(state.submitted)
+        state.sync(route: archive)
+        XCTAssertFalse(state.submitted)
+        XCTAssertEqual(state.route, archive)
+        XCTAssertFalse(state.change(from: "hat", to: "", committed: "", action: "find", on: archive))
+
+        // Even if `change` runs on a new route before `.onChange(of: route)` flushes, `sync` resets `submitted`.
+        XCTAssertTrue(state.submit(text: "hat", action: "find", on: archive))
+        XCTAssertTrue(state.submitted)
+        XCTAssertFalse(state.change(from: "cup", to: "", committed: "", action: "find", on: catalog))
+        XCTAssertFalse(state.submitted)
+        XCTAssertEqual(state.route, catalog)
+
+        // A screen that opens with a server-committed `value:` still clears on a fresh route.
+        XCTAssertTrue(state.change(from: "mug", to: "", committed: "mug", action: "find", on: archive))
+        XCTAssertFalse(state.submitted)
+
+        // Nonisolated concurrency safety under Swift 6 strict concurrency.
+        let detachedResult = await Task.detached {
+            var tracker = SearchableBar.Submission()
+            _ = tracker.submit(text: "mug", action: "find", on: catalog)
+            return tracker.change(from: "mug", to: "", committed: "", action: "find", on: catalog)
+        }.value
+        XCTAssertTrue(detachedResult)
     }
 
     @MainActor
@@ -892,6 +1154,21 @@ final class ScreenViewTests: XCTestCase {
             height: 400
         )
         defer { window.orderOut(nil) }
+        XCTAssertGreaterThan(hosting.fittingSize.height, 0)
+
+        // External `currentText` transitions (typed text set then cleared by AppHost.perform) and route
+        // updates through the hosted search bar render cleanly without crashing.
+        host.typed[route] = ["q": "mug"]
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        host.typed[route] = nil
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+
+        let nextRoute = Route("archive")
+        hosting.rootView = AnyView(NodeView(node: paddedTree, route: nextRoute, host: host, first: false).frame(width: 390))
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
         XCTAssertGreaterThan(hosting.fittingSize.height, 0)
     }
 
