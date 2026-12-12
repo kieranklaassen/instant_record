@@ -191,36 +191,66 @@ struct NodeView: View {
     var idle = false
     /// The styles of an element this one stands for, which draws them.
     var styled = ""
+    @Environment(\.theme) private var theme
+    @State private var cache = ContextCache()
 
     var body: some View {
-        // Most elements carry none, and a list of many rows is spared the wrapping.
-        if let with = node.props["with"], !with.isEmpty {
-            ModifiedNodeView(with: with, node: node, route: route, host: host, first: first, idle: idle, styled: styled)
-        } else {
-            drawn
-        }
-    }
-
-    @ViewBuilder fileprivate var drawn: some View {
-        switch node.kind {
-        case "text":
-            TextNodeView(node: node, styled: styled)
-        case "row":
-            RowNodeView(node: node, route: route, host: host, first: first)
-        case "stack":
-            StackNodeView(node: node, route: route, host: host, first: first)
-        case "date":
-            DateNodeView(node: node)
-        case "image":
-            ImageNodeView(node: node)
-        case "spacer":
-            Spacer(minLength: 8)
-        default:
-            OtherNodeView(node: node, route: route, host: host, first: first, idle: idle)
-        }
+        NodeBodyView(
+            node: node,
+            context: cache.resolve(route: route, host: host, first: first, idle: idle, styled: styled, theme: theme)
+        )
     }
 
     static func unregistered(_ name: String) -> String { "No Swift view is registered as \(name)" }
+}
+
+private struct NodeBodyView: View {
+    let node: Node
+    let context: RenderContext
+
+    var body: some View {
+        // Most elements carry none, and a list of many rows is spared the wrapping.
+        if !node.props.isEmpty, let with = node.props["with"], !with.isEmpty {
+            ModifiedNodeView(with: with, node: node, context: context)
+        } else {
+            drawn(hasWith: false)
+        }
+    }
+
+    @ViewBuilder fileprivate func drawn(hasWith: Bool) -> some View {
+        switch node.kind {
+        case "text":
+            let resolved = TextNodeStyle.resolve(node: node, styled: context.styled, hasWith: hasWith, renderTheme: context.renderTheme)
+            if let lines = resolved.lines {
+                resolved.words.lineLimit(lines)
+            } else {
+                resolved.words
+            }
+        case "row":
+            RowNodeView.view(node: node, context: context.plain)
+        case "stack":
+            let children = node.children
+            let indices = KeyedIndices(nodes: children)
+            let childContext = context.plain
+            if !node.props.isEmpty && node.props["axis"] == "horizontal" {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    ForEach(indices) { NodeBodyView(node: children[$0.index], context: childContext) }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(indices) { NodeBodyView(node: children[$0.index], context: childContext) }
+                }
+            }
+        case "date":
+            DateNodeStyle.view(node: node, renderTheme: context.renderTheme)
+        case "image":
+            ImageNodeStyle.view(node: node, hasWith: hasWith, renderTheme: context.renderTheme)
+        case "spacer":
+            Spacer(minLength: 8)
+        default:
+            OtherNodeView(node: node, context: context)
+        }
+    }
 }
 
 struct KeyedIndex: Identifiable, Equatable {
@@ -228,7 +258,7 @@ struct KeyedIndex: Identifiable, Equatable {
     let index: Int
 
     static func make(_ node: Node, at index: Int) -> KeyedIndex {
-        KeyedIndex(id: node.id.isEmpty ? "#\(index)" : node.id, index: index)
+        KeyedIndex(id: node.id.isEmpty ? Node.positionalID(index) : node.id, index: index)
     }
 }
 
@@ -245,119 +275,17 @@ private struct KeyedIndices: RandomAccessCollection {
 private struct ModifiedNodeView: View {
     let with: String
     let node: Node
-    let route: Route
-    let host: AppHost
-    let first: Bool
-    let idle: Bool
-    let styled: String
+    let context: RenderContext
 
     var body: some View {
-        let base = NodeView(node: node, route: route, host: host, first: first, idle: idle, styled: styled).drawn
+        let base = NodeBodyView(node: node, context: context).drawn(hasWith: true)
         let list = Modified.parse(with)
         if list.contains(where: { Motion.names.contains($0.name) }) {
-            base.modifier(Moving(list: list, node: node, route: route, host: host))
+            base.modifier(Moving(list: list, node: node, route: context.route, host: context.host))
         } else {
+            let route = context.route
+            let host = context.host
             base.modifier(Modified(list: list, act: { host.perform($0, args: node.args, on: route) }, node: node))
-        }
-    }
-}
-
-private struct TextNodeView: View {
-    let node: Node
-    let styled: String
-    @Environment(\.theme) private var theme
-
-    // What a style names is left to it: of two, SwiftUI takes the inner.
-    @ViewBuilder var body: some View {
-        let styleName = node.props["style"] ?? ""
-        let style = Self.style(styleName)
-        let reading = styleName.isEmpty
-        // A text with no style is running text, set in the theme's reading
-        // face. Every other style is a label, in the face of the controls.
-        let face: Font.Design = reading ? theme.reading : theme.ui
-        let tone = Self.tone(node.props["tone"] ?? "", theme: theme)
-        let rawWith = styled.isEmpty ? (node.props["with"] ?? "") : styled
-
-        if rawWith.isEmpty {
-            let themed = theme.font(style, reading: reading, face: nil)
-            let base = Text(node.text).font(themed ?? .system(style))
-            let designed = themed == nil ? base.fontDesign(face) : base
-            let words = designed.foregroundStyle(tone)
-            if let lines = node.props["lines"].flatMap(Int.init) {
-                words.lineLimit(lines)
-            } else {
-                words
-            }
-        } else {
-            let scanned = Self.scan(rawWith)
-            let themed = theme.font(style, reading: reading, face: scanned.face)
-            let words = Self.styledText(node.text, style: style, themed: themed, face: face, tone: tone, hasFont: scanned.font, hasDesign: scanned.design, hasColor: scanned.color)
-            if !scanned.lines, let lines = node.props["lines"].flatMap(Int.init) {
-                words.lineLimit(lines)
-            } else {
-                words
-            }
-        }
-    }
-
-    private struct Scanned {
-        var font = false
-        var design = false
-        var color = false
-        var lines = false
-        var face: String?
-    }
-
-    private static func scan(_ rawWith: String) -> Scanned {
-        var out = Scanned()
-        for one in Modified.parse(rawWith) {
-            switch one.name {
-            case "font": out.font = true
-            case "design": out.design = true
-            case "color": out.color = true
-            case "lines": out.lines = true
-            case "face": out.face = one.value
-            case "when":
-                let parts = one.value.split(separator: " ", maxSplits: 3)
-                if parts.count > 2 {
-                    switch parts[2] {
-                    case "font": out.font = true
-                    case "design": out.design = true
-                    case "color": out.color = true
-                    case "lines": out.lines = true
-                    default: break
-                    }
-                }
-            default: break
-            }
-        }
-        return out
-    }
-
-    private static func styledText(_ text: String, style: Font.TextStyle, themed: Font?, face: Font.Design, tone: Color, hasFont: Bool, hasDesign: Bool, hasColor: Bool) -> Text {
-        var words = Text(text)
-        if !hasFont { words = words.font(themed ?? .system(style)) }
-        // A design on a Text sets the system's face again over a named one.
-        if !hasDesign, !hasFont, themed == nil { words = words.fontDesign(face) }
-        if !hasColor { words = words.foregroundStyle(tone) }
-        return words
-    }
-
-    static func style(_ name: String) -> Font.TextStyle {
-        switch name {
-        case "title": .title
-        case "headline": .headline
-        case "subheadline": .subheadline
-        case "caption": .caption
-        default: .body
-        }
-    }
-
-    static func tone(_ name: String, theme: Theme) -> Color {
-        switch name {
-        case "secondary": theme.muted
-        case "accent": theme.tint
-        default: theme.ink
         }
     }
 }
@@ -365,12 +293,7 @@ private struct TextNodeView: View {
 // A row's children one under another, read aloud as one thing. With a
 // `link` the row is a navigation link to that screen, opened with the
 // params the row carries.
-struct RowNodeView: View {
-    let node: Node
-    let route: Route
-    let host: AppHost
-    let first: Bool
-
+enum RowNodeView {
     struct SwipePartition: Equatable {
         var content: [KeyedIndex]
         var trailing: [KeyedIndex]
@@ -387,17 +310,11 @@ struct RowNodeView: View {
                 if content == nil {
                     var prefix: [KeyedIndex] = []
                     prefix.reserveCapacity(children.count - 1)
-                    for prior in 0..<index {
-                        prefix.append(KeyedIndex.make(children[prior], at: prior))
-                    }
+                    for prior in 0..<index { prefix.append(KeyedIndex.make(children[prior], at: prior)) }
                     content = prefix
                 }
                 let entry = KeyedIndex.make(child, at: index)
-                if child.props["edge"] == "leading" {
-                    leading.append(entry)
-                } else {
-                    trailing.append(entry)
-                }
+                if child.props["edge"] == "leading" { leading.append(entry) } else { trailing.append(entry) }
             } else if content != nil {
                 content?.append(KeyedIndex.make(child, at: index))
             }
@@ -406,30 +323,94 @@ struct RowNodeView: View {
         return SwipePartition(content: content, trailing: trailing, leading: leading)
     }
 
-    @ViewBuilder var body: some View {
-        let children = node.children
-        if let parts = Self.partition(children) {
-            let base = rowBody(parts.content, nodes: children)
-            if !parts.trailing.isEmpty && !parts.leading.isEmpty {
-                base
-                    .swipeActions(edge: .trailing) { swipeButtons(parts.trailing, nodes: children) }
-                    .swipeActions(edge: .leading) { swipeButtons(parts.leading, nodes: children) }
-            } else if !parts.trailing.isEmpty {
-                base.swipeActions(edge: .trailing) { swipeButtons(parts.trailing, nodes: children) }
-            } else {
-                base.swipeActions(edge: .leading) { swipeButtons(parts.leading, nodes: children) }
-            }
-        } else {
-            rowBody(KeyedIndices(nodes: children), nodes: children)
+    private struct ContentIndices: RandomAccessCollection {
+        let nodes: [Node]
+        let prefixCount: Int
+        let filtered: [KeyedIndex]?
+        var startIndex: Int { 0 }
+        var endIndex: Int { filtered?.count ?? prefixCount }
+        subscript(position: Int) -> KeyedIndex {
+            filtered?[position] ?? KeyedIndex.make(nodes[position], at: position)
         }
     }
 
-    @ViewBuilder private func rowBody<Entries: RandomAccessCollection>(_ entries: Entries, nodes: [Node]) -> some View where Entries.Element == KeyedIndex {
+    private struct EdgeSwipes {
+        var first = -1
+        var count = 0
+        var multiple: [KeyedIndex]?
+
+        mutating func add(_ child: Node, at index: Int, in children: [Node]) {
+            if count == 0 {
+                first = index
+            } else if count == 1 {
+                multiple = [KeyedIndex.make(children[first], at: first), KeyedIndex.make(child, at: index)]
+            } else {
+                multiple?.append(KeyedIndex.make(child, at: index))
+            }
+            count += 1
+        }
+    }
+
+    private struct SwipeScan {
+        var hasSwipes = false
+        var contentPrefixCount = 0
+        var interleaved: [KeyedIndex]?
+        var trailing = EdgeSwipes()
+        var leading = EdgeSwipes()
+    }
+
+    private static func scanSwipes(_ children: [Node]) -> SwipeScan {
+        var scan = SwipeScan()
+        for index in children.indices {
+            let child = children[index]
+            if child.kind == "swipe" {
+                if !scan.hasSwipes {
+                    scan.hasSwipes = true
+                    scan.contentPrefixCount = index
+                }
+                if !child.props.isEmpty && child.props["edge"] == "leading" {
+                    scan.leading.add(child, at: index, in: children)
+                } else {
+                    scan.trailing.add(child, at: index, in: children)
+                }
+            } else if scan.hasSwipes {
+                if scan.interleaved == nil {
+                    var prefix: [KeyedIndex] = []
+                    prefix.reserveCapacity(children.count - 1)
+                    for prior in 0..<scan.contentPrefixCount { prefix.append(KeyedIndex.make(children[prior], at: prior)) }
+                    scan.interleaved = prefix
+                }
+                scan.interleaved?.append(KeyedIndex.make(child, at: index))
+            }
+        }
+        if !scan.hasSwipes { scan.contentPrefixCount = children.count }
+        return scan
+    }
+
+    @MainActor @ViewBuilder fileprivate static func view(node: Node, context: RenderContext) -> some View {
+        let children = node.children
+        let scan = scanSwipes(children)
+        let entries = ContentIndices(nodes: children, prefixCount: scan.contentPrefixCount, filtered: scan.interleaved)
+        let base = rowBody(node: node, entries: entries, nodes: children, context: context)
+        if !scan.hasSwipes {
+            base
+        } else if scan.trailing.count > 0 && scan.leading.count > 0 {
+            base
+                .swipeActions(edge: .trailing) { swipeButtons(scan.trailing, nodes: children, context: context) }
+                .swipeActions(edge: .leading) { swipeButtons(scan.leading, nodes: children, context: context) }
+        } else if scan.trailing.count > 0 {
+            base.swipeActions(edge: .trailing) { swipeButtons(scan.trailing, nodes: children, context: context) }
+        } else {
+            base.swipeActions(edge: .leading) { swipeButtons(scan.leading, nodes: children, context: context) }
+        }
+    }
+
+    @MainActor @ViewBuilder private static func rowBody(node: Node, entries: ContentIndices, nodes: [Node], context: RenderContext) -> some View {
         let content = VStack(alignment: .leading, spacing: 3) {
-            ForEach(entries) { NodeView(node: nodes[$0.index], route: route, host: host, first: first) }
+            ForEach(entries) { NodeBodyView(node: nodes[$0.index], context: context) }
         }
         .accessibilityElement(children: .combine)
-        let link = node.props["link"] ?? ""
+        let link = node.props.isEmpty ? "" : (node.props["link"] ?? "")
         if link.isEmpty {
             content.accessibilityIdentifier(node.id)
         } else {
@@ -438,88 +419,32 @@ struct RowNodeView: View {
         }
     }
 
-    private func swipeButtons(_ entries: [KeyedIndex], nodes: [Node]) -> some View {
-        ForEach(entries) { ButtonNodeView(node: nodes[$0.index], route: route, host: host, first: first, idle: false) }
-    }
-}
-
-private struct StackNodeView: View {
-    let node: Node
-    let route: Route
-    let host: AppHost
-    let first: Bool
-
-    @ViewBuilder var body: some View {
-        let children = node.children
-        let indices = KeyedIndices(nodes: children)
-        if node.props["axis"] == "horizontal" {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                ForEach(indices) { NodeView(node: children[$0.index], route: route, host: host, first: first) }
-            }
+    @MainActor @ViewBuilder private static func swipeButtons(_ edge: EdgeSwipes, nodes: [Node], context: RenderContext) -> some View {
+        if let multiple = edge.multiple {
+            ForEach(multiple) { SwipeButtonStyle.view(node: nodes[$0.index], context: context) }
         } else {
-            VStack(alignment: .leading, spacing: 3) {
-                ForEach(indices) { NodeView(node: children[$0.index], route: route, host: host, first: first) }
-            }
-        }
-    }
-}
-
-private struct DateNodeView: View {
-    let node: Node
-    @Environment(\.theme) private var theme
-
-    var body: some View {
-        let styleName = node.props["style"] ?? ""
-        let style = TextNodeView.style(styleName)
-        let font = theme.font(style, reading: styleName.isEmpty) ?? .system(style)
-        let tone = TextNodeView.tone(node.props["tone"] ?? "", theme: theme)
-        Text(Moment.written(node.text)).font(font).fontDesign(theme.ui).foregroundStyle(tone)
-    }
-}
-
-// An icon by what it means, called that aloud. One the table does not
-// know is decoration.
-private struct ImageNodeView: View {
-    let node: Node
-    @Environment(\.theme) private var theme
-
-    @ViewBuilder var body: some View {
-        let picture = toned(Image(systemName: Icons.symbol(node.text)).imageScale(.small))
-        let spoken = Icons.spoken(node.text)
-        if spoken.isEmpty {
-            picture.accessibilityHidden(true)
-        } else {
-            picture.accessibilityLabel(spoken)
-        }
-    }
-
-    @ViewBuilder private func toned(_ picture: some View) -> some View {
-        let with = node.props["with"] ?? ""
-        if !with.isEmpty, Modified.named(with).contains("color") {
-            picture
-        } else {
-            picture.foregroundStyle(TextNodeView.tone(node.props["tone"] ?? "", theme: theme))
+            SwipeButtonStyle.view(node: nodes[edge.first], context: context)
         }
     }
 }
 
 private struct OtherNodeView: View {
     let node: Node
-    let route: Route
-    let host: AppHost
-    let first: Bool
-    let idle: Bool
-    @Environment(\.theme) private var theme
+    let context: RenderContext
+    private var route: Route { context.route }
+    private var host: AppHost { context.host }
+    private var first: Bool { context.first }
+    private var theme: Theme { context.theme }
 
     @ViewBuilder var body: some View {
         switch node.kind {
-        case "screen", "navigation": PageNodeView(node: node, route: route, host: host, first: first)
+        case "screen", "navigation": PageNodeView(node: node, context: context.plain)
         case "list": list
         case "section": section
-        case "button": ButtonNodeView(node: node, route: route, host: host, first: first, idle: idle)
-        case "item": ItemNodeView(node: node, route: route, host: host)
-        case "field": FieldNodeView(node: node, route: route, host: host)
-        case "more": MoreNodeView(node: node, route: route, host: host)
+        case "button": ButtonNodeView(node: node, context: context)
+        case "item": ItemNodeView(node: node, context: context.plain)
+        case "field": FieldNodeView(node: node, route: route, host: host, renderTheme: context.renderTheme)
+        case "more": MoreNodeView(node: node, route: route, host: host, renderTheme: context.renderTheme)
         case "swift": swift
         case "web": web
         case "write": WriteStanding(node: node, host: host)
@@ -531,8 +456,9 @@ private struct OtherNodeView: View {
     }
 
     private func each(_ nodes: [Node]) -> some View {
-        ForEach(KeyedIndices(nodes: nodes)) {
-            NodeView(node: nodes[$0.index], route: route, host: host, first: first)
+        let childContext = context.plain
+        return ForEach(KeyedIndices(nodes: nodes)) {
+            NodeBodyView(node: nodes[$0.index], context: childContext)
         }
     }
 
@@ -577,10 +503,8 @@ private struct OtherNodeView: View {
 // buttons when it names them, and a bar pinned under it when it has one.
 private struct PageNodeView: View {
     let node: Node
-    let route: Route
-    let host: AppHost
-    let first: Bool
-    @Environment(\.theme) private var theme
+    let context: RenderContext
+    private var theme: Theme { context.theme }
 
     #if os(iOS)
     private static let leadingEdge = ToolbarItemPlacement.topBarLeading
@@ -605,25 +529,25 @@ private struct PageNodeView: View {
                     .background { theme.page?.ignoresSafeArea() }
             }
         }
-        .modifier(Titled(title: node.kind == "navigation" ? node.prop("title") : nil, large: first))
+        .modifier(Titled(title: node.kind == "navigation" ? node.prop("title") : nil, large: context.first))
         .toolbar {
             ToolbarItemGroup(placement: Self.leadingEdge) { each(leading) }
             ToolbarItemGroup(placement: .primaryAction) { each(trailing) }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !under.isEmpty {
-                BottomBarView(under: under, route: route, host: host, first: first)
+                BottomBarView(under: under, host: context.host, context: context)
             }
         }
         if let searchBar {
-            page.modifier(SearchableBar(node: searchBar, route: route, host: host))
+            page.modifier(SearchableBar(node: searchBar, route: context.route, host: context.host))
         } else {
             page
         }
     }
 
     private func each(_ items: [Node.Keyed]) -> some View {
-        ForEach(items) { NodeView(node: $0.node, route: route, host: host, first: first) }
+        ForEach(items) { NodeBodyView(node: $0.node, context: context) }
     }
 
     private static func fullBleed(_ kind: String) -> Bool {
@@ -636,18 +560,18 @@ private struct PageNodeView: View {
 
 private struct BottomBarView: View {
     let under: [Node]
-    let route: Route
     @ObservedObject var host: AppHost
-    let first: Bool
-    @Environment(\.theme) private var theme
+    let context: RenderContext
+    private var theme: Theme { context.theme }
 
     var body: some View {
         let fields = under.filter { $0.kind == "field" }
         let blank = !fields.isEmpty && fields.allSatisfy {
-            (host.typed[route]?[$0.prop("name")] ?? $0.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            (host.typed[context.route]?[$0.prop("name")] ?? $0.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+        let childContext = context.withIdle(blank)
         HStack(alignment: .bottom, spacing: 10) {
-            ForEach(KeyedIndices(nodes: under)) { NodeView(node: under[$0.index], route: route, host: host, first: first, idle: blank) }
+            ForEach(KeyedIndices(nodes: under)) { NodeBodyView(node: under[$0.index], context: childContext) }
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
@@ -656,43 +580,32 @@ private struct BottomBarView: View {
     }
 }
 
-// A button or a swipe: both are a label and an action for this screen.
-// A button that holds items opens them as a menu.
+// A button: a label and an action for this screen. One that holds items opens
+// them as a menu.
 private struct ButtonNodeView: View {
     let node: Node
-    let route: Route
-    let host: AppHost
-    let first: Bool
-    let idle: Bool
-    @Environment(\.theme) private var theme
+    let context: RenderContext
+    private var theme: Theme { context.theme }
 
     private var role: ButtonRole? { node.prop("role") == "destructive" ? .destructive : nil }
 
     @ViewBuilder var body: some View {
-        if node.kind == "swipe" {
-            // Not the destructive role: with it the list takes the row out
-            // itself, at once, and the app's own answer arrives a moment
-            // later from another thread. The two updates can collide. A red
-            // tint says the same, and the row leaves when Ruby says it has.
-            Button { host.perform(node.action, args: node.args, on: route) } label: { label(image: node.prop("image")) }
-                .tint(role == .destructive ? .red : nil)
+        let items = node.children.isEmpty ? [] : node.keyed.filter { $0.node.kind == "item" }
+        if items.isEmpty {
+            Button(role: role) { context.host.perform(node.action, args: node.args, on: context.route) } label: { label(image: node.prop("image")) }
+                .disabled(context.idle)
         } else {
-            let items = node.children.isEmpty ? [] : node.keyed.filter { $0.node.kind == "item" }
-            if items.isEmpty {
-                Button(role: role) { host.perform(node.action, args: node.args, on: route) } label: { label(image: node.prop("image")) }
-                    .disabled(idle)
-            } else {
-                Menu {
-                    ForEach(items) { NodeView(node: $0.node, route: route, host: host, first: first) }
-                } label: { label(image: node.prop("image")) }
-            }
+            let menuContext = context.plain
+            Menu {
+                ForEach(items) { NodeBodyView(node: $0.node, context: menuContext) }
+            } label: { label(image: node.prop("image")) }
         }
     }
 
     private func label(image: String) -> some View {
         Group {
             if image.isEmpty {
-                Text(node.text)
+                Text(verbatim: node.text)
             } else {
                 Label(node.text, systemImage: Icons.symbol(image))
             }
@@ -707,9 +620,10 @@ private struct ButtonNodeView: View {
 // otherwise it is an action.
 private struct ItemNodeView: View {
     let node: Node
-    let route: Route
-    let host: AppHost
-    @Environment(\.theme) private var theme
+    let context: RenderContext
+    private var route: Route { context.route }
+    private var host: AppHost { context.host }
+    private var theme: Theme { context.theme }
     @Environment(\.opens) private var opens
 
     private var role: ButtonRole? { node.prop("role") == "destructive" ? .destructive : nil }
@@ -732,7 +646,7 @@ private struct ItemNodeView: View {
             let image = node.prop("selected") == "true" ? "checkmark" : node.prop("image")
             Group {
                 if image.isEmpty {
-                    Text(node.text)
+                    Text(verbatim: node.text)
                 } else {
                     Label(node.text, systemImage: Icons.symbol(image))
                 }
@@ -748,7 +662,8 @@ private struct FieldNodeView: View {
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
-    @Environment(\.theme) private var theme
+    let renderTheme: RenderTheme
+    private var theme: Theme { renderTheme.theme }
 
     var body: some View {
         let name = node.prop("name")
@@ -783,7 +698,8 @@ private struct MoreNodeView: View {
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
-    @Environment(\.theme) private var theme
+    let renderTheme: RenderTheme
+    private var theme: Theme { renderTheme.theme }
 
     @ViewBuilder var body: some View {
         if host.paging[node.id] == .failed {

@@ -10,7 +10,7 @@ import SwiftUI
 ///
 /// The default, `.system`, changes nothing: lists, bars and text are iOS's
 /// own. Every size stays a system text style, so Dynamic Type works as before.
-public struct Theme: Sendable {
+public struct Theme: Equatable, Sendable {
     /// Behind a screen, and behind a list. Nil leaves the system's.
     public var page: Color?
     /// A list's rows, and a card. Nil leaves the system's.
@@ -65,6 +65,7 @@ public struct Theme: Sendable {
     /// for one of the three whatever the style ("title", "ui", "reading"),
     /// as for figures set large in the interface's face.
     func font(_ style: Font.TextStyle, reading: Bool = false, face: String? = nil) -> Font? {
+        guard titleFont != nil || uiFont != nil || readingFont != nil else { return nil }
         let chosen: String? = switch face {
         case "title": Self.named(titleFont) ?? Self.named(uiFont)
         case "ui": Self.named(uiFont)

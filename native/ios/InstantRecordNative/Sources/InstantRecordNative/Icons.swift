@@ -3,17 +3,20 @@
 /// SF Symbol and what it is called aloud. A name that is not here is used as
 /// an SF Symbol name as given, and is not spoken.
 enum Icons {
-    private static let symbols = [
-        "person": ("person.crop.circle", "Account"),
-        "filter": ("slider.horizontal.3", "View"),
-        "archive": ("archivebox", "Archive"),
-        "inbox": ("tray", "Inbox"),
-        "unread": ("circle.fill", "Unread"),
-        "read": ("envelope.open", "Read"),
-        "send": ("arrow.up.circle.fill", "Send"),
-        "compose": ("square.and.pencil", "Compose"),
-    ]
+    static func resolve(_ name: String) -> (symbol: String, spoken: String) {
+        switch name {
+        case "person": ("person.crop.circle", "Account")
+        case "filter": ("slider.horizontal.3", "View")
+        case "archive": ("archivebox", "Archive")
+        case "inbox": ("tray", "Inbox")
+        case "unread": ("circle.fill", "Unread")
+        case "read": ("envelope.open", "Read")
+        case "send": ("arrow.up.circle.fill", "Send")
+        case "compose": ("square.and.pencil", "Compose")
+        default: (name, "")
+        }
+    }
 
-    static func symbol(_ name: String) -> String { symbols[name]?.0 ?? name }
-    static func spoken(_ name: String) -> String { symbols[name]?.1 ?? "" }
+    static func symbol(_ name: String) -> String { resolve(name).symbol }
+    static func spoken(_ name: String) -> String { resolve(name).spoken }
 }
