@@ -894,5 +894,35 @@ final class ScreenViewTests: XCTestCase {
         defer { window.orderOut(nil) }
         XCTAssertGreaterThan(hosting.fittingSize.height, 0)
     }
+
+    @MainActor
+    func testNodeViewUpdatesWhenThemeEnvironmentChangesAndRendersMultipleSwipesPerEdge() throws {
+        let host = makeHost()
+        let node = Self.makeNode("row", id: "multi-swipe", children: [
+            Self.makeNode("text", text: "Subject", props: ["style": "headline", "lines": "1"]),
+            Self.makeNode("swipe", text: "Read", action: "read", props: ["edge": "leading", "image": "read"]),
+            Self.makeNode("swipe", text: "Pin", action: "pin", props: ["edge": "leading"]),
+            Self.makeNode("swipe", text: "Mute", action: "mute", props: ["edge": "trailing"]),
+            Self.makeNode("swipe", text: "Archive", action: "archive", props: ["edge": "trailing", "role": "destructive", "image": "archive"]),
+        ])
+
+        XCTAssertNotNil(render(NodeView(node: node, route: host.root, host: host)))
+
+        // ContextCache reuses the exact RenderContext instance when inputs match and invalidates on theme/route/idle changes.
+        let cache = ContextCache()
+        let first = cache.resolve(route: host.root, host: host, first: false, idle: false, styled: "", theme: .system)
+        let same = cache.resolve(route: host.root, host: host, first: false, idle: false, styled: "", theme: .system)
+        XCTAssertTrue(first === same)
+
+        let cora = cache.resolve(route: host.root, host: host, first: false, idle: false, styled: "", theme: .cora)
+        XCTAssertFalse(first === cora)
+        XCTAssertEqual(cora.theme, .cora)
+
+        var redTheme = Theme.system
+        redTheme.ink = .red
+        let systemImg = try XCTUnwrap(render(NodeView(node: Self.makeNode("text", text: "Hello", props: ["style": "headline"]), route: host.root, host: host).environment(\.theme, .system)))
+        let redImg = try XCTUnwrap(render(NodeView(node: Self.makeNode("text", text: "Hello", props: ["style": "headline"]), route: host.root, host: host).environment(\.theme, redTheme)))
+        XCTAssertNotEqual(systemImg.dataProvider?.data as Data?, redImg.dataProvider?.data as Data?, "Theme environment changes must affect rendered text")
+    }
     #endif
 }

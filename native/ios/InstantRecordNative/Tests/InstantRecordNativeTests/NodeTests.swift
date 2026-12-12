@@ -294,6 +294,42 @@ final class NodeTests: XCTestCase {
         XCTAssertThrowsError(try Node(jsonData: Data()))
     }
 
+    func testCanonicalFastPathFallbackAndPositionalIDCache() throws {
+        // Canonical compact payload with empty fields, single-key dict, multi-key dict, and interned DSL tokens.
+        let compact = #"{"kind":"row","id":"r1","text":"","action":"","params":{"id":"1"},"args":{},"props":{"style":"headline","tone":"secondary","lines":"2","link":"thread"},"children":[{"kind":"text","id":"","text":"Hello world","action":"","params":{},"args":{},"props":{"style":"subheadline","lines":"1"},"children":[]},{"kind":"swipe","id":"","text":"Archive","action":"archive","params":{},"args":{"id":"r1"},"props":{"role":"destructive","edge":"trailing"},"children":[]}]}"#
+        XCTAssertEqual(try Node(json: compact), try JSONDecoder().decode(Node.self, from: Data(compact.utf8)))
+
+        // Mid-node fallback: starts canonically with {"kind": then has whitespace or an extra trailing key.
+        let withExtraKey = #"{"kind":"text","id":"","text":"Hi","action":"","params":{},"args":{},"props":{"style":"caption"},"children":[],"extra":1}"#
+        XCTAssertEqual(try Node(json: withExtraKey), try JSONDecoder().decode(Node.self, from: Data(withExtraKey.utf8)))
+
+        let withSpaceAfterComma = #"{"kind":"text", "id":"","text":"Hi","action":"","params":{},"args":{},"props":{},"children":[]}"#
+        XCTAssertEqual(try Node(json: withSpaceAfterComma), try JSONDecoder().decode(Node.self, from: Data(withSpaceAfterComma.utf8)))
+
+        // Deeply nested canonical nodes with trailing whitespace and extra/duplicate keys after `children`
+        // must parse in linear O(n) time without rewinding across recursive parseNodeArray() calls.
+        var nested = #"{"kind":"text","id":"leaf","text":"end","action":"","params":{},"args":{},"props":{},"children":[],"extra":1 }"#
+        for level in 0..<60 {
+            nested = "{\"kind\":\"stack\",\"id\":\"s\(level)\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(nested)],\"extra\":\(level) }"
+        }
+        let parsedNested = try Node(json: nested)
+        XCTAssertEqual(parsedNested, try JSONDecoder().decode(Node.self, from: Data(nested.utf8)))
+        XCTAssertEqual(parsedNested.id, "s59")
+
+        // Trailing duplicate key after `children` overrides the earlier value just like JSONDecoder.
+        let duplicateAfterChildren = #"{"kind":"text","id":"a","text":"first","action":"","params":{},"args":{},"props":{},"children":[],"text":"override"}"#
+        XCTAssertEqual(try Node(json: duplicateAfterChildren).text, "override")
+
+        // Trailing garbage or comma after `children` still fails cleanly.
+        XCTAssertThrowsError(try Node(json: #"{"kind":"text","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[],}"#))
+        XCTAssertThrowsError(try Node(json: #"{"kind":"text","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[]"#))
+
+        // Positional ID cache covers 0..<64 and formats higher indices identically.
+        XCTAssertEqual(Node.positionalID(0), "#0")
+        XCTAssertEqual(Node.positionalID(63), "#63")
+        XCTAssertEqual(Node.positionalID(64), "#64")
+    }
+
     #if os(macOS)
     @MainActor
     private func allSubviews(of view: NSView) -> [NSView] {

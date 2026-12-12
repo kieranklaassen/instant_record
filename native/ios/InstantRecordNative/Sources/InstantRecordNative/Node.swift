@@ -22,8 +22,14 @@ public struct Node: Decodable, Equatable, Sendable {
     /// when it has one, which for a row is its record, or else its place.
     public var keyed: [Keyed] { Node.keyed(children) }
 
+    private static let positionalIDs: [String] = (0..<64).map { "#\($0)" }
+
+    static func positionalID(_ index: Int) -> String {
+        index >= 0 && index < positionalIDs.count ? positionalIDs[index] : "#\(index)"
+    }
+
     public static func keyed(_ nodes: [Node]) -> [Keyed] {
-        nodes.enumerated().map { Keyed(key: $0.element.id.isEmpty ? "#\($0.offset)" : $0.element.id, node: $0.element) }
+        nodes.enumerated().map { Keyed(key: $0.element.id.isEmpty ? positionalID($0.offset) : $0.element.id, node: $0.element) }
     }
 
     public struct Keyed: Identifiable, Equatable, Sendable {
@@ -102,25 +108,47 @@ private struct NodeParser {
         depth += 1
         defer { depth -= 1 }
 
-        skipWhitespace()
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
         guard index < count, base[index] == 0x7B else { throw NodeDecodeError.invalidJSON } // '{'
         index += 1
-        skipWhitespace()
 
-        var seen: UInt8 = 0
-        var kind = ""
-        var id = ""
-        var text = ""
-        var action = ""
-        var params: [String: String] = [:]
-        var args: [String: String] = [:]
-        var props: [String: String] = [:]
-        var children: [Node] = []
+        if let canonical = try parseCanonicalNodeBody() {
+            return canonical
+        }
+
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
 
         if index < count, base[index] == 0x7D { // '}'
             index += 1
             throw NodeDecodeError.missingField
         }
+
+        return try parseRemainingNodeFields(
+            seen: 0, kind: "", id: "", text: "", action: "",
+            params: [:], args: [:], props: [:], children: []
+        )
+    }
+
+    private mutating func parseRemainingNodeFields(
+        seen initialSeen: UInt8,
+        kind initialKind: String,
+        id initialID: String,
+        text initialText: String,
+        action initialAction: String,
+        params initialParams: [String: String],
+        args initialArgs: [String: String],
+        props initialProps: [String: String],
+        children initialChildren: [Node]
+    ) throws -> Node {
+        var seen = initialSeen
+        var kind = initialKind
+        var id = initialID
+        var text = initialText
+        var action = initialAction
+        var params = initialParams
+        var args = initialArgs
+        var props = initialProps
+        var children = initialChildren
 
         while true {
             let field = try parseFieldKey()
@@ -130,7 +158,7 @@ private struct NodeParser {
 
             switch field {
             case .kind:
-                kind = try parseString()
+                kind = try parseString(intern: true)
                 seen |= 1 << 0
             case .id:
                 id = try parseString()
@@ -148,7 +176,7 @@ private struct NodeParser {
                 args = try parseStringDict()
                 seen |= 1 << 5
             case .props:
-                props = try parseStringDict()
+                props = try parseStringDict(intern: true)
                 seen |= 1 << 6
             case .children:
                 children = try parseNodeArray()
@@ -174,6 +202,153 @@ private struct NodeParser {
 
         guard seen == 0xFF else { throw NodeDecodeError.missingField }
         return Node(kind: kind, id: id, text: text, action: action, params: params, args: args, props: props, children: children)
+    }
+
+    // Fast path for the canonical compact key order emitted by the Ruby view layer:
+    // "kind","id","text","action","params","args","props","children".
+    // Rewinds and returns nil on whitespace or alternate order before `children`.
+    // Once `children` is parsed, never rewinds (avoids O(2^depth) backtracking).
+    private mutating func parseCanonicalNodeBody() throws -> Node? {
+        let saved = index
+        // "kind":
+        guard index + 7 <= count,
+              base[index] == 0x22, base[index + 1] == 0x6B, base[index + 2] == 0x69,
+              base[index + 3] == 0x6E, base[index + 4] == 0x64, base[index + 5] == 0x22,
+              base[index + 6] == 0x3A
+        else { return nil }
+        index += 7
+        guard index < count, base[index] == 0x22 else { index = saved; return nil }
+        let kind = try parseStringRaw(intern: true)
+
+        // ,"id":
+        guard index + 6 <= count,
+              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x69,
+              base[index + 3] == 0x64, base[index + 4] == 0x22, base[index + 5] == 0x3A
+        else { index = saved; return nil }
+        index += 6
+        let id: String
+        if index + 1 < count, base[index] == 0x22, base[index + 1] == 0x22 {
+            index += 2
+            id = ""
+        } else {
+            guard index < count, base[index] == 0x22 else { index = saved; return nil }
+            id = try parseStringRaw(intern: false)
+        }
+
+        // ,"text":
+        guard index + 8 <= count,
+              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x74,
+              base[index + 3] == 0x65, base[index + 4] == 0x78, base[index + 5] == 0x74,
+              base[index + 6] == 0x22, base[index + 7] == 0x3A
+        else { index = saved; return nil }
+        index += 8
+        let text: String
+        if index + 1 < count, base[index] == 0x22, base[index + 1] == 0x22 {
+            index += 2
+            text = ""
+        } else {
+            guard index < count, base[index] == 0x22 else { index = saved; return nil }
+            text = try parseStringRaw(intern: false)
+        }
+
+        // ,"action":
+        guard index + 10 <= count,
+              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x61,
+              base[index + 3] == 0x63, base[index + 4] == 0x74, base[index + 5] == 0x69,
+              base[index + 6] == 0x6F, base[index + 7] == 0x6E, base[index + 8] == 0x22,
+              base[index + 9] == 0x3A
+        else { index = saved; return nil }
+        index += 10
+        let action: String
+        if index + 1 < count, base[index] == 0x22, base[index + 1] == 0x22 {
+            index += 2
+            action = ""
+        } else {
+            guard index < count, base[index] == 0x22 else { index = saved; return nil }
+            action = try parseStringRaw(intern: false)
+        }
+
+        // ,"params":
+        guard index + 10 <= count,
+              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x70,
+              base[index + 3] == 0x61, base[index + 4] == 0x72, base[index + 5] == 0x61,
+              base[index + 6] == 0x6D, base[index + 7] == 0x73, base[index + 8] == 0x22,
+              base[index + 9] == 0x3A
+        else { index = saved; return nil }
+        index += 10
+        let params: [String: String]
+        if index + 1 < count, base[index] == 0x7B, base[index + 1] == 0x7D {
+            index += 2
+            params = [:]
+        } else {
+            params = try parseStringDict()
+        }
+
+        // ,"args":
+        guard index + 8 <= count,
+              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x61,
+              base[index + 3] == 0x72, base[index + 4] == 0x67, base[index + 5] == 0x73,
+              base[index + 6] == 0x22, base[index + 7] == 0x3A
+        else { index = saved; return nil }
+        index += 8
+        let args: [String: String]
+        if index + 1 < count, base[index] == 0x7B, base[index + 1] == 0x7D {
+            index += 2
+            args = [:]
+        } else {
+            args = try parseStringDict()
+        }
+
+        // ,"props":
+        guard index + 9 <= count,
+              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x70,
+              base[index + 3] == 0x72, base[index + 4] == 0x6F, base[index + 5] == 0x70,
+              base[index + 6] == 0x73, base[index + 7] == 0x22, base[index + 8] == 0x3A
+        else { index = saved; return nil }
+        index += 9
+        let props: [String: String]
+        if index + 1 < count, base[index] == 0x7B, base[index + 1] == 0x7D {
+            index += 2
+            props = [:]
+        } else {
+            props = try parseStringDict(intern: true)
+        }
+
+        // ,"children":
+        guard index + 12 <= count,
+              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x63,
+              base[index + 3] == 0x68, base[index + 4] == 0x69, base[index + 5] == 0x6C,
+              base[index + 6] == 0x64, base[index + 7] == 0x72, base[index + 8] == 0x65,
+              base[index + 9] == 0x6E, base[index + 10] == 0x22, base[index + 11] == 0x3A
+        else { index = saved; return nil }
+        index += 12
+        let children: [Node]
+        if index + 1 < count, base[index] == 0x5B, base[index + 1] == 0x5D {
+            index += 2
+            children = []
+        } else {
+            children = try parseNodeArray()
+        }
+
+        if index < count, base[index] == 0x7D {
+            index += 1
+            return Node(kind: kind, id: id, text: text, action: action, params: params, args: args, props: props, children: children)
+        }
+        // Never rewind after parsing `children`: skip optional whitespace and handle
+        // trailing extra or duplicate keys linearly to avoid O(2^depth) backtracking.
+        skipWhitespace()
+        guard index < count else { throw NodeDecodeError.invalidJSON }
+        if base[index] == 0x7D {
+            index += 1
+            return Node(kind: kind, id: id, text: text, action: action, params: params, args: args, props: props, children: children)
+        }
+        guard base[index] == 0x2C else { throw NodeDecodeError.invalidJSON } // ','
+        index += 1
+        skipWhitespace()
+        return try parseRemainingNodeFields(
+            seen: 0xFF, kind: kind, id: id, text: text, action: action,
+            params: params, args: args, props: props, children: children
+        )
     }
 
     private mutating func parseFieldKey() throws -> Field {
@@ -236,9 +411,13 @@ private struct NodeParser {
         return .unknown
     }
 
-    private mutating func parseString() throws -> String {
+    private mutating func parseString(intern: Bool = false) throws -> String {
         skipWhitespace()
         guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON } // '"'
+        return try parseStringRaw(intern: intern)
+    }
+
+    private mutating func parseStringRaw(intern: Bool) throws -> String {
         index += 1
         if index < count, base[index] == 0x22 {
             index += 1
@@ -247,22 +426,139 @@ private struct NodeParser {
         let start = index
         while index < count {
             let b = base[index]
+            if b >= 0x20 && b < 0x80 && b != 0x22 && b != 0x5C {
+                index += 1
+                continue
+            }
             if b == 0x22 {
                 let len = index - start
                 index += 1
+                if intern, let known = Self.internToken(base: base, start: start, length: len) {
+                    return known
+                }
                 return String(decoding: UnsafeBufferPointer(start: base.advanced(by: start), count: len), as: UTF8.self)
             }
             if b == 0x5C {
                 return try parseEscapedString(from: start)
             }
             if b < 0x20 { throw NodeDecodeError.invalidJSON }
-            if b >= 0x80 {
-                try advanceUTF8Sequence()
-            } else {
-                index += 1
-            }
+            try advanceUTF8Sequence()
         }
         throw NodeDecodeError.invalidJSON
+    }
+
+    private static func internToken(base: UnsafePointer<UInt8>, start: Int, length: Int) -> String? {
+        switch length {
+        case 1:
+            switch base[start] {
+            case 0x31: return "1"
+            case 0x32: return "2"
+            case 0x33: return "3"
+            default: return nil
+            }
+        case 2:
+            if base[start] == 0x69 && base[start + 1] == 0x64 { return "id" }
+        case 3:
+            if base[start] == 0x72 && base[start + 1] == 0x6F && base[start + 2] == 0x77 { return "row" }
+        case 4:
+            switch base[start] {
+            case 0x74:
+                if base[start + 1] == 0x65 && base[start + 2] == 0x78 && base[start + 3] == 0x74 { return "text" }
+                if base[start + 1] == 0x6F && base[start + 2] == 0x6E && base[start + 3] == 0x65 { return "tone" }
+                if base[start + 1] == 0x72 && base[start + 2] == 0x75 && base[start + 3] == 0x65 { return "true" }
+            case 0x64:
+                if base[start + 1] == 0x61 && base[start + 2] == 0x74 && base[start + 3] == 0x65 { return "date" }
+            case 0x6C:
+                if base[start + 1] == 0x69 && base[start + 2] == 0x6E && base[start + 3] == 0x6B { return "link" }
+                if base[start + 1] == 0x69 && base[start + 2] == 0x73 && base[start + 3] == 0x74 { return "list" }
+            case 0x61:
+                if base[start + 1] == 0x78 && base[start + 2] == 0x69 && base[start + 3] == 0x73 { return "axis" }
+            case 0x72:
+                if base[start + 1] == 0x6F && base[start + 2] == 0x6C && base[start + 3] == 0x65 { return "role" }
+            case 0x77:
+                if base[start + 1] == 0x69 && base[start + 2] == 0x74 && base[start + 3] == 0x68 { return "with" }
+            case 0x65:
+                if base[start + 1] == 0x64 && base[start + 2] == 0x67 && base[start + 3] == 0x65 { return "edge" }
+            case 0x62:
+                if base[start + 1] == 0x6F && base[start + 2] == 0x64 && base[start + 3] == 0x79 { return "body" }
+            case 0x69:
+                if base[start + 1] == 0x74 && base[start + 2] == 0x65 && base[start + 3] == 0x6D { return "item" }
+            case 0x6D:
+                if base[start + 1] == 0x6F && base[start + 2] == 0x72 && base[start + 3] == 0x65 { return "more" }
+            default: break
+            }
+        case 5:
+            switch base[start] {
+            case 0x73:
+                if base[start + 1] == 0x74 && base[start + 2] == 0x61 && base[start + 3] == 0x63 && base[start + 4] == 0x6B { return "stack" }
+                if base[start + 1] == 0x74 && base[start + 2] == 0x79 && base[start + 3] == 0x6C && base[start + 4] == 0x65 { return "style" }
+                if base[start + 1] == 0x77 && base[start + 2] == 0x69 && base[start + 3] == 0x70 && base[start + 4] == 0x65 { return "swipe" }
+            case 0x6C:
+                if base[start + 1] == 0x69 && base[start + 2] == 0x6E && base[start + 3] == 0x65 && base[start + 4] == 0x73 { return "lines" }
+            case 0x69:
+                if base[start + 1] == 0x6D && base[start + 2] == 0x61 && base[start + 3] == 0x67 && base[start + 4] == 0x65 { return "image" }
+            case 0x74:
+                if base[start + 1] == 0x69 && base[start + 2] == 0x74 && base[start + 3] == 0x6C && base[start + 4] == 0x65 { return "title" }
+            case 0x66:
+                if base[start + 1] == 0x61 && base[start + 2] == 0x6C && base[start + 3] == 0x73 && base[start + 4] == 0x65 { return "false" }
+                if base[start + 1] == 0x69 && base[start + 2] == 0x65 && base[start + 3] == 0x6C && base[start + 4] == 0x64 { return "field" }
+            default: break
+            }
+        case 6:
+            switch base[start] {
+            case 0x73:
+                if base[start + 1] == 0x70 && base[start + 2] == 0x61 && base[start + 3] == 0x63 && base[start + 4] == 0x65 && base[start + 5] == 0x72 { return "spacer" }
+                if base[start + 1] == 0x63 && base[start + 2] == 0x72 && base[start + 3] == 0x65 && base[start + 4] == 0x65 && base[start + 5] == 0x6E { return "screen" }
+            case 0x61:
+                if base[start + 1] == 0x63 && base[start + 2] == 0x63 && base[start + 3] == 0x65 && base[start + 4] == 0x6E && base[start + 5] == 0x74 { return "accent" }
+            case 0x62:
+                if base[start + 1] == 0x75 && base[start + 2] == 0x74 && base[start + 3] == 0x74 && base[start + 4] == 0x6F && base[start + 5] == 0x6E { return "button" }
+            default: break
+            }
+        case 7:
+            switch base[start] {
+            case 0x63:
+                if base[start + 1] == 0x61 && base[start + 2] == 0x70 && base[start + 3] == 0x74
+                    && base[start + 4] == 0x69 && base[start + 5] == 0x6F && base[start + 6] == 0x6E { return "caption" }
+            case 0x73:
+                if base[start + 1] == 0x65 && base[start + 2] == 0x63 && base[start + 3] == 0x74
+                    && base[start + 4] == 0x69 && base[start + 5] == 0x6F && base[start + 6] == 0x6E { return "section" }
+            case 0x6C:
+                if base[start + 1] == 0x65 && base[start + 2] == 0x61 && base[start + 3] == 0x64
+                    && base[start + 4] == 0x69 && base[start + 5] == 0x6E && base[start + 6] == 0x67 { return "leading" }
+            default: break
+            }
+        case 8:
+            switch base[start] {
+            case 0x68:
+                if base[start + 1] == 0x65 && base[start + 2] == 0x61 && base[start + 3] == 0x64
+                    && base[start + 4] == 0x6C && base[start + 5] == 0x69 && base[start + 6] == 0x6E && base[start + 7] == 0x65 { return "headline" }
+            case 0x74:
+                if base[start + 1] == 0x72 && base[start + 2] == 0x61 && base[start + 3] == 0x69
+                    && base[start + 4] == 0x6C && base[start + 5] == 0x69 && base[start + 6] == 0x6E && base[start + 7] == 0x67 { return "trailing" }
+            case 0x76:
+                if base[start + 1] == 0x65 && base[start + 2] == 0x72 && base[start + 3] == 0x74
+                    && base[start + 4] == 0x69 && base[start + 5] == 0x63 && base[start + 6] == 0x61 && base[start + 7] == 0x6C { return "vertical" }
+            default: break
+            }
+        case 9:
+            if base[start] == 0x73 && base[start + 1] == 0x65 && base[start + 2] == 0x63 && base[start + 3] == 0x6F
+                && base[start + 4] == 0x6E && base[start + 5] == 0x64 && base[start + 6] == 0x61 && base[start + 7] == 0x72 && base[start + 8] == 0x79 { return "secondary" }
+        case 10:
+            if base[start] == 0x68 && base[start + 1] == 0x6F && base[start + 2] == 0x72 && base[start + 3] == 0x69
+                && base[start + 4] == 0x7A && base[start + 5] == 0x6F && base[start + 6] == 0x6E && base[start + 7] == 0x74
+                && base[start + 8] == 0x61 && base[start + 9] == 0x6C { return "horizontal" }
+        case 11:
+            if base[start] == 0x73 && base[start + 1] == 0x75 && base[start + 2] == 0x62 && base[start + 3] == 0x68
+                && base[start + 4] == 0x65 && base[start + 5] == 0x61 && base[start + 6] == 0x64 && base[start + 7] == 0x6C
+                && base[start + 8] == 0x69 && base[start + 9] == 0x6E && base[start + 10] == 0x65 { return "subheadline" }
+            if base[start] == 0x64 && base[start + 1] == 0x65 && base[start + 2] == 0x73 && base[start + 3] == 0x74
+                && base[start + 4] == 0x72 && base[start + 5] == 0x75 && base[start + 6] == 0x63 && base[start + 7] == 0x74
+                && base[start + 8] == 0x69 && base[start + 9] == 0x76 && base[start + 10] == 0x65 { return "destructive" }
+        default:
+            break
+        }
+        return nil
     }
 
     private mutating func parseEscapedString(from start: Int) throws -> String {
@@ -391,24 +687,47 @@ private struct NodeParser {
         return value
     }
 
-    private mutating func parseStringDict() throws -> [String: String] {
-        skipWhitespace()
+    private mutating func parseStringDict(intern: Bool = false) throws -> [String: String] {
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
         guard index < count, base[index] == 0x7B else { throw NodeDecodeError.invalidJSON } // '{'
         index += 1
-        skipWhitespace()
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
         if index < count, base[index] == 0x7D { // '}'
             index += 1
             return [:]
         }
-        var dict: [String: String] = [:]
+        guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
+        let firstKey = try parseStringRaw(intern: intern)
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count, base[index] == 0x3A else { throw NodeDecodeError.invalidJSON } // ':'
+        index += 1
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
+        let firstValue = try parseStringRaw(intern: intern)
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count else { throw NodeDecodeError.invalidJSON }
+        let firstSep = base[index]
+        if firstSep == 0x7D { // '}'
+            index += 1
+            return [firstKey: firstValue]
+        }
+        guard firstSep == 0x2C else { throw NodeDecodeError.invalidJSON } // ','
+        index += 1
+
+        var dict = Dictionary<String, String>(minimumCapacity: 4)
+        dict[firstKey] = firstValue
         while true {
-            let key = try parseString()
-            skipWhitespace()
+            if index < count, base[index] <= 0x20 { skipWhitespace() }
+            guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
+            let key = try parseStringRaw(intern: intern)
+            if index < count, base[index] <= 0x20 { skipWhitespace() }
             guard index < count, base[index] == 0x3A else { throw NodeDecodeError.invalidJSON } // ':'
             index += 1
-            let value = try parseString()
+            if index < count, base[index] <= 0x20 { skipWhitespace() }
+            guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
+            let value = try parseStringRaw(intern: intern)
             if dict[key] == nil { dict[key] = value }
-            skipWhitespace()
+            if index < count, base[index] <= 0x20 { skipWhitespace() }
             guard index < count else { throw NodeDecodeError.invalidJSON }
             let sep = base[index]
             if sep == 0x2C { // ','
@@ -424,18 +743,19 @@ private struct NodeParser {
     }
 
     private mutating func parseNodeArray() throws -> [Node] {
-        skipWhitespace()
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
         guard index < count, base[index] == 0x5B else { throw NodeDecodeError.invalidJSON } // '['
         index += 1
-        skipWhitespace()
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
         if index < count, base[index] == 0x5D { // ']'
             index += 1
             return []
         }
         var nodes: [Node] = []
+        nodes.reserveCapacity(4)
         while true {
             nodes.append(try parseNode())
-            skipWhitespace()
+            if index < count, base[index] <= 0x20 { skipWhitespace() }
             guard index < count else { throw NodeDecodeError.invalidJSON }
             let sep = base[index]
             if sep == 0x2C { // ','

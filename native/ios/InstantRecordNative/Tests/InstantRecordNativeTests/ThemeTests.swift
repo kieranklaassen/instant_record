@@ -167,4 +167,17 @@ final class ThemeTests: XCTestCase {
         XCTAssertNotNil(env.theme.page)
         XCTAssertEqual(.rounded, env.theme.ui)
     }
+
+    func testThemeEquatableDistinguishesSystemCoraAndCustomFonts() {
+        XCTAssertEqual(Theme.system, Theme())
+        XCTAssertEqual(Theme.cora, Theme.cora)
+        XCTAssertNotEqual(Theme.system, Theme.cora)
+
+        var custom = Theme.system
+        custom.uiFont = "Interface"
+        XCTAssertNotEqual(Theme.system, custom)
+        var matching = Theme.system
+        matching.uiFont = "Interface"
+        XCTAssertEqual(custom, matching)
+    }
 }
