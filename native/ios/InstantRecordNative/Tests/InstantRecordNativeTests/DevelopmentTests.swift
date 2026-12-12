@@ -384,4 +384,573 @@ final class DevelopmentTests: XCTestCase {
         XCTAssertEqual(assigned, DevelopmentEngine.replica(of: existing))
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: existing)), payload)
     }
+
+    func testAskBoundsInfiniteAnswerExchangeLoopWithoutRestarting() {
+        let counts = OSAllocatedUnfairLock(initialState: (boots: 0, answers: 0))
+        let engine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in .init(url: "http://127.0.0.1:1", key: "k") },
+            post: { _, path, data in
+                let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                let entry = body["entry"] as? String ?? path
+                func say(_ object: [String: Any]) -> DevelopmentEngine.Sent { .answered(200, try! JSONSerialization.data(withJSONObject: object)) }
+                if entry == "boot" {
+                    counts.withLock { $0.boots += 1 }
+                    return say(["ok": true, "out": "", "notice": "", "error": ""])
+                }
+                if entry == "/answer" {
+                    counts.withLock { $0.answers += 1 }
+                }
+                return say(["call": "c-loop", "number": 1, "wants": "GET http://example.test/x\n"])
+            },
+            listens: false,
+            maxExchanges: 3
+        )
+        engine.onExchange { _ in "200\n" }
+        XCTAssertTrue(engine.boot(database: folder + "/loop.sqlite3"))
+        XCTAssertNil(engine.call("sync", "{}"))
+        let recorded = counts.withLock { $0 }
+        XCTAssertEqual(recorded.answers, 3, "exchange loop must stop at maxExchanges")
+        XCTAssertEqual(recorded.boots, 1, "exceeding exchange cap must not trigger restart")
+        XCTAssertFalse(engine.error().isEmpty)
+    }
+
+    func testAskSnapshotsLinkAcrossAnswerExchangesDuringConcurrentReconnect() {
+        let link1 = DevelopmentEngine.Link(url: "http://127.0.0.1:1", key: "k1")
+        let link2 = DevelopmentEngine.Link(url: "http://127.0.0.1:2", key: "k2")
+        let state = OSAllocatedUnfairLock(initialState: (finds: 0, callLinks: [DevelopmentEngine.Link](), answerLinks: [DevelopmentEngine.Link]()))
+        let syncStarted = DispatchSemaphore(value: 0)
+        let swapped = DispatchSemaphore(value: 0)
+        let engine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in
+                let count = state.withLock { current -> Int in
+                    current.finds += 1
+                    return current.finds
+                }
+                if count == 1 { return link1 }
+                if count == 2 {
+                    _ = syncStarted.wait(timeout: .now() + 3)
+                    return link2
+                }
+                if count == 3 { swapped.signal() }
+                return link2
+            },
+            post: { link, path, data in
+                let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                let entry = body["entry"] as? String ?? path
+                func say(_ object: [String: Any]) -> DevelopmentEngine.Sent { .answered(200, try! JSONSerialization.data(withJSONObject: object)) }
+                if entry == "boot" { return say(["ok": true, "out": "", "notice": "", "error": ""]) }
+                if entry == "sync" {
+                    state.withLock { $0.callLinks.append(link) }
+                    syncStarted.signal()
+                    return say(["call": "c-1", "number": 1, "wants": "GET http://example.test/x\n"])
+                }
+                if entry == "render" {
+                    state.withLock { $0.callLinks.append(link) }
+                    return say(["ok": true, "out": "rendered", "notice": "", "error": ""])
+                }
+                if path == "/answer" {
+                    state.withLock { $0.answerLinks.append(link) }
+                    return say(["ok": true, "out": "done", "notice": "", "error": ""])
+                }
+                return say(["ok": true, "out": "", "notice": "", "error": ""])
+            },
+            listens: true,
+            reconnectDelay: 20_000_000
+        )
+        engine.onExchange { _ in
+            XCTAssertEqual(swapped.wait(timeout: .now() + 3), .success, "listener must finish storing link2 before /answer")
+            return "200\n"
+        }
+        XCTAssertTrue(engine.boot(database: folder + "/snapshot.sqlite3"))
+        XCTAssertEqual(engine.call("sync", "{}"), "done")
+        XCTAssertEqual(engine.call("render", "{}"), "rendered")
+        let snapshot = state.withLock { $0 }
+        XCTAssertGreaterThanOrEqual(snapshot.finds, 3, "listener should have reconnected and observed link2")
+        XCTAssertEqual(snapshot.callLinks, [link1, link2], "subsequent call must use updated link2")
+        XCTAssertEqual(snapshot.answerLinks, [link1], "/answer must use the same link snapshotted for /call")
+    }
+
+    func testAskDoesNotRestartNonRepeatableCallAfterExchangeBeganOnUnknownReads() {
+        let counts = OSAllocatedUnfairLock(initialState: (boots: 0, actions: 0, answers: 0))
+        let engine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in .init(url: "http://127.0.0.1:1", key: "k") },
+            post: { _, path, data in
+                let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                let entry = body["entry"] as? String ?? path
+                func say(_ object: [String: Any]) -> DevelopmentEngine.Sent { .answered(200, try! JSONSerialization.data(withJSONObject: object)) }
+                if entry == "boot" {
+                    counts.withLock { $0.boots += 1 }
+                    return say(["ok": true, "out": "", "notice": "", "error": ""])
+                }
+                if entry == "action" {
+                    counts.withLock { $0.actions += 1 }
+                    return say(["call": "c-action", "number": 1, "wants": "GET http://example.test/x\n"])
+                }
+                if path == "/answer" {
+                    counts.withLock { $0.answers += 1 }
+                    return say(["ok": false, "reads": "unknown", "error": ""])
+                }
+                return say(["ok": true, "out": "", "notice": "", "error": ""])
+            },
+            listens: false
+        )
+        engine.onExchange { _ in "200\n" }
+        XCTAssertTrue(engine.boot(database: folder + "/nonrepeatable.sqlite3"))
+        XCTAssertNil(engine.call("action", "{}"))
+        let recorded = counts.withLock { $0 }
+        XCTAssertEqual(recorded.boots, 1, "non-repeatable call after /answer exchange must not restart")
+        XCTAssertEqual(recorded.actions, 1)
+        XCTAssertEqual(recorded.answers, 1)
+        XCTAssertEqual(engine.error(), DevelopmentEngine.gone)
+    }
+
+    func testAskRestartsOnUnknownReadsBeforeExchangeAndForRepeatableCalls() {
+        // 1. Non-repeatable "action" returning reads == "unknown" on initial /call (!began) restarts and succeeds.
+        let initialCounts = OSAllocatedUnfairLock(initialState: (boots: 0, actions: 0))
+        let initialEngine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in .init(url: "http://127.0.0.1:1", key: "k") },
+            post: { _, path, data in
+                let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                let entry = body["entry"] as? String ?? path
+                func say(_ object: [String: Any]) -> DevelopmentEngine.Sent { .answered(200, try! JSONSerialization.data(withJSONObject: object)) }
+                if entry == "boot" {
+                    initialCounts.withLock { $0.boots += 1 }
+                    return say(["ok": true, "out": "", "notice": "", "error": ""])
+                }
+                if entry == "action" {
+                    let attempt = initialCounts.withLock { state -> Int in
+                        state.actions += 1
+                        return state.actions
+                    }
+                    if attempt == 1 { return say(["ok": false, "reads": "unknown", "error": ""]) }
+                    return say(["ok": true, "out": "action-ok", "notice": "", "error": ""])
+                }
+                return say(["ok": true, "out": "", "notice": "", "error": ""])
+            },
+            listens: false
+        )
+        XCTAssertTrue(initialEngine.boot(database: folder + "/unknown-initial.sqlite3"))
+        XCTAssertEqual(initialEngine.call("action", "{}"), "action-ok")
+        let initialRecorded = initialCounts.withLock { $0 }
+        XCTAssertEqual(initialRecorded.boots, 2, "initial /call reads == unknown must trigger restart even for non-repeatable calls")
+        XCTAssertEqual(initialRecorded.actions, 2)
+
+        // 2. Repeatable "sync" returning reads == "unknown" on /answer (began && repeatable) restarts and succeeds.
+        let repeatableCounts = OSAllocatedUnfairLock(initialState: (boots: 0, syncs: 0, answers: 0))
+        let repeatableEngine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in .init(url: "http://127.0.0.1:1", key: "k") },
+            post: { _, path, data in
+                let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                let entry = body["entry"] as? String ?? path
+                func say(_ object: [String: Any]) -> DevelopmentEngine.Sent { .answered(200, try! JSONSerialization.data(withJSONObject: object)) }
+                if entry == "boot" {
+                    repeatableCounts.withLock { $0.boots += 1 }
+                    return say(["ok": true, "out": "", "notice": "", "error": ""])
+                }
+                if entry == "sync" {
+                    let attempt = repeatableCounts.withLock { state -> Int in
+                        state.syncs += 1
+                        return state.syncs
+                    }
+                    if attempt == 1 { return say(["call": "c-sync", "number": 1, "wants": "GET http://example.test/x\n"]) }
+                    return say(["ok": true, "out": "sync-ok", "notice": "", "error": ""])
+                }
+                if path == "/answer" {
+                    repeatableCounts.withLock { $0.answers += 1 }
+                    return say(["ok": false, "reads": "unknown", "error": ""])
+                }
+                return say(["ok": true, "out": "", "notice": "", "error": ""])
+            },
+            listens: false
+        )
+        repeatableEngine.onExchange { _ in "200\n" }
+        XCTAssertTrue(repeatableEngine.boot(database: folder + "/unknown-repeatable.sqlite3"))
+        XCTAssertEqual(repeatableEngine.call("sync", "{}"), "sync-ok")
+        let repeatableRecorded = repeatableCounts.withLock { $0 }
+        XCTAssertEqual(repeatableRecorded.boots, 2, "repeatable /answer reads == unknown must trigger restart")
+        XCTAssertEqual(repeatableRecorded.syncs, 2)
+        XCTAssertEqual(repeatableRecorded.answers, 1)
+    }
+
+    func testDrewSerializesAndCoalescesBurstRedrawNotifications() {
+        let firstStarted = DispatchSemaphore(value: 0)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let secondDone = DispatchSemaphore(value: 0)
+        let thirdDone = DispatchSemaphore(value: 0)
+        let tracker = OSAllocatedUnfairLock(initialState: (inFlight: 0, maxInFlight: 0, redraws: [Int]()))
+        let engine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in .init(url: "http://127.0.0.1:1", key: "k") },
+            post: { _, path, data in
+                let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                let ok = DevelopmentEngine.Sent.answered(200, try! JSONSerialization.data(withJSONObject: ["ok": true, "out": "", "notice": "", "error": ""]))
+                guard path == "/drawn", let number = body["redraw"] as? Int else { return ok }
+                let count = tracker.withLock { state -> Int in
+                    state.inFlight += 1
+                    state.maxInFlight = max(state.maxInFlight, state.inFlight)
+                    state.redraws.append(number)
+                    return state.redraws.count
+                }
+                if count == 1 {
+                    firstStarted.signal()
+                    _ = releaseFirst.wait(timeout: .now() + 3)
+                }
+                tracker.withLock { $0.inFlight -= 1 }
+                if count == 2 { secondDone.signal() }
+                if count == 3 { thirdDone.signal() }
+                return ok
+            },
+            listens: false
+        )
+        XCTAssertTrue(engine.boot(database: folder + "/drew.sqlite3"))
+        engine.drew(0)
+        engine.drew(-1)
+        engine.drew(1)
+        XCTAssertEqual(firstStarted.wait(timeout: .now() + 2), .success)
+        engine.drew(2)
+        engine.drew(5)
+        engine.drew(3)
+        releaseFirst.signal()
+        XCTAssertEqual(secondDone.wait(timeout: .now() + 2), .success)
+        // Wait past post's return so drainDraws() exits its loop and resets drawing = false
+        // before exercising worker restart with redraw 6.
+        Thread.sleep(forTimeInterval: 0.05)
+        engine.drew(6)
+        XCTAssertEqual(thirdDone.wait(timeout: .now() + 2), .success)
+        let finalState = tracker.withLock { $0 }
+        XCTAssertEqual(finalState.maxInFlight, 1, "drawn notifications must be serialized")
+        XCTAssertEqual(finalState.redraws, [1, 5, 6], "burst redraws must coalesce and worker must restart after draining")
+    }
+
+    func testDrewBootResetClearsPendingAndLinkChangeReplacesPending() {
+        let link1 = DevelopmentEngine.Link(url: "http://127.0.0.1:11", key: "k1")
+        let link2 = DevelopmentEngine.Link(url: "http://127.0.0.1:12", key: "k2")
+        let ok = DevelopmentEngine.Sent.answered(200, try! JSONSerialization.data(withJSONObject: ["ok": true, "out": "ok", "notice": "", "error": ""]))
+
+        // 1. boot(database:) falling back to library clears queued pendingDraw while a /drawn POST is in flight.
+        let resetFirstStarted = DispatchSemaphore(value: 0)
+        let resetReleaseFirst = DispatchSemaphore(value: 0)
+        let resetFirstFinished = DispatchSemaphore(value: 0)
+        let resetState = OSAllocatedUnfairLock(initialState: (allowDev: true, drawn: [(link: DevelopmentEngine.Link, redraw: Int)]()))
+        let resetEngine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in resetState.withLock { $0.allowDev ? link1 : nil } },
+            post: { link, path, data in
+                guard path == "/drawn",
+                      let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let number = body["redraw"] as? Int else { return ok }
+                let count = resetState.withLock { state -> Int in
+                    state.drawn.append((link, number))
+                    return state.drawn.count
+                }
+                if count == 1 {
+                    resetFirstStarted.signal()
+                    _ = resetReleaseFirst.wait(timeout: .now() + 3)
+                    resetFirstFinished.signal()
+                }
+                return ok
+            },
+            listens: false
+        )
+        XCTAssertTrue(resetEngine.boot(database: folder + "/drew-reset.sqlite3"))
+        XCTAssertTrue(resetEngine.developing)
+        resetEngine.drew(1)
+        XCTAssertEqual(resetFirstStarted.wait(timeout: .now() + 2), .success)
+        resetEngine.drew(5)
+        resetState.withLock { $0.allowDev = false }
+        XCTAssertTrue(resetEngine.boot(database: folder + "/drew-reset.sqlite3"))
+        XCTAssertFalse(resetEngine.developing)
+        resetReleaseFirst.signal()
+        XCTAssertEqual(resetFirstFinished.wait(timeout: .now() + 2), .success)
+        Thread.sleep(forTimeInterval: 0.05)
+        let resetDrawn = resetState.withLock { $0.drawn }
+        XCTAssertEqual(resetDrawn.count, 1, "boot fallback must discard pendingDraw queued before fallback")
+        XCTAssertEqual(resetDrawn.first?.link, link1)
+        XCTAssertEqual(resetDrawn.first?.redraw, 1)
+
+        // 2. Link change while a /drawn POST is in flight replaces pendingDraw instead of coalescing across links.
+        let changeFirstStarted = DispatchSemaphore(value: 0)
+        let changeReleaseFirst = DispatchSemaphore(value: 0)
+        let changeSecondDone = DispatchSemaphore(value: 0)
+        let changeState = OSAllocatedUnfairLock(initialState: (activeLink: link1, refuseLink1Call: false, drawn: [(link: DevelopmentEngine.Link, redraw: Int)]()))
+        let changeEngine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in changeState.withLock { $0.activeLink } },
+            post: { link, path, data in
+                if path == "/drawn",
+                   let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let number = body["redraw"] as? Int {
+                    let count = changeState.withLock { state -> Int in
+                        state.drawn.append((link, number))
+                        return state.drawn.count
+                    }
+                    if count == 1 {
+                        changeFirstStarted.signal()
+                        _ = changeReleaseFirst.wait(timeout: .now() + 3)
+                    } else if count == 2 {
+                        changeSecondDone.signal()
+                    }
+                    return ok
+                }
+                if path == "/call", link == link1, changeState.withLock({ $0.refuseLink1Call }) {
+                    return .refused
+                }
+                return ok
+            },
+            listens: false
+        )
+        XCTAssertTrue(changeEngine.boot(database: folder + "/drew-change.sqlite3"))
+        changeEngine.drew(1)
+        XCTAssertEqual(changeFirstStarted.wait(timeout: .now() + 2), .success)
+        changeEngine.drew(10)
+        changeState.withLock {
+            $0.activeLink = link2
+            $0.refuseLink1Call = true
+        }
+        XCTAssertEqual(changeEngine.call("sync", "{}"), "ok", "restart should move kept to link2")
+        changeEngine.drew(2)
+        changeReleaseFirst.signal()
+        XCTAssertEqual(changeSecondDone.wait(timeout: .now() + 2), .success)
+        let changeDrawn = changeState.withLock { $0.drawn }
+        XCTAssertEqual(changeDrawn.count, 2)
+        XCTAssertEqual(changeDrawn.map(\.link), [link1, link2])
+        XCTAssertEqual(changeDrawn.map(\.redraw), [1, 2], "new link redraw must replace old link's higher pending counter")
+
+        // 3. Link change without a new drew() discards pendingDraw queued for the superseded link.
+        let dropFirstStarted = DispatchSemaphore(value: 0)
+        let dropReleaseFirst = DispatchSemaphore(value: 0)
+        let dropFirstFinished = DispatchSemaphore(value: 0)
+        let dropState = OSAllocatedUnfairLock(initialState: (activeLink: link1, refuseLink1Call: false, drawn: [(link: DevelopmentEngine.Link, redraw: Int)]()))
+        let dropEngine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in dropState.withLock { $0.activeLink } },
+            post: { link, path, data in
+                if path == "/drawn",
+                   let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let number = body["redraw"] as? Int {
+                    let count = dropState.withLock { state -> Int in
+                        state.drawn.append((link, number))
+                        return state.drawn.count
+                    }
+                    if count == 1 {
+                        dropFirstStarted.signal()
+                        _ = dropReleaseFirst.wait(timeout: .now() + 3)
+                        dropFirstFinished.signal()
+                    }
+                    return ok
+                }
+                if path == "/call", link == link1, dropState.withLock({ $0.refuseLink1Call }) {
+                    return .refused
+                }
+                return ok
+            },
+            listens: false
+        )
+        XCTAssertTrue(dropEngine.boot(database: folder + "/drew-drop.sqlite3"))
+        dropEngine.drew(1)
+        XCTAssertEqual(dropFirstStarted.wait(timeout: .now() + 2), .success)
+        dropEngine.drew(10)
+        dropState.withLock {
+            $0.activeLink = link2
+            $0.refuseLink1Call = true
+        }
+        XCTAssertEqual(dropEngine.call("sync", "{}"), "ok", "restart should move kept to link2")
+        dropReleaseFirst.signal()
+        XCTAssertEqual(dropFirstFinished.wait(timeout: .now() + 2), .success)
+        Thread.sleep(forTimeInterval: 0.05)
+        let dropDrawn = dropState.withLock { $0.drawn }
+        XCTAssertEqual(dropDrawn.count, 1, "drainDraws must discard pendingDraw queued for a superseded link")
+        XCTAssertEqual(dropDrawn.first?.link, link1)
+        XCTAssertEqual(dropDrawn.first?.redraw, 1)
+    }
+
+    func testLocalEngineAndReadLinkRejectInvalidURLsAndUnsafeFiles() throws {
+        XCTAssertTrue(DevelopmentEngine.localEngine("HTTP://127.0.0.1:4567"))
+        XCTAssertTrue(DevelopmentEngine.localEngine("Http://127.0.0.1:1"))
+        XCTAssertFalse(DevelopmentEngine.localEngine("http://127.0.0.1:0"))
+        XCTAssertFalse(DevelopmentEngine.localEngine("http://127.0.0.1:65536"))
+        XCTAssertFalse(DevelopmentEngine.localEngine("http://127.0.0.1:4567/"))
+        XCTAssertFalse(DevelopmentEngine.localEngine("http://127.0.0.1:4567/extra"))
+        XCTAssertFalse(DevelopmentEngine.localEngine("http://127.0.0.1:4567?a=1"))
+        XCTAssertFalse(DevelopmentEngine.localEngine("http://127.0.0.1:4567?"))
+        XCTAssertFalse(DevelopmentEngine.localEngine("http://127.0.0.1:4567#frag"))
+        XCTAssertFalse(DevelopmentEngine.localEngine("http://127.0.0.1:4567#"))
+
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+
+        let validPath = folder + "/engine.json"
+        try Data(#"{"url":"HTTP://127.0.0.1:4567","key":"secret"}"#.utf8).write(to: URL(fileURLWithPath: validPath))
+        XCTAssertEqual(DevelopmentEngine.readLink(at: validPath), .init(url: "HTTP://127.0.0.1:4567", key: "secret"))
+
+        let multiChunkKey = String(repeating: "k", count: 6000)
+        let multiChunkPath = folder + "/multi-chunk.json"
+        try Data("{\"url\":\"HTTP://127.0.0.1:4567\",\"key\":\"\(multiChunkKey)\"}".utf8).write(to: URL(fileURLWithPath: multiChunkPath))
+        XCTAssertEqual(DevelopmentEngine.readLink(at: multiChunkPath), .init(url: "HTTP://127.0.0.1:4567", key: multiChunkKey))
+
+        let emptyKeyPath = folder + "/empty-key.json"
+        try Data(#"{"url":"http://127.0.0.1:4567","key":""}"#.utf8).write(to: URL(fileURLWithPath: emptyKeyPath))
+        XCTAssertNil(DevelopmentEngine.readLink(at: emptyKeyPath))
+
+        let oversizedPath = folder + "/huge.json"
+        let prefix = "{\"url\":\"http://127.0.0.1:4567\",\"key\":\""
+        let suffix = "\"}"
+        let padding = String(repeating: "a", count: DevelopmentEngine.maxLinkFileBytes - prefix.utf8.count - suffix.utf8.count + 1)
+        let oversizedData = Data((prefix + padding + suffix).utf8)
+        XCTAssertEqual(oversizedData.count, DevelopmentEngine.maxLinkFileBytes + 1)
+        try oversizedData.write(to: URL(fileURLWithPath: oversizedPath))
+        XCTAssertNil(DevelopmentEngine.readLink(at: oversizedPath))
+
+        XCTAssertNil(DevelopmentEngine.readLink(at: folder))
+
+        let symlinkPath = folder + "/link.json"
+        try FileManager.default.createSymbolicLink(atPath: symlinkPath, withDestinationPath: validPath)
+        XCTAssertNil(DevelopmentEngine.readLink(at: symlinkPath))
+
+        let fifoPath = folder + "/dev.fifo"
+        XCTAssertEqual(mkfifo(fifoPath, 0o600), 0)
+        XCTAssertNil(DevelopmentEngine.readLink(at: fifoPath))
+    }
+
+    func testReplicaSerializesConcurrentCreationAndReportsPersistenceFailure() throws {
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let dbPath = folder + "/concurrent.sqlite3"
+        let results = OSAllocatedUnfairLock(initialState: [String]())
+        DispatchQueue.concurrentPerform(iterations: 16) { _ in
+            let name = DevelopmentEngine.replica(of: dbPath)
+            results.withLock { $0.append(name) }
+        }
+        let names = results.withLock { $0 }
+        XCTAssertEqual(names.count, 16)
+        XCTAssertEqual(Set(names).count, 1, "concurrent replica(of:) calls must agree on one UUID")
+
+        let firstFallback = DevelopmentEngine.replica(of: folder)
+        let secondFallback = DevelopmentEngine.replica(of: folder)
+        XCTAssertFalse(firstFallback.isEmpty)
+        XCTAssertFalse(secondFallback.isEmpty)
+        XCTAssertNotEqual(firstFallback, secondFallback, "unpersistable replica path must fall back to fresh UUIDs")
+        XCTAssertEqual(getxattr(folder, DevelopmentEngine.marker, nil, 0, 0, 0), -1)
+    }
+
+    func testStaleFindAgainDoesNotOverwriteFallbackOrNewerBootLink() async throws {
+        let initialLink = DevelopmentEngine.Link(url: "http://127.0.0.1:1", key: "k1")
+        let staleLink = DevelopmentEngine.Link(url: "http://127.0.0.1:2", key: "stale")
+        let newerLink = DevelopmentEngine.Link(url: "http://127.0.0.1:3", key: "newer")
+
+        // 1. Stale findAgain returning after boot falls back to the compiled library.
+        let fallbackFindEntered = DispatchSemaphore(value: 0)
+        let fallbackFindRelease = DispatchSemaphore(value: 0)
+        let fallbackState = OSAllocatedUnfairLock(initialState: (finds: 0, fallback: false))
+        let fallbackEngine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in
+                let (callNumber, shouldFallback) = fallbackState.withLock { current -> (Int, Bool) in
+                    current.finds += 1
+                    return (current.finds, current.fallback)
+                }
+                if callNumber == 1 { return initialLink }
+                if callNumber == 2 {
+                    fallbackFindEntered.signal()
+                    _ = fallbackFindRelease.wait(timeout: .now() + 3)
+                    return staleLink
+                }
+                return shouldFallback ? nil : initialLink
+            },
+            post: { _, _, _ in
+                .answered(200, try! JSONSerialization.data(withJSONObject: ["ok": true, "out": "dev", "notice": "", "error": ""]))
+            },
+            listens: true,
+            reconnectDelay: 10_000_000
+        )
+
+        XCTAssertTrue(fallbackEngine.boot(database: folder + "/stale-fallback.sqlite3"))
+        XCTAssertTrue(fallbackEngine.developing)
+        XCTAssertEqual(fallbackFindEntered.wait(timeout: .now() + 3), .success, "listener must enter findAgain")
+
+        library.calls = []
+        fallbackState.withLock { $0.fallback = true }
+        XCTAssertTrue(fallbackEngine.boot(database: folder + "/stale-fallback.sqlite3"))
+        XCTAssertFalse(fallbackEngine.developing)
+
+        fallbackFindRelease.signal()
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertFalse(fallbackEngine.developing, "stale findAgain must not restore developing after library fallback")
+        _ = fallbackEngine.call("render", "{\"screen\":\"mailbox\",\"params\":{}}")
+        XCTAssertEqual(["boot", "render"], library.calls.map { String($0.prefix { $0 != " " }) })
+
+        // 2. Stale findAgain returning after boot switches onto a newer Link.
+        let newerFindEntered = DispatchSemaphore(value: 0)
+        let newerFindRelease = DispatchSemaphore(value: 0)
+        let newerFindReturned = DispatchSemaphore(value: 0)
+        let newerState = OSAllocatedUnfairLock(initialState: (finds: 0, renderLinks: [DevelopmentEngine.Link]()))
+        let newerEngine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in
+                let callNumber = newerState.withLock { current -> Int in
+                    current.finds += 1
+                    return current.finds
+                }
+                if callNumber == 1 { return initialLink }
+                if callNumber == 2 {
+                    newerFindEntered.signal()
+                    _ = newerFindRelease.wait(timeout: .now() + 3)
+                    defer { newerFindReturned.signal() }
+                    return staleLink
+                }
+                if callNumber == 3 { return newerLink }
+                // Subsequent reconnect polls return nil so they cannot mask a stale overwrite.
+                return nil
+            },
+            post: { link, path, data in
+                let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                let entry = body["entry"] as? String ?? path
+                if entry == "render" {
+                    newerState.withLock { $0.renderLinks.append(link) }
+                }
+                return .answered(200, try! JSONSerialization.data(withJSONObject: ["ok": true, "out": "ok", "notice": "", "error": ""]))
+            },
+            listens: true,
+            reconnectDelay: 10_000_000
+        )
+
+        XCTAssertTrue(newerEngine.boot(database: folder + "/stale-newer.sqlite3"))
+        XCTAssertEqual(newerFindEntered.wait(timeout: .now() + 3), .success, "listener must enter findAgain")
+
+        XCTAssertTrue(newerEngine.boot(database: folder + "/stale-newer.sqlite3"))
+        XCTAssertTrue(newerEngine.developing)
+
+        newerFindRelease.signal()
+        XCTAssertEqual(newerFindReturned.wait(timeout: .now() + 3), .success, "stale findAgain closure must return")
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(newerEngine.call("render", "{}"), "ok")
+        XCTAssertEqual(newerState.withLock { $0.renderLinks }, [newerLink], "subsequent calls must use only the newer Link")
+    }
 }

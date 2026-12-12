@@ -99,7 +99,7 @@ final class WriteStatusTests: XCTestCase {
         let form = try XCTUnwrap(WriteForm(path: "/ir/sync_notices/writes/amend", mount: "/ir", body: "record_type=Note&record_id=a%22%5D&mutation_id=m1"))
         XCTAssertEqual("m1", form.mutation)
         let stream = form.failureStream("<b>Title</b> can't")
-        XCTAssertTrue(stream.contains("&lt;b>Title&lt;/b> can&#39;t"))
+        XCTAssertTrue(stream.contains("&lt;b&gt;Title&lt;/b&gt; can&#39;t"))
         XCTAssertTrue(stream.contains("[data-write-id=&quot;a\\&quot;]&quot;]"), stream)
     }
 
@@ -128,7 +128,7 @@ final class WriteStatusTests: XCTestCase {
     func testFailureEscapesMarkupAndSelectorControlChars() throws {
         let form = try XCTUnwrap(WriteForm(path: "/ir/sync_notices/writes/amend", mount: "/ir", body: "record_type=Note%0aBad&record_id=id%0d%09%7f%00&return_to=/notes%3Fa%3D1%26b%3D'2'"))
         let html = form.failure("a & <b>'c'</b> \"d\"")
-        XCTAssertTrue(html.contains("a &amp; &lt;b>&#39;c&#39;&lt;/b> &quot;d&quot;"), html)
+        XCTAssertTrue(html.contains("a &amp; &lt;b&gt;&#39;c&#39;&lt;/b&gt; &quot;d&quot;"), html)
         XCTAssertTrue(html.contains("href=\"/notes?a=1&amp;b=&#39;2&#39;\""), html)
         let stream = form.failureStream("bad")
         XCTAssertFalse(stream.contains("\n"), stream)
@@ -140,7 +140,57 @@ final class WriteStatusTests: XCTestCase {
     func testAmendFieldsDeduplicatesAndFiltersToWrittenColumns() {
         XCTAssertEqual(
             ["title", "body"],
-            WriteStanding.amendFields("title body title missing", wrote: ["title": "a", "body": "b"])
+            WriteStanding.amendFields("title\tbody\ntitle missing", wrote: ["title": "a", "body": "b"])
+        )
+    }
+
+    func testWriteFormSurvivesMalformedPercentEscapesAndHashesInOtherFields() throws {
+        let form = try XCTUnwrap(WriteForm(
+            path: "/ir/sync_notices/writes/amend",
+            mount: "/ir/",
+            body: "record_type=Note&overrides[bad]=100%ZZ&overrides[trailing]=50%&overrides[short]=50%A&overrides[nonutf8]=%FF&overrides[empty]&hash=C#&record_id=n-1&overrides[title]=Hello+World#1&overrides[formula]=a=b&overrides[utf8]=%E2%9C%93"
+        ))
+        XCTAssertEqual(form.type, "Note")
+        XCTAssertEqual(form.id, "n-1")
+        XCTAssertEqual(form.overrides["bad"], "100%ZZ")
+        XCTAssertEqual(form.overrides["trailing"], "50%")
+        XCTAssertEqual(form.overrides["short"], "50%A")
+        XCTAssertEqual(form.overrides["nonutf8"], "\u{FFFD}")
+        XCTAssertEqual(form.overrides["empty"], "")
+        XCTAssertEqual(form.overrides["title"], "Hello World#1")
+        XCTAssertEqual(form.overrides["formula"], "a=b")
+        XCTAssertEqual(form.overrides["utf8"], "✓")
+
+        let combining = try XCTUnwrap(WriteForm(
+            path: "/ir/sync_notices/writes/amend",
+            mount: "/ir",
+            body: "record_type=Note&\u{0301}ignored=1&record_id=n-2&overrides[title]=\u{0301}a"
+        ))
+        XCTAssertEqual(combining.type, "Note")
+        XCTAssertEqual(combining.id, "n-2")
+        XCTAssertEqual(combining.overrides["title"], "\u{0301}a")
+    }
+
+    func testWriteStatusEdgeCasesForEmptyWroteKeyAndAfter() {
+        let withEmptyKey = WriteStatus(["state": "held", "id": "n-1", "type": "Note", "wrote:": "ignored", "wrote:title": "Draft", "actions": "amend\tlet_go"])
+        XCTAssertEqual(withEmptyKey.wrote, ["title": "Draft"])
+        XCTAssertEqual(withEmptyKey.actions, ["amend", "let_go"])
+        XCTAssertEqual(withEmptyKey, withEmptyKey.after(Date.distantFuture))
+
+        let returned = WriteStatus([
+            "state": "returned", "id": "n-2", "type": "Note",
+            "release_at": "2020-01-01T00:00:00.000000Z", "reason": "Rejected", "actions": "retry",
+        ])
+        XCTAssertEqual(returned, returned.after(Date.distantFuture))
+    }
+
+    func testAmendSheetOverridesIncludesOnlyChangedInScopeFields() {
+        let original = ["title": "Old", "body": "Keep"]
+        let fields = ["title", "body", "missing"]
+        XCTAssertEqual([:], AmendSheet.overrides(edited: ["title": "Old", "missing": "", "extra": "New"], original: original, fields: fields))
+        XCTAssertEqual(
+            ["title": "", "missing": "Added"],
+            AmendSheet.overrides(edited: ["title": "", "body": "Keep", "missing": "Added", "extra": "Ignored"], original: original, fields: fields)
         )
     }
 

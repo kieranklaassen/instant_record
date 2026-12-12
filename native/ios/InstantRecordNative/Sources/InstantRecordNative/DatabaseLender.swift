@@ -62,6 +62,22 @@ final class DatabaseLender: @unchecked Sendable {
         self.most = safeMost
     }
 
+    deinit {
+        let left: [(ask: Ask, reply: Reply)] = lock.withLock {
+            id = nil
+            let drained = clearLeaseLocked()
+            lock.broadcast()
+            return drained
+        }
+        if let openPages = pages {
+            pages = nil
+            opened = nil
+            let run = self.run
+            run { openPages.close() }
+        }
+        left.forEach { $0.reply(.refused) }
+    }
+
     /// The database on loan now. A page that says another is not answered.
     var database: String? { lock.withLock { id } }
 
@@ -93,14 +109,13 @@ final class DatabaseLender: @unchecked Sendable {
 
     /// What the worker asks of its lease.
     func ask(_ token: String, _ ask: Ask, _ reply: @escaping Reply) {
-        lock.lock()
-        guard token == self.token else {
-            lock.unlock()
-            return reply(.refused)
+        let accepted: Bool = lock.withLock {
+            guard token == self.token else { return false }
+            asked.append((ask, reply))
+            lock.signal()
+            return true
         }
-        asked.append((ask, reply))
-        lock.signal()
-        lock.unlock()
+        if !accepted { reply(.refused) }
     }
 
     /// Whoever has the lease is gone. Another's is left alone.
@@ -162,54 +177,77 @@ final class DatabaseLender: @unchecked Sendable {
 
     // True when something was written. The lease is over when this returns.
     private func serve(_ pages: EnginePages, _ state: (size: Int, count: Int, version: Int)) -> Bool {
-        let last = Date() + most
+        enum Next {
+            case work(Ask, Reply)
+            case expired([(ask: Ask, reply: Reply)])
+        }
+        let last = ProcessInfo.processInfo.systemUptime + most
         while true {
-            lock.lock()
-            let until = min(last, Date() + idle)
-            while asked.isEmpty, token != nil, lock.wait(until: until) {}
-            guard token != nil, !asked.isEmpty, Date() < last else {
-                pages.rollback()
-                finish()
-                return false
+            let next: Next = lock.withLock {
+                let until = min(last, ProcessInfo.processInfo.systemUptime + idle)
+                while asked.isEmpty, token != nil {
+                    let remaining = until - ProcessInfo.processInfo.systemUptime
+                    guard remaining > 0 else { break }
+                    if !lock.wait(until: Date(timeIntervalSinceNow: remaining)),
+                       ProcessInfo.processInfo.systemUptime >= until {
+                        break
+                    }
+                }
+                guard token != nil, !asked.isEmpty, ProcessInfo.processInfo.systemUptime < last else {
+                    return .expired(clearLeaseLocked())
+                }
+                let item = asked.removeFirst()
+                return .work(item.ask, item.reply)
             }
-            let (ask, reply) = asked.removeFirst()
-            lock.unlock()
-            switch ask {
-            case let .read(first, count):
-                reply(Self.validRead(first: first, count: count) ? pages.read(first: first, count: count).map { Answer(status: 200, body: $0) } ?? .refused : .wrong)
-            case let .commit(numbers, data, count):
-                let expected = numbers.count.multipliedReportingOverflow(by: state.size)
-                let whole = state.size > 0
-                    && !numbers.isEmpty
-                    && (1...Int(UInt32.max)).contains(count)
-                    && numbers.count <= Int(UInt32.max)
-                    && !expected.overflow
-                    && data.count == expected.partialValue
-                let done = whole && pages.commit(numbers, data, count: count)
-                if !done { pages.rollback() } else { generation += 1 }
-                let version = "\(state.version).\(generation)"
-                lock.lock()
-                finish()
-                reply(done ? .json(["version": version]) : .refused)
-                return done
-            case .end:
+            switch next {
+            case let .expired(left):
                 pages.rollback()
-                lock.lock()
-                finish()
-                reply(Answer(status: 200))
+                left.forEach { $0.reply(.refused) }
                 return false
+            case let .work(ask, reply):
+                switch ask {
+                case let .read(first, count):
+                    reply(Self.validRead(first: first, count: count) ? pages.read(first: first, count: count).map { Answer(status: 200, body: $0) } ?? .refused : .wrong)
+                case let .commit(numbers, data, count):
+                    let whole = Self.validCommit(numbers: numbers, data: data, count: count, pageSize: state.size)
+                    let done = whole && pages.commit(numbers, data, count: count)
+                    if !done { pages.rollback() } else { generation += 1 }
+                    let version = "\(state.version).\(generation)"
+                    let left = lock.withLock { clearLeaseLocked() }
+                    reply(done ? .json(["version": version]) : .refused)
+                    left.forEach { $0.reply(.refused) }
+                    return done
+                case .end:
+                    pages.rollback()
+                    let left = lock.withLock { clearLeaseLocked() }
+                    reply(Answer(status: 200))
+                    left.forEach { $0.reply(.refused) }
+                    return false
+                }
             }
         }
     }
 
-    // Holds the lock, and lets it go.
-    private func finish() {
+    private func clearLeaseLocked() -> [(ask: Ask, reply: Reply)] {
         token = nil
         holder = nil
         let left = asked
         asked = []
-        lock.unlock()
-        left.forEach { $0.reply(.refused) }
+        return left
+    }
+
+    private static func validCommit(numbers: [UInt32], data: Data, count: Int, pageSize: Int) -> Bool {
+        guard pageSize > 0,
+              (1...Int(UInt32.max)).contains(count),
+              !numbers.isEmpty,
+              numbers.count <= count else { return false }
+        let expected = numbers.count.multipliedReportingOverflow(by: pageSize)
+        guard !expected.overflow, data.count == expected.partialValue else { return false }
+        var seen = Set<UInt32>(minimumCapacity: numbers.count)
+        for number in numbers {
+            guard number >= 1, Int(number) <= count, seen.insert(number).inserted else { return false }
+        }
+        return true
     }
 }
 
@@ -218,21 +256,33 @@ final class DatabaseLender: @unchecked Sendable {
 extension DatabaseLender {
     static let bridge = "/instant_record_database/"
 
+    /// The literal route segment after `bridge`, rejecting percent-encoded
+    /// bridge prefixes and preserving trailing slashes or encoded route names.
+    static func route(for url: URL) -> Substring? {
+        guard let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              path.hasPrefix(bridge) else { return nil }
+        return path.dropFirst(bridge.count)
+    }
+
     /// What a commit carries: the database's length in pages, how many are
     /// written, and for each its number and its bytes, in network order.
     static func pages(_ body: Data) -> (numbers: [UInt32], data: Data, count: Int)? {
         guard body.count >= 8 else { return nil }
         return body.withUnsafeBytes { raw -> (numbers: [UInt32], data: Data, count: Int)? in
             func word(_ at: Int) -> UInt32 { UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt32.self)) }
-            let count = Int(word(0)), written = Int(word(4))
-            guard count > 0, written > 0, (body.count - 8) % written == 0 else { return nil }
+            guard let count = Int(exactly: word(0)), let written = Int(exactly: word(4)),
+                  count > 0, written > 0, written <= count, (body.count - 8) % written == 0 else { return nil }
             let step = (body.count - 8) / written
             guard step > 4 else { return nil }
-            var numbers: [UInt32] = [], data = Data(capacity: written * (step - 4))
+            let expectedBytes = written.multipliedReportingOverflow(by: step - 4)
+            guard !expectedBytes.overflow else { return nil }
+            var numbers: [UInt32] = []
+            var seen = Set<UInt32>(minimumCapacity: written)
+            var data = Data(capacity: expectedBytes.partialValue)
             numbers.reserveCapacity(written)
             for at in stride(from: 8, to: body.count, by: step) {
                 let number = word(at)
-                guard number >= 1, Int(number) <= count else { return nil }
+                guard number >= 1, Int(number) <= count, seen.insert(number).inserted else { return nil }
                 numbers.append(number)
                 data.append(contentsOf: raw[(at + 4)..<(at + step)])
             }
@@ -246,25 +296,43 @@ extension DatabaseLender {
 
     /// False when it is nothing of the lender's.
     func answer(_ url: URL, body: Data, from client: AnyObject?, wanted: @escaping () -> Bool, _ reply: @escaping Reply) -> Bool {
-        guard url.path.hasPrefix(Self.bridge) else { return false }
+        guard let route = Self.route(for: url) else { return false }
+        if route == "open" {
+            open(reply)
+            return true
+        }
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        func value(_ name: String) -> String { query.first { $0.name == name }?.value ?? "" }
-        switch String(url.path.dropFirst(Self.bridge.count)) {
-        case "open": open(reply)
-        case "lease": lease(value("database"), for: client, wanted: wanted, reply)
+        func singleValue(_ name: String) -> String? {
+            var found: String?
+            for item in query where item.name == name {
+                guard found == nil, let value = item.value, !value.isEmpty else { return nil }
+                found = value
+            }
+            return found
+        }
+        switch route {
+        case "lease":
+            guard let database = singleValue("database") else { reply(.wrong); break }
+            lease(database, for: client, wanted: wanted, reply)
         case "read":
-            guard let first = Int(value("first")), let count = Int(value("count")),
+            guard let firstText = singleValue("first"), let countText = singleValue("count"),
+                  let first = Int(firstText), let count = Int(countText),
                   Self.validRead(first: first, count: count) else { reply(.wrong); break }
-            ask(value("token"), .read(first: first, count: count), reply)
+            guard let token = singleValue("token") else { reply(.refused); break }
+            ask(token, .read(first: first, count: count), reply)
         case "commit":
+            guard let token = singleValue("token") else { reply(.refused); break }
             // What cannot be read is no commit, and the lease is over.
             guard let said = Self.pages(body) else {
-                ask(value("token"), .end) { _ in reply(.refused) }
+                ask(token, .end) { _ in reply(.refused) }
                 break
             }
-            ask(value("token"), .commit(said.numbers, said.data, count: said.count), reply)
-        case "end": ask(value("token"), .end, reply)
-        default: return false
+            ask(token, .commit(said.numbers, said.data, count: said.count), reply)
+        case "end":
+            guard let token = singleValue("token") else { reply(.refused); break }
+            ask(token, .end, reply)
+        default:
+            return false
         }
         return true
     }
