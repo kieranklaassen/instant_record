@@ -1201,5 +1201,104 @@ final class ScreenViewTests: XCTestCase {
         let redImg = try XCTUnwrap(render(NodeView(node: Self.makeNode("text", text: "Hello", props: ["style": "headline"]), route: host.root, host: host).environment(\.theme, redTheme)))
         XCTAssertNotEqual(systemImg.dataProvider?.data as Data?, redImg.dataProvider?.data as Data?, "Theme environment changes must affect rendered text")
     }
+
+    @MainActor
+    func testTextAndImageNodeStyleConsumeLeadingModifiersAndPreserveOrderAndState() throws {
+        // TextNodeStyle single-parse + leading leaf consumption
+        let fullTextNode = Self.makeNode("text", text: "Sender", props: ["with": "font headline\ncolor tint\nweight semibold\nlines 1"])
+        let fullTextParsed = ParsedStyle.of(fullTextNode.prop("with"))
+        let fullTextResolved = TextNodeStyle.resolve(node: fullTextNode, styled: "", parsedWith: fullTextParsed, consume: true, renderTheme: .system)
+        XCTAssertEqual(fullTextResolved.consumedCount, 4, "All leaf text modifiers should be consumed so Modified is skipped")
+        XCTAssertEqual(fullTextResolved.lines, 1)
+
+        let pillNode = Self.makeNode("text", text: "Support", props: ["with": "font caption2\nbold\ncolor white\npadding-x 6\npadding-y 2\nbackground tint\ncorner 6"])
+        let pillParsed = ParsedStyle.of(pillNode.prop("with"))
+        let pillResolved = TextNodeStyle.resolve(node: pillNode, styled: "", parsedWith: pillParsed, consume: true, renderTheme: .system)
+        XCTAssertEqual(pillResolved.consumedCount, 3, "Only leading text modifiers before padding-x should be consumed")
+
+        let outOfOrderNode = Self.makeNode("text", text: "Boxed", props: ["with": "padding 8\ncolor red"])
+        let outOfOrderResolved = TextNodeStyle.resolve(node: outOfOrderNode, styled: "", parsedWith: ParsedStyle.of(outOfOrderNode.prop("with")), consume: true, renderTheme: .system)
+        XCTAssertEqual(outOfOrderResolved.consumedCount, 0, "Non-text leading modifier must stop consumption to preserve order")
+
+        let duplicateColorNode = Self.makeNode("text", text: "Dup", props: ["with": "color red\ncolor blue"])
+        let duplicateColorResolved = TextNodeStyle.resolve(node: duplicateColorNode, styled: "", parsedWith: ParsedStyle.of(duplicateColorNode.prop("with")), consume: true, renderTheme: .system)
+        XCTAssertEqual(duplicateColorResolved.consumedCount, 1, "Duplicate modifier name must stop consumption to preserve inner-wins order")
+
+        let invalidLinesNode = Self.makeNode("text", text: "Lines", props: ["lines": "3", "with": "lines invalid"])
+        let invalidLinesResolved = TextNodeStyle.resolve(node: invalidLinesNode, styled: "", parsedWith: ParsedStyle.of(invalidLinesNode.prop("with")), consume: true, renderTheme: .system)
+        XCTAssertEqual(invalidLinesResolved.consumedCount, 0)
+        XCTAssertNil(invalidLinesResolved.lines)
+
+        let unconsumedResolved = TextNodeStyle.resolve(node: fullTextNode, styled: "", parsedWith: fullTextParsed, consume: false, renderTheme: .system)
+        XCTAssertEqual(unconsumedResolved.consumedCount, 0)
+
+        // ImageNodeStyle single-parse + color consumption
+        let accentImage = Self.makeNode("image", text: "unread", props: ["with": "color accent"])
+        let accentResolved = ImageNodeStyle.resolve(node: accentImage, parsedWith: ParsedStyle.of(accentImage.prop("with")), consume: true, renderTheme: .system)
+        XCTAssertEqual(accentResolved.consumedCount, 1, "Leading color on image should be consumed so Modified is skipped")
+        XCTAssertEqual(accentResolved.color, Theme.system.accent)
+
+        let unknownColorImage = Self.makeNode("image", text: "unread", props: ["with": "color nonexistent"])
+        let unknownResolved = ImageNodeStyle.resolve(node: unknownColorImage, parsedWith: ParsedStyle.of(unknownColorImage.prop("with")), consume: true, renderTheme: .system)
+        XCTAssertEqual(unknownResolved.consumedCount, 1)
+        XCTAssertNil(unknownResolved.color)
+
+        let paddedImage = Self.makeNode("image", text: "unread", props: ["with": "padding 6\ncolor accent"])
+        let paddedResolved = ImageNodeStyle.resolve(node: paddedImage, parsedWith: ParsedStyle.of(paddedImage.prop("with")), consume: true, renderTheme: .system)
+        XCTAssertEqual(paddedResolved.consumedCount, 0)
+        XCTAssertNil(paddedResolved.color)
+
+        let conditionalImage = Self.makeNode("image", text: "unread", props: ["with": "when active true color red else blue"])
+        let conditionalResolved = ImageNodeStyle.resolve(node: conditionalImage, parsedWith: ParsedStyle.of(conditionalImage.prop("with")), consume: false, renderTheme: .system)
+        XCTAssertEqual(conditionalResolved.consumedCount, 0)
+        XCTAssertNil(conditionalResolved.color)
+
+        // Visual verification through NodeView: duplicate color inner-wins and padding/background order
+        let host = makeHost()
+        let redOnlyText = try XCTUnwrap(render(NodeView(node: Self.makeNode("text", text: "Hello", props: ["with": "color red"]), route: host.root, host: host).background(Color.white), width: 120, height: 40))
+        let redThenBlueText = try XCTUnwrap(render(NodeView(node: duplicateColorNode, route: host.root, host: host).background(Color.white), width: 120, height: 40))
+        let blueThenRedText = try XCTUnwrap(render(NodeView(node: Self.makeNode("text", text: "Dup", props: ["with": "color blue\ncolor red"]), route: host.root, host: host).background(Color.white), width: 120, height: 40))
+        let redDupText = try XCTUnwrap(render(NodeView(node: Self.makeNode("text", text: "Dup", props: ["with": "color red"]), route: host.root, host: host).background(Color.white), width: 120, height: 40))
+        XCTAssertNotNil(redOnlyText)
+        XCTAssertEqual(redThenBlueText.dataProvider?.data as Data?, redDupText.dataProvider?.data as Data?)
+        XCTAssertNotEqual(redThenBlueText.dataProvider?.data as Data?, blueThenRedText.dataProvider?.data as Data?)
+
+        // NodeView preserves @State of a child registered Swift view across style value updates
+        final class SeenTokens { var values: [UUID] = [] }
+        struct StatefulChild: View {
+            let label: String
+            let seen: SeenTokens
+            @State private var id = UUID()
+            var body: some View {
+                let _ = seen.values.append(id)
+                Text(label)
+            }
+        }
+
+        let seen = SeenTokens()
+        var views = Screens()
+        views.register("StatefulChild") { props, _ in StatefulChild(label: props["label"], seen: seen) }
+        let stateHost = makeHost(views: views)
+
+        let firstNode = Self.makeNode("stack", props: ["with": "padding 8\nbackground red\ncorner 8\nopacity 0.6"], children: [
+            Self.makeNode("swift", id: "probe", text: "StatefulChild", props: ["label": "first"]),
+        ])
+        let secondNode = Self.makeNode("stack", props: ["with": "padding 14\nbackground blue\ncorner 12\nopacity 1.0"], children: [
+            Self.makeNode("swift", id: "probe", text: "StatefulChild", props: ["label": "second"]),
+        ])
+
+        let (window, hosting) = hostInWindow(NodeView(node: firstNode, route: stateHost.root, host: stateHost), width: 200, height: 100)
+        defer { window.orderOut(nil) }
+        XCTAssertFalse(seen.values.isEmpty)
+        let firstID = seen.values[0]
+
+        hosting.rootView = AnyView(NodeView(node: secondNode, route: stateHost.root, host: stateHost).frame(width: 200))
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        hosting.layoutSubtreeIfNeeded()
+
+        XCTAssertGreaterThanOrEqual(seen.values.count, 2)
+        XCTAssertTrue(seen.values.allSatisfy { $0 == firstID }, "NodeView must preserve child @State when styled container values change")
+    }
     #endif
 }

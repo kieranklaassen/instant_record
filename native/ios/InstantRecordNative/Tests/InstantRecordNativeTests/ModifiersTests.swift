@@ -28,6 +28,17 @@ final class ModifiersTests: XCTestCase {
         XCTAssertEqual(parsed.map(\.value), ["", "0.5  "])
     }
 
+    func testParsePreservesLeadingAndSpaceOnlyValues() {
+        let parsed = Modified.parse("label   hello\nsep  \nsep \n  font   headline\n  bold  ")
+        XCTAssertEqual(parsed.map(\.name), ["label", "sep", "sep", "font", "bold"])
+        XCTAssertEqual(parsed.map(\.value), ["  hello", " ", "", "  headline", " "])
+
+        let locals = LocalState()
+        locals.declare("prefix   spaced\nblank  ")
+        XCTAssertEqual(locals.box("prefix").value, "  spaced")
+        XCTAssertEqual(locals.box("blank").value, " ")
+    }
+
     // MARK: - named
 
     func testNamedExtractsRegularAndConditionalWhenModifiersAndSurvivesMalformedLines() {
@@ -803,4 +814,223 @@ final class ModifiersTests: XCTestCase {
         let renderer = ImageRenderer(content: view)
         XCTAssertNotNil(renderer.cgImage)
     }
+
+    func testModifierOrderPreservedForPaddingBackgroundCornerAndDuplicates() {
+        func boxPixels(for style: String) -> Data? {
+            let box = Color.red
+                .frame(width: 24, height: 24)
+                .modifier(Modified(list: Modified.parse(style), act: { _ in }))
+                .frame(width: 80, height: 80)
+                .background(Color.white)
+            return ImageRenderer(content: box).cgImage?.dataProvider?.data as Data?
+        }
+
+        let paddingThenBg = boxPixels(for: "padding 12\nbackground blue")
+        let bgThenPadding = boxPixels(for: "background blue\npadding 12")
+        XCTAssertNotNil(paddingThenBg)
+        XCTAssertNotNil(bgThenPadding)
+        XCTAssertNotEqual(paddingThenBg, bgThenPadding, "padding then background must differ from background then padding")
+
+        let padBgCorner = boxPixels(for: "padding 8\nbackground blue\ncorner 16")
+        let cornerBgPad = boxPixels(for: "corner 16\nbackground blue\npadding 8")
+        XCTAssertNotNil(padBgCorner)
+        XCTAssertNotNil(cornerBgPad)
+        XCTAssertNotEqual(padBgCorner, cornerBgPad, "corner after background must differ from corner before background")
+
+        let nestedFrames = boxPixels(for: "padding 6\nbackground blue\npadding 6\nbackground green\ncorner 10\nopacity 0.9")
+        let singleFrame = boxPixels(for: "padding 12\nbackground green\ncorner 10\nopacity 0.9")
+        XCTAssertNotNil(nestedFrames)
+        XCTAssertNotNil(singleFrame)
+        XCTAssertNotEqual(nestedFrames, singleFrame, "multi-step interleaved modifiers (5+ chain) must preserve exact layering")
+
+        func textPixels(for style: String) -> Data? {
+            let sample = Text("Order")
+                .font(.headline)
+                .frame(width: 80, height: 32)
+                .modifier(Modified(list: Modified.parse(style), act: { _ in }))
+                .background(Color.white)
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: sample)
+            renderer.scale = 1
+            return renderer.cgImage?.dataProvider?.data as Data?
+        }
+
+        let redOnly = textPixels(for: "color red")
+        let redThenBlue = textPixels(for: "color red\ncolor blue")
+        let blueThenRed = textPixels(for: "color blue\ncolor red")
+        XCTAssertNotNil(redOnly)
+        XCTAssertEqual(redThenBlue?.count, redOnly?.count)
+        if let redOnly, let redThenBlue, let blueThenRed {
+            let sameMaxDelta = zip(redOnly, redThenBlue).reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) }
+            XCTAssertLessThanOrEqual(sameMaxDelta, 1, "inner color must win when color is applied twice")
+            let oppositeMaxDelta = zip(redThenBlue, blueThenRed).reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) }
+            XCTAssertGreaterThan(oppositeMaxDelta, 100, "reversing duplicate colors must change rendered text color")
+        }
+    }
+
+    func testBoldAndWeightPrecedenceMatchesDirectSwiftUIModifiersAcrossFastPaths() {
+        func render<V: View>(_ view: V) -> Data? {
+            let framed = view
+                .frame(width: 120, height: 36, alignment: .leading)
+                .background(Color.white)
+                .environment(\.colorScheme, .light)
+            let renderer = ImageRenderer(content: framed)
+            renderer.scale = 1
+            return renderer.cgImage?.dataProvider?.data as Data?
+        }
+
+        let host = AppHost(
+            engine: FakeEngine(),
+            root: Route("mailbox"),
+            store: { _ in AppHost.Store(database: "", endpoint: "") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+
+        func nodeTextPixels(for style: String) -> Data? {
+            let node = Node(kind: "text", id: "", text: "Weight", action: "", params: [:], args: [:], props: ["with": style], children: [])
+            return render(NodeView(node: node, route: host.root, host: host).environment(\.theme, .system))
+        }
+
+        let baseText: Text = Text(verbatim: "Weight").foregroundStyle(Theme.system.ink)
+
+        func modifiedTextPixels(for style: String) -> Data? {
+            let view = baseText
+                .modifier(Modified(list: Modified.parse(style), act: { _ in }))
+                .environment(\.theme, .system)
+            return render(view)
+        }
+
+        let cases: [(String, AnyView)] = [
+            (
+                "font body\nbold\nweight ultraLight",
+                AnyView(baseText.modifier(EmptyModifier()).font(.system(.body)).bold(true).fontWeight(.ultraLight))
+            ),
+            (
+                "font body\nbold false\nweight heavy",
+                AnyView(baseText.modifier(EmptyModifier()).font(.system(.body)).bold(false).fontWeight(.heavy))
+            ),
+            (
+                "font body\nweight ultraLight\nbold",
+                AnyView(baseText.modifier(EmptyModifier()).font(.system(.body)).fontWeight(.ultraLight).bold(true))
+            ),
+            (
+                "font body\nweight heavy\nbold false",
+                AnyView(baseText.modifier(EmptyModifier()).font(.system(.body)).fontWeight(.heavy).bold(false))
+            ),
+            (
+                "font body\nbold false\nbold",
+                AnyView(baseText.modifier(EmptyModifier()).font(.system(.body)).bold(false).bold(true))
+            ),
+            (
+                "font body\nweight bold\nweight ultraLight",
+                AnyView(baseText.modifier(EmptyModifier()).font(.system(.body)).fontWeight(.bold).fontWeight(.ultraLight))
+            ),
+            (
+                "font body\nbold\nweight ultraLight\npadding 4",
+                AnyView(baseText.modifier(EmptyModifier()).font(.system(.body)).bold(true).fontWeight(.ultraLight).padding(4))
+            ),
+        ]
+
+        for (style, expectedView) in cases {
+            let expected = render(expectedView)
+            let mod = modifiedTextPixels(for: style)
+            let node = nodeTextPixels(for: style)
+            XCTAssertNotNil(expected, "Expected reference pixels for '\(style)'")
+            XCTAssertEqual(mod, expected, "Modified diverged for '\(style)'")
+            XCTAssertEqual(node?.count, expected?.count, "NodeView pixel buffer size diverged for '\(style)'")
+            if let expected, let node {
+                let maxChannelDelta = zip(expected, node).reduce(0) { max($0, abs(Int($1.0) - Int($1.1))) }
+                XCTAssertLessThanOrEqual(maxChannelDelta, 1, "NodeView text diverged for '\(style)' (maxChannelDelta=\(maxChannelDelta))")
+            }
+        }
+
+        // Order between bold and weight visibly changes the rendered pixels.
+        let boldThenUltra = nodeTextPixels(for: "font body\nbold\nweight ultraLight")
+        let ultraThenBold = nodeTextPixels(for: "font body\nweight ultraLight\nbold")
+        XCTAssertNotNil(boldThenUltra)
+        XCTAssertNotNil(ultraThenBold)
+        if let boldThenUltra, let ultraThenBold {
+            let differingBytes = zip(boldThenUltra, ultraThenBold).filter { $0 != $1 }.count
+            XCTAssertGreaterThan(differingBytes, 500, "bold+weight order must materially change rendered weight")
+        }
+
+        // Confirm bold + weight combinations do not take StyledTypography or Text folding.
+        XCTAssertNil(ParsedStyle.TypographySpec.match(Modified.parse("font body\nbold\nweight ultraLight")[...]))
+        XCTAssertNil(ParsedStyle.TypographySpec.match(Modified.parse("font body\nweight ultraLight\nbold")[...]))
+        XCTAssertEqual(ParsedStyle.of("font body\nbold\nweight ultraLight").textTailStart, 0)
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testModifiedPreservesChildStateAcrossStyleValueUpdates() {
+        final class TokenBox {
+            var tokens: [UUID] = []
+        }
+
+        struct StateProbe: View {
+            let label: String
+            let box: TokenBox
+            @State private var token = UUID()
+
+            var body: some View {
+                let _ = box.tokens.append(token)
+                Text(label)
+            }
+        }
+
+        struct HostWrapper: View {
+            let styles: [(name: String, value: String)]
+            let label: String
+            let box: TokenBox
+
+            var body: some View {
+                StateProbe(label: label, box: box)
+                    .modifier(Modified(list: styles, act: { _ in }))
+            }
+        }
+
+        let pairs: [(String, String, String)] = [
+            // StyledBox fast path
+            ("StyledBox", "padding 8\nbackground red\ncorner 8\nopacity 0.5", "padding 16\nbackground blue\ncorner 14\nopacity 1.0"),
+            // StyledBox lines valid -> empty keeps fast path and structural view identity
+            ("StyledBox lines", "padding 8\nlines 2", "padding 8\nlines "),
+            // StyledTypography fast path
+            ("StyledTypography", "font caption\ncolor red\nmonospaced", "font headline\ncolor blue\nmonospaced"),
+            // StyledTypography weight/lines valid -> invalid/empty keeps fast path and structural view identity
+            ("StyledTypography weight+lines", "font headline\nweight bold\nlines 2", "font headline\nweight none\nlines "),
+            // General 1..4 StyleStep path (out-of-order background before padding)
+            ("StyleStep", "background red\npadding 8", "background blue\npadding 16"),
+            // General 5+ StyleChain path
+            ("StyleChain", "background red\npadding 4\nborder green 2\ncorner 6\nopacity 0.6", "background blue\npadding 8\nborder orange 4\ncorner 10\nopacity 0.9"),
+        ]
+
+        for (pathName, firstStyle, secondStyle) in pairs {
+            let box = TokenBox()
+            let (window, hosting) = hostInWindow(
+                HostWrapper(styles: Modified.parse(firstStyle), label: "one", box: box),
+                width: 200,
+                height: 100
+            )
+            defer { window.orderOut(nil) }
+            XCTAssertFalse(box.tokens.isEmpty, "\(pathName) should mount probe")
+            let initialToken = box.tokens.first!
+
+            hosting.rootView = AnyView(
+                HostWrapper(styles: Modified.parse(secondStyle), label: "two", box: box)
+                    .frame(width: 200)
+            )
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            hosting.layoutSubtreeIfNeeded()
+
+            XCTAssertGreaterThanOrEqual(box.tokens.count, 2, "\(pathName) should re-evaluate probe on update")
+            XCTAssertTrue(
+                box.tokens.allSatisfy { $0 == initialToken },
+                "\(pathName) must preserve child @State across style value updates"
+            )
+        }
+    }
+    #endif
 }
