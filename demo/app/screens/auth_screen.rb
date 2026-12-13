@@ -80,13 +80,15 @@ class AuthScreen < InstantRecord::Native::Screen
     text "No passwords here, so you can be anyone. A real app puts its own sign-in in this spot. The cookie, and everything after it, is real.", style: "footnote", tone: "secondary"
   end
 
+  # A write on its way may be sent while it is being changed, so only one that
+  # came back can be.
   def line(note, standing)
     id = note.id.to_s
     row id: id do
       text note.title, style: "headline"
       text note.body.to_s unless note.body.to_s.empty?
       text "#{AuthNote.audience_label(note.audience)}. Written by #{AuthPerson.name_for(note.owner_id)}.", style: "caption", tone: "secondary"
-      write_standing standing.facts, amend: "title body" if standing && standing.state != "none"
+      write_standing standing.facts, amend: standing.returned? ? "title body" : "" if standing && standing.state != "none"
       swipe "Delete", action: "delete", args: { "id" => id }, role: "destructive", image: "trash"
     end
   end

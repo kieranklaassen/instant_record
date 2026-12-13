@@ -79,7 +79,9 @@ class NativeDemosTest < ActionDispatch::IntegrationTest
 
     @phone.call("notices", JSON.generate(action: "write_amend", type: "Issue", id: refused["args"]["id"], mutation_id: refused["args"]["mutation"], overrides: { title: "take me" }))
     assert_equal ["take me"], issues
-    assert_equal ["waiting"], find(@phone.render("todo", {}), "write").map { |write| write["args"]["state"] }, "not refused any more, and not sent yet"
+    waiting = find(@phone.render("todo", {}), "write").sole
+    assert_equal "waiting", waiting["args"]["state"], "not refused any more, and not sent yet"
+    assert_nil waiting["props"]["amend"], "it may be sent while it is being changed"
     @phone.sync
 
     assert_equal [[refused["args"]["id"], "take me"]], Issue.pluck(:id, :title)

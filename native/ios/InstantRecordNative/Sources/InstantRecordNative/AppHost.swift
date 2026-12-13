@@ -1464,6 +1464,9 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             self.status.pending = outcome.pending
             self.status.offline = outcome.offline
             if let error = outcome.error { self.status.syncError = error } else if outcome.ok { self.status.syncError = "" }
+            // The server answers again, so a page that could not be had is asked
+            // for once its place is on show.
+            if outcome.ok, self.paging.values.contains(.failed) { self.paging = self.paging.filter { $0.value != .failed } }
             self.schedule.finished(ok: outcome.ok, pending: outcome.pending, nextRelease: outcome.nextRelease)
             let waiting = self.passing
             self.passing = []

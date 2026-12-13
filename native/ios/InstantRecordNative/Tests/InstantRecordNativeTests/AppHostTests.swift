@@ -662,6 +662,13 @@ final class AppHostTests: XCTestCase {
         XCTAssertEqual(.failed, host.paging["older:support"])
         XCTAssertFalse(engine.calls.contains { $0.hasPrefix("history") })
 
+        host.sync()
+        pass(host)
+        XCTAssertNil(host.paging["older:support"], "the server answered, and the page still says it could not be had")
+
+        host.loadMore("older:support", query: "type=MailEntry")
+        host.settle()
+        XCTAssertEqual(.failed, host.paging["older:support"])
         reachable = true
         host.loadMore("older:support", query: "type=MailEntry")
         host.settle()

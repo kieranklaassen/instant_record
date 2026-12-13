@@ -57,7 +57,8 @@ class TodoScreen < InstantRecord::Native::Screen
 
   def done?(issue) = issue.state == "done"
 
-  # The whole line is the button that ticks it.
+  # The whole line is the button that ticks it. A write on its way may be sent
+  # while it is being changed, so only one that came back can be.
   def line(issue, standing)
     id = issue.id.to_s
     finished = done?(issue)
@@ -67,7 +68,7 @@ class TodoScreen < InstantRecord::Native::Screen
       tick.styled("strike") if finished
       tick.styled("label", "#{issue.title}, #{finished ? "done" : "open"}")
       tick.styled("hint", finished ? "Opens it again" : "Marks it done")
-      write_standing standing.facts, amend: "title" if standing && standing.state != "none"
+      write_standing standing.facts, amend: standing.returned? ? "title" : "" if standing && standing.state != "none"
       swipe "Delete", action: "delete", args: { "id" => id }, role: "destructive", image: "trash"
     end
   end
