@@ -662,4 +662,194 @@ final class HybridHostTests: XCTestCase {
         XCTAssertEqual(mapTab.sheet, .view("Map"))
         XCTAssertEqual(mapTab.path, [.page("/orders/2")])
     }
+
+    // MARK: - Account switch reset
+
+    func testAccountSwitchResetsViewAndPageTabsClearsGuestRoutesAndBumpsGeneration() async throws {
+        let engine = FakeEngine()
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+        let app = AppHost(
+            engine: engine,
+            root: Route("mailbox", ["account": "1"]),
+            views: views,
+            store: { route in
+                let account = route.params["account"] ?? "1"
+                return AppHost.Store(database: "db-\(account)", endpoint: "https://example.test/\(account)")
+            },
+            exchange: { _ in "0\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        app.start()
+        try await settle(app)
+
+        let json = #"200\#n{"tabs":[{"title":"Home","path":"/home"},{"title":"Map","path":"/map","view":"Map"},{"title":"Mail","path":"/mail","screen":"mailbox"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread", "compose", "detail"],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in json }
+        )
+        await host.refresh()
+
+        let pageTab = try XCTUnwrap(host.shown[0].page)
+        let viewTab = try XCTUnwrap(host.shown[1].view)
+
+        let pageThread = Route("thread", ["id": "1"])
+        let pageSheet = Route("compose", ["from": "page"])
+        let viewDetail = Route("detail", ["id": "2"])
+        let viewSheet = Route("compose", ["from": "view"])
+
+        pageTab.path = [pageThread]
+        pageTab.sheet = pageSheet
+        pageTab.sharing = URL(string: "http://127.0.0.1:9/home")
+        viewTab.path = [viewDetail]
+        viewTab.sheet = viewSheet
+
+        app.visited([pageThread, pageSheet], in: ObjectIdentifier(pageTab))
+        app.visited([viewDetail, viewSheet], in: ObjectIdentifier(viewTab))
+        try await settle(app)
+
+        XCTAssertNotNil(app.screens[pageThread])
+        XCTAssertNotNil(app.screens[pageSheet])
+        XCTAssertNotNil(app.screens[viewDetail])
+        XCTAssertNotNil(app.screens[viewSheet])
+        XCTAssertEqual(host.accountGeneration, 0)
+
+        engine.calls = []
+        app.replace(with: Route("mailbox", ["account": "2"]))
+        try await settle(app)
+
+        XCTAssertEqual(host.accountGeneration, 1)
+        XCTAssertEqual(viewTab.path, [])
+        XCTAssertNil(viewTab.sheet)
+        XCTAssertEqual(pageTab.path, [])
+        XCTAssertNil(pageTab.sheet)
+        XCTAssertNil(pageTab.sharing)
+        XCTAssertNil(app.screens[pageThread], "page tab guest path must clear on account switch")
+        XCTAssertNil(app.screens[pageSheet], "page tab guest sheet must clear on account switch")
+        XCTAssertNil(app.screens[viewDetail], "view tab guest path must clear on account switch")
+        XCTAssertNil(app.screens[viewSheet], "view tab guest sheet must clear on account switch")
+
+        // Verify Account A's guest routes are not re-rendered after switching to Account B.
+        engine.calls = []
+        app.perform("tap", on: Route("mailbox", ["account": "2"]))
+        try await settle(app)
+        XCTAssertFalse(engine.calls.contains { $0.hasPrefix("render thread") || $0.hasPrefix("render detail") || $0.hasPrefix("render compose") }, "\(engine.calls)")
+    }
+
+    func testAccountSwitchAlsoResetsTabsWhenAppDoesNotDrawPages() async throws {
+        let engine = FakeEngine()
+        engine.syncs = false
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+        let app = AppHost(
+            engine: engine,
+            root: Route("mailbox", ["account": "1"]),
+            views: views,
+            store: { route in
+                let account = route.params["account"] ?? "1"
+                return AppHost.Store(database: "db-\(account)", endpoint: "https://example.test/\(account)")
+            },
+            exchange: { _ in "0\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        app.start()
+        try await settle(app)
+
+        let json = #"200\#n{"tabs":[{"title":"Home","path":"/home"},{"title":"Map","path":"/map","view":"Map"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread", "detail"],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in json }
+        )
+        await host.refresh()
+        XCTAssertNil(host.site.local)
+
+        let pageTab = try XCTUnwrap(host.shown[0].page)
+        let viewTab = try XCTUnwrap(host.shown[1].view)
+        let pageThread = Route("thread", ["id": "10"])
+        let viewDetail = Route("detail", ["id": "20"])
+        pageTab.path = [pageThread]
+        viewTab.path = [viewDetail]
+        viewTab.sheet = Route("thread", ["id": "30"])
+        app.visited([pageThread], in: ObjectIdentifier(pageTab))
+        app.visited([viewDetail, Route("thread", ["id": "30"])], in: ObjectIdentifier(viewTab))
+        try await settle(app)
+
+        app.replace(with: Route("mailbox", ["account": "2"]))
+        try await settle(app)
+
+        XCTAssertEqual(host.accountGeneration, 1)
+        XCTAssertEqual(pageTab.path, [])
+        XCTAssertEqual(viewTab.path, [])
+        XCTAssertNil(viewTab.sheet)
+        XCTAssertNil(app.screens[pageThread])
+        XCTAssertNil(app.screens[viewDetail])
+        XCTAssertNil(app.screens[Route("thread", ["id": "30"])])
+    }
+
+    func testReattachingSiteDetachesPreviousNonDrawingAppSwitchHook() async throws {
+        let oldEngine = FakeEngine()
+        oldEngine.syncs = false
+        let oldApp = AppHost(
+            engine: oldEngine,
+            root: Route("mailbox", ["account": "1"]),
+            store: { route in
+                let account = route.params["account"] ?? "1"
+                return AppHost.Store(database: "old-\(account)", endpoint: "https://example.test/old/\(account)")
+            },
+            exchange: { _ in "0\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        oldApp.start()
+        try await settle(oldApp)
+
+        let host = HybridHost(
+            site: makeSite(),
+            app: oldApp,
+            screens: [],
+            views: Screens(),
+            defaults: makeDefaults(),
+            exchange: { _ in "0\n" }
+        )
+        XCTAssertNil(host.site.local)
+        XCTAssertNotNil(oldApp.switched)
+
+        let newEngine = FakeEngine()
+        newEngine.syncs = true
+        let newApp = AppHost(
+            engine: newEngine,
+            root: Route("mailbox", ["account": "1"]),
+            store: { route in
+                let account = route.params["account"] ?? "1"
+                return AppHost.Store(database: "new-\(account)", endpoint: "https://example.test/new/\(account)")
+            },
+            exchange: { _ in "0\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        newApp.start()
+        try await settle(newApp)
+
+        host.site.draw(with: newApp, pages: LocalPages(app: newApp, server: server))
+        XCTAssertNil(oldApp.switched, "old non-drawing AppHost.switched must be detached on reattachment")
+        XCTAssertNotNil(newApp.switched)
+
+        oldApp.replace(with: Route("mailbox", ["account": "2"]))
+        try await settle(oldApp)
+        XCTAssertEqual(host.accountGeneration, 0, "detached old AppHost must not trigger site.accountChanged()")
+
+        newApp.replace(with: Route("mailbox", ["account": "2"]))
+        try await settle(newApp)
+        XCTAssertEqual(host.accountGeneration, 1)
+    }
 }

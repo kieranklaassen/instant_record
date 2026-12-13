@@ -354,4 +354,93 @@ final class HybridSiteTests: XCTestCase {
         XCTAssertFalse(history.contains(["^/stale_account/?$"]))
     }
     #endif
+
+    func testWatchAccountSwitchNotifiesAndIsolatesAcrossUnwatch() {
+        let engine = SequencedRoutesEngine(responses: ["GET /initial"])
+        let app = AppHost(
+            engine: engine,
+            root: Route("mailbox"),
+            store: { _ in AppHost.Store(database: "d", endpoint: "e") },
+            exchange: { _ in "0\n" },
+            reachability: ManualReachability()
+        )
+        app.start()
+
+        let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+        site.draw(with: app, pages: LocalPages(app: app, server: server))
+
+        let firstID = UUID()
+        let secondID = UUID()
+        var firstCalls = 0
+        var secondCalls = 0
+        site.watchAccountSwitch(firstID) { firstCalls += 1 }
+        site.watchAccountSwitch(secondID) { secondCalls += 1 }
+        site.unwatchAccountSwitch(firstID)
+
+        app.switched?()
+        XCTAssertEqual(firstCalls, 0)
+        XCTAssertEqual(secondCalls, 1)
+    }
+
+    func testWatchSwitchDetachesOldAppAcrossReattachmentAndSkipsTurnWhenLocalIsNil() async throws {
+        let firstEngine = SequencedRoutesEngine(responses: ["GET /first"])
+        let firstApp = AppHost(
+            engine: firstEngine,
+            root: Route("mailbox"),
+            store: { _ in AppHost.Store(database: "d1", endpoint: "e1") },
+            exchange: { _ in "0\n" },
+            reachability: ManualReachability()
+        )
+        firstApp.start()
+
+        let secondEngine = SequencedRoutesEngine(responses: ["GET /second"])
+        let secondApp = AppHost(
+            engine: secondEngine,
+            root: Route("mailbox"),
+            store: { _ in AppHost.Store(database: "d2", endpoint: "e2") },
+            exchange: { _ in "0\n" },
+            reachability: ManualReachability()
+        )
+        secondApp.start()
+
+        let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+        let spyTab = try await loadSpyTab(on: site)
+        _ = try await spyTab.web.callAsyncJavaScript("window.routeCallCount = 0", contentWorld: .page)
+
+        var switches = 0
+        site.watchAccountSwitch(UUID()) { switches += 1 }
+
+        // Attach via watchSwitch (as when drawsPages == false, local == nil).
+        site.watchSwitch(on: firstApp)
+        XCTAssertNil(site.local)
+        XCTAssertNotNil(firstApp.switched)
+
+        firstApp.switched?()
+        XCTAssertEqual(switches, 1)
+        XCTAssertTrue(site.switched)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let routeCallsWhenLocalNil = (try await spyTab.web.callAsyncJavaScript("return window.routeCallCount", contentWorld: .page)) as? Int
+        XCTAssertEqual(routeCallsWhenLocalNil, 0, "accountChanged with local == nil must not unnecessarily call turn(to: nil) / tellRoutes()")
+
+        // Reattaching via draw(with: secondApp) must detach firstApp.switched.
+        site.draw(with: secondApp, pages: LocalPages(app: secondApp, server: server))
+        XCTAssertNil(firstApp.switched, "reattaching via draw(with:) must detach previously watched switchApp")
+        XCTAssertNotNil(secondApp.switched)
+
+        firstApp.switched?()
+        XCTAssertEqual(switches, 1)
+
+        secondApp.switched?()
+        XCTAssertEqual(switches, 2)
+
+        // Detaching via draw(with: nil) also clears secondApp.switched.
+        site.draw(with: nil)
+        XCTAssertNil(secondApp.switched)
+
+        // Detaching a watchSwitch-only app via draw(with: nil) also clears its hook.
+        site.watchSwitch(on: firstApp)
+        XCTAssertNotNil(firstApp.switched)
+        site.draw(with: nil)
+        XCTAssertNil(firstApp.switched)
+    }
 }

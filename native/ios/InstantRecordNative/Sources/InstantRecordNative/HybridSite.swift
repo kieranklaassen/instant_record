@@ -17,6 +17,7 @@ public final class HybridSite {
         didSet { if routes != oldValue { changed.values.forEach { $0() } } }
     }
     private var changed: [UUID: () -> Void] = [:]
+    private var accountSwitched: [UUID: () -> Void] = [:]
 
     /// `outside` opens what is another server's, or mail's, or the phone's.
     public convenience init(server: URL, outside: @escaping @MainActor (URL) -> Void) {
@@ -29,9 +30,18 @@ public final class HybridSite {
         self.outside = outside
     }
 
+    func watchSwitch(on app: AppHost?) {
+        if let previous = switchApp, previous !== app {
+            previous.switched = nil
+        }
+        switchApp = app
+        app?.switched = { [weak self] in
+            self?.accountChanged()
+        }
+    }
+
     func draw(with app: AppHost?, pages: LocalPages? = nil) {
         if let previousApp = self.app, previousApp !== app {
-            previousApp.switched = nil
             #if DEBUG
             previousApp.redrawn = nil
             #endif
@@ -40,22 +50,12 @@ public final class HybridSite {
             previousApp.shared = nil
         }
         self.app = app
+        watchSwitch(on: app)
         local = pages ?? LocalPages(app: app, server: server)
         scheduleLearn(waitForSettled: true) { site in
             site.tellRoutes()
         }
         guard let app else { return }
-        app.switched = { [weak self] in
-            guard let self else { return }
-            self.local?.forget()
-            // Records of a release's own are the account's it was taken for.
-            self.switched = true
-            if self.local?.shares != true { self.turn(to: nil) }
-            self.scheduleLearn { site in
-                site.tellRoutes()
-            }
-            self.tabs.forEach { $0.tab?.accountChanged() }
-        }
         #if DEBUG
         app.redrawn = { [weak self] in
             self?.scheduleLearn { site in
@@ -93,6 +93,7 @@ public final class HybridSite {
     }
 
     private(set) weak var app: AppHost?
+    private weak var switchApp: AppHost?
     private var taking = false
     var opening: Releases?
     var heeding = false
@@ -229,8 +230,24 @@ public final class HybridSite {
         return place.route(for: url).map { ($0, place.sheet) }
     }
 
+    func accountChanged() {
+        local?.forget()
+        // Records of a release's own are the account's it was taken for.
+        switched = true
+        if let local {
+            if !local.shares { turn(to: nil) }
+            scheduleLearn { site in
+                site.tellRoutes()
+            }
+        }
+        tabs.forEach { $0.tab?.accountChanged() }
+        accountSwitched.values.forEach { $0() }
+    }
+
     func watch(_ id: UUID, _ block: @escaping () -> Void) { changed[id] = block }
     func unwatch(_ id: UUID) { changed[id] = nil }
+    func watchAccountSwitch(_ id: UUID, _ block: @escaping () -> Void) { accountSwitched[id] = block }
+    func unwatchAccountSwitch(_ id: UUID) { accountSwitched[id] = nil }
 
     private nonisolated static func appShares(_ app: WeakAppBox, _ list: Releases.List) async -> Bool {
         await app.value?.shares(list) ?? false

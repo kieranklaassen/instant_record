@@ -42,6 +42,9 @@ public struct HybridView: View {
                 latest = signals
             }
         }
+        .onChange(of: host.accountGeneration) { _, _ in
+            latest = host.shown.first(where: { $0.id == host.selected })?.page?.signals
+        }
         .onChange(of: phase, initial: true) { _, now in
             if now == .active { host.front() }
             // Also where no Ruby tab has been on show: a page may open a screen.

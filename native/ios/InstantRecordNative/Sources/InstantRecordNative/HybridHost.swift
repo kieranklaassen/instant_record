@@ -43,6 +43,7 @@ public final class HybridHost: ObservableObject {
     @Published private(set) var config: HybridConfig
     @Published private(set) var shown: [Shown] = []
     @Published var selected = ""
+    @Published private(set) var accountGeneration: UInt64 = 0
     public let site: HybridSite
     /// The app whose Ruby draws screens, when there is one.
     let app: AppHost?
@@ -62,6 +63,7 @@ public final class HybridHost: ObservableObject {
     @Published public private(set) var update: Result<Int, Error>?
     private var reading = false
     private var releasing = false
+    private let switchWatchID = UUID()
 
     /// - app: the compiled app, started. A tab that names its first screen is
     ///   drawn by it.
@@ -91,9 +93,13 @@ public final class HybridHost: ObservableObject {
         // With compiled Rails its pages are drawn here, with or without a network.
         if let app, app.drawsPages {
             site.draw(with: app, pages: LocalPages(app: app, server: site.server, mount: mount, prepare: prepare))
-        } else if releases != nil {
-            site.draw(with: nil, pages: LocalPages(app: nil, server: site.server, mount: mount, prepare: prepare))
+        } else {
+            if releases != nil {
+                site.draw(with: nil, pages: LocalPages(app: nil, server: site.server, mount: mount, prepare: prepare))
+            }
+            site.watchSwitch(on: app)
         }
+        site.watchAccountSwitch(switchWatchID) { [weak self] in self?.accountChanged() }
         // A release in use is there before the first page is asked for.
         if let releases {
             #if DEBUG
@@ -108,6 +114,23 @@ public final class HybridHost: ObservableObject {
             })
         }
         show(config)
+    }
+
+    deinit {
+        let site = site, id = switchWatchID
+        Task { @MainActor in site.unwatchAccountSwitch(id) }
+    }
+
+    func accountChanged() {
+        for tab in shown.compactMap(\.view) {
+            tab.path = []
+            tab.sheet = nil
+            app?.visited([], in: ObjectIdentifier(tab))
+        }
+        for tab in shown.compactMap(\.page) {
+            app?.visited([], in: ObjectIdentifier(tab))
+        }
+        accountGeneration &+= 1
     }
 
     /// In the browser, or whichever app an address is.
