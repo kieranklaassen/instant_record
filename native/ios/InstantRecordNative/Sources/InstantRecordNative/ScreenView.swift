@@ -243,7 +243,11 @@ struct NodeBodyView: View {
                 Lines(words: resolved.words, lines: resolved.lines)
             }
         case "row":
-            RowNodeView.view(node: node, context: context.plain)
+            if parsedWith == nil {
+                RowNodeView.dispatch(node: node, context: context.plain)
+            } else {
+                RowNodeView.view(node: node, context: context.plain)
+            }
         case "stack":
             StackNodeView.view(node: node, context: context.plain)
         case "date":
@@ -296,6 +300,8 @@ private struct ModifiedNodeView: View {
             ModifiedLeafStyle.date(node: node, parsed: parsed, context: context)
         } else if node.kind == "image" {
             ModifiedLeafStyle.image(node: node, parsed: parsed, context: context)
+        } else if node.kind == "row", FastListNode.isStyledCardHeaderTwoBodySwipeRow(node, theme: context.theme) {
+            FastStyledInboxRowView(node: node, context: context.plain).equatable()
         } else {
             let childContext = context.withLineLimit(ModifiedLeafStyle.inheritedLineLimit(from: parsed, current: context.lineLimit))
             ModifiedLeafStyle.applyNonMotion(
@@ -335,16 +341,13 @@ private struct OtherNodeView: View {
         }
     }
 
-    private func each(_ nodes: [Node]) -> some View {
-        let childContext = context.plain
-        return ForEach(KeyedIndices(nodes: nodes)) {
-            NodeBodyView(node: nodes[$0.index], context: childContext)
-        }
-    }
-
     // Pulling a list that asks for it syncs and draws the screens again.
     @ViewBuilder private var list: some View {
-        let rows = List { each(node.children).listRowBackground(theme.surface).listRowSeparatorTint(theme.hairline) }
+        let rows = List {
+            ListChildrenView(nodes: node.children, context: context.plain)
+                .listRowBackground(theme.surface)
+                .listRowSeparatorTint(theme.hairline)
+        }
             .scrollContentBackground(theme.page == nil ? .automatic : .hidden)
             .background { theme.page?.ignoresSafeArea() }
         if node.prop("refresh") == "true" {
@@ -356,9 +359,9 @@ private struct OtherNodeView: View {
 
     @ViewBuilder private var section: some View {
         if node.text.isEmpty {
-            Section { each(node.children) }
+            Section { ListChildrenView(nodes: node.children, context: context.plain) }
         } else {
-            Section(node.text) { each(node.children) }
+            Section(node.text) { ListChildrenView(nodes: node.children, context: context.plain) }
         }
     }
 
