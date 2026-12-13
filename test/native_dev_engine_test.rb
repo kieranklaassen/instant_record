@@ -294,7 +294,7 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     assert_equal [false, false], plan.call
 
     said = call("stream", "event: reset\ndata: #{JSON.generate(operation: "reset", types: ["Note"])}\n\n")
-    assert_includes said["out"], "bootstrap=needed"
+    assert said["out"].end_with?(" bootstrap=needed"), "AppHost.feed reads the end of it"
     assert_equal [true, true], plan.call
 
     ready

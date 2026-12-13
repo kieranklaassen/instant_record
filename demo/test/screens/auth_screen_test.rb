@@ -66,7 +66,7 @@ class AuthScreenTest < ActiveSupport::TestCase
     hear "native:session.sign_in", ADA
     screen.perform("add", {}, { "title" => " Rota ", "body" => "Mondays", "audience" => "admins" })
     screen.perform("add", {}, { "title" => "Mine" })
-    screen.perform("add", {}, { "title" => "  " })
+    assert_raises(ActiveRecord::RecordInvalid, "a form that was refused keeps what was typed") { screen.perform("add", {}, { "title" => "  ", "body" => "Long" }) }
 
     assert_equal [["Rota", "Mondays", "admins", "ada"], ["Mine", "", "owner", "ada"]], AuthNote.order(:created_at).pluck(:title, :body, :audience, :owner_id)
     assert_equal ["Notes on this phone (2)"], found("section").map(&:text).grep(/phone/)

@@ -36,10 +36,10 @@ class AssistantChatScreenTest < ActiveSupport::TestCase
     ask "How?"
     assert_includes texts, "Waiting for Rails…"
 
-    AssistantTurn.sole.update!(author: "Guide", reply: "Like so.\n\n- one\n- two\n\n```ruby\nIssue.open\n```")
+    AssistantTurn.sole.update!(author: "Guide", reply: "Like so.\n\n- one\n- two\n\n1. first\n2. then\n\n```ruby\nIssue.open\n```")
 
     assert_not_includes texts, "Waiting for Rails…"
-    assert_equal ["How?", "Guide", "Like so.", "•", "one", "•", "two", "Issue.open"], texts
+    assert_equal ["How?", "Guide", "Like so.", "•", "one", "•", "two", "1.", "first", "2.", "then", "Issue.open"], texts
     assert_equal ["Issue.open"], found("copy").map { |node| node.props["value"] }
   end
 

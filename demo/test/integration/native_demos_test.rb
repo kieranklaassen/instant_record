@@ -30,6 +30,7 @@ class NativeDemosTest < ActionDispatch::IntegrationTest
     Issue.create!(title: "Open one")
     Issue.create!(title: "Done one", state: "done")
     @phone.sync
+    assert load_older("channel" => "dm-bot-max"), "only the server knows that it has no more"
 
     [
       [DemosScreen, "demos", {}], [TodoScreen, "todo", {}], [ChatScreen, "chat", {}],
@@ -54,11 +55,13 @@ class NativeDemosTest < ActionDispatch::IntegrationTest
     @phone.sync
     assert_equal 1, Issue.count
     assert_operator @phone.pending, :>, 0
+    assert_equal ["waiting"], find(rows("todo").first, "write").map { |write| write["args"]["state"] }
 
     @phone.online = true
     @phone.sync
 
     assert_equal 0, @phone.pending
+    assert_empty find(@phone.render("todo", {}), "write").reject { |write| write["args"]["state"] == "settled" }
     assert_equal [[plants, "Water the plants ☘", "done"]], Issue.pluck(:id, :title, :state)
   end
 
@@ -96,10 +99,7 @@ class NativeDemosTest < ActionDispatch::IntegrationTest
     assert_equal 45, said(place).size, "five of the newest 50 are replies"
 
     pages = 0
-    while (more = find(@phone.render("channel", place), "more").first)
-      get "/instant_record/records?#{more["props"]["query"]}", headers: @headers
-      assert_response :success
-      @phone.call("history", JSON.generate(key: more["id"], response: response.body))
+    while load_older(place)
       pages += 1
       flunk "more and more" if pages > 5
     end
@@ -108,6 +108,22 @@ class NativeDemosTest < ActionDispatch::IntegrationTest
     assert_equal Message.top_level.order(:created_at, :id).pluck(:id), said(place).map { |row| row["id"] }
     assert_includes texts(said(place).first), "12 replies"
     assert_equal 12, texts(@phone.render("channel", place.merge("thread" => parent.id))).grep(/Message/).size
+  end
+
+  test "older messages are offered after some of the newest were deleted" do
+    Channel.create!(id: "general", name: "general", kind: "channel")
+    ChatUser.create!(id: "bot-max", name: "Max Baseline", handle: "max", bot: true)
+    60.times { |n| Message.create!(channel_id: "general", chat_user_id: "bot-max", body: "Message #{n}", created_at: Time.utc(2026, 12, 1) + n.minutes) }
+    @phone.sync
+    Message.order(:created_at).last(5).each(&:destroy!)
+    @phone.sync
+    place = { "channel" => "general" }
+    assert_equal 45, said(place).size
+
+    assert load_older(place)
+
+    assert_equal 55, said(place).size
+    assert_not load_older(place)
   end
 
   test "a message and a reply written on the phone reach the server as the visitor's, and the answer comes back" do
@@ -122,7 +138,8 @@ class NativeDemosTest < ActionDispatch::IntegrationTest
     sent = Message.find_by!(body: "Hello Max")
     assert_equal ["dm-bot-max", ChatUser::VISITOR_ID], [sent.channel_id, sent.chat_user_id]
     assert_not_includes texts(@phone.render("channel", place)), "Waiting to send"
-    assert_equal Message.top_level.where(channel_id: "dm-bot-max").count, said(place).size
+    assert_equal Message.top_level.where(channel_id: "dm-bot-max").order(:created_at, :id).pluck(:id), said(place).map { |row| row["id"] }
+    assert_equal ["Max Baseline", "bot-max"], [texts(said(place).last).first, Message.find(said(place).last["id"]).chat_user_id], "Max did not answer"
 
     @phone.tap("channel", place.merge("thread" => sent.id), "send", {}, { "body" => "One more thing" })
     @phone.sync
@@ -182,6 +199,27 @@ class NativeDemosTest < ActionDispatch::IntegrationTest
     assert_includes texts(@phone.render("auth", {})), "Signed out."
   end
 
+  # What a notice says is the person's own words, or the note's.
+  test "a write that was refused, or never sent, says nothing of itself to the next person" do
+    AuthNote.seed_demo
+    hear "native:session.sign_in", "ada"
+    2.times { @phone.sync }
+    @phone.tap("auth", {}, "delete", { "id" => "auth-lunch" })
+    assert_includes @phone.sync.last, "Team lunch is Thursday"
+    @phone.online = false
+    @phone.tap("auth", {}, "add", {}, { "title" => "Ada's own", "body" => "Secret" })
+    @phone.sync
+    @phone.online = true
+
+    hear "native:session.sign_in", "ben"
+    told = @phone.sync.last
+
+    assert_includes told, "records_changed"
+    assert_not_includes told, "Ada's own"
+    assert_equal "0", @phone.call("cursor").first[/notices=(\d+)/, 1]
+    assert_not AuthNote.exists?(title: "Ada's own")
+  end
+
   test "a note that is someone else's comes back after it is deleted" do
     AuthNote.seed_demo
     hear "native:session.sign_in", "ben"
@@ -214,6 +252,15 @@ class NativeDemosTest < ActionDispatch::IntegrationTest
       "person" => said.dig("person", "id").to_s, "role" => said.dig("person", "role").to_s, "since" => said["signed_in_at"].to_s,
       "notes_on_server" => said["notes_on_server"].to_s, "notes_for_you" => said["notes_for_you"].to_s
     })
+  end
+
+  # What the app does when a `more` comes on screen. False when there is none.
+  def load_older(place)
+    more = find(@phone.render("channel", place), "more").first or return false
+    get "/instant_record/records?#{more["props"]["query"]}", headers: @headers
+    assert_response :success
+    @phone.call("history", JSON.generate(key: more["id"], response: response.body))
+    true
   end
 
   def find(node, kind) = (node["kind"] == kind ? [node] : []) + node["children"].flat_map { |child| find(child, kind) }

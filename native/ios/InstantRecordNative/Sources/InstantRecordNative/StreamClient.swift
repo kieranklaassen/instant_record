@@ -76,7 +76,7 @@ final class StreamClient: @unchecked Sendable {
             // A held stream is quiet between events, so it gets longer than a request does.
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = 90
-            self.session = URLSession(configuration: configuration)
+            self.session = URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil)
         }
     }
 

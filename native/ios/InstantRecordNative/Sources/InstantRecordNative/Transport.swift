@@ -17,7 +17,7 @@ public struct Transport {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout.isFinite && timeout > 0 ? timeout : 10
         configuration.waitsForConnectivity = false
-        session = URLSession(configuration: configuration)
+        session = URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil)
         self.prepare = prepare
     }
 
@@ -167,6 +167,28 @@ public struct Transport {
         }.resume()
         done.wait()
         return result.get()
+    }
+}
+
+/// Follows a redirect, but to another server without what says who is asking:
+/// the headers `prepare` and the store put there are for the one they know.
+final class CredentialsStayHome: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(Self.follow(request, from: response.url))
+    }
+
+    static func follow(_ request: URLRequest, from address: URL?) -> URLRequest {
+        guard !Origin.matches(request.url.flatMap(Origin.init(_:)), address.flatMap(Origin.init(_:))) else { return request }
+        var request = request
+        for name in (request.allHTTPHeaderFields ?? [:]).keys where isCredential(name) {
+            request.setValue(nil, forHTTPHeaderField: name)
+        }
+        return request
+    }
+
+    private static func isCredential(_ name: String) -> Bool {
+        let name = name.lowercased()
+        return name == "authorization" || name == "cookie" || name.hasPrefix("x-instant-record-")
     }
 }
 

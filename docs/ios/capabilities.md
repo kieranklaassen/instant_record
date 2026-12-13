@@ -59,6 +59,6 @@ capabilities.add("health.steps") { arguments in
 
 Arguments and answers are plain values by name. That is the whole bridge: anything Apple offers in Swift is a few lines away.
 
-A capability can sign someone in. Keep what the server gives with `Keychain.set(name, value)`, put it on each request in `Transport(prepare:)`, and call `host.askerChanged()`, so that the phone syncs as that person. The demo's `DemoSession.swift` does it with Rails' session cookie.
+A capability can sign someone in. Keep what the server gives with `Keychain.set(name, value)`, put it on each request in `Transport(prepare:)`, and call `host.askerChanged()`, so that the phone syncs as that person. A write is taken only from whoever made it, so send what waits first, with `await host.refresh()`. The demo's `DemoSession.swift` does it with Rails' session cookie.
 
 Nothing else can be called. There is no way to reach a Swift or Objective-C method by its own name, because a page is whatever a server sent. What you `allow` or `add` is open to your server's pages, so leave out what a page should not have.

@@ -1129,8 +1129,12 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             let heard = self.engine.call("stream", event)
             if heard == nil { self.report() }
             if self.recordsChanged() { self.draw(recordsChanged: true) }
-            // The event reset the database, which now starts over.
-            if heard?.hasSuffix(" bootstrap=needed") == true { DispatchQueue.main.async { self.schedule.request() } }
+            // The event reset the database, which now starts over. Notices
+            // went with the rows they were about.
+            if heard?.hasSuffix(" bootstrap=needed") == true {
+                self.loadNoticesIfNeeded(from: self.position())
+                DispatchQueue.main.async { self.schedule.request() }
+            }
         }
     }
 
@@ -1225,6 +1229,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
                 outcome.pending = Int(state["pending"] ?? "") ?? 0
                 outcome.nextRelease = Self.releaseDelay(from: state)
                 let reset = !needsBootstrap && synced != nil && state["bootstrap"] == "needed"
+                // Notices went with the rows they were about.
+                if reset { self.loadNoticesIfNeeded(from: state) }
                 outcome.outdated = (self.unanswered && !outcome.offline) || reset
                 outcome.ok = synced != nil && !outcome.offline && outcome.error == nil
                 then(outcome)

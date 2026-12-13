@@ -171,6 +171,10 @@ final class AppHostShellTests: XCTestCase {
         )
     }
 
+    private let refused = """
+    {"id":"n-1","mutation_id":"m-1","kind":"rejected","record_type":"AuthNote","record_id":"a-1","operation":"destroy","reason":"Not yours","attempted_changes":{},"server_attributes":{"title":"Payroll"},"server_version":1}
+    """
+
     // A reset takes out what one person was sent and keeps the rest of the
     // file, so the bootstrap after it must not swap the file for a shell.
     func testAResetInAPassStartsOverAtOnceAndInTheSameFile() {
@@ -182,8 +186,10 @@ final class AppHostShellTests: XCTestCase {
         let host = makeHost(engine: engine, clock: clock, fetched: fetched, resets: resets)
         host.start()
 
+        engine.told = ["sync": "records_changed\nsync_notice:" + refused]
         pass(host, clock: clock)
         XCTAssertEqual(fetched.values, ["GET /maya-support/events?after=7&window=0"])
+        XCTAssertEqual(host.notices, [], "a notice of the last person's outlived their rows")
         pass(host, clock: clock)
 
         XCTAssertEqual(fetched.values.last, "GET /maya-support/bootstrap")
@@ -199,13 +205,17 @@ final class AppHostShellTests: XCTestCase {
         let fetched = LockedArray<String>()
         let host = makeHost(engine: engine, clock: clock, fetched: fetched)
         host.start()
+        engine.told = ["sync": "records_changed\nsync_notice:" + refused]
         pass(host, clock: clock)
+        XCTAssertEqual(host.notices.map(\.id), ["n-1"])
+        engine.told = [:]
         let before = fetched.values.count
 
         await host.feed("event: reset\ndata: {}\n\n", from: AppHost.Store(database: dbPath("support"), endpoint: "http://example.test/maya-support"))
         pass(host, clock: clock)
 
         XCTAssertEqual(Array(fetched.values.dropFirst(before)), ["GET /maya-support/bootstrap"])
+        XCTAssertEqual(host.notices, [], "a notice of the last person's outlived their rows")
         XCTAssertEqual(engine.openCalls, [])
     }
 
@@ -727,6 +737,14 @@ private final class SpyEngine: Engine, @unchecked Sendable {
     private var exchangeHandler: (String) -> String = { _ in Transport.offline }
     private var useHandler: ((String, Int) -> UseOutcome)?
     private var fingerprintStorage = ""
+    private var lastEntry = ""
+    private var toldStorage: [String: String] = [:]
+
+    /// What each entry leaves to be told.
+    var told: [String: String] {
+        get { lock.withLock { toldStorage } }
+        set { lock.withLock { toldStorage = newValue } }
+    }
 
     var shellFingerprint: String {
         get { lock.withLock { fingerprintStorage } }
@@ -802,7 +820,10 @@ private final class SpyEngine: Engine, @unchecked Sendable {
     }
 
     func call(_ entry: String, _ input: String) -> String? {
-        lock.withLock { recordedCalls.append("\(entry) \(input)".trimmingCharacters(in: .whitespaces)) }
+        lock.withLock {
+            recordedCalls.append("\(entry) \(input)".trimmingCharacters(in: .whitespaces))
+            lastEntry = entry
+        }
         let (path, state, fp) = lock.withLock { () -> (String, DBState, String) in
             let p = currentPath ?? ""
             return (p, states[p] ?? DBState(), fingerprintStorage)
@@ -852,7 +873,7 @@ private final class SpyEngine: Engine, @unchecked Sendable {
         }
     }
 
-    func notice() -> String { "" }
+    func notice() -> String { lock.withLock { toldStorage[lastEntry] ?? "" } }
     func error() -> String { lock.withLock { lastError } }
     func onExchange(_ answer: @escaping (String) -> String) { lock.withLock { exchangeHandler = answer } }
 }

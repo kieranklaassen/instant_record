@@ -67,7 +67,7 @@ class TodoScreen < InstantRecord::Native::Screen
       tick.styled("strike") if finished
       tick.styled("label", "#{issue.title}, #{finished ? "done" : "open"}")
       tick.styled("hint", finished ? "Opens it again" : "Marks it done")
-      write_standing standing.facts, amend: "title" if standing && (standing.returned? || standing.held?)
+      write_standing standing.facts, amend: "title" if standing && standing.state != "none"
       swipe "Delete", action: "delete", args: { "id" => id }, role: "destructive", image: "trash"
     end
   end

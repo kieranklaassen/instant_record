@@ -66,8 +66,7 @@ struct InboxApp: App {
                                  ])
         }, transport: Transport(prepare: session.prepare), follows: defaults.object(forKey: "follow") == nil || defaults.bool(forKey: "follow"))
         let capabilities = Capabilities()
-        session.add(to: capabilities)
-        session.changed = { [weak host] in host?.askerChanged() }
+        session.add(to: capabilities, of: host)
         host.capabilities = capabilities
         host.start()
         _host = StateObject(wrappedValue: host)

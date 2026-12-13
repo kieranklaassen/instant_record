@@ -290,7 +290,9 @@ sees who asks by what `prepare` puts on each request. `askerChanged` asks for
 the events again as that person and syncs, and the server answers by having
 the phone drop the rows that were someone else's and start over. The file
 stays, with what it keeps of its own and the writes of models that belong to
-nobody. An app that gives each account a file changes the store instead.
+nobody. Their writes to their own rows go too, so `await host.refresh()`
+before the session changes sends what waits. An app that gives each account a
+file changes the store instead.
 
 ## Developing: no rebuild after an edit
 
@@ -326,9 +328,9 @@ from it, not from the address.
 
 The Auth demo signs in with Rails' own session cookie. Its screen names
 `native:session.sign_in` and `native:session.sign_out`, which `DemoSession`
-registers as capabilities: it posts to Rails, keeps the cookie in the
-Keychain, puts it on the requests of the shared database and calls
-`askerChanged()`. Requests are told to leave cookies alone, because each
+registers as capabilities: it sends what waits, posts to Rails, keeps the
+cookie in the Keychain, puts it on the requests of the shared database and
+calls `askerChanged()`. Requests are told to leave cookies alone, because each
 `URLSession` has a jar of its own that would go on sending the old one.
 
 ## Tests

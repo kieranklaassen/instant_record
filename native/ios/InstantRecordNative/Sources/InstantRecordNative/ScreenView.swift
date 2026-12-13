@@ -502,7 +502,7 @@ private struct ButtonNodeView: View {
                     context.host.perform(node.action, args: node.args, on: context.route)
                 }
             } label: { label(image: node.prop("image")) }
-                .disabled(context.idle)
+                .disabled(context.idle && !ItemNodeView.opensScreen(node))
         } else {
             let menuContext = context.plain
             Menu {
@@ -544,6 +544,10 @@ struct ItemNodeView: View {
         } else {
             host.replace(with: target)
         }
+    }
+
+    static func opensScreen(_ node: Node) -> Bool {
+        ["replace", "sheet", "link"].contains { !node.prop($0).isEmpty }
     }
 
     /// Opens the screen a button or an item names, the way it names it.

@@ -86,7 +86,7 @@ class AuthScreen < InstantRecord::Native::Screen
       text note.title, style: "headline"
       text note.body.to_s unless note.body.to_s.empty?
       text "#{AuthNote.audience_label(note.audience)}. Written by #{AuthPerson.name_for(note.owner_id)}.", style: "caption", tone: "secondary"
-      write_standing standing.facts, amend: "title body" if standing && (standing.returned? || standing.held?)
+      write_standing standing.facts, amend: "title body" if standing && standing.state != "none"
       swipe "Delete", action: "delete", args: { "id" => id }, role: "destructive", image: "trash"
     end
   end
@@ -109,12 +109,12 @@ class AuthScreen < InstantRecord::Native::Screen
   end
 
   # The owner is a convenience and not a rule: the server takes it from its
-  # own session, and refuses a note written in someone else's name.
+  # own session, and refuses a note written in someone else's name. A note with
+  # no title is refused here, and what was typed stays in the form.
   def write_note(values)
     person = kept("person")
-    title = values.fetch("title", "").strip
-    return if person.empty? || title.empty?
-    AuthNote.create!(owner_id: person, audience: values.fetch("audience", "owner"), title: title, body: values.fetch("body", "").strip)
+    return if person.empty?
+    AuthNote.create!(owner_id: person, audience: values.fetch("audience", "owner"), title: values.fetch("title", "").strip, body: values.fetch("body", "").strip)
   end
 
   def heard(values)

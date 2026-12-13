@@ -135,12 +135,11 @@ class ChannelScreen < InstantRecord::Native::Screen
   client_only do
     def held(messages) = messages.order(:created_at, :id).to_a
 
-    # What the last page of older messages said, or before any was asked for,
-    # whether the first page came full.
+    # What the last page of older messages said. Before any was asked for only
+    # the server knows, however few are held: some may have been deleted.
     def older?(channel)
       mark = InstantRecord::SyncMetadata.get("history:older:" + channel.id.to_s)
-      return mark == "more" unless mark.nil?
-      Message.where(channel_id: channel.id).count >= Message::PAGE_SIZE
+      mark.nil? || mark == "more"
     end
   end
 end
