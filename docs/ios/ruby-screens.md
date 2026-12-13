@@ -34,12 +34,12 @@ end
 | Method | Draws |
 |---|---|
 | `navigation title:` | the bar and its title |
-| `list`, `section`, `row` | a list, its sections, its rows |
+| `list`, `section` (with optional `section_actions` from iOS 18), `row` | a list, its sections and header actions, its rows |
 | `stack`, `spacer` | things side by side or one under another |
 | `text`, `date`, `image` | words, a moment, an icon |
 | `button`, `item`, `swipe` | a button, a menu's line, a row's swipe action |
-| `toolbar`, `bottom`, `field`, `search_bar` | bar buttons, a pinned bar, a text box, a navigation search bar |
-| `tab_view` with `tab` | the system's tab bar under the whole app, each tab a navigation stack of its own (the first screen's body) |
+| `toolbar`, `bottom`, `safe_area_bar` (`edge:`, `alignment:`, `spacing:`), `field`, `search_bar` | bar buttons, a pinned bar, an edge safe-area bar (`.safeAreaBar` from iOS 26, `.safeAreaInset` before), a text box, a navigation search bar |
+| `tab_view` with `tab`, `tab_sidebar_header`, `tab_sidebar_footer`, `tab_sidebar_bottom_bar`, `tab_bottom_accessory` | the system's tab bar under the whole app, each tab a navigation stack of its own, with optional sidebar chrome (iOS 18+) and bottom accessory (iOS 26+) |
 | `more` | the next page of a long list |
 | `toggle`, `slider`, `stepper`, `picker`, `date_picker`, `color_picker` | controls |
 | `progress`, `gauge`, `labeled`, `divider` | how far, how full, words with an icon, a line |

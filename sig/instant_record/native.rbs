@@ -40,6 +40,12 @@ module InstantRecord
       def open_with: (Hash[String, String] params) -> Hash[String, String]
       def self.strings: (untyped parsed) -> Hash[String, String]
       def param: (String name) -> String
+      def section_actions: () -> InstantRecord::Native::Node
+      def safe_area_bar: (?edge: String, ?alignment: String, ?spacing: String) -> InstantRecord::Native::Node
+      def tab_sidebar_header: () -> InstantRecord::Native::Node
+      def tab_sidebar_footer: () -> InstantRecord::Native::Node
+      def tab_sidebar_bottom_bar: () -> InstantRecord::Native::Node
+      def tab_bottom_accessory: () -> InstantRecord::Native::Node
       def row: (?id: String, ?link: String, ?params: Hash[String, String]) -> InstantRecord::Native::Node
       def button: (String label, ?action: String, ?args: Hash[String, String], ?role: String, ?image: String, ?position: String) -> InstantRecord::Native::Node
       def item: (String title, ?action: String, ?args: Hash[String, String], ?link: String, ?replace: String, ?sheet: String, ?params: Hash[String, String], ?image: String, ?role: String, ?selected: bool) -> InstantRecord::Native::Node

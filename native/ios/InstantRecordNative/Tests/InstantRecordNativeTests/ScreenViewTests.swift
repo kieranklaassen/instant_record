@@ -2253,5 +2253,348 @@ final class ScreenViewTests: XCTestCase {
         let afterUpdate = try XCTUnwrap(hostedPixels(updatedList, theme: .system))
         XCTAssertNotEqual(beforeUpdate, afterUpdate, "In-place single-row edit in List must redraw visibly")
     }
+
+    @MainActor
+    func testSectionActionsAndSafeAreaBarRenderWithoutDuplicatingChromeInPageContent() throws {
+        var barDraws = 0
+        var actionDraws = 0
+        var views = Screens()
+        views.register("BarProbe") { _, _ -> Text in
+            barDraws += 1
+            return Text("Bar Probe")
+        }
+        views.register("ActionProbe") { _, _ -> Text in
+            actionDraws += 1
+            return Text("Action Probe")
+        }
+        let host = makeHost(views: views)
+
+        // Section with section-actions renders cleanly and keeps fast-row body rendering intact.
+        let sectionedList = Self.makeNode("list", children: [
+            Self.makeNode("section", text: "Inbox", children: [
+                Self.makeNode("section-actions", children: [
+                    Self.makeNode("button", text: "Mark Read", action: "mark_read"),
+                    Self.makeNode("swift", text: "ActionProbe"),
+                ]),
+                Self.makeNode("section-actions"),
+                Self.makeNode("row", id: "r1", children: [Self.makeNode("text", text: "First")]),
+                Self.makeNode("row", id: "r2", children: [Self.makeNode("text", text: "Second")]),
+            ]),
+            Self.makeNode("section", children: [
+                Self.makeNode("section-actions", props: ["with": "tint red"], children: [
+                    Self.makeNode("button", text: "Clear", action: "clear"),
+                ]),
+                Self.makeNode("row", id: "r3", children: [Self.makeNode("text", text: "Third")]),
+            ]),
+        ])
+        let (listWin, listHost) = hostInWindow(NodeView(node: sectionedList, route: host.root, host: host).frame(height: 320), height: 320)
+        defer { listWin.orderOut(nil) }
+        XCTAssertNotNil(snapshotBitmap(listHost), "Sectioned list with section-actions must render cleanly")
+        XCTAssertLessThanOrEqual(actionDraws, 1, "section-actions must not be rendered as an extra body row")
+
+        // Page with safe-area-bar extracts it out of page content (rendered once via safeAreaBar, never doubled as a regular child).
+        let pageWithBars = Self.makeNode("screen", children: [
+            Self.makeNode("navigation", props: ["title": "Orders"], children: [
+                Self.makeNode("text", text: "Order #42"),
+                Self.makeNode("safe-area-bar", props: ["edge": "bottom", "alignment": "center", "spacing": "8"], children: [
+                    Self.makeNode("swift", text: "BarProbe"),
+                ]),
+                Self.makeNode("safe-area-bar", props: ["edge": "top", "alignment": "leading"], children: [
+                    Self.makeNode("text", text: "Top Strip"),
+                ]),
+                Self.makeNode("safe-area-bar", props: ["edge": "trailing", "alignment": "bottom", "spacing": "invalid"], children: [
+                    Self.makeNode("text", text: "Side"),
+                ]),
+                Self.makeNode("safe-area-bar", props: ["edge": "bottom"]),
+            ]),
+        ])
+        let (pageWin, pageHost) = hostInWindow(NodeView(node: pageWithBars, route: host.root, host: host, first: true), height: 400)
+        defer { pageWin.orderOut(nil) }
+        XCTAssertGreaterThan(pageHost.fittingSize.height, 0)
+        XCTAssertEqual(barDraws, 1, "safe-area-bar must render once through the bar modifier and never twice as regular page content")
+
+        // Single safe-area-bar path also renders cleanly.
+        let singleBarPage = Self.makeNode("screen", children: [
+            Self.makeNode("text", text: "Body"),
+            Self.makeNode("safe-area-bar", props: ["edge": "bottom", "alignment": "trailing", "spacing": "4"], children: [
+                Self.makeNode("text", text: "Footer Bar"),
+            ]),
+        ])
+        XCTAssertNotNil(render(NodeView(node: singleBarPage, route: host.root, host: host), height: 240))
+    }
+
+    private final class StateProbeBox {
+        var tokens: [UUID] = []
+        var appearCount = 0
+    }
+
+    private struct StatefulProbeView: View {
+        @State private var token = UUID()
+        let box: StateProbeBox
+
+        var body: some View {
+            let _ = record()
+            Text("Probe \(token.uuidString.prefix(4))")
+                .onAppear { box.appearCount += 1 }
+        }
+
+        private func record() {
+            if box.tokens.last != token {
+                box.tokens.append(token)
+            }
+        }
+    }
+
+    private final class DynamicNodeModel: ObservableObject {
+        @Published var node: Node
+        init(_ node: Node) { self.node = node }
+    }
+
+    private struct DynamicNodeHost: View {
+        @ObservedObject var model: DynamicNodeModel
+        let route: Route
+        let host: AppHost
+        var first = false
+
+        var body: some View {
+            NodeView(node: model.node, route: route, host: host, first: first)
+        }
+    }
+
+    @MainActor
+    private func pumpLayout(_ hosting: NSHostingView<AnyView>, rounds: Int = 3) {
+        for _ in 0..<rounds {
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            hosting.layoutSubtreeIfNeeded()
+        }
+    }
+
+    @MainActor
+    func testSafeAreaBarsPreservePageStateAcrossBarCountAndEdgeTransitions() throws {
+        let box = StateProbeBox()
+        var views = Screens()
+        views.register("PageStateProbe") { _, _ in StatefulProbeView(box: box) }
+        let host = makeHost(views: views)
+
+        func makePage(bars: [Node]) -> Node {
+            Self.makeNode("screen", children: [
+                Self.makeNode("navigation", props: ["title": "Orders"], children: [
+                    Self.makeNode("swift", text: "PageStateProbe"),
+                    Self.makeNode("text", text: "Order #42"),
+                ] + bars),
+            ])
+        }
+
+        let model = DynamicNodeModel(makePage(bars: []))
+        let (window, hosting) = hostInWindow(
+            DynamicNodeHost(model: model, route: host.root, host: host, first: true).frame(height: 400),
+            height: 400
+        )
+        defer { window.orderOut(nil) }
+        pumpLayout(hosting)
+
+        let initialToken = try XCTUnwrap(box.tokens.first, "page state probe should mount")
+        XCTAssertEqual(box.appearCount, 1)
+
+        // 0 -> 1 bar (bottom).
+        model.node = makePage(bars: [
+            Self.makeNode("safe-area-bar", id: "bar-1", props: ["edge": "bottom", "alignment": "center", "spacing": "8"], children: [
+                Self.makeNode("text", text: "Summary"),
+            ]),
+        ])
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "adding first safe-area-bar must preserve page @State")
+
+        // 1 -> 2 bars on same edge (stacked VStack).
+        model.node = makePage(bars: [
+            Self.makeNode("safe-area-bar", id: "bar-1", props: ["edge": "bottom", "alignment": "center", "spacing": "8"], children: [
+                Self.makeNode("text", text: "Summary"),
+            ]),
+            Self.makeNode("safe-area-bar", id: "bar-2", props: ["edge": "bottom", "alignment": "leading", "spacing": "4"], children: [
+                Self.makeNode("text", text: "Actions"),
+            ]),
+        ])
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "stacking multiple safe-area-bars must preserve page @State")
+
+        // Move bars to different edges (vertical -> horizontal & top).
+        model.node = makePage(bars: [
+            Self.makeNode("safe-area-bar", id: "bar-top", props: ["edge": "top", "alignment": "leading"], children: [
+                Self.makeNode("text", text: "Filter"),
+            ]),
+            Self.makeNode("safe-area-bar", id: "bar-lead", props: ["edge": "leading", "alignment": "top", "spacing": "6"], children: [
+                Self.makeNode("text", text: "Rail"),
+            ]),
+            Self.makeNode("safe-area-bar", id: "bar-trail-1", props: ["edge": "trailing", "alignment": "bottom"], children: [
+                Self.makeNode("text", text: "Side 1"),
+            ]),
+            Self.makeNode("safe-area-bar", id: "bar-trail-2", props: ["edge": "trailing", "alignment": "center"], children: [
+                Self.makeNode("text", text: "Side 2"),
+            ]),
+        ])
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "changing safe-area-bar edges/axes must preserve page @State")
+
+        // -> 0 bars again.
+        model.node = makePage(bars: [])
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "removing all safe-area-bars must preserve page @State")
+        XCTAssertEqual(box.appearCount, 1, "page child should never tear down and reappear during bar transitions")
+
+        // Empty SafeAreaBarsModifier must add zero height or width inset compared to plain content.
+        let plainContext = RenderContext(route: host.root, host: host, first: false, idle: false, styled: "", renderTheme: RenderTheme(.system), lineLimit: nil, dateEpoch: Moment.dayEpoch())
+        let plainBox = Text("Inset Check").frame(width: 120, height: 40)
+        let (baseWin, baseHost) = hostInWindow(plainBox, width: 200, height: 200)
+        defer { baseWin.orderOut(nil) }
+        let (modWin, modHost) = hostInWindow(plainBox.modifier(SafeAreaBarsModifier(bars: [], context: plainContext)), width: 200, height: 200)
+        defer { modWin.orderOut(nil) }
+        XCTAssertEqual(baseHost.fittingSize.width, modHost.fittingSize.width, accuracy: 0.5)
+        XCTAssertEqual(baseHost.fittingSize.height, modHost.fittingSize.height, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testSectionActionsPreserveSectionAndRowStateAcrossEmptyAndPopulatedToggles() throws {
+        let box = StateProbeBox()
+        var views = Screens()
+        views.register("SectionRowProbe") { _, _ in StatefulProbeView(box: box) }
+        let host = makeHost(views: views)
+
+        func makeList(actions: [Node]) -> Node {
+            Self.makeNode("list", children: [
+                Self.makeNode("section", id: "inbox-section", text: "Inbox", children: actions + [
+                    Self.makeNode("row", id: "probe-row", children: [
+                        Self.makeNode("swift", text: "SectionRowProbe"),
+                    ]),
+                    Self.makeNode("row", id: "second-row", children: [
+                        Self.makeNode("text", text: "Second"),
+                    ]),
+                ]),
+            ])
+        }
+
+        let model = DynamicNodeModel(makeList(actions: []))
+        let (window, hosting) = hostInWindow(
+            DynamicNodeHost(model: model, route: host.root, host: host).frame(height: 320),
+            height: 320
+        )
+        defer { window.orderOut(nil) }
+        pumpLayout(hosting)
+
+        let initialToken = try XCTUnwrap(box.tokens.first, "section row probe should mount")
+        XCTAssertEqual(box.appearCount, 1)
+
+        // Empty -> populated section_actions.
+        model.node = makeList(actions: [
+            Self.makeNode("section-actions", id: "sa-1", children: [
+                Self.makeNode("button", text: "Mark Read", action: "mark_read"),
+            ]),
+        ])
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "adding section-actions must preserve Section and row @State")
+
+        // Populated -> multiple action groups.
+        model.node = makeList(actions: [
+            Self.makeNode("section-actions", id: "sa-1", children: [
+                Self.makeNode("button", text: "Mark Read", action: "mark_read"),
+            ]),
+            Self.makeNode("section-actions", id: "sa-2", props: ["with": "tint red"], children: [
+                Self.makeNode("button", text: "Clear", action: "clear"),
+            ]),
+        ])
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "updating section-actions groups must preserve Section and row @State")
+
+        // Populated -> empty section-actions node -> absent.
+        model.node = makeList(actions: [Self.makeNode("section-actions", id: "sa-empty")])
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "emptying section-actions must preserve Section and row @State")
+
+        model.node = makeList(actions: [])
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "removing section-actions must preserve Section and row @State")
+        XCTAssertEqual(box.appearCount, 1, "row inside Section should never tear down and reappear")
+    }
     #endif
+
+    // MARK: - SectionNodeView & SafeAreaBarSpec
+
+    func testSectionNodeViewSplitExtractsActionsAndPreservesFastPath() {
+        let row1 = Self.makeNode("row", id: "r1", children: [Self.makeNode("text", text: "One")])
+        let row2 = Self.makeNode("row", id: "r2", children: [Self.makeNode("text", text: "Two")])
+
+        let plain = SectionNodeView.split([row1, row2])
+        XCTAssertEqual(plain.body, [row1, row2])
+        XCTAssertTrue(plain.actionGroups.isEmpty)
+
+        let emptyActions = Self.makeNode("section-actions")
+        let populatedActions = Self.makeNode("section-actions", children: [
+            Self.makeNode("button", text: "Edit", action: "edit"),
+        ])
+        let moreActions = Self.makeNode("section-actions", children: [
+            Self.makeNode("button", text: "Add", action: "add"),
+        ])
+        let mixed = SectionNodeView.split([emptyActions, row1, populatedActions, row2, moreActions])
+        XCTAssertEqual(mixed.body, [row1, row2])
+        XCTAssertEqual(mixed.actionGroups, [populatedActions, moreActions])
+    }
+
+    func testSafeAreaBarSpecParsesEdgesAlignmentsSpacingAndInvalidFallbacks() {
+        let defaultSpec = SafeAreaBarSpec.parse(edge: "", alignment: "", spacing: "")
+        XCTAssertEqual(defaultSpec, SafeAreaBarSpec(placement: .vertical(.bottom, .center), spacing: nil))
+
+        let topLeading = SafeAreaBarSpec.parse(edge: "top", alignment: "leading", spacing: "12.5")
+        XCTAssertEqual(topLeading, SafeAreaBarSpec(placement: .vertical(.top, .leading), spacing: 12.5))
+
+        let bottomTrailingZero = SafeAreaBarSpec.parse(edge: "BOTTOM", alignment: "TRAILING", spacing: "0")
+        XCTAssertEqual(bottomTrailingZero, SafeAreaBarSpec(placement: .vertical(.bottom, .trailing), spacing: 0))
+
+        let leadingTop = SafeAreaBarSpec.parse(edge: "leading", alignment: "top", spacing: "6")
+        XCTAssertEqual(leadingTop, SafeAreaBarSpec(placement: .horizontal(.leading, .top), spacing: 6))
+
+        let trailingBottom = SafeAreaBarSpec.parse(edge: "trailing", alignment: "bottom", spacing: "4")
+        XCTAssertEqual(trailingBottom, SafeAreaBarSpec(placement: .horizontal(.trailing, .bottom), spacing: 4))
+
+        let baseline = SafeAreaBarSpec.parse(edge: "leading", alignment: "first-text-baseline", spacing: "")
+        XCTAssertEqual(baseline, SafeAreaBarSpec(placement: .horizontal(.leading, .firstTextBaseline), spacing: nil))
+
+        // Invalid edge, alignment, and spacing values fall back cleanly without trapping.
+        for badSpacing in ["", " ", "-5", "nan", "inf", "abc"] {
+            let spec = SafeAreaBarSpec.parse(edge: "unknown", alignment: "bogus", spacing: badSpacing)
+            XCTAssertEqual(spec, SafeAreaBarSpec(placement: .vertical(.bottom, .center), spacing: nil))
+        }
+
+        XCTAssertTrue(SafeAreaBarSpec.isHorizontalEdge("leading"))
+        XCTAssertTrue(SafeAreaBarSpec.isHorizontalEdge("TRAILING"))
+        XCTAssertFalse(SafeAreaBarSpec.isHorizontalEdge("top"))
+        XCTAssertFalse(SafeAreaBarSpec.isHorizontalEdge("bottom"))
+        XCTAssertFalse(SafeAreaBarSpec.isHorizontalEdge(""))
+
+        // SplitNavigation.isRoot ignores safe-area-bar chrome just like bottom/toolbar/search-bar.
+        let splitScreen = Self.makeNode("screen", children: [
+            Self.makeNode("split-navigation", children: [
+                Self.makeNode("split-sidebar"),
+                Self.makeNode("split-detail"),
+            ]),
+            Self.makeNode("safe-area-bar", props: ["edge": "bottom"], children: [Self.makeNode("text", text: "Bar")]),
+        ])
+        XCTAssertTrue(SplitNavigation.isRoot(splitScreen))
+    }
+
+    func testSafeAreaBarBucketsPartitionsAllFourEdgesAndSkipsEmptyBars() {
+        let topBar = Self.makeNode("safe-area-bar", id: "top", props: ["edge": "top", "alignment": "leading", "spacing": "6"], children: [Self.makeNode("text", text: "Top")])
+        let bottomDefault = Self.makeNode("safe-area-bar", id: "b1", children: [Self.makeNode("text", text: "Bottom 1")])
+        let bottomExplicit = Self.makeNode("safe-area-bar", id: "b2", props: ["edge": "bottom", "alignment": "trailing", "spacing": "0"], children: [Self.makeNode("text", text: "Bottom 2")])
+        let leadingBar = Self.makeNode("safe-area-bar", id: "lead", props: ["edge": "leading", "alignment": "top"], children: [Self.makeNode("text", text: "Lead")])
+        let trailingBar = Self.makeNode("safe-area-bar", id: "trail", props: ["edge": "trailing", "alignment": "bottom", "spacing": "4"], children: [Self.makeNode("text", text: "Trail")])
+        let emptyBar = Self.makeNode("safe-area-bar", id: "empty", props: ["edge": "top"])
+
+        let buckets = SafeAreaBarBuckets.partition([topBar, bottomDefault, emptyBar, leadingBar, bottomExplicit, trailingBar])
+        XCTAssertEqual(buckets.top.map(\.node), [topBar])
+        XCTAssertEqual(buckets.top.map(\.spec), [SafeAreaBarSpec(placement: .vertical(.top, .leading), spacing: 6)])
+        XCTAssertEqual(buckets.bottom.map(\.node), [bottomDefault, bottomExplicit])
+        XCTAssertEqual(buckets.leading.map(\.node), [leadingBar])
+        XCTAssertEqual(buckets.trailing.map(\.node), [trailingBar])
+        XCTAssertEqual(buckets.trailing.map(\.spec), [SafeAreaBarSpec(placement: .horizontal(.trailing, .bottom), spacing: 4)])
+    }
 }

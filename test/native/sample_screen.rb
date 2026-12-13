@@ -58,6 +58,7 @@ class LettersScreen < InstantRecord::Native::Screen
           end
         end
         section do
+          section_actions { button "Mark Read", action: "mark_read" }
           text "#{@box.letters.size} letters", tone: "secondary"
         end
         more "older:letters", query: "type=Letter&before_id=" + @box.letters.last.id unless @box.letters.empty?
@@ -112,6 +113,13 @@ class LettersScreen < InstantRecord::Native::Screen
           split_sidebar { text "Sidebar" }
           split_content { text "Middle" }
           split_detail { text "Detail" }
+        end
+        tab_view "tab" do
+          tab_sidebar_header { text "Mailboxes" }
+          tab_sidebar_footer { text "Synced" }
+          tab_sidebar_bottom_bar { button "Settings", action: "settings" }
+          tab_bottom_accessory { text "Now Playing" }
+          tab("Inbox", value: "inbox", image: "inbox") { text "Inbox" }
         end
         first_that_fits { text "Wide" }
         control_group { button "One", action: "one" }
@@ -211,6 +219,9 @@ class LettersScreen < InstantRecord::Native::Screen
         field "body", label: "Reply", value: param("box"), multiline: true
         field "subject"
         button "Send", action: "rename", image: "send"
+      end
+      safe_area_bar(edge: "bottom", alignment: "center", spacing: "8") do
+        text "Ready"
       end
       toolbar do
         button "New", action: "compose", image: "square.and.pencil"
