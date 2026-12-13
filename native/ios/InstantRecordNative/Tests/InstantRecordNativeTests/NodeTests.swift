@@ -330,6 +330,63 @@ final class NodeTests: XCTestCase {
         XCTAssertEqual(Node.positionalID(64), "#64")
     }
 
+    func testEscapedWithPropsCacheMatchesJSONDecoderAndRejectsMalformedVariants() throws {
+        // Large payload (>= 256 bytes) exercising both single-key `{"with":"..."}` props caching
+        // and multi-key escaped `"with"` string caching across repeated rows.
+        let withA = "font headline\\ncolor ink\\nlines 1"
+        let withB = "font caption2\\nbold\\ncolor white\\npadding-x 6\\npadding-y 2\\nbackground tint\\ncorner 6"
+        let withMultiKey = "padding 10\\nbackground surface\\ncorner 12\\nbadge 1"
+        let withUnicode = "font body\\nlabel caf\\u00e9 \\uD83D\\uDE00 \\\"quoted\\\" \\\\slash"
+        let rows = (0..<12).map { n -> String in
+            let style = n.isMultiple(of: 2) ? withA : withB
+            let multiProps = n.isMultiple(of: 3)
+                ? "{\"with\":\"\(style)\",\"tone\":\"secondary\"}"
+                : "{\"link\":\"thread\",\"with\":\"\(withMultiKey)\"}"
+            return """
+            {"kind":"row","id":"r\(n)","text":"","action":"","params":{"id":"\(n)"},"args":{},"props":\(multiProps),"children":[\
+            {"kind":"text","id":"","text":"Title \(n)","action":"","params":{},"args":{},"props":{"with":"\(style)"},"children":[]},\
+            {"kind":"text","id":"","text":"Note \(n)","action":"","params":{},"args":{},"props":{"with":"\(withUnicode)"},"children":[]}]}
+            """
+        }
+        let payload = "{\"kind\":\"stack\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(rows.joined(separator: ","))]}"
+        XCTAssertGreaterThan(payload.utf8.count, 512)
+
+        let fast = try Node(json: payload)
+        let standard = try JSONDecoder().decode(Node.self, from: Data(payload.utf8))
+        XCTAssertEqual(fast, standard)
+        XCTAssertEqual(fast.children[0].children[0].prop("with"), "font headline\ncolor ink\nlines 1")
+        XCTAssertEqual(fast.children[1].children[0].prop("with"), "font caption2\nbold\ncolor white\npadding-x 6\npadding-y 2\nbackground tint\ncorner 6")
+        XCTAssertEqual(fast.children[0].children[1].prop("with"), "font body\nlabel café 😀 \"quoted\" \\slash")
+        XCTAssertEqual(fast.children[0].prop("tone"), "secondary")
+        XCTAssertEqual(fast.children[1].prop("link"), "thread")
+
+        // Repeated valid cached `with` props followed by invalid escapes, control bytes, or invalid UTF-8
+        // must still be strictly rejected even when prefix, suffix, and length match a cached entry.
+        let validPrefixNode = #"{"kind":"text","id":"ok","text":"Padding text to ensure payload exceeds 256 bytes easily for cache activation","action":"","params":{},"args":{},"props":{"with":"font headline\ncolor ink\nlines 1"},"children":[]}"#
+        let invalidWithValues: [(String, [UInt8])] = [
+            ("bad escape \\x", Array(#"font headline\xcolor ink\nlines 1"#.utf8)),
+            ("lone high surrogate", Array(#"font headline\uD800color\nlines 1"#.utf8)),
+            ("lone low surrogate", Array(#"font headline\uDC00color\nlines 1"#.utf8)),
+            ("raw newline control char", Array("font headline\ncolor ink\\nlines 1".utf8)),
+            ("invalid UTF-8 0xFF", Array("font headline\\n".utf8) + [0xFF] + Array("color ink\\nlines 1".utf8)),
+            ("overlong UTF-8", Array("font headline\\n".utf8) + [0xC0, 0xAF] + Array("color ink".utf8)),
+            ("trailing lone backslash", Array(#"font headline\ncolor ink\"#.utf8)),
+        ]
+        for (label, rawBytes) in invalidWithValues {
+            let badSingleKey = Data("{\"kind\":\"stack\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(validPrefixNode),{\"kind\":\"text\",\"id\":\"bad\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{\"with\":\"".utf8)
+                + Data(rawBytes)
+                + Data("\"},\"children\":[]}]}".utf8)
+            XCTAssertThrowsError(try Node(jsonData: badSingleKey), "Single-key withPropsCache must reject \(label)")
+            XCTAssertThrowsError(try JSONDecoder().decode(Node.self, from: badSingleKey), "JSONDecoder must reject \(label)")
+
+            let badMultiKey = Data("{\"kind\":\"stack\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(validPrefixNode),{\"kind\":\"text\",\"id\":\"bad\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{\"link\":\"thread\",\"with\":\"".utf8)
+                + Data(rawBytes)
+                + Data("\"},\"children\":[]}]}".utf8)
+            XCTAssertThrowsError(try Node(jsonData: badMultiKey), "Escaped stringCache must reject \(label)")
+            XCTAssertThrowsError(try JSONDecoder().decode(Node.self, from: badMultiKey), "JSONDecoder must reject \(label)")
+        }
+    }
+
     #if os(macOS)
     @MainActor
     private func allSubviews(of view: NSView) -> [NSView] {
