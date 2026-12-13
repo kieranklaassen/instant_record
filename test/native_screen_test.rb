@@ -890,6 +890,38 @@ class NativeScreenTest < ActiveSupport::TestCase
     InstantRecord::Native::Vocabulary.unwatch
   end
 
+  test "on-change, focused, default-focus, drop-destination and on-continuous-hover build valid nodes" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        local_value "active_field", ""
+        local_value "filter", "all"
+        field("email", label: "Email")
+          .styled("focused", "active_field=email")
+          .styled("default-focus", "active_field=email")
+        field("note", label: "Note")
+          .styled("focused", "note_focused")
+          .styled("default-focus")
+        text("Drop target")
+          .styled("on-change", "filter filter_changed")
+          .styled("on-change", "active_field; focus_changed")
+          .styled("drop-destination", "dropped")
+          .styled("on-continuous-hover", "pointer_moved")
+      end
+    end
+
+    email_field, note_field, target = screen.new.render.children
+
+    assert_empty told
+    assert_equal "focused active_field=email\ndefault-focus active_field=email", email_field.props["with"]
+    assert_equal "focused note_focused\ndefault-focus", note_field.props["with"]
+    assert_equal "on-change filter filter_changed\non-change active_field; focus_changed\ndrop-destination dropped\non-continuous-hover pointer_moved", target.props["with"]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
+
   test "Node#json and Node.quote handle empty, plain, escaped, C0 control and multi-byte UTF-8 strings" do
     c0_all = (0..0x1f).map(&:chr).join
     plain = "Plain ASCII 123 / <> & 'ok'"

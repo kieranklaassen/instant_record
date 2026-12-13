@@ -6,8 +6,8 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 69 | 315 | 15 | from Ruby or a page now |
-| view | 9 | 68 | 31 | write it in SwiftUI and register the view |
+| covered | 69 | 320 | 15 | from Ruby or a page now |
+| view | 9 | 63 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
@@ -188,6 +188,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `copyable` | `styled copyable` |
 | `datePickerStyle` | `styled date-picker-style` |
 | `defaultAdaptableTabBarPlacement` | `styled default-adaptable-tab-bar-placement` |
+| `defaultFocus` | `styled default-focus` |
 | `defaultHoverEffect` | `styled default-hover-effect` |
 | `defaultScrollAnchor` | `styled anchor` |
 | `defaultTabBarPlacement` | `styled default-tab-bar-placement` |
@@ -199,6 +200,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `disclosureGroupStyle` | `styled disclosure-group-style` |
 | `draggable` | `styled draggable` |
 | `drawingGroup` | `styled drawing-group` |
+| `dropDestination` | `styled drop-destination` |
 | `dynamicTypeSize` | `styled type-size` |
 | `fileDialogBrowserOptions` | `styled file-dialog-browser-options` |
 | `fileDialogConfirmationLabel` | `styled file-dialog-confirmation-label` |
@@ -210,6 +212,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `fixedSize` | `styled fixed` |
 | `flipsForRightToLeftLayoutDirection` | `styled flips-for-right-to-left-layout-direction` |
 | `focusable` | `styled focusable` |
+| `focused` | `styled focused` |
 | `focusEffectDisabled` | `styled focus-effect-disabled` |
 | `font` | `styled font`, `styled face` |
 | `fontDesign` | `styled design` |
@@ -298,7 +301,9 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `navigationTransition` | `styled opens` |
 | `offset` | `styled offset-x`, `styled offset-y` |
 | `onAppear` | `styled on-appear` |
+| `onChange` | `styled on-change` |
 | `onContinueUserActivity` | `styled on-continue-user-activity` |
+| `onContinuousHover` | `styled on-continuous-hover` |
 | `onDisappear` | `styled on-disappear` |
 | `onHover` | `styled on-hover` |
 | `onKeyPress` | `styled on-key-press` |
@@ -438,11 +443,10 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 
 | | Why |
 |---|---|
-| `dropDestination` | `styled draggable` gives, and nothing in Ruby takes |
 | `environment` | `styled scheme` sets the colour scheme, and nothing else can be set from Ruby |
 | `scrollInputBehavior` | every ScrollInputKind is watchOS- or visionOS-only |
 
-`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityDefaultFocus`, `accessibilityFocused`, `accessibilityLinkedGroup`, `accessibilityRepresentation`, `accessibilityRotor`, `accessibilityRotorEntry`, `accessibilityScrollAction`, `alignmentGuide`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `contentToolbar`, `coordinateSpace`, `cuttable`, `defaultFocus`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `findNavigator`, `focused`, `glassEffectUnion`, `handlesExternalEvents`, `highPriorityGesture`, `layerEffect`, `onChange`, `onContinuousHover`, `onDrag`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onGeometryChange`, `onHingeChange`, `onInteractiveResizeChange`, `onPencilDoubleTap`, `onPencilSqueeze`, `onScrollGeometryChange`, `onScrollPhaseChange`, `onScrollTargetVisibilityChange`, `onScrollVisibilityChange`, `pasteDestination`, `projectionEffect`, `reorderContainer`, `safeAreaBar`, `sceneAccessory`, `searchFocused`, `searchScopes`, `searchSelection`, `sectionActions`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `textRenderer`, `toolbarOverflowMenu`
+`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityDefaultFocus`, `accessibilityFocused`, `accessibilityLinkedGroup`, `accessibilityRepresentation`, `accessibilityRotor`, `accessibilityRotorEntry`, `accessibilityScrollAction`, `alignmentGuide`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `contentToolbar`, `coordinateSpace`, `cuttable`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `findNavigator`, `glassEffectUnion`, `handlesExternalEvents`, `highPriorityGesture`, `layerEffect`, `onDrag`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onGeometryChange`, `onHingeChange`, `onInteractiveResizeChange`, `onPencilDoubleTap`, `onPencilSqueeze`, `onScrollGeometryChange`, `onScrollPhaseChange`, `onScrollTargetVisibilityChange`, `onScrollVisibilityChange`, `pasteDestination`, `projectionEffect`, `reorderContainer`, `safeAreaBar`, `sceneAccessory`, `searchFocused`, `searchScopes`, `searchSelection`, `sectionActions`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `textRenderer`, `toolbarOverflowMenu`
 
 ### Modifiers: internal
 

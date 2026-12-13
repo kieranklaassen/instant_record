@@ -264,7 +264,7 @@ struct Moving: ViewModifier {
     }
 
     private func moved(_ content: AnyView) -> AnyView {
-        var view = AnyView(content.modifier(Modified(list: plain, act: { host.perform($0, args: node.args, on: route) }, node: node)))
+        var view = AnyView(content.modifier(Modified(list: plain, act: { host.perform($0, args: node.args, on: route) }, node: node, route: route, host: host)))
         for (name, value) in list {
             switch name {
             case "content": view = AnyView(view.contentTransition(change(value)))

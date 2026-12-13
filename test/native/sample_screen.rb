@@ -127,8 +127,8 @@ class LettersScreen < InstantRecord::Native::Screen
         signature_pad "sign"
         settings_form { secure_field "pin" }
         copy_button "Copy", "text"
-        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("transform", "1 0 0 1 4 0").styled("on-appear", "appeared").styled("on-disappear", "disappeared").styled("on-task", "load_once").styled("on-task", "v1; refresh_item").styled("on-hover", "hover_in; hover_out").styled("on-key-press", "return activate")
-        field("mail").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send").styled("dismiss-keyboard", "interactively")
+        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("drop-destination", "dropped").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("transform", "1 0 0 1 4 0").styled("on-appear", "appeared").styled("on-disappear", "disappeared").styled("on-task", "load_once").styled("on-task", "v1; refresh_item").styled("on-change", "open open_changed").styled("on-change", "page; page_changed").styled("on-hover", "hover_in; hover_out").styled("on-continuous-hover", "pointer_moved").styled("on-key-press", "return activate")
+        field("mail").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send").styled("dismiss-keyboard", "interactively").styled("focused", "focus_field=mail").styled("default-focus", "focus_field=mail")
         button("Save", action: "save").styled("shortcut", "s")
         scroll("vertical", to: "last") { text("Last").keyed("last") }.styled("anchor", "bottom").styled("subtitle", "3 letters")
         local_value "open", "false"

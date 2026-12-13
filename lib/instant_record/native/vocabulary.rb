@@ -69,6 +69,9 @@ module InstantRecord
         hover: "an action's name, two with `;` between for enter and leave, or `$` and a local's name",
         key_press: "a key (one character or `#{KEY_PRESS_KEYS.join("`, `")}`) and an action's name",
         task: "an action's name, or an id and an action with `;` between",
+        on_change: "a local's name and an action's name, with a space or `;` between",
+        focus: "a local's name, or a local's name and value with `=` between",
+        default_focus: "`true`, `false`, a local's name, or a local's name and value with `=` between",
         gesture: "written by the `on_` methods",
         given: "values in order, with `-` for Swift's own",
         words: "one of"
@@ -142,6 +145,9 @@ module InstantRecord
         when :hover then hover?(value)
         when :key_press then key_press?(value)
         when :task then task?(value)
+        when :on_change then on_change?(value)
+        when :focus then focus?(value)
+        when :default_focus then default_focus?(value)
         when :given then given?(style.values, value)
         end
       end
@@ -296,6 +302,43 @@ module InstantRecord
         parts.size <= 2 && parts.all? { |one| !one.strip.empty? }
       end
 
+      def on_change?(value)
+        return false if value.empty? || value.strip != value
+
+        if value.include?(";")
+          parts = value.split(";", -1)
+          return false unless parts.size == 2
+
+          local = parts[0].strip
+          action = parts[1].strip
+        else
+          local, action = value.split(" ", 2)
+          return false if local.nil? || action.nil?
+
+          action = action.strip
+        end
+        !local.empty? && !local.match?(/\s/) && !action.empty?
+      end
+
+      def focus?(value)
+        return false if value.empty? || value.strip != value
+
+        if value.include?("=")
+          local, match_value = value.split("=", 2)
+          local = local.strip
+          match_value = match_value.strip
+          !local.empty? && !local.match?(/\s/) && !match_value.empty?
+        else
+          !value.match?(/\s/)
+        end
+      end
+
+      def default_focus?(value)
+        return false if value.empty? || value.strip != value
+
+        %w[true false].include?(value) || focus?(value)
+      end
+
       def web_url?(value)
         require "uri"
         return false if value.empty? || value.strip != value
@@ -432,8 +475,12 @@ module InstantRecord
 
         add.call "Behaviour", :action, "tap long-press on-appear on-disappear on-rename"
         add.call "Behaviour", :task, "on-task"
+        add.call "Behaviour", :on_change, "on-change"
         add.call "Behaviour", :hover, "on-hover"
+        add.call "Behaviour", :action, "on-continuous-hover", says: "tracks pointer movement and exit over the view"
         add.call "Behaviour", :key_press, "on-key-press"
+        add.call "Behaviour", :focus, "focused"
+        add.call "Behaviour", :default_focus, "default-focus", optional: true
         add.call "Behaviour", :words, "button", words: "prominent bordered plain glass glass-prominent", usual: "borderless", says: "`glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before)"
         add.call "Behaviour", :words, "size", words: "mini small large extraLarge", usual: "regular"
         add.call "Behaviour", :flag, "disabled hidden"
@@ -487,6 +534,7 @@ module InstantRecord
         add.call "Other", :text, "copyable", says: "from iOS 27 (macOS 13)"
         add.call "Other", :text, "dialog-icon", optional: true, says: "on `alert` or `confirm`, an icon name or SF Symbol"
         add.call "Other", :text, "draggable"
+        add.call "Other", :action, "drop-destination", says: "accepts dropped text (pairs with `draggable`)"
         add.call "Other", :web_url, "navigation-document", says: "on `navigation`, the document URL for sharing and drag-and-drop"
         add.call "Other", :user_activity, "user-activity", says: "advertises an `NSUserActivity` for Handoff while on show"
         add.call "Other", :continue_user_activity, "on-continue-user-activity", says: "handles an incoming Handoff or Spotlight `NSUserActivity`"

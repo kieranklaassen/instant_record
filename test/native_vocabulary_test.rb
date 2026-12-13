@@ -31,6 +31,9 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     hover: ["preview", "hover_in; hover_out", "local:set hovered true; local:set hovered false", "$hovered"],
     key_press: ["return send", "escape cancel", "space local:toggle playing", "up move_up", "j next_item", "/ focus_search"],
     task: ["load", "local:set loaded true", "v1; refresh", "item-2; local:toggle ready"],
+    on_change: ["filter filter_changed", "filter local:set dirty true", "page; page_changed", "page; local:toggle dirty"],
+    focus: ["email_focus", "active=email", "active=first name", "active = email"],
+    default_focus: ["", "true", "false", "email_focus", "active=email", "active=first name"],
     none: [""]
   }.freeze
   BAD = {
@@ -53,6 +56,9 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     hover: ["", "   ", "$", "$a b", "$a;b", "; leave", "enter;", "enter;   ", "a; b; c", " preview", "preview "],
     key_press: ["", "   ", "return", "return   ", "enter send", "ab send", " return send", "return send ", "\x01 send"],
     task: ["", "   ", "; load", "v1;", "v1;   ", "a; b; c", " load", "load "],
+    on_change: ["", "   ", "filter", "filter   ", "; act", "filter;", "filter;   ", "two words; act", "a; b; c", " filter act", "filter act "],
+    focus: ["", "   ", "two words", "=email", "active=", "active=   ", "two words=email", " email", "email "],
+    default_focus: ["   ", "two words", "=email", "active=", "active=   ", "two words=email", " true", "true "],
     none: ["x"]
   }.freeze
 
@@ -278,6 +284,52 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert Vocabulary.problem("on-task", "load ")
 
     assert_includes Vocabulary.table, "| `on-task` | an action's name, or an id and an action with `;` between |"
+  end
+
+  test "on-change, focused, default-focus, drop-destination and on-continuous-hover are checked by the vocabulary" do
+    assert_nil Vocabulary.problem("on-change", "query search_changed")
+    assert_nil Vocabulary.problem("on-change", "query local:set dirty true")
+    assert_nil Vocabulary.problem("on-change", "page; page_changed")
+    assert_nil Vocabulary.problem("on-change", "page; local:toggle dirty")
+    assert Vocabulary.problem("on-change", "")
+    assert Vocabulary.problem("on-change", "query")
+    assert Vocabulary.problem("on-change", "; act")
+    assert Vocabulary.problem("on-change", "query;")
+    assert Vocabulary.problem("on-change", "two words; act")
+    assert Vocabulary.problem("on-change", "a; b; c")
+
+    assert_nil Vocabulary.problem("focused", "email_focus")
+    assert_nil Vocabulary.problem("focused", "active=email")
+    assert_nil Vocabulary.problem("focused", "active=first name")
+    assert Vocabulary.problem("focused", "")
+    assert Vocabulary.problem("focused", "two words")
+    assert Vocabulary.problem("focused", "=email")
+    assert Vocabulary.problem("focused", "active=")
+    assert Vocabulary.problem("focused", "two words=email")
+
+    assert_nil Vocabulary.problem("default-focus")
+    assert_nil Vocabulary.problem("default-focus", "")
+    assert_nil Vocabulary.problem("default-focus", "true")
+    assert_nil Vocabulary.problem("default-focus", "false")
+    assert_nil Vocabulary.problem("default-focus", "email_focus")
+    assert_nil Vocabulary.problem("default-focus", "active=email")
+    assert Vocabulary.problem("default-focus", "   ")
+    assert Vocabulary.problem("default-focus", "two words")
+    assert Vocabulary.problem("default-focus", "active=")
+
+    %w[drop-destination on-continuous-hover].each do |style|
+      assert_nil Vocabulary.problem(style, "handled")
+      assert_nil Vocabulary.problem(style, "local:set active true")
+      assert Vocabulary.problem(style, "")
+      assert Vocabulary.problem(style, "   ")
+    end
+
+    table = Vocabulary.table
+    assert_includes table, "| `on-change` | a local's name and an action's name, with a space or `;` between |"
+    assert_includes table, "| `focused` | a local's name, or a local's name and value with `=` between |"
+    assert_includes table, "| `default-focus` | `true`, `false`, a local's name, or a local's name and value with `=` between, or nothing |"
+    assert_includes table, "| `drop-destination` | accepts dropped text (pairs with `draggable`): an action's name |"
+    assert_includes table, "| `on-continuous-hover` | tracks pointer movement and exit over the view: an action's name |"
   end
 
   test "the table and the Swift hold the same names" do

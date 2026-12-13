@@ -93,9 +93,14 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `anchor` | where what scrolls starts: `top`, `bottom`, `leading`, `trailing` |
 | `dismiss-keyboard` | `interactively`, `immediately`, `never` |
 | `draggable` | the text a drag carries |
+| `drop-destination` | an action performed when dragged text is dropped onto the view (passes `text`, JSON `items`, `count`, `x`, `y` in `values`) |
 | `on-appear`, `on-disappear`, `on-rename` | an action performed when the view appears, disappears, or a `rename_button` fires |
 | `on-task` | an action performed as a SwiftUI `.task`, or `<id>; <action>` to re-run when the id changes |
+| `on-change` | `<local> <action>` or `<local>; <action>` to observe a local value and run an action when it changes (passes `<local>`, `value`, `old` in `values`) |
 | `on-hover` | an action on pointer enter, two separated by `;` for enter and leave, or `$local` to track hover state in a local |
+| `on-continuous-hover` | an action performed on continuous pointer hover updates (`phase` = `active` with `x`/`y`, or `ended`) |
+| `focused` | `<local>` (`"true"`/`"false"`) or `<local>=<value>` for two-way focus binding with local state |
+| `default-focus` | nothing, `true`, `false`, `<local>`, or `<local>=<value>` to set default focus (and optionally sync with local state) |
 | `on-key-press` | a key (`return`, `escape`, `space`, `tab`, `delete`, `up`, `down`, `left`, `right`, or one character) and an action (pair with `styled("focusable", "true automatic")` on non-interactive views) |
 | `input-labels` | comma-separated spoken names for Voice Control |
 | `custom-content` | `Label: Value` detail VoiceOver reads on demand |
