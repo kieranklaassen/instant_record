@@ -412,7 +412,9 @@ struct PageNodeView: View {
         let searchBar = node.children(of: "search-bar").last
         let page = Group {
             if content.allSatisfy({ Self.isFullBleed($0.node) }) {
-                each(content)
+                // A pushed screen is drawn on the system's background, black in
+                // the dark. A list paints the page itself; a scroll does not.
+                each(content).background { theme.page?.ignoresSafeArea() }
             } else {
                 VStack(alignment: .leading, spacing: 8) { each(content) }
                     .padding()
@@ -474,8 +476,14 @@ private struct BottomBarView: View {
             (host.typed[context.route]?[$0.prop("name")] ?? $0.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         let childContext = context.withIdle(blank)
+        // A field that grows tells no baseline, so the bar lines up bottoms. A
+        // button as far in from the bottom as the field's words sits on their
+        // last line, and not under them.
         HStack(alignment: .bottom, spacing: 10) {
-            ForEach(KeyedIndices(nodes: under)) { NodeBodyView(node: under[$0.index], context: childContext) }
+            ForEach(KeyedIndices(nodes: under)) {
+                let one = under[$0.index]
+                NodeBodyView(node: one, context: childContext).padding(.vertical, fields.isEmpty || one.kind == "field" ? 0 : 8)
+            }
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
