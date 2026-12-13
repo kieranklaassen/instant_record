@@ -764,12 +764,19 @@ public final class AppHost: ObservableObject {
     /// screen that was just pushed there is told it opened.
     func visited(_ routes: [Route], in stack: ObjectIdentifier, opening: Bool = true) {
         let before = guests[stack] ?? []
-        guard routes != before else { return }
+        let opened = opening && routes.count == before.count + 1 && Array(routes.dropLast()) == before ? routes.last : nil
+        visited(routes, in: stack, openingRoute: opened)
+    }
+
+    /// Updates `stack`'s guest routes atomically and tells `openingRoute` it
+    /// opened when non-nil (for root presentation or in-place route replacement).
+    func visited(_ routes: [Route], in stack: ObjectIdentifier, openingRoute: Route?) {
+        let before = guests[stack] ?? []
+        guard routes != before || openingRoute != nil else { return }
         let previousShowing = showing
         guests[stack] = routes.isEmpty ? nil : routes
-        let opened = opening && routes.count == before.count + 1 && Array(routes.dropLast()) == before ? routes.last : nil
-        if let opened { tellOpened(opened) }
-        if opened != nil || showing != previousShowing { show() }
+        if let openingRoute { tellOpened(openingRoute) }
+        if openingRoute != nil || showing != previousShowing { show() }
     }
 
     private func tellOpened(_ route: Route) {
