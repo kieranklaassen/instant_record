@@ -371,6 +371,19 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Someone else is asking from now on: a person signed in, or out. The
+    /// stream that is open was asked for as the last one, so it is asked for
+    /// again, and the app syncs. Call it once `prepare` gives what the new one
+    /// sends.
+    public func askerChanged() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.askerChanged() }
+            return
+        }
+        follow()
+        schedule.request()
+    }
+
     /// A pull on a list: sync now, and return when that pass has ended and
     /// the screens have been drawn again.
     @MainActor
@@ -1089,7 +1102,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             self.run(store) { outcome in
                 self.ended(outcome)
                 // A tap between the fetch and the hand-over changed what the
-                // app wanted to send. It goes out with a pass of its own.
+                // app wanted to send, or the server reset the database, which
+                // then starts over. Either goes out with a pass of its own.
                 if outcome.outdated { DispatchQueue.main.async { self.schedule.request() } }
             }
         }
@@ -1112,8 +1126,11 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     func feed(_ event: String, from store: Store) async {
         await onThread {
             guard self.databaseState == .open(store) else { return }
-            if self.engine.call("stream", event) == nil { self.report() }
+            let heard = self.engine.call("stream", event)
+            if heard == nil { self.report() }
             if self.recordsChanged() { self.draw(recordsChanged: true) }
+            // The event reset the database, which now starts over.
+            if heard?.hasSuffix(" bootstrap=needed") == true { DispatchQueue.main.async { self.schedule.request() } }
         }
     }
 
@@ -1150,7 +1167,9 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         let needsBootstrap = plan["bootstrap"] as? Bool == true
         let planFingerprint = (plan["fingerprint"] as? String) ?? ""
         let fingerprint = planFingerprint.isEmpty ? shellFingerprint : planFingerprint
-        var shell = allowShell && needsBootstrap && push.isEmpty && !fingerprint.isEmpty
+        // A file that was reset starts over in place: what else it holds stays.
+        let wasReset = plan["reset"] as? Bool == true
+        var shell = allowShell && needsBootstrap && !wasReset && push.isEmpty && !fingerprint.isEmpty
         #if DEBUG
         // It would be a file of the phone's, and the database is on the Mac.
         if developing { shell = false }
@@ -1205,7 +1224,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
                 let state = self.position()
                 outcome.pending = Int(state["pending"] ?? "") ?? 0
                 outcome.nextRelease = Self.releaseDelay(from: state)
-                outcome.outdated = self.unanswered && !outcome.offline
+                let reset = !needsBootstrap && synced != nil && state["bootstrap"] == "needed"
+                outcome.outdated = (self.unanswered && !outcome.offline) || reset
                 outcome.ok = synced != nil && !outcome.offline && outcome.error == nil
                 then(outcome)
             }

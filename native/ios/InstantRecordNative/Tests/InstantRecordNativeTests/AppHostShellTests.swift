@@ -57,6 +57,7 @@ final class AppHostShellTests: XCTestCase {
         reachability: ManualReachability = ManualReachability(),
         fetched: LockedArray<String>? = nil,
         offline: LockedFlag? = nil,
+        resets: LockedFlag? = nil,
         grantCursor: Int = 42,
         grantIdentity: String = "id-ada"
     ) -> AppHost {
@@ -88,6 +89,10 @@ final class AppHostShellTests: XCTestCase {
                 }
                 if line.contains("/shell?fingerprint=\(fp)") {
                     return "200\n{\"cursor\":\(grantCursor),\"identity\":\"\(grantIdentity)\",\"path\":\"/shell/file?token=signed\"}"
+                }
+                if resets?.value == true, line.contains("/events?") {
+                    resets?.value = false
+                    return "200\nevent: reset\ndata: {}\n\n"
                 }
                 return "200\n"
             },
@@ -164,6 +169,44 @@ final class AppHostShellTests: XCTestCase {
             fetched.values,
             ["GET /maya-support/shell?fingerprint=\(fingerprint)", "GET /maya-support/events?after=42&window=0&identity=id-ada"]
         )
+    }
+
+    // A reset takes out what one person was sent and keeps the rest of the
+    // file, so the bootstrap after it must not swap the file for a shell.
+    func testAResetInAPassStartsOverAtOnceAndInTheSameFile() {
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        let clock = ManualClock()
+        let fetched = LockedArray<String>()
+        let resets = LockedFlag(true)
+        let host = makeHost(engine: engine, clock: clock, fetched: fetched, resets: resets)
+        host.start()
+
+        pass(host, clock: clock)
+        XCTAssertEqual(fetched.values, ["GET /maya-support/events?after=7&window=0"])
+        pass(host, clock: clock)
+
+        XCTAssertEqual(fetched.values.last, "GET /maya-support/bootstrap")
+        XCTAssertEqual(fetched.values.count, 2)
+        XCTAssertEqual(engine.openCalls, [])
+    }
+
+    @MainActor
+    func testAResetOnTheStreamStartsOverAtOnceAndInTheSameFile() async {
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        let clock = ManualClock()
+        let fetched = LockedArray<String>()
+        let host = makeHost(engine: engine, clock: clock, fetched: fetched)
+        host.start()
+        pass(host, clock: clock)
+        let before = fetched.values.count
+
+        await host.feed("event: reset\ndata: {}\n\n", from: AppHost.Store(database: dbPath("support"), endpoint: "http://example.test/maya-support"))
+        pass(host, clock: clock)
+
+        XCTAssertEqual(Array(fetched.values.dropFirst(before)), ["GET /maya-support/bootstrap"])
+        XCTAssertEqual(engine.openCalls, [])
     }
 
     func testPromotionFailureRollsBackTargetAndAllCompanionsWithLiveStagedForRescue() throws {
@@ -669,6 +712,7 @@ private final class SpyEngine: Engine, @unchecked Sendable {
         var identity: String = ""
         var rows: [String] = ["m1"]
         var push: String = ""
+        var reset: Bool = false
     }
 
     private let lock = NSLock()
@@ -773,7 +817,7 @@ private final class SpyEngine: Engine, @unchecked Sendable {
             return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"\(screen)\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(items.joined(separator: ","))]}"
         case "sync_plan":
             let fpPart = fp.isEmpty ? "" : ",\"fingerprint\":\"\(fp)\""
-            return "{\"push\":\"\(state.push)\",\"bootstrap\":\(!state.bootstrapped)\(fpPart)}"
+            return "{\"push\":\"\(state.push)\",\"bootstrap\":\(!state.bootstrapped),\"reset\":\(state.reset)\(fpPart)}"
         case "cursor":
             return "cursor=\(state.cursor) pending=\(state.push.isEmpty ? 0 : 1) bootstrap=\(state.bootstrapped ? "ready" : "needed") identity=\(state.identity) notices=0"
         case "sync":
@@ -786,11 +830,19 @@ private final class SpyEngine: Engine, @unchecked Sendable {
             if reply.hasPrefix("2") {
                 lock.withLock {
                     var updated = states[path] ?? DBState()
-                    updated.bootstrapped = true
+                    updated.reset = reply.contains("event: reset")
+                    updated.bootstrapped = !updated.reset
                     states[path] = updated
                 }
             }
             return "changed"
+        case "stream":
+            let reset = input.contains("event: reset")
+            lock.withLock {
+                states[path]?.reset = reset
+                if reset { states[path]?.bootstrapped = false }
+            }
+            return "applied=1 cursor=\(state.cursor) bootstrap=\(reset ? "needed" : "ready")"
         case "notices":
             return "{\"ok\":true,\"notices\":[]}"
         case "request":

@@ -517,6 +517,13 @@ module InstantRecord
         !SyncMetadata.get("cursor").nil?
       end
 
+      # Whether the server emptied this database of one person's records and it
+      # has not started over yet. What else it holds is kept, so the bootstrap
+      # to come goes into this file and no other takes its place.
+      def reset?
+        !SyncMetadata.get("replay_from").nil?
+      end
+
       # The name the server gave the person this browser synced as, when the
       # server tells people apart. It is sent back with every request so the
       # server can say when that person has changed.

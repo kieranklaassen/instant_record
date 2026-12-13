@@ -287,6 +287,20 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     assert_equal %w[Milk Tea], texts
   end
 
+  test "the plan after a reset starts over in the same file, and after that start says so no more" do
+    plan = -> { JSON.parse(call("sync_plan")["out"]).values_at("bootstrap", "reset") }
+    assert_equal [true, false], plan.call
+    ready
+    assert_equal [false, false], plan.call
+
+    said = call("stream", "event: reset\ndata: #{JSON.generate(operation: "reset", types: ["Note"])}\n\n")
+    assert_includes said["out"], "bootstrap=needed"
+    assert_equal [true, true], plan.call
+
+    ready
+    assert_equal [false, false], plan.call
+  end
+
   test "a write the server refuses is undone, and a notice says why and can be answered" do
     ready
     act("rename", args: { id: "n1" }, values: { title: "Coffee" })

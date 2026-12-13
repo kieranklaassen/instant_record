@@ -109,6 +109,7 @@ The site makes its case in a browser. The gem also compiles the same models and 
 - KTD3. **Two kinds of database.** A partitioned sync session is sent one model, so each teammate's inbox keeps its own file. Todo, Chat, Assistant and Auth share one unpartitioned file, `demos.sqlite3`, which makes Back between them free. The app opens a file for the first screen only, so the Inbox is opened with `replace:` and the others with `link:`. Governs R2, R4, R15.
 - KTD4. **Who is asking is said by the app and not by the screens.** The shared database's requests carry a visitor id made once per install (`X-Instant-Record-Scope`), which is what `sync_scope :visitor_id` reads, and the session cookie. An inbox's requests carry neither: a session there would change the server's idea of who asks and reset that inbox, with its unsent replies. Governs R10, R12, R15.
 - KTD5. **Sign-in is two native capabilities the app registers**, `session.sign_in` and `session.sign_out`, with `session.show` for what the server sees. They talk to `/auth/session`, keep the cookie in the keychain and add it to later requests themselves. `URLSession` handles no cookies, on any request: the package's two sessions each hold a jar of their own, which would go on sending the cookie of a person who signed out. The event stream that is open when the person changes is asked again as the new one, which needs a public method on `AppHost`. The answer reaches the screen's `perform`, which writes it to the phone's key-value store so it can be drawn offline. Governs R11, R12, R14.
+- KTD10. **After a reset the app syncs again at once, and keeps its file.** A changed person takes two passes: the server answers the first with a reset, which empties the notes, and the second starts over from a bootstrap. `AppHost` plans no second pass today, so the list would stay empty until a tap. And that bootstrap may today be taken as a prebuilt database, which replaces the whole file, with the refused to-dos and kept values of the other demos. A pass or an event that leaves a synced database without a bootstrap asks for another pass, and the library's sync plan says that the file was reset, so that only a file that never synced is replaced. Governs R11, R15.
 - KTD6. **A bearer token goes only with the member it was made for.** Today it goes with every request. With a shared database and a menu of teammates, a token for Maya would be sent as Jo and refused. Governs R15.
 - KTD7. **Shared words live in plain objects.** `assistant_blocks` and the audience labels move out of the view helpers, to a plain object and to `AuthNote`, where both the pages and the screens call them, because a module mixed into screens loosens the compiler's types (`docs/solutions/2026-11-19-native-screens-are-typed-twice.md`). Governs R9.
 - KTD8. **A new chat's id is made before it is opened.** The list hands the next chat's id to the screen it opens, and keeps that id until a chat has it, so the list draws the same from one render to the next. Governs R9.
@@ -194,13 +195,14 @@ flowchart TB
 - **Requirements:** R4, R5, R7, R8.
 - **Dependencies:** U2.
 - **Files:** `demo/app/screens/chat_screen.rb`, `demo/app/screens/channel_screen.rb`, tests beside them in `demo/test/screens/`, `demo/config/native_samples.yml`.
-- **Approach:** One screen draws a channel and, with a `thread`, one message and its replies, as the website's page does with `?thread=`. The conversation scrolls from the bottom. `more` stands above its oldest message, with the channel as the page's partition. The phone shows what it holds and the server shows its first 50, as the mailbox does. Names are read once per render.
+- **Approach:** One screen draws a channel and, with a `thread`, one message and its replies, as the website's page does with `?thread=`. The conversation scrolls from the bottom. `more` stands above its oldest message, with the channel as the page's partition. The server counts and pages every message of a channel, replies included, so the phone does too: it assumes older ones when it holds 50 of any kind, and asks below the oldest it holds of any kind. The phone shows what it holds and the server shows its first 50, as the mailbox does. Names are read once per render.
 - **Test scenarios:**
   - Messages read oldest first, replies are left out of the conversation and counted under their parent.
   - A message is written as the visitor, into the open channel, and a blank one is not written.
   - A reply is written under its parent. A parent from another channel, or one that is itself a reply, is refused.
   - A direct message is titled with the other person's name.
   - Opening a channel that does not exist says so and takes no message.
+  - With thread replies among the newest 50, older messages are still offered, and the page is asked for below the oldest message held, reply or not.
 - **Verification:** The built host pages through a channel of more than 50 messages and sends a message that reaches Rails.
 
 ### U4. Assistant
@@ -236,15 +238,18 @@ flowchart TB
 - **Goal:** The iPhone app opens on the demos, holds the session, and keeps the Inbox's arguments.
 - **Requirements:** R1, R2, R10, R11, R14, R15.
 - **Dependencies:** U2, U3, U4, U5.
-- **Files:** `native/ios/Inbox/Inbox/InboxApp.swift`, `native/ios/Inbox/Inbox/DemoSession.swift`, `native/ios/Inbox/Inbox/Info.plist`, `native/ios/Inbox/Inbox.xcodeproj`, `native/ios/Inbox/InboxUITests/InboxUITests.swift`, `native/ios/Inbox/InboxUITests/DemosUITests.swift`, `native/ios/InstantRecordNative/Sources/InstantRecordNative/AppHost.swift` and its test, `native/ios/ui-test.sh`, `demo/db/seeds/native_ui.rb`.
+- **Files:** `native/ios/Inbox/Inbox/InboxApp.swift`, `native/ios/Inbox/Inbox/DemoSession.swift`, `native/ios/Inbox/Inbox/Info.plist`, `native/ios/Inbox/Inbox.xcodeproj`, `native/ios/Inbox/InboxUITests/InboxUITests.swift`, `native/ios/Inbox/InboxUITests/DemosUITests.swift`, `native/ios/InstantRecordNative/Sources/InstantRecordNative/AppHost.swift` and `lib/instant_record/compiler/entry_builder.rb` with their tests, `native/ios/ui-test.sh`, `demo/db/seeds/native_ui.rb`.
 - **Approach:**
   1. The first screen is `demos`, and `-screen mailbox` starts in the Inbox as before. The UI tests of the Inbox pass it.
   2. `store:` picks the file and headers by the screen (KTD3).
   3. `DemoSession` owns the visitor id, the cookie and the three capabilities (KTD4, KTD5), and prepares requests (KTD6). The stream is asked again once the kept cookie has changed and before the screen is answered.
+  4. `AppHost` follows a reset with another pass, and takes no prebuilt database for a file that was reset (KTD10).
 - **Test scenarios:**
   - F1 to F4 as UI tests against the script's own server, which the script stops for the offline part as it does for the Inbox.
   - Covers AE1. "reject me" is listed, then the notice gives the server's reason, and an amended title is taken.
   - Covers R11 and R15. With no restart: sign in as Ada, switch to Ben, sign out. Each sees their own notes and no one else's, and a reply left unsent in an inbox is still there.
+  - A reset that arrives in a pass, and one that arrives on the stream, are each followed by a bootstrap with no tap, with no prebuilt database asked for, and what else the file holds is still there.
+  - A channel of more than 100 messages loads page after page while scrolling up, and the reader keeps their place.
   - Each demo's first screen at the largest text size.
   - Covers R14. Signed in, the app is closed and opened, and is still signed in.
   - The Inbox's existing UI tests pass.
