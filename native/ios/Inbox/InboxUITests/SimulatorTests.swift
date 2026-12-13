@@ -62,10 +62,12 @@ class SimulatorTests: XCTestCase {
     }
 
     /// Scroll down until it can be touched. A row with a sliver of itself on
-    /// screen counts as hittable, and a tap on it lands under the screen's edge.
+    /// screen counts as hittable, and a tap, at its middle, lands under the
+    /// screen's edge. A row taller than the screen is never all of it on it.
     func reveal(_ element: XCUIElement) {
         let screen = app.windows.firstMatch.frame
-        for _ in 0..<12 where !(element.exists && element.isHittable && screen.contains(element.frame)) { app.swipeUp(velocity: .slow) }
+        func onScreen() -> Bool { screen.contains(CGPoint(x: element.frame.midX, y: element.frame.midY)) }
+        for _ in 0..<12 where !(element.exists && element.isHittable && onScreen()) { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(element.isHittable, "\(element) cannot be reached")
     }
 }

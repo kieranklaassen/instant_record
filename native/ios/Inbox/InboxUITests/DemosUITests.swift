@@ -12,7 +12,8 @@ final class DemosUITests: SimulatorTests {
     }
 
     private func visit(_ demo: String, titled title: String) {
-        XCTAssertTrue(row(demo).waitForExistence(timeout: 10), "the list of demos is not there")
+        // At the largest text the row may be below the screen, and not made yet.
+        XCTAssertTrue(app.cells.firstMatch.waitForExistence(timeout: 10), "the list of demos is not there")
         reveal(row(demo))
         row(demo).tap()
         XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5), "\(title) did not open")
