@@ -69,6 +69,7 @@ class ChannelScreenTest < ActiveSupport::TestCase
   end
 
   test "the server shows the newest page and asks for no more" do
+    assert_equal Message.instant_record_sync_window.limit, Message::PAGE_SIZE
     (Message::PAGE_SIZE + 2).times { |n| say("general", "Message #{n}", minutes: n) }
 
     shown = rows(at("general")).flat_map { |row| texts(row).grep(/Message/) }
