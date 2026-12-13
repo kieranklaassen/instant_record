@@ -2220,6 +2220,16 @@ final class ScreenViewTests: XCTestCase {
             return snapshotBitmap(hosting)
         }
 
+        // Settle the trailing `more` node's paging state before snapshotting so MoreNodeView's
+        // .onAppear -> host.loadMore async transition (ProgressView -> retry Button) cannot race
+        // between fastList and genericList captures under CPU load.
+        host.loadMore("older:support", query: "before_id=m1")
+        host.settle()
+        let pagingSettled = expectation(description: "more paging settled on main queue")
+        DispatchQueue.main.async { pagingSettled.fulfill() }
+        wait(for: [pagingSettled], timeout: 5)
+        XCTAssertEqual(host.paging["older:support"], .failed)
+
         for (label, theme) in [("system", Theme.system), ("cora", Theme.cora)] {
             XCTAssertEqual(
                 try XCTUnwrap(hostedPixels(fastList, theme: theme)),

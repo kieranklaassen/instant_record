@@ -66,7 +66,7 @@ struct MoreElementView: View {
                 let now = Date.now
                 Text(timerInterval: now...max(end, now), countsDown: true).monospacedDigit()
             }
-        case "table": table
+        case "table": TableNodeView(node: node, route: route, host: host)
         case "days": Days(name: node.text, value: value, put: put)
         case "paste": PasteButton(payloadType: String.self) { words in DispatchQueue.main.async { put(words.joined(separator: "\n")) } }
         case "reorder": Reorder(node: node, route: route, host: host)
@@ -236,17 +236,6 @@ struct MoreElementView: View {
             MeshGradient(width: spec.columns, height: spec.rows, points: spec.points, colors: spec.colors, smoothsColors: spec.smooth)
         } else {
             LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing)
-        }
-    }
-
-    private var table: some View {
-        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-            ForEach(Array(node.children(of: "line").enumerated()), id: \.offset) { n, line in
-                GridRow {
-                    ForEach(Node.keyed(line.children)) { NodeView(node: $0.node, route: route, host: host).fontWeight(n == 0 && node.prop("head") == "true" ? .semibold : nil) }
-                }
-                if n == 0, node.prop("head") == "true" { Divider() }
-            }
         }
     }
 

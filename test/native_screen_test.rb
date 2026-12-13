@@ -1313,4 +1313,102 @@ class NativeScreenTest < ActiveSupport::TestCase
     assert_equal({ "name" => "tab", "customization" => "main-tabs" }, custom_tabs.props)
     assert_equal({ "name" => "plain" }, plain_tabs.props)
   end
+
+  test "data_table supports static grid and sortable selectable SwiftUI Table options, and chart supports accessibility descriptor options" do
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        data_table do
+          table_line { text "Col" }
+        end
+        data_table(head: false) do
+          table_line { text "Plain" }
+        end
+        data_table(selection: "empty_sel")
+        data_table do
+          table_line id: "empty-row"
+        end
+        data_table(
+          selection: "selected_row",
+          multiple: true,
+          sort: "table_sort",
+          sort_order: "amount:desc",
+          sortable: true,
+          action: "row_picked",
+          sort_action: "table_sorted",
+          args: { "scope" => "orders" },
+          height: "320"
+        ) do
+          table_column "Name", key: "name", sortable: true, min_width: "120", max_width: "260"
+          table_column "Amount", key: "amount", sortable: true, sort_type: "number", width: "90"
+          table_column "Created", key: "created", sort_type: "date"
+          table_column "Note"
+          table_line id: "ord-1", sort_values: { "name" => "Tea", "amount" => "12.5" } do
+            text "Tea"
+            text "$12.50"
+            date "2026-11-19T06:00:00Z"
+            text "Rush"
+          end
+        end
+        chart style: "bar" do
+          point "Mon", "4"
+        end
+        chart style: "line", height: "200", title: "Weekly Orders", summary: "Orders climbed all week", x_label: "Day", y_label: "Orders" do
+          point "Mon", "4", series: "Online"
+          point "Tue", "9", series: "Online"
+        end
+      end
+    end
+
+    legacy, headless, empty_table, empty_row_table, interactive, plain_chart, described_chart = screen.new.render.children
+
+    assert_equal ["table", { "head" => "true" }, "", {}], [legacy.kind, legacy.props, legacy.action, legacy.args]
+    assert_equal ["line", "", {}], [legacy.children.sole.kind, legacy.children.sole.id, legacy.children.sole.args]
+    assert_equal ["table", {}], [headless.kind, headless.props]
+    assert_equal ["table", { "head" => "true", "selection" => "empty_sel" }, []],
+                 [empty_table.kind, empty_table.props, empty_table.children]
+    assert_equal ["line", "empty-row", []],
+                 [empty_row_table.children.sole.kind, empty_row_table.children.sole.id, empty_row_table.children.sole.children]
+
+    assert_equal "table", interactive.kind
+    assert_equal "row_picked", interactive.action
+    assert_equal({ "scope" => "orders" }, interactive.args)
+    assert_equal(
+      {
+        "head" => "true",
+        "selection" => "selected_row",
+        "multiple" => "true",
+        "sort" => "table_sort",
+        "sort_order" => "amount:desc",
+        "sortable" => "true",
+        "sort_action" => "table_sorted",
+        "height" => "320"
+      },
+      interactive.props
+    )
+
+    col_name, col_amount, col_created, col_note, row = interactive.children
+    assert_equal ["table-column", "Name", { "key" => "name", "sortable" => "true", "min_width" => "120", "max_width" => "260" }],
+                 [col_name.kind, col_name.text, col_name.props]
+    assert_equal ["table-column", "Amount", { "key" => "amount", "sortable" => "true", "sort_type" => "number", "width" => "90" }],
+                 [col_amount.kind, col_amount.text, col_amount.props]
+    assert_equal ["table-column", "Created", { "key" => "created", "sort_type" => "date" }],
+                 [col_created.kind, col_created.text, col_created.props]
+    assert_equal ["table-column", "Note", {}],
+                 [col_note.kind, col_note.text, col_note.props]
+    assert_equal ["line", "ord-1", { "name" => "Tea", "amount" => "12.5" }, 4],
+                 [row.kind, row.id, row.args, row.children.size]
+
+    assert_equal ["chart", { "style" => "bar" }], [plain_chart.kind, plain_chart.props]
+    assert_equal(
+      {
+        "style" => "line",
+        "height" => "200",
+        "title" => "Weekly Orders",
+        "summary" => "Orders climbed all week",
+        "x_label" => "Day",
+        "y_label" => "Orders"
+      },
+      described_chart.props
+    )
+  end
 end
