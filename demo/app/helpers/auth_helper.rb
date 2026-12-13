@@ -16,13 +16,4 @@ module AuthHelper
   def auth_mutations_endpoint
     InstantRecord.server_url("/instant_record/mutations")
   end
-
-  def auth_audience_label(audience)
-    case audience
-    when "everyone" then "Everyone"
-    when "members" then "Signed-in people"
-    when "admins" then "Admins"
-    else "Only its owner"
-    end
-  end
 end

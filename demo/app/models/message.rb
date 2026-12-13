@@ -1,9 +1,11 @@
 class Message < ApplicationRecord
   include InstantRecord::Syncable
 
+  PAGE_SIZE = 50
+
   # Only the newest window per conversation syncs to fresh clients; older
   # pages stream in on demand as the visitor scrolls up.
-  sync_window limit: 50, partition_by: :channel_id
+  sync_window limit: PAGE_SIZE, partition_by: :channel_id
 
   belongs_to :channel
   belongs_to :chat_user

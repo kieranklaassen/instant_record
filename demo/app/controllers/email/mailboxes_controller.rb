@@ -111,7 +111,7 @@ module Email
 
     def people
       list = []
-      ["maya", "theo", "jo"].each { |person| list << [person, MailDirectory.inboxes(person).first] }
+      MailDirectory.members.each { |person| list << [person, MailDirectory.inboxes(person).first] }
       list
     end
 

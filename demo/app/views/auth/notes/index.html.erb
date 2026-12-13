@@ -78,7 +78,7 @@
         <li class="card auth-note audience-<%= note.audience %>" data-id="<%= note.id %>">
           <div class="auth-note-head">
             <h3><%= note.title %></h3>
-            <span class="badge auth-audience"><%= auth_audience_label(note.audience) %></span>
+            <span class="badge auth-audience"><%= AuthNote.audience_label(note.audience) %></span>
             <% if note.sync_state == "pending" %>
               <span class="badge badge-pending">Waiting to sync</span>
             <% end %>
