@@ -59,7 +59,8 @@ class AuthScreen < InstantRecord::Native::Screen
     labeled_value "Notes this session may be sent", for_you unless for_you.empty?
     unless since.empty?
       stack "horizontal" do
-        text "Signed in"
+        # A label as the rows above have: a text with no style is set to be read.
+        text "Signed in", style: "body"
         spacer
         date since, tone: "secondary"
       end

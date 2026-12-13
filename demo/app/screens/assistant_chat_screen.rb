@@ -37,7 +37,8 @@ class AssistantChatScreen < InstantRecord::Native::Screen
       text(turn.prompt, style: "headline").styled("align", "leading")
       if turn.answered?
         text turn.author.to_s, style: "caption", tone: "secondary"
-        AssistantBlocks.of(turn.reply).each { |block| answer(block[0], block[1]) }
+        # A stack's rows are 3 points apart, as a paragraph's lines nearly are.
+        AssistantBlocks.of(turn.reply).each { |block| stack { answer(block[0], block[1]) }.styled("padding-top", "8") }
       elsif standing && (standing.returned? || standing.held?)
         write_standing standing.facts
       else
@@ -51,7 +52,8 @@ class AssistantChatScreen < InstantRecord::Native::Screen
   def answer(kind, words)
     case kind
     when "code"
-      card { text(words).styled("monospaced").styled("selectable").styled("fill-width", "leading") }
+      # "monospaced" alone sets the digits only, and the words in the reading face.
+      card { text(words).styled("design", "monospaced").styled("selectable").styled("fill-width", "leading") }
       copy_button "Copy code", words
     when "ul"
       words.split("\n").each { |item| line "•", item }
@@ -64,7 +66,8 @@ class AssistantChatScreen < InstantRecord::Native::Screen
 
   def line(mark, words)
     stack "horizontal" do
-      text mark, tone: "secondary"
+      # Digits of one width, so the items' words start in one column.
+      text(mark, tone: "secondary").styled("monospaced")
       text(words).styled("align", "leading").styled("selectable")
       spacer
     end
