@@ -2,13 +2,21 @@
 # field under them. A write lands in the phone's database first, and the
 # server may still refuse it.
 class TodoScreen < InstantRecord::Native::Screen
+  extend InstantRecord::RuntimeScoped
+
   def body
     issues = Issue.order(created_at: :desc, id: :desc).to_a
     waiting = issues.reject { |issue| done?(issue) }
     done = issues.select { |issue| done?(issue) }
     standings = InstantRecord.write_statuses(issues)
+    refused = refused_issues
     navigation title: "Todo" do
       list refreshable: true do
+        unless refused.empty?
+          section "Not accepted (#{refused.size})" do
+            refused.each { |standing| write_standing(standing.facts, amend: "title").keyed(standing.record_id) }
+          end
+        end
         section "Open (#{waiting.size})" do
           waiting.each { |issue| line(issue, standings[issue.id.to_s]) }
           text "Nothing to do. Add an issue below.", tone: "secondary" if waiting.empty?
@@ -19,7 +27,7 @@ class TodoScreen < InstantRecord::Native::Screen
           end
         end
         section do
-          text "Try the title “reject me”. The phone saves it, then the server's rule rejects it and it leaves the list.", style: "footnote", tone: "secondary"
+          text "Try the title “reject me”. The phone saves it, then the server's rule rejects it, and you can change it and send it again.", style: "footnote", tone: "secondary"
         end
       end
       bottom do
@@ -62,5 +70,17 @@ class TodoScreen < InstantRecord::Native::Screen
       write_standing standing.facts, amend: "title" if standing && (standing.returned? || standing.held?)
       swipe "Delete", action: "delete", args: { "id" => id }, role: "destructive", image: "trash"
     end
+  end
+
+  # A new issue the server refused is in no list, since the server never had
+  # it. What was typed stays here until it is sent again or let go.
+  client_only do
+    def refused_issues
+      InstantRecord.sync_notices.where(record_type: "Issue", operation: "create").to_a.map { |notice| InstantRecord.write_status("Issue", notice.record_id) }
+    end
+  end
+
+  server_only do
+    def refused_issues = []
   end
 end
