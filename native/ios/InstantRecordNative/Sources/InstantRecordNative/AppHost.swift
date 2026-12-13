@@ -224,7 +224,9 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     private var flushingTypedToMain = false
     private var schedule: SyncSchedule!
     private var stream: StreamClient!
+    // Who waits for a pass, and who for the one that is running.
     private var refreshing: [() -> Void] = []
+    private var passing: [() -> Void] = []
     private var inFront = false
     // True while the error on show is a screen that could not be drawn.
     private var undrawn = false
@@ -373,19 +375,22 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
 
     /// Someone else is asking from now on: a person signed in, or out. The
     /// stream that is open was asked for as the last one, so it is asked for
-    /// again, and the app syncs. Call it once `prepare` gives what the new one
+    /// again, and the app syncs. What was typed and not sent is dropped, since
+    /// it was the last one's. Call it once `prepare` gives what the new one
     /// sends.
     public func askerChanged() {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { self.askerChanged() }
             return
         }
+        typed = [:]
         follow()
         schedule.request()
     }
 
     /// A pull on a list: sync now, and return when that pass has ended and
-    /// the screens have been drawn again.
+    /// the screens have been drawn again. A pass that is running already was
+    /// asked for with less, so the one after it is waited for.
     @MainActor
     public func refresh() async {
         await withCheckedContinuation { done in
@@ -1090,6 +1095,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
 
     // The schedule starts a pass on the main thread.
     private func pass() {
+        passing += refreshing
+        refreshing = []
         thread.run {
             if case .unavailable(let message) = self.databaseState {
                 return self.ended(Outcome(ok: true, error: message))
@@ -1458,8 +1465,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             self.status.offline = outcome.offline
             if let error = outcome.error { self.status.syncError = error } else if outcome.ok { self.status.syncError = "" }
             self.schedule.finished(ok: outcome.ok, pending: outcome.pending, nextRelease: outcome.nextRelease)
-            let waiting = self.refreshing
-            self.refreshing = []
+            let waiting = self.passing
+            self.passing = []
             waiting.forEach { $0() }
         }
     }

@@ -18,7 +18,8 @@ final class DemoSession: @unchecked Sendable {
     private let session: URLSession
     private let lock = NSLock()
     private var cookie: String
-    private var secret: String { "session " + server }
+    /// One session, kept behind the address of the server it is for.
+    private static let secret = "session"
     @MainActor private var asking = false
     @MainActor private var waiting: [CheckedContinuation<Void, Never>] = []
 
@@ -31,14 +32,15 @@ final class DemoSession: @unchecked Sendable {
         self.token = (token, member)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 10
-        session = URLSession(configuration: configuration)
+        session = URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil)
         let kept = fresh ? nil : defaults.string(forKey: "visitor")
         visitor = kept ?? UUID().uuidString.lowercased()
         if kept == nil {
             defaults.set(visitor, forKey: "visitor")
-            try? Keychain.delete("session " + server)
+            try? Keychain.delete(Self.secret)
         }
-        cookie = (try? Keychain.get("session " + server)) ?? ""
+        let known = ((try? Keychain.get(Self.secret)) ?? "").split(separator: "\n", maxSplits: 1)
+        cookie = known.count == 2 && known[0] == server ? String(known[1]) : ""
     }
 
     /// What says who is asking, on every request to the server and to no one
@@ -80,9 +82,7 @@ final class DemoSession: @unchecked Sendable {
     @MainActor
     private func change(_ request: @escaping @MainActor () async throws -> (facts: [String: Any], cookie: String)) async throws -> [String: Any] {
         try await inTurn {
-            await self.host?.refresh()
-            // That pass may have left before the last write was made.
-            if let status = self.host?.status, status.pending > 0, !status.offline { await self.host?.refresh() }
+            try await self.sendWhatWaits()
             let answer = try await request()
             try self.keep(answer.cookie)
             self.host?.askerChanged()
@@ -90,6 +90,24 @@ final class DemoSession: @unchecked Sendable {
             return answer.facts
         }
     }
+
+    /// As many passes as it takes, while each leaves less than the last. What
+    /// the server does not take stays with the person who wrote it, and so
+    /// does the session: the change would throw it away without a word.
+    @MainActor
+    private func sendWhatWaits() async throws {
+        guard let host else { return }
+        var before = Int.max
+        await host.refresh()
+        while host.status.pending > 0, host.status.pending < before {
+            before = host.status.pending
+            await host.refresh()
+        }
+        guard host.status.pending > 0 else { return }
+        throw Capabilities.Failure(host.status.offline ? Self.unreachable : "Something you wrote has not been sent yet. Try again once it has.")
+    }
+
+    private static let unreachable = "The server is out of reach. Signing in and out needs it."
 
     /// One after another, in the order they were asked for. A slow answer
     /// would otherwise come last and say who was signed in before.
@@ -103,7 +121,7 @@ final class DemoSession: @unchecked Sendable {
 
     @MainActor
     private func keep(_ cookie: String) throws {
-        if cookie.isEmpty { try Keychain.delete(secret) } else { try Keychain.set(secret, cookie) }
+        if cookie.isEmpty { try Keychain.delete(Self.secret) } else { try Keychain.set(Self.secret, server + "\n" + cookie) }
         lock.withLock { self.cookie = cookie }
     }
 
@@ -121,7 +139,7 @@ final class DemoSession: @unchecked Sendable {
         }
         prepare(&request)
         guard let (data, response) = try? await session.data(for: request), let response = response as? HTTPURLResponse else {
-            throw Capabilities.Failure("The server is out of reach. Signing in and out needs it.")
+            throw Capabilities.Failure(Self.unreachable)
         }
         guard response.statusCode == 200, let said = try? JSONDecoder().decode(Said.self, from: data) else {
             throw Capabilities.Failure("The server answered \(response.statusCode).")

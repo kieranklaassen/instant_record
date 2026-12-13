@@ -172,8 +172,11 @@ public struct Transport {
 
 /// Follows a redirect, but to another server without what says who is asking:
 /// the headers `prepare` and the store put there are for the one they know.
-final class CredentialsStayHome: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+/// An app that puts them on requests of its own gives its `URLSession` one.
+public final class CredentialsStayHome: NSObject, URLSessionTaskDelegate, Sendable {
+    public override init() { super.init() }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(Self.follow(request, from: response.url))
     }
 

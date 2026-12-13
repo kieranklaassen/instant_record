@@ -328,9 +328,10 @@ from it, not from the address.
 
 The Auth demo signs in with Rails' own session cookie. Its screen names
 `native:session.sign_in` and `native:session.sign_out`, which `DemoSession`
-registers as capabilities: it sends what waits, posts to Rails, keeps the
-cookie in the Keychain, puts it on the requests of the shared database and
-calls `askerChanged()`. Requests are told to leave cookies alone, because each
+registers as capabilities: it sends what waits, and changes nothing while
+some of it is left. Then it posts to Rails, keeps the cookie in the Keychain,
+puts it on the requests of the shared database and calls `askerChanged()`.
+Requests are told to leave cookies alone, because each
 `URLSession` has a jar of its own that would go on sending the old one.
 
 ## Tests
