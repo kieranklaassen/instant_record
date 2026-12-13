@@ -40,6 +40,22 @@ enum Touch {
 
     nonisolated static func isHighPriority(_ touch: Node) -> Bool { touch.prop("priority") == "high" }
 
+    /// Whether a high-priority `AxisPan` should require another recognizer to
+    /// fail before recognizing, preserving axis-gated scroll handoff and system
+    /// screen-edge back-swipe while avoiding cycles between nested high-priority
+    /// `AxisPan` recognizers.
+    nonisolated static func panPreempts(
+        highPriority: Bool,
+        isPanOrSwipe: Bool,
+        isScreenEdgePan: Bool = false,
+        otherIsHighPriorityAxisPan: Bool,
+        otherIsStrictDescendant: Bool
+    ) -> Bool {
+        guard highPriority, isPanOrSwipe, !isScreenEdgePan else { return false }
+        if otherIsHighPriorityAxisPan { return otherIsStrictDescendant }
+        return true
+    }
+
     static func written(_ number: Double) -> String {
         guard number.isFinite else { return "0" }
         let rounded = (number * 100).rounded() / 100
@@ -212,7 +228,29 @@ struct Gestures: ViewModifier {
 }
 
 /// Follows two fingers, and goes back when they leave: what lasts is Ruby's.
-private struct Pinched: ViewModifier {
+struct Pinched: ViewModifier {
+    enum Mode: Equatable, Sendable {
+        case none
+        case pinch(high: Bool)
+        case turn(high: Bool)
+        case both(high: Bool)
+
+        nonisolated static func resolve(pinch: Node?, turn: Node?) -> Mode {
+            let highPinch = pinch.map(Touch.isHighPriority) ?? false
+            let highTurn = turn.map(Touch.isHighPriority) ?? false
+            switch (pinch != nil, turn != nil) {
+            case (true, true):
+                return .both(high: highPinch || highTurn)
+            case (true, false):
+                return .pinch(high: highPinch)
+            case (false, true):
+                return .turn(high: highTurn)
+            case (false, false):
+                return .none
+            }
+        }
+    }
+
     let pinch: Node?
     let turn: Node?
     let perform: (Node, [String: String]) -> Void
@@ -232,18 +270,17 @@ private struct Pinched: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let highPinch = pinch.map(Touch.isHighPriority) ?? false
-        let highTurn = turn.map(Touch.isHighPriority) ?? false
-        let bothHigh = pinch != nil && turn != nil && highPinch && highTurn
+        let mode = Mode.resolve(pinch: pinch, turn: turn)
+        let combined = magnify.simultaneously(with: rotate)
         content
             .scaleEffect(scale)
             .rotationEffect(angle)
             .animation(.spring(duration: 0.3), value: scale == 1 && angle == .zero)
-            .gesture(magnify, isEnabled: pinch != nil && !highPinch)
-            .highPriorityGesture(magnify, isEnabled: pinch != nil && highPinch && !bothHigh)
-            .simultaneousGesture(rotate, isEnabled: turn != nil && !highTurn)
-            .highPriorityGesture(rotate, isEnabled: turn != nil && highTurn && !bothHigh)
-            .highPriorityGesture(magnify.simultaneously(with: rotate), isEnabled: bothHigh)
+            .gesture(magnify, isEnabled: mode == .pinch(high: false) || mode == .both(high: false))
+            .highPriorityGesture(magnify, isEnabled: mode == .pinch(high: true))
+            .simultaneousGesture(rotate, isEnabled: mode == .turn(high: false) || mode == .both(high: false))
+            .highPriorityGesture(rotate, isEnabled: mode == .turn(high: true))
+            .highPriorityGesture(combined, isEnabled: mode == .both(high: true))
             .modifier(ZoomAction(pinch: pinch, perform: perform))
     }
 }
@@ -382,16 +419,12 @@ private struct Pan: ViewModifier {
     func body(content: Content) -> some View {
         #if os(iOS)
         if #available(iOS 18, *) {
-            content
-                .gesture(AxisPan(across: across, down: down, enabled: !highPriority, moved: moved, ended: ended, cancelled: cancelled))
-                .highPriorityGesture(dragGesture, isEnabled: highPriority)
-                .onChange(of: held) { _, now in
-                    guard !now else { return }
-                    DispatchQueue.main.async {
-                        if begun == true { cancelled() }
-                        begun = nil
-                    }
-                }
+            // SwiftUI only exposes `View.gesture(_ representable: some UIGestureRecognizerRepresentable)`
+            // (no `highPriorityGesture` overload exists in the iOS SDK because
+            // `UIGestureRecognizerRepresentable` does not conform to `Gesture`), and falling back to
+            // `.highPriorityGesture(dragGesture)` would break axis-gated `ScrollView` handoff.
+            // `AxisPan.Coordinator` enforces `highPriority` at the UIKit failure-requirement layer.
+            content.gesture(AxisPan(across: across, down: down, highPriority: highPriority, moved: moved, ended: ended, cancelled: cancelled))
         } else {
             dragged(content)
         }
@@ -417,19 +450,41 @@ private struct Pan: ViewModifier {
 
 #if os(iOS)
 @available(iOS 18, *)
-private struct AxisPan: UIGestureRecognizerRepresentable {
+struct AxisPan: UIGestureRecognizerRepresentable {
     let across: Bool
     let down: Bool
-    let enabled: Bool
+    let highPriority: Bool
     let moved: (CGSize) -> Void
     let ended: (CGSize, CGSize) -> Void
     let cancelled: () -> Void
 
+    @MainActor
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var across = false, down = false
+        var across = false, down = false, highPriority = false
+
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard let pan = recognizer as? UIPanGestureRecognizer else { return true }
             return Touch.begins(speed: pan.velocity(in: pan.view), translation: pan.translation(in: pan.view), across: across, down: down)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            let isScreenEdgePan = otherGestureRecognizer is UIScreenEdgePanGestureRecognizer
+            let isPanOrSwipe = (otherGestureRecognizer is UIPanGestureRecognizer && !isScreenEdgePan) || otherGestureRecognizer is UISwipeGestureRecognizer
+            let otherCoordinator = otherGestureRecognizer.delegate as? Coordinator
+            let otherIsHighPriorityAxisPan = otherCoordinator?.highPriority ?? false
+            let otherIsStrictDescendant: Bool
+            if let mine = gestureRecognizer.view, let theirs = otherGestureRecognizer.view, mine !== theirs {
+                otherIsStrictDescendant = theirs.isDescendant(of: mine)
+            } else {
+                otherIsStrictDescendant = false
+            }
+            return Touch.panPreempts(
+                highPriority: highPriority,
+                isPanOrSwipe: isPanOrSwipe,
+                isScreenEdgePan: isScreenEdgePan,
+                otherIsHighPriorityAxisPan: otherIsHighPriorityAxisPan,
+                otherIsStrictDescendant: otherIsStrictDescendant
+            )
         }
     }
 
@@ -438,17 +493,17 @@ private struct AxisPan: UIGestureRecognizerRepresentable {
     func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
         let pan = UIPanGestureRecognizer()
         pan.maximumNumberOfTouches = 1
-        pan.isEnabled = enabled
         pan.delegate = context.coordinator
         context.coordinator.across = across
         context.coordinator.down = down
+        context.coordinator.highPriority = highPriority
         return pan
     }
 
     func updateUIGestureRecognizer(_ pan: UIPanGestureRecognizer, context: Context) {
-        pan.isEnabled = enabled
         context.coordinator.across = across
         context.coordinator.down = down
+        context.coordinator.highPriority = highPriority
     }
 
     func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {

@@ -21,12 +21,8 @@ struct RootTabs: View {
                     .tag(keyed.node.prop("value"))
             }
         }
-        .modifier(SidebarAdaptableTabs())
-        .modifier(TabSidebarHeaderModifier(node: chrome.sidebarHeader, route: route, host: host))
-        .modifier(TabSidebarFooterModifier(node: chrome.sidebarFooter, route: route, host: host))
-        .modifier(TabSidebarBottomBarModifier(node: chrome.sidebarBottomBar, route: route, host: host))
+        .modifier(SidebarAdaptableTabs(chrome: chrome, route: route, host: host))
         .modifier(TabBottomAccessoryModifier(node: chrome.bottomAccessory, route: route, host: host))
-        .modifier(TabContentToolbarModifier(items: chrome.contentToolbarItems, route: route, host: host))
         .modifier(MinimizedBar())
         .onAppear { tokens.restore(to: host) }
         .onChange(of: keys) { _, now in tokens.prune(keeping: Set(now), from: host) }
@@ -69,14 +65,37 @@ struct RootTabs: View {
 
 /// Owned by `RootTabs` because switching tabs fires each tab's `onDisappear`
 /// while `TabView` stays mounted; teardown and dropped tabs clear `AppHost`.
+@MainActor
 private final class TabTokens {
-    final class Entry {
-        var routes: [Route] = []
+    @MainActor
+    final class Entry: ObservableObject {
+        @Published var path: [Route] = []
+        private(set) var routes: [Route] = []
         var id: ObjectIdentifier { ObjectIdentifier(self) }
 
-        func record(_ routes: [Route], on host: AppHost) {
+        func record(_ routes: [Route], on host: AppHost, opening: Bool = true) {
+            let previous = self.routes
             self.routes = routes
-            host.visited(routes, in: id)
+            guard opening else {
+                host.visited(routes, in: id, opening: false)
+                return
+            }
+            if routes.count == previous.count + 1, Array(routes.dropLast()) == previous, let pushed = routes.last {
+                host.visited(routes, in: id, openingRoute: pushed.isScreen ? pushed : nil)
+            } else if !routes.isEmpty,
+                      routes.count == previous.count,
+                      Array(routes.dropLast()) == Array(previous.dropLast()),
+                      let replaced = routes.last,
+                      replaced != previous.last {
+                host.visited(routes, in: id, openingRoute: replaced.isScreen ? replaced : nil)
+            } else {
+                host.visited(routes, in: id, opening: false)
+            }
+        }
+
+        func record(_ routes: [Route], on host: AppHost, openingRoute: Route?) {
+            self.routes = routes
+            host.visited(routes, in: id, openingRoute: openingRoute)
         }
     }
 
@@ -105,7 +124,7 @@ private final class TabTokens {
 
     func restore(to host: AppHost) {
         for entry in byKey.values where !entry.routes.isEmpty {
-            host.visited(entry.routes, in: entry.id)
+            host.visited(entry.routes, in: entry.id, opening: false)
         }
     }
 }
@@ -115,26 +134,36 @@ private final class TabTokens {
 private struct TabStack: View {
     let tab: Node
     @ObservedObject var host: AppHost
-    let token: TabTokens.Entry
+    @ObservedObject var token: TabTokens.Entry
     /// The tab on show takes what a link opens, which the host pushes.
     let shown: Bool
-    @State private var path: [Route] = []
 
     var body: some View {
-        NavigationStack(path: $path) {
+        NavigationStack(path: $token.path) {
             Group {
                 if let content = tab.keyed.first {
                     NodeView(node: content.node, route: host.root, host: host, first: true)
+                        .modifier(MotionScreen())
                 }
             }
             .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views).modifier(ZoomArrival(route: $0)) }
         }
         .modifier(ZoomStack())
-        .environment(\.opens, Opens(push: { path.append($0) }, sheet: { host.sheet = $0 }))
-        .onChange(of: path) { _, now in token.record(now, on: host) }
+        .environment(\.opens, Opens(
+            push: { token.path.append($0) },
+            sheet: { host.sheet = $0 },
+            replace: { target in
+                guard !token.path.isEmpty, token.path[token.path.count - 1] != target else { return }
+                token.path[token.path.count - 1] = target
+                token.record(token.path, on: host, openingRoute: target.isScreen ? target : nil)
+            },
+            canReplace: { !token.path.isEmpty }
+        ))
+        .onChange(of: token.path) { _, now in token.record(now, on: host) }
         .onChange(of: host.path, initial: true) { _, now in
             guard shown, !now.isEmpty else { return }
-            path = now
+            token.path = now
+            token.record(now, on: host, opening: false)
             host.path = []
         }
     }
@@ -155,12 +184,22 @@ private struct MinimizedBar: ViewModifier {
     }
 }
 
-/// Tabs that adapt into a sidebar where the platform has room for one, keeping
-/// sidebar chrome slots reachable without changing `TabView` identity.
+/// Tabs that adapt into a sidebar where the platform has room for one, applied
+/// only when the `tab_view` declares sidebar chrome so ordinary `tab_view`
+/// screens keep the system's default tab bar layout.
 private struct SidebarAdaptableTabs: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(iOS 18, macOS 15, *) {
-            content.tabViewStyle(.sidebarAdaptable)
+    let chrome: TabChrome
+    let route: Route
+    let host: AppHost
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 18, macOS 15, *), chrome.hasSidebarChrome {
+            content
+                .tabViewStyle(.sidebarAdaptable)
+                .modifier(TabSidebarHeaderModifier(node: chrome.sidebarHeader, route: route, host: host))
+                .modifier(TabSidebarFooterModifier(node: chrome.sidebarFooter, route: route, host: host))
+                .modifier(TabSidebarBottomBarModifier(node: chrome.sidebarBottomBar, route: route, host: host))
+                .modifier(TabContentToolbarModifier(items: chrome.contentToolbarItems, route: route, host: host))
         } else {
             content
         }
@@ -174,6 +213,10 @@ struct TabChrome: Equatable, Sendable {
     let sidebarBottomBar: Node?
     let bottomAccessory: Node?
     let contentToolbarItems: [Node]
+
+    nonisolated var hasSidebarChrome: Bool {
+        sidebarHeader != nil || sidebarFooter != nil || sidebarBottomBar != nil || !contentToolbarItems.isEmpty
+    }
 
     nonisolated static func extract(from tabs: Node) -> TabChrome {
         func slot(_ kind: String) -> Node? {

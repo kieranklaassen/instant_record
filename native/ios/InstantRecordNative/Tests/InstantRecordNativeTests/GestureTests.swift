@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 import XCTest
 @testable import InstantRecordNative
 
@@ -281,14 +284,31 @@ final class GestureTests: XCTestCase {
 
     @MainActor
     func testSimultaneousHighPriorityPinchAndTurnRenderCleanly() {
+        let normalPinch = touch("pinch")
+        let highPinch = touch("pinch", ["priority": "high"])
+        let normalTurn = touch("turn")
+        let highTurn = touch("turn", ["priority": "high"])
+
+        // Verify all 9 combinations resolve to mutually exclusive modes, and mixed-priority
+        // pinch+turn always composes simultaneously instead of preempting the other gesture.
+        XCTAssertEqual(Pinched.Mode.resolve(pinch: nil, turn: nil), .none)
+        XCTAssertEqual(Pinched.Mode.resolve(pinch: normalPinch, turn: nil), .pinch(high: false))
+        XCTAssertEqual(Pinched.Mode.resolve(pinch: highPinch, turn: nil), .pinch(high: true))
+        XCTAssertEqual(Pinched.Mode.resolve(pinch: nil, turn: normalTurn), .turn(high: false))
+        XCTAssertEqual(Pinched.Mode.resolve(pinch: nil, turn: highTurn), .turn(high: true))
+        XCTAssertEqual(Pinched.Mode.resolve(pinch: normalPinch, turn: normalTurn), .both(high: false))
+        XCTAssertEqual(Pinched.Mode.resolve(pinch: highPinch, turn: normalTurn), .both(high: true))
+        XCTAssertEqual(Pinched.Mode.resolve(pinch: normalPinch, turn: highTurn), .both(high: true))
+        XCTAssertEqual(Pinched.Mode.resolve(pinch: highPinch, turn: highTurn), .both(high: true))
+
         let host = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "", endpoint: "") },
                            exchange: { _ in "200\n" }, clock: ManualClock(), reachability: ManualReachability())
 
         let combinations: [[Node]] = [
-            [touch("pinch", ["priority": "high"]), touch("turn", ["priority": "high"])],
-            [touch("pinch", ["priority": "high"]), touch("turn")],
-            [touch("pinch"), touch("turn", ["priority": "high"])],
-            [touch("pinch"), touch("turn")],
+            [highPinch, highTurn],
+            [highPinch, normalTurn],
+            [normalPinch, highTurn],
+            [normalPinch, normalTurn],
         ]
 
         for touches in combinations {
@@ -301,6 +321,52 @@ final class GestureTests: XCTestCase {
             )
         }
     }
+
+    func testAxisPanPreemptionPreservesScrollAndNonPanGesturesAndAvoidsCycles() {
+        // Normal priority never preempts competing recognizers.
+        XCTAssertFalse(Touch.panPreempts(highPriority: false, isPanOrSwipe: true, otherIsHighPriorityAxisPan: false, otherIsStrictDescendant: true))
+
+        // High priority never preempts taps, long-presses, or two-finger recognizers.
+        XCTAssertFalse(Touch.panPreempts(highPriority: true, isPanOrSwipe: false, otherIsHighPriorityAxisPan: false, otherIsStrictDescendant: true))
+
+        // High priority preempts normal pan/swipe recognizers (with off-axis scroll handoff gated by gestureRecognizerShouldBegin).
+        XCTAssertTrue(Touch.panPreempts(highPriority: true, isPanOrSwipe: true, otherIsHighPriorityAxisPan: false, otherIsStrictDescendant: false))
+        XCTAssertTrue(Touch.panPreempts(highPriority: true, isPanOrSwipe: true, otherIsHighPriorityAxisPan: false, otherIsStrictDescendant: true))
+
+        // Nested high-priority AxisPan recognizers only preempt strict descendants so UIKit never sees a mutual failure cycle.
+        XCTAssertTrue(Touch.panPreempts(highPriority: true, isPanOrSwipe: true, otherIsHighPriorityAxisPan: true, otherIsStrictDescendant: true))
+        XCTAssertFalse(Touch.panPreempts(highPriority: true, isPanOrSwipe: true, otherIsHighPriorityAxisPan: true, otherIsStrictDescendant: false))
+    }
+
+    func testAxisPanPreemptionExcludesScreenEdgePanRecognizers() {
+        // UIScreenEdgePanGestureRecognizer subclasses UIPanGestureRecognizer, so high-priority
+        // AxisPan must exclude screen-edge pans to keep NavigationStack interactive back-swipe working.
+        XCTAssertFalse(Touch.panPreempts(highPriority: true, isPanOrSwipe: true, isScreenEdgePan: true, otherIsHighPriorityAxisPan: false, otherIsStrictDescendant: false))
+        XCTAssertFalse(Touch.panPreempts(highPriority: true, isPanOrSwipe: true, isScreenEdgePan: true, otherIsHighPriorityAxisPan: false, otherIsStrictDescendant: true))
+        XCTAssertFalse(Touch.panPreempts(highPriority: true, isPanOrSwipe: true, isScreenEdgePan: true, otherIsHighPriorityAxisPan: true, otherIsStrictDescendant: true))
+        XCTAssertTrue(Touch.panPreempts(highPriority: true, isPanOrSwipe: true, isScreenEdgePan: false, otherIsHighPriorityAxisPan: false, otherIsStrictDescendant: false))
+    }
+
+    #if os(iOS)
+    @MainActor
+    func testAxisPanCoordinatorDoesNotPreemptUIScreenEdgePanGestureRecognizer() {
+        guard #available(iOS 18, *) else { return }
+        let coordinator = AxisPan.Coordinator()
+        coordinator.across = true
+        coordinator.highPriority = true
+
+        let mine = UIPanGestureRecognizer()
+        let screenEdgePan = UIScreenEdgePanGestureRecognizer()
+        let otherPan = UIPanGestureRecognizer()
+        let otherSwipe = UISwipeGestureRecognizer()
+        let tap = UITapGestureRecognizer()
+
+        XCTAssertFalse(coordinator.gestureRecognizer(mine, shouldBeRequiredToFailBy: screenEdgePan))
+        XCTAssertTrue(coordinator.gestureRecognizer(mine, shouldBeRequiredToFailBy: otherPan))
+        XCTAssertTrue(coordinator.gestureRecognizer(mine, shouldBeRequiredToFailBy: otherSwipe))
+        XCTAssertFalse(coordinator.gestureRecognizer(mine, shouldBeRequiredToFailBy: tap))
+    }
+    #endif
 
     #if os(macOS)
     private final class GestureStateProbeBox {
@@ -327,16 +393,27 @@ final class GestureTests: XCTestCase {
 
     private struct PriorityToggleHostView: View {
         let priority: String
+        let turnPriority: String
         let host: AppHost
         let box: GestureStateProbeBox
 
+        init(priority: String, turnPriority: String? = nil, host: AppHost, box: GestureStateProbeBox) {
+            self.priority = priority
+            self.turnPriority = turnPriority ?? priority
+            self.host = host
+            self.box = box
+        }
+
         var body: some View {
             let props = priority.isEmpty ? [:] : ["priority": priority]
+            let turnProps = turnPriority.isEmpty ? [:] : ["priority": turnPriority]
             let touches = [
                 Node(kind: "taps", id: "", text: "", action: "double_tap", params: [:], args: [:], props: props.merging(["count": "2"]) { current, _ in current }, children: []),
                 Node(kind: "hold", id: "", text: "", action: "hold_item", params: [:], args: [:], props: props.merging(["seconds": "0.4"]) { current, _ in current }, children: []),
+                Node(kind: "drag", id: "", text: "", action: "drag_item", params: [:], args: [:], props: props.merging(["axis": "horizontal"]) { current, _ in current }, children: []),
+                Node(kind: "swipe", id: "", text: "", action: "swipe_item", params: [:], args: [:], props: props.merging(["edge": "leading"]) { current, _ in current }, children: []),
                 Node(kind: "pinch", id: "", text: "", action: "zoom", params: [:], args: [:], props: props, children: []),
-                Node(kind: "turn", id: "", text: "", action: "rotate", params: [:], args: [:], props: props, children: []),
+                Node(kind: "turn", id: "", text: "", action: "rotate", params: [:], args: [:], props: turnProps, children: []),
             ]
             let card = Node(kind: "card", id: "probe-card", text: "", action: "", params: [:], args: [:], props: [:], children: [])
             GestureStatefulProbeView(box: box)
@@ -373,6 +450,16 @@ final class GestureTests: XCTestCase {
 
         pump()
         let initialToken = try XCTUnwrap(box.tokens.first, "gesture state probe should mount")
+        XCTAssertEqual(box.appearCount, 1)
+
+        hosting.rootView = PriorityToggleHostView(priority: "high", turnPriority: "", host: host, box: box)
+        pump()
+        XCTAssertEqual(box.tokens, [initialToken], "mixed pinch(high)+turn(normal) must preserve child @State")
+        XCTAssertEqual(box.appearCount, 1)
+
+        hosting.rootView = PriorityToggleHostView(priority: "", turnPriority: "high", host: host, box: box)
+        pump()
+        XCTAssertEqual(box.tokens, [initialToken], "mixed pinch(normal)+turn(high) must preserve child @State")
         XCTAssertEqual(box.appearCount, 1)
 
         hosting.rootView = PriorityToggleHostView(priority: "high", host: host, box: box)

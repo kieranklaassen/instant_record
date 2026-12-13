@@ -1077,6 +1077,111 @@ final class MoreElementsTests: XCTestCase {
     }
 
     @MainActor
+    func testSplitNavigationColumnOpensReplaceSwapsDetailTopInPlaceAndRespectsOuterCanReplace() throws {
+        let engine = SplitScreenEngine()
+        engine.serve("home", json: Self.splitScreenJSON(sidebarProbe: "SidebarProbe", detailProbe: "DetailProbe"))
+
+        var detailOpens: Opens?
+        var views = Screens()
+        views.register("SidebarProbe") { _, _ in Text("Sidebar") }
+        views.register("DetailProbe") { _, _ in SplitOpensProbe { detailOpens = $0 } }
+
+        let host = makeSplitHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+
+        // 1. Inside root AppView (outer canReplace == false when host.path is empty):
+        //    empty detailPath reports canReplace == false and replace is a no-op.
+        let (window, _) = hostInWindow(AppView(host: host), width: 640, height: 420, fixedHeight: true)
+        defer { window.orderOut(nil) }
+        pump(host)
+
+        let opens = try XCTUnwrap(detailOpens, "SplitNavigation detail column must expose Opens")
+        let canReplace = try XCTUnwrap(opens.canReplace, "SplitNavigation must expose canReplace")
+        let replace = try XCTUnwrap(opens.replace, "SplitNavigation must expose replace")
+
+        XCTAssertFalse(canReplace(), "empty detailPath with non-replaceable outer Opens must report canReplace == false")
+        let ignored = Route("thread", ["id": "0"])
+        engine.calls = []
+        replace(ignored)
+        pump(host)
+        XCTAssertNil(host.screens[ignored], "replace on empty detailPath without replaceable outer must not push or open")
+        XCTAssertEqual(engine.calls.filter { $0.contains(" open") }, [])
+
+        // Push onto detailPath, then replace top in place: swaps detailPath top, evicts old, draws new, fires open once.
+        let thread1 = Route("thread", ["id": "1"])
+        let thread2 = Route("thread", ["id": "2"])
+        let thread3 = Route("thread", ["id": "3"])
+        try XCTUnwrap(opens.push)(thread1)
+        pump(host)
+        try XCTUnwrap(opens.push)(thread2)
+        pump(host)
+        XCTAssertTrue(canReplace())
+
+        engine.calls = []
+        replace(thread3)
+        pump(host)
+        XCTAssertEqual([], host.path, "SplitNavigation detail replace must stay inside detailPath")
+        XCTAssertNotNil(host.screens[thread1], "lower detailPath route must stay tracked")
+        XCTAssertNil(host.screens[thread2], "replaced detailPath top route must be evicted")
+        XCTAssertNotNil(host.screens[thread3], "replacement detailPath route must be registered and drawn")
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=3 open" }.count, 1, "\(engine.calls)")
+
+        // Same-route replace is a no-op and does not re-fire open.
+        engine.calls = []
+        replace(thread3)
+        pump(host)
+        XCTAssertEqual(engine.calls.filter { $0.contains(" open") }, [], "\(engine.calls)")
+
+        // 2. When outer Opens has replace with canReplace == false, empty detailPath does NOT delegate to outer replace.
+        var outerReplaced: Route?
+        var gatedOpens: Opens?
+        var gatedViews = Screens()
+        gatedViews.register("GatedProbe") { _, _ in SplitOpensProbe { gatedOpens = $0 } }
+        let gatedHost = makeSplitHost(engine: engine, views: gatedViews)
+        gatedHost.start()
+        gatedHost.settle()
+
+        let splitNode = node("split-navigation", props: ["visibility": "all"], children: [
+            node("split-sidebar", children: [node("swift", text: "GatedProbe")]),
+            node("split-detail", children: [node("text", text: "Detail")]),
+        ])
+        let (gatedWindow, _) = hostInWindow(
+            SplitNavigation(node: splitNode, route: gatedHost.root, host: gatedHost)
+                .environment(\.opens, Opens(
+                    push: { _ in },
+                    sheet: { _ in },
+                    replace: { outerReplaced = $0 },
+                    canReplace: { false }
+                )),
+            width: 520,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { gatedWindow.orderOut(nil) }
+        pump(gatedHost)
+
+        let gated = try XCTUnwrap(gatedOpens)
+        XCTAssertFalse(try XCTUnwrap(gated.canReplace)())
+        gated.replace?(Route("compose"))
+        XCTAssertNil(outerReplaced, "SplitNavigation must not invoke outerOpens.replace when outerOpens.canReplace() is false")
+
+        // Once detailPath is non-empty, replacing swaps detailPath top without invoking outerOpens.replace.
+        let detailFirst = Route("thread", ["id": "20"])
+        let detailSecond = Route("thread", ["id": "21"])
+        try XCTUnwrap(gated.push)(detailFirst)
+        pump(gatedHost)
+        XCTAssertTrue(try XCTUnwrap(gated.canReplace)())
+        engine.calls = []
+        gated.replace?(detailSecond)
+        pump(gatedHost)
+        XCTAssertNil(outerReplaced, "non-empty detailPath replace must stay local and not delegate to outer")
+        XCTAssertNil(gatedHost.screens[detailFirst])
+        XCTAssertNotNil(gatedHost.screens[detailSecond])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=21 open" }.count, 1, "\(engine.calls)")
+    }
+
+    @MainActor
     func testSplitColumnWrapsMultipleChildrenSoStylesApplyToContainerOnce() throws {
         let host = makeHost()
         let route = Route("split")

@@ -61,7 +61,16 @@ public struct AppView: View {
         .tint(theme.tint)
         .modifier(BodyFace(theme: theme))
         .environment(\.theme, theme)
-        .environment(\.opens, Opens(push: { host.path.append($0) }, sheet: { host.sheet = $0 }))
+        .environment(\.opens, Opens(
+            push: { host.path.append($0) },
+            sheet: { host.sheet = $0 },
+            replace: { target in
+                if !host.path.isEmpty, host.path[host.path.count - 1] != target {
+                    host.path[host.path.count - 1] = target
+                }
+            },
+            canReplace: { !host.path.isEmpty }
+        ))
         .onChange(of: phase, initial: true) { _, now in host.front(now == .active) }
         .onOpenURL { if links { host.open($0) } }
         .onChange(of: host.status.message) { _, now in
@@ -513,7 +522,7 @@ private struct ButtonNodeView: View {
 // it puts that screen in the first one's place, with `sheet` it brings
 // it up as a sheet, with `link` it opens it over this one, and
 // otherwise it is an action.
-private struct ItemNodeView: View {
+struct ItemNodeView: View {
     let node: Node
     let context: RenderContext
     private var route: Route { context.route }
@@ -523,11 +532,19 @@ private struct ItemNodeView: View {
 
     private var role: ButtonRole? { node.prop("role") == "destructive" ? .destructive : nil }
 
+    @MainActor
+    static func replace(_ target: Route, opens: Opens, host: AppHost) {
+        if let replace = opens.replace, opens.canReplace?() ?? true {
+            replace(target)
+        } else {
+            host.replace(with: target)
+        }
+    }
+
     var body: some View {
         Button(role: role) {
             if !node.prop("replace").isEmpty {
-                let target = Route(node.prop("replace"), node.params)
-                if let replace = opens.replace { replace(target) } else { host.replace(with: target) }
+                Self.replace(Route(node.prop("replace"), node.params), opens: opens, host: host)
             } else if !node.prop("sheet").isEmpty {
                 let target = Route(node.prop("sheet"), node.params)
                 if let sheet = opens.sheet { sheet(target) } else { host.sheet = target }

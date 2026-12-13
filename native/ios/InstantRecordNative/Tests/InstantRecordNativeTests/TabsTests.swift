@@ -483,6 +483,34 @@ final class TabsTests: XCTestCase {
         XCTAssertNil(emptyChrome.sidebarFooter)
         XCTAssertNil(emptyChrome.sidebarBottomBar)
         XCTAssertNil(emptyChrome.bottomAccessory)
+        XCTAssertFalse(emptyChrome.hasSidebarChrome)
+
+        let accessoryOnlyTabs = makeNode("tabs", props: ["name": "tab"], children: [
+            makeNode("tab-bottom-accessory", children: [makeNode("text", text: "Now Playing")]),
+            makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
+        ])
+        XCTAssertFalse(TabChrome.extract(from: accessoryOnlyTabs).hasSidebarChrome, "bottom accessory alone must not opt into sidebarAdaptable")
+
+        let headerOnly = makeNode("tabs", props: ["name": "tab"], children: [
+            makeNode("tab-sidebar-header", children: [makeNode("text", text: "Workspace")]),
+            makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
+        ])
+        let footerOnly = makeNode("tabs", props: ["name": "tab"], children: [
+            makeNode("tab-sidebar-footer", children: [makeNode("text", text: "Synced")]),
+            makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
+        ])
+        let bottomBarOnly = makeNode("tabs", props: ["name": "tab"], children: [
+            makeNode("tab-sidebar-bottom-bar", children: [makeNode("text", text: "Settings")]),
+            makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
+        ])
+        let contentToolbarOnly = makeNode("tabs", props: ["name": "tab"], children: [
+            makeNode("content-toolbar", children: [makeNode("button", text: "Filter")]),
+            makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
+        ])
+        XCTAssertTrue(TabChrome.extract(from: headerOnly).hasSidebarChrome)
+        XCTAssertTrue(TabChrome.extract(from: footerOnly).hasSidebarChrome)
+        XCTAssertTrue(TabChrome.extract(from: bottomBarOnly).hasSidebarChrome)
+        XCTAssertTrue(TabChrome.extract(from: contentToolbarOnly).hasSidebarChrome)
 
         let firstHeader = makeNode("tab-sidebar-header", children: [makeNode("text", text: "Old")])
         let finalHeader = makeNode("tab-sidebar-header", children: [makeNode("text", text: "Workspace")])
@@ -591,16 +619,20 @@ final class TabsTests: XCTestCase {
     }
 
     @MainActor
-    func testTogglingTabChromePreservesTabViewIdentityStackPathAndVisitedRoutes() throws {
-        func screenJSON(withChrome: Bool) -> String {
+    func testTogglingTabChromePreservesStackPathAndIdentityWithinStyle() throws {
+        func screenJSON(sidebarHeader: Bool, extraSidebarChrome: Bool, bottomAccessory: Bool) -> String {
             var children: [String] = []
-            if withChrome {
+            if sidebarHeader {
+                children.append(Self.jsonNode("tab-sidebar-header", [Self.jsonNode("text", text: "Mailboxes")]))
+            }
+            if extraSidebarChrome {
                 children += [
-                    Self.jsonNode("tab-sidebar-header", [Self.jsonNode("text", text: "Mailboxes")]),
                     Self.jsonNode("tab-sidebar-footer", [Self.jsonNode("text", text: "Up to date")]),
                     Self.jsonNode("tab-sidebar-bottom-bar", [Self.jsonNode("text", text: "Account")]),
-                    Self.jsonNode("tab-bottom-accessory", [Self.jsonNode("text", text: "Now Playing")]),
                 ]
+            }
+            if bottomAccessory {
+                children.append(Self.jsonNode("tab-bottom-accessory", [Self.jsonNode("text", text: "Now Playing")]))
             }
             children += [
                 Self.jsonNode("tab", text: "Inbox", props: ["value": "inbox", "image": "inbox"], [
@@ -616,7 +648,7 @@ final class TabsTests: XCTestCase {
         }
 
         let engine = TabsEngine()
-        engine.serve("home", json: screenJSON(withChrome: false))
+        engine.serve("home", json: screenJSON(sidebarHeader: false, extraSidebarChrome: false, bottomAccessory: false))
         engine.serve("other", json: Self.jsonNode("screen", [
             Self.jsonNode("navigation", props: ["title": "Other"], [Self.jsonNode("text", text: "Plain screen")]),
         ]))
@@ -634,38 +666,47 @@ final class TabsTests: XCTestCase {
         defer { window.orderOut(nil) }
         pump(host, rounds: 5)
 
-        let settledTokens = inboxBox.tokens
-        XCTAssertFalse(settledTokens.isEmpty, "tab probe should mount")
+        let defaultStyleTokens = inboxBox.tokens
+        XCTAssertFalse(defaultStyleTokens.isEmpty, "tab probe should mount")
         let initialOpens = try XCTUnwrap(inboxBox.opens, "tab probe should expose Opens")
 
         let thread1 = Route("thread", ["id": "1"])
         try XCTUnwrap(initialOpens.push)(thread1)
         pump(host, rounds: 5)
-        XCTAssertEqual(inboxBox.tokens, settledTokens, "pushing a route must keep TabStack identity stable")
+        XCTAssertEqual(inboxBox.tokens, defaultStyleTokens, "pushing a route must keep TabStack identity stable")
         XCTAssertNotNil(host.screens[thread1], "initial pushed route must be tracked")
 
-        // Toggle chrome slots from absent to populated.
-        engine.serve("home", json: screenJSON(withChrome: true))
+        // Toggling bottom accessory on an ordinary tab_view keeps default style and preserves TabView/TabStack identity.
+        engine.serve("home", json: screenJSON(sidebarHeader: false, extraSidebarChrome: false, bottomAccessory: true))
+        host.perform("reload", on: host.root)
+        pump(host, rounds: 6)
+        XCTAssertEqual(inboxBox.tokens, defaultStyleTokens, "toggling bottom accessory without sidebar chrome must preserve TabView/TabStack identity")
+
+        // Enabling sidebar chrome switches from default style to sidebarAdaptable while preserving pushed stack path & visited routes.
+        engine.serve("home", json: screenJSON(sidebarHeader: true, extraSidebarChrome: false, bottomAccessory: true))
         host.perform("reload", on: host.root)
         pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[thread1], "pushed route must stay tracked after enabling sidebar chrome")
 
-        XCTAssertEqual(inboxBox.tokens, settledTokens, "enabling tab chrome must preserve TabView/TabStack identity")
-        XCTAssertNotNil(host.screens[thread1], "pushed route must stay tracked after enabling tab chrome")
+        // Toggling additional sidebar slots while sidebarAdaptable stays active preserves TabView/TabStack identity.
+        let sidebarStyleTokens = inboxBox.tokens
+        engine.serve("home", json: screenJSON(sidebarHeader: true, extraSidebarChrome: true, bottomAccessory: true))
+        host.perform("reload", on: host.root)
+        pump(host, rounds: 6)
+        XCTAssertEqual(inboxBox.tokens, sidebarStyleTokens, "toggling sidebar slots while sidebar style stays active must preserve TabView/TabStack identity")
 
         // Push a second route onto the same TabStack: if TabStack's path had reset to [],
         // recording [thread2] would evict thread1 instead of keeping [thread1, thread2].
         let thread2 = Route("thread", ["id": "2"])
         try XCTUnwrap(inboxBox.opens?.push)(thread2)
         pump(host, rounds: 5)
-        XCTAssertNotNil(host.screens[thread1], "TabStack path must still contain thread1 after chrome appeared")
+        XCTAssertNotNil(host.screens[thread1], "TabStack path must still contain thread1 after sidebar chrome appeared")
         XCTAssertNotNil(host.screens[thread2], "new push must append onto surviving TabStack path")
 
-        // Toggle chrome slots back from populated to absent.
-        engine.serve("home", json: screenJSON(withChrome: false))
+        // Removing all sidebar chrome switches back to default tab bar style while preserving TabStack path & visited routes.
+        engine.serve("home", json: screenJSON(sidebarHeader: false, extraSidebarChrome: false, bottomAccessory: false))
         host.perform("reload", on: host.root)
         pump(host, rounds: 8)
-
-        XCTAssertEqual(inboxBox.tokens, settledTokens, "removing tab chrome must preserve TabView/TabStack identity")
 
         let thread3 = Route("thread", ["id": "3"])
         try XCTUnwrap(inboxBox.opens?.push)(thread3)
@@ -695,6 +736,129 @@ final class TabsTests: XCTestCase {
         XCTAssertFalse(engine.calls.contains("render thread id=1"), "\(engine.calls)")
         XCTAssertFalse(engine.calls.contains("render thread id=2"), "\(engine.calls)")
         XCTAssertFalse(engine.calls.contains("render thread id=3"), "\(engine.calls)")
+    }
+
+    private struct MotionSpaceProbe: View {
+        @Environment(\.motionSpace) private var motionSpace
+        let capture: (Namespace.ID?) -> Void
+
+        var body: some View {
+            Color.clear
+                .frame(width: 10, height: 10)
+                .onAppear { capture(motionSpace) }
+                .task { capture(motionSpace) }
+        }
+    }
+
+    @MainActor
+    func testTabStackSupportsInPlaceReplaceAndFiresOpenActionOnce() throws {
+        let engine = TabsEngine()
+        engine.serve("home", json: Self.tabsScreenJSON(initialTab: "inbox", inboxProbe: "InboxProbe", sentProbe: "SentProbe"))
+
+        var inboxOpens: Opens?
+        var views = Screens()
+        views.register("InboxProbe") { _, _ in OpensProbe { inboxOpens = $0 } }
+        views.register("SentProbe") { _, _ in Text("Sent") }
+
+        let host = makeHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+
+        let (window, _) = hostWindow(AppView(host: host))
+        defer { window.orderOut(nil) }
+        pump(host)
+
+        let opens = try XCTUnwrap(inboxOpens, "initial tab should expose Opens")
+        let canReplace = try XCTUnwrap(opens.canReplace, "TabStack must expose canReplace")
+        let replace = try XCTUnwrap(opens.replace, "TabStack must expose replace")
+
+        // Empty tab stack cannot replace in place.
+        XCTAssertFalse(canReplace())
+        let thread0 = Route("thread", ["id": "0"])
+        engine.calls = []
+        replace(thread0)
+        pump(host)
+        XCTAssertNil(host.screens[thread0], "replace on empty tab stack must be a no-op")
+        XCTAssertEqual(engine.calls.filter { $0.contains(" open") }, [])
+
+        // Push two routes, then replace the top route in place.
+        let thread1 = Route("thread", ["id": "1"])
+        let thread2 = Route("thread", ["id": "2"])
+        let thread3 = Route("thread", ["id": "3"])
+        try XCTUnwrap(opens.push)(thread1)
+        pump(host)
+        try XCTUnwrap(opens.push)(thread2)
+        pump(host)
+        XCTAssertTrue(canReplace())
+        XCTAssertNotNil(host.screens[thread1])
+        XCTAssertNotNil(host.screens[thread2])
+
+        engine.calls = []
+        replace(thread3)
+        pump(host)
+        XCTAssertEqual([], host.path, "tab replace must stay inside TabStack")
+        XCTAssertNotNil(host.screens[thread1], "lower route in tab stack must remain tracked")
+        XCTAssertNil(host.screens[thread2], "replaced top route must be evicted")
+        XCTAssertNotNil(host.screens[thread3], "replacement top route must be registered and drawn")
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=3 open" }.count, 1, "\(engine.calls)")
+
+        // Replacing with the same top route is a no-op and does not re-fire open.
+        engine.calls = []
+        replace(thread3)
+        pump(host)
+        XCTAssertEqual(engine.calls.filter { $0.contains(" open") }, [], "\(engine.calls)")
+
+        // Deep-linking into a tab that already has pushed routes fires open with from=link exactly once.
+        let linked = Route("thread", ["id": "77"])
+        engine.calls = []
+        host.go(to: linked)
+        pump(host)
+        XCTAssertEqual([], host.path)
+        XCTAssertNotNil(host.screens[linked])
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action thread id=77 open") }, ["action thread id=77 open from=link"], "\(engine.calls)")
+    }
+
+    @MainActor
+    func testRootTabViewPopulatesMotionSpaceNamespacePerTab() throws {
+        let engine = TabsEngine()
+        let json = Self.jsonNode("screen", props: ["local": "tab inbox"], [
+            Self.jsonNode("tabs", props: ["name": "tab"], [
+                Self.jsonNode("tab", text: "Inbox", props: ["value": "inbox", "image": "inbox"], [
+                    Self.jsonNode("navigation", props: ["title": "Inbox"], [
+                        Self.jsonNode("swift", text: "InboxMotionProbe"),
+                        Self.jsonNode("text", text: "Linked", props: ["with": "accessibility-linked-group group-a\naccessibility-rotor-entry item-1\naccessibility-rotor Items; item-1: First"]),
+                    ]),
+                ]),
+                Self.jsonNode("tab", text: "Sent", props: ["value": "sent", "image": "paperplane"], [
+                    Self.jsonNode("navigation", props: ["title": "Sent"], [
+                        Self.jsonNode("swift", text: "SentMotionProbe"),
+                    ]),
+                ]),
+            ]),
+        ])
+        engine.serve("home", json: json)
+
+        var inboxSpace: Namespace.ID?
+        var sentSpace: Namespace.ID?
+        var views = Screens()
+        views.register("InboxMotionProbe") { _, _ in MotionSpaceProbe { inboxSpace = $0 } }
+        views.register("SentMotionProbe") { _, _ in MotionSpaceProbe { sentSpace = $0 } }
+
+        let host = makeHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+
+        let (window, _) = hostWindow(AppView(host: host))
+        defer { window.orderOut(nil) }
+        pump(host)
+
+        let firstNamespace = try XCTUnwrap(inboxSpace, "root tab_view screen must provide EnvironmentValues.motionSpace via MotionScreen")
+
+        host.write("sent", to: "tab", on: host.root, moving: false)
+        pump(host)
+
+        let secondNamespace = try XCTUnwrap(sentSpace, "second root tab must also provide EnvironmentValues.motionSpace")
+        XCTAssertNotEqual(firstNamespace, secondNamespace, "each tab root should own its own MotionScreen namespace")
     }
     #endif
 }

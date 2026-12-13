@@ -2688,4 +2688,278 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertEqual(buckets.trailing.map(\.node), [trailingBar])
         XCTAssertEqual(buckets.trailing.map(\.spec), [SafeAreaBarSpec(placement: .horizontal(.trailing, .bottom), spacing: 4)])
     }
+
+    func testSafeAreaBarsEdgeSpacingAndInterBarPaddingHonorEveryBarSpec() {
+        let b1 = SafeAreaBarBuckets.Entry(
+            node: Self.makeNode("safe-area-bar", id: "b1", children: [Self.makeNode("text", text: "One")]),
+            spec: SafeAreaBarSpec.parse(edge: "bottom", alignment: "leading", spacing: "12")
+        )
+        let b2 = SafeAreaBarBuckets.Entry(
+            node: Self.makeNode("safe-area-bar", id: "b2", children: [Self.makeNode("text", text: "Two")]),
+            spec: SafeAreaBarSpec.parse(edge: "bottom", alignment: "trailing", spacing: "20")
+        )
+        let b3 = SafeAreaBarBuckets.Entry(
+            node: Self.makeNode("safe-area-bar", id: "b3", children: [Self.makeNode("text", text: "Three")]),
+            spec: SafeAreaBarSpec.parse(edge: "bottom", alignment: "center", spacing: "")
+        )
+
+        XCTAssertEqual(SafeAreaBarsModifier.edgeSpacing(for: [], edge: .bottom), 0)
+        XCTAssertEqual(SafeAreaBarsModifier.edgeSpacing(for: [b1, b2, b3], edge: .bottom), 12)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 0, in: [b1, b2, b3], edge: .bottom).amount, 0)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 1, in: [b1, b2, b3], edge: .bottom).edge, .top)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 1, in: [b1, b2, b3], edge: .bottom).amount, 20)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 2, in: [b1, b2, b3], edge: .bottom).edge, .top)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 2, in: [b1, b2, b3], edge: .bottom).amount, SafeAreaBarsModifier.defaultStackedSpacing)
+
+        let t1 = SafeAreaBarBuckets.Entry(
+            node: Self.makeNode("safe-area-bar", id: "t1", children: [Self.makeNode("text", text: "Top 1")]),
+            spec: SafeAreaBarSpec.parse(edge: "top", alignment: "leading", spacing: "6")
+        )
+        let t2 = SafeAreaBarBuckets.Entry(
+            node: Self.makeNode("safe-area-bar", id: "t2", children: [Self.makeNode("text", text: "Top 2")]),
+            spec: SafeAreaBarSpec.parse(edge: "top", alignment: "trailing", spacing: "14")
+        )
+        XCTAssertEqual(SafeAreaBarsModifier.edgeSpacing(for: [t1, t2], edge: .top), 14)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 0, in: [t1, t2], edge: .top).edge, .bottom)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 0, in: [t1, t2], edge: .top).amount, 6)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 1, in: [t1, t2], edge: .top).amount, 0)
+
+        let l1 = SafeAreaBarBuckets.Entry(
+            node: Self.makeNode("safe-area-bar", id: "l1", children: [Self.makeNode("text", text: "L1")]),
+            spec: SafeAreaBarSpec.parse(edge: "leading", alignment: "top", spacing: "4")
+        )
+        let l2 = SafeAreaBarBuckets.Entry(
+            node: Self.makeNode("safe-area-bar", id: "l2", children: [Self.makeNode("text", text: "L2")]),
+            spec: SafeAreaBarSpec.parse(edge: "leading", alignment: "bottom", spacing: "10")
+        )
+        XCTAssertEqual(SafeAreaBarsModifier.edgeSpacing(for: [l1, l2], edge: .leading), 10)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 0, in: [l1, l2], edge: .leading).edge, .trailing)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 0, in: [l1, l2], edge: .leading).amount, 4)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 1, in: [l1, l2], edge: .leading).amount, 0)
+
+        let r1 = SafeAreaBarBuckets.Entry(
+            node: Self.makeNode("safe-area-bar", id: "r1", children: [Self.makeNode("text", text: "R1")]),
+            spec: SafeAreaBarSpec.parse(edge: "trailing", alignment: "top", spacing: "5")
+        )
+        let r2 = SafeAreaBarBuckets.Entry(
+            node: Self.makeNode("safe-area-bar", id: "r2", children: [Self.makeNode("text", text: "R2")]),
+            spec: SafeAreaBarSpec.parse(edge: "trailing", alignment: "bottom", spacing: "18")
+        )
+        XCTAssertEqual(SafeAreaBarsModifier.edgeSpacing(for: [r1, r2], edge: .trailing), 5)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 0, in: [r1, r2], edge: .trailing).amount, 0)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 1, in: [r1, r2], edge: .trailing).edge, .leading)
+        XCTAssertEqual(SafeAreaBarsModifier.interBarPadding(at: 1, in: [r1, r2], edge: .trailing).amount, 18)
+    }
+
+    #if os(macOS)
+    private struct AppViewOpensProbe: View {
+        @Environment(\.opens) private var opens
+        let capture: (Opens) -> Void
+
+        var body: some View {
+            Color.clear
+                .frame(width: 10, height: 10)
+                .onAppear { capture(opens) }
+                .task { capture(opens) }
+        }
+    }
+
+    @MainActor
+    func testAppViewOpensReplaceSwapsHostPathTopInPlaceAndFiresOpenActionOnce() throws {
+        final class CustomRootEngine: Engine {
+            private let base = FakeEngine()
+            private let rootJSON: String
+            var calls: [String] {
+                get { base.calls }
+                set { base.calls = newValue }
+            }
+            init(rootJSON: String) { self.rootJSON = rootJSON }
+            func boot(database: String) -> Bool { base.boot(database: database) }
+            func open(database: String) -> Bool { base.open(database: database) }
+            func notice() -> String { base.notice() }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+            func call(_ entry: String, _ input: String) -> String? {
+                let fallback = base.call(entry, input)
+                if entry == "render",
+                   let object = (try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? [String: Any],
+                   (object["screen"] as? String) == "mailbox" {
+                    return rootJSON
+                }
+                return fallback
+            }
+        }
+
+        let engine = CustomRootEngine(
+            rootJSON: #"{"kind":"screen","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[{"kind":"navigation","id":"","text":"","action":"","params":{},"args":{},"props":{"title":"Mailbox"},"children":[{"kind":"swift","id":"","text":"RootOpensProbe","action":"","params":{},"args":{},"props":{},"children":[]}]}]}"#
+        )
+
+        var capturedOpens: Opens?
+        var views = Screens()
+        views.register("RootOpensProbe") { _, _ in AppViewOpensProbe { capturedOpens = $0 } }
+
+        let host = AppHost(
+            engine: engine,
+            root: Route("mailbox", ["member": "maya", "inbox": "support"]),
+            views: views,
+            store: { _ in AppHost.Store(database: "", endpoint: "") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        host.start()
+        host.settle()
+
+        let (window, hosting) = hostInWindow(AppView(host: host), height: 400)
+        defer { window.orderOut(nil) }
+        pumpLayout(hosting)
+        host.settle()
+
+        let opens = try XCTUnwrap(capturedOpens, "AppView must expose Opens environment")
+        let canReplace = try XCTUnwrap(opens.canReplace, "AppView must provide Opens.canReplace")
+        let replace = try XCTUnwrap(opens.replace, "AppView must provide Opens.replace")
+
+        // When host.path is empty, canReplace() is false and replace is a no-op.
+        XCTAssertFalse(canReplace())
+        let thread0 = Route("thread", ["id": "0"])
+        engine.calls = []
+        replace(thread0)
+        host.settle()
+        XCTAssertEqual(host.path, [])
+        XCTAssertNil(host.screens[thread0])
+        XCTAssertEqual(engine.calls.filter { $0.contains(" open") }, [])
+
+        // Push two routes onto host.path, then replace the top route in place.
+        let thread1 = Route("thread", ["id": "1"])
+        let thread2 = Route("thread", ["id": "2"])
+        let thread3 = Route("thread", ["id": "3"])
+        try XCTUnwrap(opens.push)(thread1)
+        host.settle()
+        try XCTUnwrap(opens.push)(thread2)
+        host.settle()
+        XCTAssertTrue(canReplace())
+        XCTAssertEqual(host.path, [thread1, thread2])
+
+        engine.calls = []
+        replace(thread3)
+        host.settle()
+        XCTAssertEqual(host.path, [thread1, thread3])
+        XCTAssertNotNil(host.screens[thread1])
+        XCTAssertNil(host.screens[thread2], "replaced top route must be evicted from host.screens")
+        XCTAssertNotNil(host.screens[thread3], "replacement route must be drawn")
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=3 open" }.count, 1, "\(engine.calls)")
+
+        // Replacing with the same top route is a no-op and does not re-fire open.
+        engine.calls = []
+        replace(thread3)
+        host.settle()
+        XCTAssertEqual(engine.calls.filter { $0.contains(" open") }, [], "\(engine.calls)")
+
+        // Popping back does not fire open.
+        engine.calls = []
+        host.path.removeLast()
+        host.settle()
+        XCTAssertEqual(host.path, [thread1])
+        XCTAssertEqual(engine.calls.filter { $0.contains(" open") }, [], "\(engine.calls)")
+
+        // ItemNodeView.replace respects Opens.canReplace: replaces stack top when pushed,
+        // and falls back to host.replace(with:) on the root screen when path is empty.
+        let thread4 = Route("thread", ["id": "4"])
+        ItemNodeView.replace(thread4, opens: opens, host: host)
+        host.settle()
+        XCTAssertEqual(host.path, [thread4], "pushed ItemNodeView replace must swap top route in place")
+        XCTAssertEqual(host.root, Route("mailbox", ["member": "maya", "inbox": "support"]))
+
+        host.path = []
+        host.settle()
+        let billingRoot = Route("mailbox", ["member": "maya", "inbox": "billing"])
+        ItemNodeView.replace(billingRoot, opens: opens, host: host)
+        host.settle()
+        XCTAssertEqual(host.root, billingRoot, "root ItemNodeView replace must switch host.root when stack path is empty")
+    }
+
+    @MainActor
+    func testSafeAreaBarsEmptyHasZeroVisualAndInsetOverheadAndMultiBarHonorsEachBarsAlignmentAndSpacing() throws {
+        let host = makeHost()
+        let plainContext = RenderContext(route: host.root, host: host, first: false, idle: false, styled: "", renderTheme: RenderTheme(.system), lineLimit: nil, dateEpoch: Moment.dayEpoch())
+
+        // 1. Empty SafeAreaBarsModifier must produce identical pixels and zero safe-area inset overhead.
+        let sample = ZStack {
+            Color.white
+            Text("Plain Content").foregroundStyle(.black)
+        }
+        .frame(width: 240, height: 160)
+        .environment(\.colorScheme, .light)
+
+        func snapshot<V: View>(_ view: V) -> Data? {
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            return renderer.cgImage?.dataProvider?.data as Data?
+        }
+
+        let basePixels = try XCTUnwrap(snapshot(sample))
+        let emptyModPixels = try XCTUnwrap(snapshot(sample.modifier(SafeAreaBarsModifier(bars: [], context: plainContext))))
+        XCTAssertEqual(basePixels, emptyModPixels, "empty SafeAreaBarsModifier must add zero visual or layout overhead")
+
+        var baseInsets: EdgeInsets?
+        var modInsets: EdgeInsets?
+        let baseInsetProbe = Color.clear
+            .frame(width: 200, height: 160)
+            .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { baseInsets = $0 }
+        let modInsetProbe = Color.clear
+            .frame(width: 200, height: 160)
+            .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { modInsets = $0 }
+            .modifier(SafeAreaBarsModifier(bars: [], context: plainContext))
+        let (baseWin, baseHosting) = hostInWindow(baseInsetProbe, height: 160)
+        defer { baseWin.orderOut(nil) }
+        let (modWin, modHosting) = hostInWindow(modInsetProbe, height: 160)
+        defer { modWin.orderOut(nil) }
+        pumpLayout(baseHosting)
+        pumpLayout(modHosting)
+        XCTAssertEqual(baseInsets, modInsets, "empty SafeAreaBarsModifier must add zero safe-area insets on any edge")
+
+        // 2. Multiple bars sharing the bottom edge honor each bar's own alignment and spacing.
+        var leadingBarFrame: CGRect?
+        var trailingBarFrame: CGRect?
+        var views = Screens()
+        views.register("BarOneProbe") { _, _ in
+            Color.red.frame(width: 50, height: 20)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { leadingBarFrame = $0 }
+        }
+        views.register("BarTwoProbe") { _, _ in
+            Color.blue.frame(width: 50, height: 20)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { trailingBarFrame = $0 }
+        }
+        let multiHost = makeHost(views: views)
+        let multiContext = RenderContext(route: multiHost.root, host: multiHost, first: false, idle: false, styled: "", renderTheme: RenderTheme(.system), lineLimit: nil, dateEpoch: Moment.dayEpoch())
+
+        func measureBottomBars(secondSpacing: String) throws -> (first: CGRect, second: CGRect) {
+            leadingBarFrame = nil
+            trailingBarFrame = nil
+            let bars = [
+                Self.makeNode("safe-area-bar", id: "b1", props: ["edge": "bottom", "alignment": "leading", "spacing": "4"], children: [
+                    Self.makeNode("swift", text: "BarOneProbe"),
+                ]),
+                Self.makeNode("safe-area-bar", id: "b2", props: ["edge": "bottom", "alignment": "trailing", "spacing": secondSpacing], children: [
+                    Self.makeNode("swift", text: "BarTwoProbe"),
+                ]),
+            ]
+            let view = Color.clear
+                .frame(width: 300, height: 200)
+                .modifier(SafeAreaBarsModifier(bars: bars, context: multiContext))
+            let (win, hosting) = hostInWindow(view, width: 300, height: 200)
+            defer { win.orderOut(nil) }
+            pumpLayout(hosting, rounds: 4)
+            return (try XCTUnwrap(leadingBarFrame), try XCTUnwrap(trailingBarFrame))
+        }
+
+        let compact = try measureBottomBars(secondSpacing: "0")
+        XCTAssertLessThan(compact.first.minX + 50, compact.second.minX, "second bottom bar with trailing alignment must sit to the right of leading-aligned first bar: first=\(compact.first) second=\(compact.second)")
+
+        let spaced = try measureBottomBars(secondSpacing: "24")
+        let compactGap = abs(compact.second.minY - compact.first.maxY)
+        let spacedGap = abs(spaced.second.minY - spaced.first.maxY)
+        XCTAssertGreaterThan(spacedGap, compactGap + 16, "second bottom bar's own spacing must increase vertical separation: compact=\(compactGap) spaced=\(spacedGap)")
+    }
+    #endif
 }
