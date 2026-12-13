@@ -51,6 +51,12 @@ final class AppHostShellTests: XCTestCase {
         host.settle()
     }
 
+    // An async test holds the main queue, where the host puts its notices,
+    // until it waits.
+    private func mainQueue() async {
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    }
+
     private func makeHost(
         engine: SpyEngine,
         clock: ManualClock,
@@ -207,12 +213,14 @@ final class AppHostShellTests: XCTestCase {
         host.start()
         engine.told = ["sync": "records_changed\nsync_notice:" + refused]
         pass(host, clock: clock)
+        await mainQueue()
         XCTAssertEqual(host.notices.map(\.id), ["n-1"])
         engine.told = [:]
         let before = fetched.values.count
 
         await host.feed("event: reset\ndata: {}\n\n", from: AppHost.Store(database: dbPath("support"), endpoint: "http://example.test/maya-support"))
         pass(host, clock: clock)
+        await mainQueue()
 
         XCTAssertEqual(Array(fetched.values.dropFirst(before)), ["GET /maya-support/bootstrap"])
         XCTAssertEqual(host.notices, [], "a notice of the last person's outlived their rows")
