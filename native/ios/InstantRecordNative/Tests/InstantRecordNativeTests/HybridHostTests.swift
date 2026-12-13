@@ -775,14 +775,21 @@ final class HybridHostTests: XCTestCase {
 
         let pageTab = try XCTUnwrap(host.shown[0].page)
         let viewTab = try XCTUnwrap(host.shown[1].view)
+        let auxiliaryPageTab = HybridTab(site: host.site, path: "/detail")
         let pageThread = Route("thread", ["id": "10"])
         let viewDetail = Route("detail", ["id": "20"])
+        let auxiliaryThread = Route("thread", ["id": "40"])
         pageTab.path = [pageThread]
         viewTab.path = [viewDetail]
         viewTab.sheet = Route("thread", ["id": "30"])
+        auxiliaryPageTab.path = [auxiliaryThread]
         app.visited([pageThread], in: ObjectIdentifier(pageTab))
         app.visited([viewDetail, Route("thread", ["id": "30"])], in: ObjectIdentifier(viewTab))
+        app.visited([auxiliaryThread], in: ObjectIdentifier(auxiliaryPageTab))
         try await settle(app)
+
+        XCTAssertNil(host.site.app)
+        XCTAssertNotNil(app.screens[auxiliaryThread])
 
         app.replace(with: Route("mailbox", ["account": "2"]))
         try await settle(app)
@@ -791,9 +798,11 @@ final class HybridHostTests: XCTestCase {
         XCTAssertEqual(pageTab.path, [])
         XCTAssertEqual(viewTab.path, [])
         XCTAssertNil(viewTab.sheet)
+        XCTAssertEqual(auxiliaryPageTab.path, [])
         XCTAssertNil(app.screens[pageThread])
         XCTAssertNil(app.screens[viewDetail])
         XCTAssertNil(app.screens[Route("thread", ["id": "30"])])
+        XCTAssertNil(app.screens[auxiliaryThread], "auxiliary PagePlace tab guest routes must clear on account switch even when drawsPages == false")
     }
 
     func testReattachingSiteDetachesPreviousNonDrawingAppSwitchHook() async throws {

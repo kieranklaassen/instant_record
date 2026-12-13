@@ -30,6 +30,7 @@ struct Opens: Sendable {
     var sheet: (@MainActor @Sendable (Route) -> Void)?
     /// Puts a place in the top one's place. Without one, in the app's first.
     var replace: (@MainActor @Sendable (Route) -> Void)?
+    var canReplace: (@MainActor @Sendable () -> Bool)?
 }
 
 private struct OpensKey: EnvironmentKey { static let defaultValue = Opens() }

@@ -71,6 +71,51 @@ public struct HybridView: View {
     }
 }
 
+/// Translates `PageStack` and `ViewStack` path/sheet transitions into atomic
+/// `AppHost.visited` updates so in-place top or sheet replacement fires `open`
+/// while normal push avoids double-opening and pop/dismiss stays silent.
+private enum HybridStackVisited {
+    @MainActor
+    static func pathChanged(
+        from oldPath: [Route],
+        to newPath: [Route],
+        sheet: Route?,
+        in stack: ObjectIdentifier,
+        on host: AppHost?
+    ) {
+        let routes = newPath + (sheet.map { [$0] } ?? [])
+        if newPath.count == oldPath.count + 1, Array(newPath.dropLast()) == oldPath {
+            if sheet == nil {
+                host?.visited(routes, in: stack)
+            } else {
+                let opened = newPath.last.flatMap { $0.isScreen ? $0 : nil }
+                host?.visited(routes, in: stack, openingRoute: opened)
+            }
+        } else if !newPath.isEmpty,
+                  newPath.count == oldPath.count,
+                  Array(newPath.dropLast()) == Array(oldPath.dropLast()),
+                  let replacement = newPath.last,
+                  replacement != oldPath.last {
+            host?.visited(routes, in: stack, openingRoute: replacement.isScreen ? replacement : nil)
+        } else {
+            host?.visited(routes, in: stack, opening: false)
+        }
+    }
+
+    @MainActor
+    static func sheetChanged(
+        from oldSheet: Route?,
+        to newSheet: Route?,
+        path: [Route],
+        in stack: ObjectIdentifier,
+        on host: AppHost?
+    ) {
+        let routes = path + (newSheet.map { [$0] } ?? [])
+        let opened = newSheet != oldSheet ? newSheet.flatMap { $0.isScreen ? $0 : nil } : nil
+        host?.visited(routes, in: stack, openingRoute: opened)
+    }
+}
+
 /// A SwiftUI view tab, with the native places it opens pushed or presented over it.
 private struct ViewStack: View {
     @ObservedObject var tab: ViewTab
@@ -78,26 +123,44 @@ private struct ViewStack: View {
     let site: HybridSite
     let views: Screens
     let theme: Theme
+    @StateObject private var sheetHolder = ModalRouteState()
+
+    private var opens: Opens {
+        Opens(
+            push: { tab.path.append($0) },
+            sheet: { if tab.sheet != $0 { tab.sheet = $0 } },
+            replace: { if !tab.path.isEmpty, tab.path[tab.path.count - 1] != $0 { tab.path[tab.path.count - 1] = $0 } },
+            canReplace: { !tab.path.isEmpty }
+        )
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             if let host, tab.path.contains(where: \.isScreen) { AppBanners(host: host, theme: theme) }
             NavigationStack(path: $tab.path) {
                 PlaceView(route: .view(tab.name), host: host, site: site, views: views, pushed: false)
-                    .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: site, views: views).modifier(ZoomArrival(route: $0)) }
+                    .navigationDestination(for: Route.self) {
+                        PlaceView(route: $0, host: host, site: site, views: views)
+                            .modifier(ZoomArrival(route: $0))
+                            .environment(\.opens, opens)
+                    }
             }
             .modifier(ZoomStack())
         }
         .sheet(isPresented: Binding(get: { tab.sheet != nil }, set: { if !$0 { tab.sheet = nil } })) {
-            if let route = tab.sheet { SheetView(route: route, host: host, site: site, views: views, theme: theme) }
+            if let route = tab.sheet {
+                SheetView(route: route, host: host, site: site, views: views, theme: theme)
+                    .environment(\.modalParentState, sheetHolder)
+            }
         }
-        .environment(\.opens, Opens(push: { tab.path.append($0) }, sheet: { tab.sheet = $0 }, replace: { if !tab.path.isEmpty { tab.path[tab.path.count - 1] = $0 } }))
-        .onChange(of: tab.path) { visited() }
-        .onChange(of: tab.sheet) { visited() }
-    }
-
-    private func visited() {
-        host?.visited(tab.path + (tab.sheet.map { [$0] } ?? []), in: ObjectIdentifier(tab))
+        .environment(\.opens, opens)
+        .onChange(of: tab.path) { old, now in
+            HybridStackVisited.pathChanged(from: old, to: now, sheet: tab.sheet, in: ObjectIdentifier(tab), on: host)
+        }
+        .onChange(of: tab.sheet) { old, now in
+            if now == nil { sheetHolder.dismissOver(on: host) }
+            HybridStackVisited.sheetChanged(from: old, to: now, path: tab.path, in: ObjectIdentifier(tab), on: host)
+        }
     }
 }
 
@@ -120,29 +183,44 @@ private struct PageStack: View {
     let tabs: Int
     let latest: PageSignals?
     let changed: (PageSignals?) -> Void
+    @StateObject private var sheetHolder = ModalRouteState()
 
     private var bar: Bool { tabBarShows(tabs: tabs, screen: !page.path.isEmpty, signals: page.signals ?? latest) }
+
+    private var opens: Opens {
+        Opens(
+            push: { page.path.append($0) },
+            sheet: { if page.sheet != $0 { page.sheet = $0 } },
+            replace: { if !page.path.isEmpty, page.path[page.path.count - 1] != $0 { page.path[page.path.count - 1] = $0 } },
+            canReplace: { !page.path.isEmpty }
+        )
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             if let host, page.path.contains(where: \.isScreen) { AppBanners(host: host, theme: theme) }
             NavigationStack(path: $page.path) {
                 HybridPage(page: page)
-                    .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: site, views: views).modifier(ZoomArrival(route: $0)) }
+                    .navigationDestination(for: Route.self) {
+                        PlaceView(route: $0, host: host, site: site, views: views)
+                            .modifier(ZoomArrival(route: $0))
+                            .environment(\.opens, opens)
+                    }
             }
             .modifier(ZoomStack())
         }
         .modifier(Bars(tabs: bar))
-        .modifier(PageSheet(page: page, host: host, site: site, views: views, theme: theme))
-        .environment(\.opens, Opens(push: { page.path.append($0) }, sheet: { page.sheet = $0 }, replace: { if !page.path.isEmpty { page.path[page.path.count - 1] = $0 } }))
+        .modifier(PageSheet(page: page, host: host, site: site, views: views, theme: theme, sheetHolder: sheetHolder))
+        .environment(\.opens, opens)
         .onAppear { changed(page.signals) }
         .onChange(of: page.signals) { _, now in changed(now) }
-        .onChange(of: page.path) { visited() }
-        .onChange(of: page.sheet) { visited() }
-    }
-
-    private func visited() {
-        host?.visited(page.path + (page.sheet.map { [$0] } ?? []), in: ObjectIdentifier(page))
+        .onChange(of: page.path) { old, now in
+            HybridStackVisited.pathChanged(from: old, to: now, sheet: page.sheet, in: ObjectIdentifier(page), on: host)
+        }
+        .onChange(of: page.sheet) { old, now in
+            if now == nil { sheetHolder.dismissOver(on: host) }
+            HybridStackVisited.sheetChanged(from: old, to: now, path: page.path, in: ObjectIdentifier(page), on: host)
+        }
     }
 }
 
@@ -152,10 +230,14 @@ private struct PageSheet: ViewModifier {
     let site: HybridSite
     let views: Screens
     let theme: Theme
+    let sheetHolder: ModalRouteState
 
     func body(content: Content) -> some View {
         content.sheet(isPresented: Binding(get: { page.sheet != nil }, set: { if !$0 { page.sheet = nil } })) {
-            if let route = page.sheet { SheetView(route: route, host: host, site: site, views: views, theme: theme) }
+            if let route = page.sheet {
+                SheetView(route: route, host: host, site: site, views: views, theme: theme)
+                    .environment(\.modalParentState, sheetHolder)
+            }
         }
     }
 }
@@ -169,17 +251,31 @@ struct PagePlace: View {
     @Environment(\.embedded) private var embedded
 
     init(site: HybridSite, path: String, pushed: Bool = true) {
-        _page = StateObject(wrappedValue: HybridTab(site: site, path: path))
+        _page = StateObject(wrappedValue: {
+            let tab = HybridTab(site: site, path: path)
+            tab.forwardsReplace = true
+            return tab
+        }())
         self.pushed = pushed
     }
 
     init(page: @autoclosure @escaping () -> HybridTab, pushed: Bool = true) {
-        _page = StateObject(wrappedValue: page())
+        _page = StateObject(wrappedValue: {
+            let tab = page()
+            tab.forwardsReplace = true
+            return tab
+        }())
         self.pushed = pushed
     }
 
     var body: some View {
         content
+            .onAppear {
+                consumePendingReplace()
+            }
+            .onChange(of: page.pendingReplace) { _, _ in
+                consumePendingReplace()
+            }
             .onChange(of: page.path) { _, now in
                 guard !now.isEmpty else { return }
                 page.path = []
@@ -188,6 +284,16 @@ struct PagePlace: View {
             .onChange(of: page.sheet) { _, now in
                 if let route = now { page.sheet = nil; opens.sheet?(route) }
             }
+    }
+
+    private func consumePendingReplace() {
+        guard let next = page.pendingReplace else { return }
+        page.pendingReplace = nil
+        if let replace = opens.replace, opens.canReplace?() ?? true {
+            replace(next.route)
+        } else {
+            opens.push?(next.route)
+        }
     }
 
     @ViewBuilder private var content: some View {

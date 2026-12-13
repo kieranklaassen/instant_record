@@ -375,14 +375,16 @@ final class HybridViewTests: XCTestCase {
         engine.raises = []
         app.dismissError()
 
-        // Replace top route via opens.replace: swaps path top and updates visited screens.
+        // Replace top route via opens.replace: swaps path top, updates visited screens, and fires open once.
         let thread2 = Route("thread", ["id": "2"])
+        engine.calls = []
         try XCTUnwrap(opens.replace)(thread2)
         pump(hosting, app: app)
 
         XCTAssertEqual(viewTab.path, [thread2])
         XCTAssertNil(app.screens[thread1])
         XCTAssertNotNil(app.screens[thread2])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=2 open" }.count, 1, "\(engine.calls)")
 
         // Push a SwiftUI view route via opens.push and render destination.
         let detail = Route.view("DetailView", ["id": "77"])
@@ -604,6 +606,358 @@ final class HybridViewTests: XCTestCase {
         XCTAssertNotNil(render(PagePlace(site: site, path: "/a", pushed: true).environment(\.embedded, true)))
         XCTAssertNotNil(render(PagePlace(site: site, path: "/b", pushed: true)))
         XCTAssertNotNil(render(PagePlace(site: site, path: "/c", pushed: false)))
+    }
+
+    // MARK: - In-place route and sheet replacement open lifecycle
+
+    func testPageStackAndViewStackInPlacePathAndSheetReplacementFireOpenWithoutPopOrDismissMisfire() throws {
+        let engine = FakeEngine()
+        var viewOpens: Opens?
+        var pageOpens: Opens?
+        var views = Screens()
+        views.register("RootView") { _, _ in
+            OpensProbe { viewOpens = $0 }
+        }
+        views.register("PageChildProbe") { _, _ in
+            OpensProbe { pageOpens = $0 }
+        }
+
+        let app = makeApp(engine: engine, views: views)
+        let group = "hybrid-view-replace-widgets-\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: group) }
+        app.widgets = Widgets(group: group, scheme: "com.example.app", kinds: [:], opens: ["thread"])
+
+        let json = #"""
+        {
+          "tabs": [
+            {"title": "Orders", "path": "/orders", "icon": "bag"},
+            {"title": "Root", "path": "/root", "icon": "star", "view": "RootView"}
+          ],
+          "routes": [
+            {"path": "/inbox/:thread", "screen": "thread"},
+            {"path": "/compose", "screen": "compose", "sheet": true},
+            {"path": "/probe", "view": "PageChildProbe"}
+          ]
+        }
+        """#
+        let host = makeHost(json: json, app: app, screens: ["thread", "compose"], views: views)
+        let pageTab = try XCTUnwrap(host.shown[0].page)
+        let viewTab = try XCTUnwrap(host.shown[1].view)
+
+        let (window, hosting) = hostInWindow(HybridView(host: host), height: 600)
+        defer { window.orderOut(nil) }
+        pump(hosting, app: app)
+
+        // 1. PageStack: HybridTab.visit(..., replace: true) and Opens.replace fire open once on replacement,
+        //    skip identical replacement, and stay silent on pop.
+        let pThread1 = Route("thread", ["thread": "10"])
+        let pThread2 = Route("thread", ["thread": "11"])
+        let pThread3 = Route("thread", ["thread": "12"])
+
+        engine.calls = []
+        pageTab.visit("/inbox/10")
+        pump(hosting, app: app)
+        XCTAssertEqual(pageTab.path, [pThread1])
+        XCTAssertNotNil(app.screens[pThread1])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread thread=10 open" }.count, 1, "\(engine.calls)")
+
+        engine.calls = []
+        pageTab.visit("/inbox/11", replace: true)
+        pump(hosting, app: app)
+        XCTAssertEqual(pageTab.path, [pThread2])
+        XCTAssertNil(app.screens[pThread1])
+        XCTAssertNotNil(app.screens[pThread2])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread thread=11 open" }.count, 1, "\(engine.calls)")
+
+        // Identical replacement must not misfire open.
+        engine.calls = []
+        pageTab.visit("/inbox/11", replace: true)
+        pump(hosting, app: app)
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [])
+
+        // Push a SwiftUI probe on PageStack so we can exercise PageStack's Opens.replace directly.
+        pageTab.visit("/probe")
+        pump(hosting, app: app)
+        let capturedPageOpens = try XCTUnwrap(pageOpens, "PageStack must provide Opens to pushed destinations")
+
+        engine.calls = []
+        try XCTUnwrap(capturedPageOpens.replace)(pThread3)
+        pump(hosting, app: app)
+        XCTAssertEqual(pageTab.path, [pThread2, pThread3])
+        XCTAssertNotNil(app.screens[pThread3])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread thread=12 open" }.count, 1, "\(engine.calls)")
+
+        // Popping must NOT fire open on the revealed earlier route or the popped route.
+        engine.calls = []
+        pageTab.path = [pThread2]
+        pump(hosting, app: app)
+        XCTAssertNil(app.screens[pThread3])
+        XCTAssertNotNil(app.screens[pThread2])
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [], "pop must not fire open: \(engine.calls)")
+
+        engine.calls = []
+        pageTab.path = []
+        pump(hosting, app: app)
+        XCTAssertNil(app.screens[pThread2])
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [], "popping to root must not fire open: \(engine.calls)")
+
+        // 2. PageStack sheet presentation, in-place replacement, identical replacement, and dismissal.
+        let pSheet1 = Route("compose", ["from": "a"])
+        let pSheet2 = Route("compose", ["from": "b"])
+
+        engine.calls = []
+        pageTab.visit("/compose?from=a")
+        pump(hosting, app: app)
+        XCTAssertEqual(pageTab.sheet, pSheet1)
+        XCTAssertNotNil(app.screens[pSheet1])
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose from=a open" }.count, 1, "\(engine.calls)")
+
+        engine.calls = []
+        pageTab.visit("/compose?from=b")
+        pump(hosting, app: app)
+        XCTAssertEqual(pageTab.sheet, pSheet2)
+        XCTAssertNil(app.screens[pSheet1])
+        XCTAssertNotNil(app.screens[pSheet2])
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose from=b open" }.count, 1, "\(engine.calls)")
+
+        engine.calls = []
+        pageTab.visit("/compose?from=b")
+        pump(hosting, app: app)
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [], "identical sheet replacement must not re-fire open")
+
+        engine.calls = []
+        pageTab.sheet = nil
+        pump(hosting, app: app)
+        XCTAssertNil(app.screens[pSheet2])
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [], "sheet dismissal must not fire open")
+
+        // 3. Deep link push while PageStack is mounted must open exactly once (no double open from onChange).
+        engine.calls = []
+        XCTAssertTrue(host.open(URL(string: "com.example.app://open?to=thread&p.id=55")!))
+        pump(hosting, app: app)
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action thread id=55 open") }, ["action thread id=55 open from=link"])
+        pageTab.path = []
+        pump(hosting, app: app)
+
+        // 4. ViewStack: Opens.replace, identical replace, pop, and sheet in-place replacement + dismissal.
+        host.selected = host.shown[1].id
+        pump(hosting, app: app)
+        let capturedViewOpens = try XCTUnwrap(viewOpens, "ViewStack must provide Opens to its root view")
+
+        let vThread1 = Route("thread", ["id": "1"])
+        let vThread2 = Route("thread", ["id": "2"])
+        let vSheet1 = Route("compose", ["draft": "1"])
+        let vSheet2 = Route("compose", ["draft": "2"])
+
+        engine.calls = []
+        try XCTUnwrap(capturedViewOpens.push)(vThread1)
+        pump(hosting, app: app)
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=1 open" }.count, 1, "\(engine.calls)")
+
+        engine.calls = []
+        try XCTUnwrap(capturedViewOpens.replace)(vThread2)
+        pump(hosting, app: app)
+        XCTAssertEqual(viewTab.path, [vThread2])
+        XCTAssertNil(app.screens[vThread1])
+        XCTAssertNotNil(app.screens[vThread2])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=2 open" }.count, 1, "\(engine.calls)")
+
+        engine.calls = []
+        try XCTUnwrap(capturedViewOpens.replace)(vThread2)
+        pump(hosting, app: app)
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [], "identical path replacement must not re-fire open")
+
+        engine.calls = []
+        try XCTUnwrap(capturedViewOpens.sheet)(vSheet1)
+        pump(hosting, app: app)
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose draft=1 open" }.count, 1, "\(engine.calls)")
+
+        engine.calls = []
+        try XCTUnwrap(capturedViewOpens.sheet)(vSheet2)
+        pump(hosting, app: app)
+        XCTAssertEqual(viewTab.sheet, vSheet2)
+        XCTAssertNil(app.screens[vSheet1])
+        XCTAssertNotNil(app.screens[vSheet2])
+        XCTAssertEqual(engine.calls.filter { $0 == "action compose draft=2 open" }.count, 1, "\(engine.calls)")
+
+        engine.calls = []
+        try XCTUnwrap(capturedViewOpens.sheet)(vSheet2)
+        pump(hosting, app: app)
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [], "identical sheet replacement must not re-fire open")
+
+        engine.calls = []
+        viewTab.sheet = nil
+        pump(hosting, app: app)
+        XCTAssertNil(app.screens[vSheet2])
+        XCTAssertNotNil(app.screens[vThread2])
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [], "sheet dismissal must not fire open")
+
+        engine.calls = []
+        viewTab.path = []
+        pump(hosting, app: app)
+        XCTAssertNil(app.screens[vThread2])
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [], "pop must not fire open")
+    }
+
+    func testPagePlaceForwardsReplaceToOpensReplaceAndFallsBackToPushWhenReplaceUnavailable() throws {
+        let site = makeSite()
+        site.use([
+            HybridConfig.Place(path: "/inbox/:thread", screen: "thread", view: nil, sheet: false),
+            HybridConfig.Place(path: "/compose", screen: "compose", view: nil, sheet: true),
+        ])
+
+        // 1. With opens.replace available, visit(..., replace: true) on an empty PagePlace path
+        //    forwards to opens.replace instead of opens.push, while replace: false still uses opens.push.
+        let tabWithReplace = HybridTab(site: site, path: "/orders")
+        var pushed: [Route] = []
+        var replaced: [Route] = []
+        var sheets: [Route] = []
+        let opensWithReplace = Opens(
+            push: { pushed.append($0) },
+            sheet: { sheets.append($0) },
+            replace: { replaced.append($0) }
+        )
+        let (window1, hosting1) = hostInWindow(
+            PagePlace(page: tabWithReplace, pushed: true)
+                .environment(\.opens, opensWithReplace),
+            height: 400
+        )
+        defer { window1.orderOut(nil) }
+        pump(hosting1)
+
+        tabWithReplace.visit("/inbox/1", replace: true)
+        pump(hosting1)
+        XCTAssertEqual(replaced, [Route("thread", ["thread": "1"])])
+        XCTAssertEqual(pushed, [])
+        XCTAssertEqual(tabWithReplace.path, [])
+        XCTAssertNil(tabWithReplace.pendingReplace)
+
+        tabWithReplace.visit("/inbox/2", replace: false)
+        pump(hosting1)
+        XCTAssertEqual(pushed, [Route("thread", ["thread": "2"])])
+        XCTAssertEqual(replaced, [Route("thread", ["thread": "1"])])
+
+        tabWithReplace.visit("/compose", replace: true)
+        pump(hosting1)
+        XCTAssertEqual(sheets, [Route("compose")])
+        XCTAssertNil(tabWithReplace.sheet)
+
+        // 2. When opens.replace is nil (e.g. AppView or TabStack), visit(..., replace: true) falls back to opens.push.
+        let tabWithoutReplace = HybridTab(site: site, path: "/orders")
+        var fallbackPushed: [Route] = []
+        let (window2, hosting2) = hostInWindow(
+            PagePlace(page: tabWithoutReplace, pushed: true)
+                .environment(\.opens, Opens(push: { fallbackPushed.append($0) })),
+            height: 400
+        )
+        defer { window2.orderOut(nil) }
+        pump(hosting2)
+
+        tabWithoutReplace.visit("/inbox/3", replace: true)
+        pump(hosting2)
+        XCTAssertEqual(fallbackPushed, [Route("thread", ["thread": "3"])])
+        XCTAssertEqual(tabWithoutReplace.path, [])
+        XCTAssertNil(tabWithoutReplace.pendingReplace)
+
+        // 3. End-to-end inside a ViewStack: PagePlace replacing itself on the parent stack fires open on the replacement screen.
+        let engine = FakeEngine()
+        let e2eSite = makeSite()
+        let e2eTab = HybridTab(site: e2eSite, path: "/orders")
+        var e2eViews = Screens()
+        e2eViews.register("Root") { _, _ in Text("Root") }
+        e2eViews.register("E2EPage") { _, _ in PagePlace(page: e2eTab, pushed: true) }
+        let e2eApp = makeApp(engine: engine, views: e2eViews)
+        let e2eDefaults = makeDefaults()
+        _ = HybridConfigStore(
+            server: server,
+            defaults: e2eDefaults,
+            exchange: { _ in
+                "200\n" + #"{"tabs":[{"title":"Root","path":"/root","icon":"star","view":"Root"}],"routes":[{"path":"/inbox/:thread","screen":"thread"}]}"#
+            }
+        ).fetch()
+        let e2eHost = HybridHost(
+            site: e2eSite,
+            app: e2eApp,
+            screens: ["thread"],
+            views: e2eViews,
+            defaults: e2eDefaults,
+            exchange: { _ in "0\n" }
+        )
+        let e2eViewTab = try XCTUnwrap(e2eHost.shown[0].view)
+        let (window3, hosting3) = hostInWindow(HybridView(host: e2eHost), height: 500)
+        defer { window3.orderOut(nil) }
+        pump(hosting3, app: e2eApp)
+
+        e2eViewTab.path = [.view("E2EPage")]
+        pump(hosting3, app: e2eApp)
+
+        engine.calls = []
+        e2eTab.visit("/inbox/99", replace: true)
+        pump(hosting3, app: e2eApp)
+
+        let replacement = Route("thread", ["thread": "99"])
+        XCTAssertEqual(e2eViewTab.path, [replacement])
+        XCTAssertNotNil(e2eApp.screens[replacement])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread thread=99 open" }.count, 1, "\(engine.calls)")
+    }
+
+    func testPagePlaceInViewStackRootWithEmptyPathFallsBackToPushOnReplaceAndFiresOpen() throws {
+        let engine = FakeEngine()
+        let rootSite = makeSite()
+        let rootPageTab = HybridTab(site: rootSite, path: "/orders")
+        var views = Screens()
+        views.register("RootWithPage") { _, _ in
+            PagePlace(page: rootPageTab, pushed: true)
+                .environment(\.embedded, true)
+        }
+        let app = makeApp(engine: engine, views: views)
+        let defaults = makeDefaults()
+        _ = HybridConfigStore(
+            server: server,
+            defaults: defaults,
+            exchange: { _ in
+                "200\n" + #"{"tabs":[{"title":"Root","path":"/root","icon":"star","view":"RootWithPage"}],"routes":[{"path":"/inbox/:thread","screen":"thread"}]}"#
+            }
+        ).fetch()
+        let host = HybridHost(
+            site: rootSite,
+            app: app,
+            screens: ["thread"],
+            views: views,
+            defaults: defaults,
+            exchange: { _ in "0\n" }
+        )
+        let viewTab = try XCTUnwrap(host.shown[0].view)
+        let (window, hosting) = hostInWindow(HybridView(host: host), height: 500)
+        defer { window.orderOut(nil) }
+        pump(hosting, app: app)
+
+        XCTAssertTrue(viewTab.path.isEmpty)
+        XCTAssertTrue(rootPageTab.forwardsReplace)
+
+        // When ViewStack's path is empty, canReplace() is false so PagePlace must fall back to opens.push
+        // instead of dropping the replace visit.
+        engine.calls = []
+        rootPageTab.visit("/inbox/77", replace: true)
+        pump(hosting, app: app)
+
+        let pushed = Route("thread", ["thread": "77"])
+        XCTAssertEqual(viewTab.path, [pushed])
+        XCTAssertEqual(rootPageTab.path, [])
+        XCTAssertNil(rootPageTab.pendingReplace)
+        XCTAssertNotNil(app.screens[pushed])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread thread=77 open" }.count, 1, "\(engine.calls)")
+
+        // Once ViewStack's path is non-empty, canReplace() becomes true and a subsequent replace updates top in place.
+        engine.calls = []
+        rootPageTab.visit("/inbox/78", replace: true)
+        pump(hosting, app: app)
+
+        let replaced = Route("thread", ["thread": "78"])
+        XCTAssertEqual(viewTab.path, [replaced])
+        XCTAssertNil(app.screens[pushed])
+        XCTAssertNotNil(app.screens[replaced])
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread thread=78 open" }.count, 1, "\(engine.calls)")
     }
     #endif
 }
