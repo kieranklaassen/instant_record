@@ -61,9 +61,11 @@ class SimulatorTests: XCTestCase {
         app.buttons[name].tap()
     }
 
-    /// Scroll down until it can be touched.
+    /// Scroll down until it can be touched. A row with a sliver of itself on
+    /// screen counts as hittable, and a tap on it lands under the screen's edge.
     func reveal(_ element: XCUIElement) {
-        for _ in 0..<12 where !(element.exists && element.isHittable) { app.swipeUp(velocity: .slow) }
+        let screen = app.windows.firstMatch.frame
+        for _ in 0..<12 where !(element.exists && element.isHittable && screen.contains(element.frame)) { app.swipeUp(velocity: .slow) }
         XCTAssertTrue(element.isHittable, "\(element) cannot be reached")
     }
 }

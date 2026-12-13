@@ -198,7 +198,9 @@ final class DemosUITests: SimulatorTests {
     func testEachPersonsNotesComeAndGoAndAnUnsentReplyStays() {
         open()
         openInbox("Maya, Support")
-        XCTAssertTrue(row("ui-52").waitForExistence(timeout: 20))
+        XCTAssertTrue(row("ui-60").waitForExistence(timeout: 20))
+        // A row below the screen is not made until it is scrolled to.
+        reveal(row("ui-52"))
         ask("server-down")
         row("ui-52").tap()
         write("Back on Monday", in: "body", then: "Send")
@@ -229,7 +231,8 @@ final class DemosUITests: SimulatorTests {
 
         back()
         openInbox("Maya, Support")
-        XCTAssertTrue(row("ui-52").waitForExistence(timeout: 10))
+        XCTAssertTrue(row("ui-60").waitForExistence(timeout: 10))
+        reveal(row("ui-52"))
         row("ui-52").tap()
         XCTAssertTrue(text("Back on Monday").waitForExistence(timeout: 5), "the reply is gone")
         eventually("the reply did not go out", within: 30) { !self.status.exists }
