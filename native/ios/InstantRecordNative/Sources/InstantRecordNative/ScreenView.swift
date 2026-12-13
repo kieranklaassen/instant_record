@@ -492,6 +492,7 @@ private struct ButtonNodeView: View {
     private var theme: Theme { context.theme }
     @Environment(\.opens) private var opens
 
+    @Environment(\.listRow) private var listRow
     private var role: ButtonRole? { node.prop("role") == "destructive" ? .destructive : nil }
 
     @ViewBuilder var body: some View {
@@ -507,8 +508,23 @@ private struct ButtonNodeView: View {
             let menuContext = context.plain
             Menu {
                 ForEach(items) { NodeBodyView(node: $0.node, context: menuContext) }
-            } label: { label(image: node.prop("image")) }
+            } label: { menuLabel }
         }
+    }
+
+    // A menu is as wide as its label. One that is a list's row opens from
+    // anywhere on the row, as a button that is one does, where a tap and
+    // VoiceOver land; in a bar or a stack it keeps its own size.
+    @ViewBuilder private var menuLabel: some View {
+        #if os(iOS)
+        if listRow {
+            label(image: node.prop("image")).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+        } else {
+            label(image: node.prop("image"))
+        }
+        #else
+        label(image: node.prop("image"))
+        #endif
     }
 
     private func label(image: String) -> some View {
@@ -520,6 +536,16 @@ private struct ButtonNodeView: View {
             }
         }
         .fontDesign(theme.ui)
+    }
+}
+
+private struct ListRowKey: EnvironmentKey { static let defaultValue = false }
+
+extension EnvironmentValues {
+    /// True for a button a list draws as a row of its own.
+    var listRow: Bool {
+        get { self[ListRowKey.self] }
+        set { self[ListRowKey.self] = newValue }
     }
 }
 
