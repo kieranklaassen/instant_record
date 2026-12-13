@@ -15,6 +15,11 @@ struct ElementView: View {
     let route: Route
     @ObservedObject var host: AppHost
     @Environment(\.theme) private var theme
+    @State private var foot = Foot()
+
+    /// The row at the foot of a vertical `scroll` as its reader left it. A box,
+    /// not state: it changes with every row scrolled past, and draws nothing.
+    private final class Foot { var id: String? }
 
     var body: some View {
         switch node.kind {
@@ -89,6 +94,14 @@ struct ElementView: View {
                     LazyVStack(alignment: .leading, spacing: 12) { scrollChildren }.scrollTargetLayout().padding(.horizontal)
                 }
             }
+            // Rows that come in above the first, a page of older messages say,
+            // leave the offset as it was and so carry the reader away. The row
+            // that was at the foot goes back there.
+            .scrollPosition(id: Binding(get: { foot.id }, set: { foot.id = $0 }), anchor: .bottom)
+            .onChange(of: Self.firstRow(node)) { was, _ in
+                guard !horizontal, let was, let id = foot.id, node.keyed.contains(where: { $0.id == was }) else { return }
+                proxy.scrollTo(id, anchor: .bottom)
+            }
             .onAppear {
                 if let target { proxy.scrollTo(target) }
             }
@@ -96,6 +109,11 @@ struct ElementView: View {
                 if let next { proxy.scrollTo(next) }
             }
         }
+    }
+
+    /// The first of a scroll's rows: a spinner above them is none.
+    static func firstRow(_ node: Node) -> String? {
+        node.keyed.first { $0.node.kind != "more" }?.id
     }
 
     private var scrollChildren: some View {
