@@ -992,6 +992,36 @@ class NativeScreenTest < ActiveSupport::TestCase
     InstantRecord::Native::Vocabulary.unwatch
   end
 
+  test "accessibility focus, search-scopes, paste-destination, cuttable and projection build their nodes cleanly" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        navigation title: "Mail" do
+          stack do
+            field("subject")
+              .styled("accessibility-focused", "a11y_field=subject")
+              .styled("accessibility-default-focus", "a11y_field=subject")
+            text("Snippet")
+              .styled("cuttable", "Snippet; cut_snippet")
+              .styled("paste-destination", "pasted_snippet")
+              .styled("projection", "1 0 0 0.002 0 1 0 0 0 0 1 0 12 4 0 1")
+          end
+        end.styled("search-scopes", "scope; all=All, unread=Unread")
+      end
+    end
+
+    nav = screen.new.render.children.sole
+    subject_node, snippet_node = nav.children.sole.children
+
+    assert_empty told
+    assert_equal "search-scopes scope; all=All, unread=Unread", nav.props["with"]
+    assert_equal "accessibility-focused a11y_field=subject\naccessibility-default-focus a11y_field=subject", subject_node.props["with"]
+    assert_equal "cuttable Snippet; cut_snippet\npaste-destination pasted_snippet\nprojection 1 0 0 0.002 0 1 0 0 0 0 1 0 12 4 0 1", snippet_node.props["with"]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
+
   test "Node#json and Node.quote handle empty, plain, escaped, C0 control and multi-byte UTF-8 strings" do
     c0_all = (0..0x1f).map(&:chr).join
     plain = "Plain ASCII 123 / <> & 'ok'"

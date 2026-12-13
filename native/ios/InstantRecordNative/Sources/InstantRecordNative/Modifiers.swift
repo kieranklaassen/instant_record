@@ -1283,6 +1283,7 @@ private struct RareStyleStep: ViewModifier {
         case "rotate-3d": view.rotation3DEffect(.degrees(Double(number(value) ?? 0)), axis: (x: 0, y: 1, z: 0))
         case "zoom": view.scaleEffect(number(value) ?? 1)
         case "transform": if let affine = Modified.transform(value) { view.transformEffect(affine) } else { view }
+        case "projection": if let matrix = FocusScopeAndClipboardModifiers.projectionTransform(value) { view.projectionEffect(matrix) } else { view }
         case "hidden": if value == "false" { view } else { view.hidden() }
         case "disabled": view.disabled(value != "false")
         case "label": view.accessibilityLabel(value)
@@ -1347,11 +1348,27 @@ private struct RareStyleStep: ViewModifier {
             } else {
                 view
             }
+        case "accessibility-focused", "accessibility-default-focus":
+            if let host, let route,
+               let plan = FocusScopeAndClipboardModifiers.AccessibilityFocusStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(AccessibilityFocusStep(plan: plan, route: route, host: host))
+            } else {
+                view
+            }
         case "search-focused":
             if let host, let route,
                let plan = ScrollAndSearchModifiers.SearchFocusStylePlan.resolve(from: fullList),
                plan.anchorIndex == index {
                 view.modifier(SearchFocusedStep(spec: plan.focusSpec, route: route, host: host))
+            } else {
+                view
+            }
+        case "search-scopes":
+            if let host, let route,
+               let plan = FocusScopeAndClipboardModifiers.SearchScopesStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(SearchScopesStep(spec: plan.spec, route: route, host: host))
             } else {
                 view
             }
@@ -1441,6 +1458,18 @@ private struct RareStyleStep: ViewModifier {
         case "copyable":
             if #available(iOS 27, macOS 13, *), !value.isEmpty {
                 view.copyable([value])
+            } else {
+                view
+            }
+        case "cuttable":
+            if let spec = FocusScopeAndClipboardModifiers.cuttableSpec(value) {
+                view.modifier(CuttableStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
+        case "paste-destination":
+            if let spec = FocusScopeAndClipboardModifiers.pasteDestinationSpec(value) {
+                view.modifier(PasteDestinationStep(spec: spec, perform: perform))
             } else {
                 view
             }

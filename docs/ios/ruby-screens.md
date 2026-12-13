@@ -94,6 +94,8 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `dismiss-keyboard` | `interactively`, `immediately`, `never` |
 | `draggable` | the text a drag carries |
 | `drop-destination` | an action performed when dragged text is dropped onto the view (passes `text`, JSON `items`, `count`, `x`, `y` in `values`) |
+| `cuttable` | text to cut to the clipboard, optionally followed by `;` and an action (passes `text` in `values`, from iOS 27 / macOS 13) |
+| `paste-destination` | an action performed when text is pasted onto the view (passes `text`, JSON `items`, `count` in `values`, from iOS 27 / macOS 13) |
 | `on-appear`, `on-disappear`, `on-rename` | an action performed when the view appears, disappears, or a `rename_button` fires |
 | `on-task` | an action performed as a SwiftUI `.task`, or `<id>; <action>` to re-run when the id changes |
 | `on-change` | `<local> <action>` or `<local>; <action>` to observe a local value and run an action when it changes (passes `<local>`, `value`, `old` in `values`) |
@@ -108,7 +110,10 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `on-continuous-hover` | an action performed on continuous pointer hover updates (`phase` = `active` with `x`/`y`, or `ended`) |
 | `focused` | `<local>` (`"true"`/`"false"`) or `<local>=<value>` for two-way focus binding with local state |
 | `default-focus` | nothing, `true`, `false`, `<local>`, or `<local>=<value>` to set default focus (and optionally sync with local state) |
+| `accessibility-focused` | `<local>` (`"true"`/`"false"`) or `<local>=<value>` for two-way assistive focus binding with local state |
+| `accessibility-default-focus` | nothing, `true`, `false`, `<local>`, or `<local>=<value>` to set default assistive focus (from iOS 26 / macOS 26) |
 | `search-focused` | `<local>` (`"true"`/`"false"`) or `<local>=<value>` for two-way search bar focus binding (from iOS 18) |
+| `search-scopes` | `<local>; <scope1>, <scope2>, ...` (each `<label>` or `<value>=<label>`) to show search bar scope buttons synced with local state |
 | `find-navigator` | `<local>` (`"true"`/`"false"`) for two-way find navigator presentation (from iOS 16, macOS 26) |
 | `coordinate-space` | a non-empty name to attach a named coordinate space to the view |
 | `on-key-press` | a key (`return`, `escape`, `space`, `tab`, `delete`, `up`, `down`, `left`, `right`, or one character) and an action (pair with `styled("focusable", "true automatic")` on non-interactive views) |
@@ -117,6 +122,7 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `accessibility-scroll-action` | an action performed on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`) |
 | `glass-union` | an identifier joining glass views into one shape inside a `glass_group`, from iOS 26 |
 | `transform` | six numbers (`a b c d tx ty`) for a 2D affine transform |
+| `projection` | six numbers (`a b c d tx ty`) for a 2D affine projection or sixteen numbers (`m11`..`m44`) for a 3D projection matrix |
 | `navigation-document` | on `navigation`, an `http` or `https` URL for sharing and drag-and-drop |
 | `user-activity` | a reverse-DNS `NSUserActivity` type with an optional title after a space |
 | `on-continue-user-activity` | a reverse-DNS `NSUserActivity` type and an action to run when continuing an incoming activity |
