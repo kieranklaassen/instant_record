@@ -1249,4 +1249,68 @@ class NativeScreenTest < ActiveSupport::TestCase
   ensure
     InstantRecord::Native::Vocabulary.unwatch
   end
+
+  test "phase_animator, keyframe_animator, accessibility_children, accessibility_representation, and tab_view customization build cleanly" do
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        phase_animator phases: "idle; pulse", trigger: "open", duration: "0.4", animation: "spring" do
+          image "heart"
+        end
+        phase_animator phases: "scale=1; scale=1.1"
+        keyframe_animator keyframes: "0.15 spring scale=1.2; 0.2 linear scale=1", trigger: "open", repeating: true do
+          text "Pop"
+        end
+        keyframe_animator keyframes: "0.2 fade"
+        accessibility_children do
+          canvas(width: "80", height: "30") { canvas_rect x: "0", y: "0", width: "40", height: "20", fill: "tint" }
+          accessibility_content do
+            button "Bar 1", action: "pick_1"
+            button "Bar 2", action: "pick_2"
+          end
+        end
+        accessibility_representation do
+          shape_view "capsule", color: "tint", width: "80", height: "16"
+          accessibility_content do
+            progress "Download", value: "0.5"
+          end
+        end
+        accessibility_children
+        accessibility_representation
+        accessibility_content
+        tab_view "tab", customization: "main-tabs" do
+          tab("Inbox", value: "inbox", image: "inbox") { text "Inbox" }
+        end
+        tab_view "plain" do
+          tab("Home", value: "home") { text "Home" }
+        end
+      end
+    end
+
+    phase_full, phase_min, kf_full, kf_min, a11y_children, a11y_rep, empty_children, empty_rep, empty_content, custom_tabs, plain_tabs = screen.new.render.children
+
+    assert_equal ["phase-animator", { "phases" => "idle; pulse", "trigger" => "open", "duration" => "0.4", "animation" => "spring" }, ["image"]],
+                 [phase_full.kind, phase_full.props, phase_full.children.map(&:kind)]
+    assert_equal ["phase-animator", { "phases" => "scale=1; scale=1.1" }, []],
+                 [phase_min.kind, phase_min.props, phase_min.children]
+
+    assert_equal ["keyframe-animator", { "keyframes" => "0.15 spring scale=1.2; 0.2 linear scale=1", "trigger" => "open", "repeating" => "true" }, ["text"]],
+                 [kf_full.kind, kf_full.props, kf_full.children.map(&:kind)]
+    assert_equal ["keyframe-animator", { "keyframes" => "0.2 fade" }, []],
+                 [kf_min.kind, kf_min.props, kf_min.children]
+
+    assert_equal ["accessibility-children", %w[canvas accessibility-content]],
+                 [a11y_children.kind, a11y_children.children.map(&:kind)]
+    assert_equal %w[button button], a11y_children.children.last.children.map(&:kind)
+
+    assert_equal ["accessibility-representation", %w[shape accessibility-content]],
+                 [a11y_rep.kind, a11y_rep.children.map(&:kind)]
+    assert_equal %w[progress], a11y_rep.children.last.children.map(&:kind)
+
+    assert_equal %w[accessibility-children accessibility-representation accessibility-content],
+                 [empty_children, empty_rep, empty_content].map(&:kind)
+    assert [empty_children, empty_rep, empty_content].all? { |node| node.children.empty? }
+
+    assert_equal({ "name" => "tab", "customization" => "main-tabs" }, custom_tabs.props)
+    assert_equal({ "name" => "plain" }, plain_tabs.props)
+  end
 end

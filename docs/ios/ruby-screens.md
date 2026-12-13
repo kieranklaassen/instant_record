@@ -39,7 +39,7 @@ end
 | `text`, `date`, `image` | words, a moment, an icon |
 | `button`, `item`, `swipe` | a button, a menu's line, a row's swipe action |
 | `toolbar`, `content_toolbar`, `toolbar_overflow_menu`, `bottom`, `safe_area_bar` (`edge:`, `alignment:`, `spacing:`), `field`, `search_bar` | bar buttons, `tab_view` sidebar content toolbar items (iOS 18.4+; no-op on macOS and non-sidebar contexts), navigation bar overflow menu items (iOS 27+), a pinned bar, an edge safe-area bar (`.safeAreaBar` from iOS 26, `.safeAreaInset` before), a text box, a navigation search bar |
-| `tab_view` with `tab`, `tab_sidebar_header`, `tab_sidebar_footer`, `tab_sidebar_bottom_bar`, `tab_bottom_accessory`, `content_toolbar` | the system's tab bar under the whole app, each tab a navigation stack of its own, with optional sidebar chrome (iOS 18+, adapting to a sidebar when configured), sidebar content toolbar (iOS 18.4+; no-op on macOS and non-sidebar contexts), and bottom accessory (iOS 26+) |
+| `tab_view` (with optional `customization:`) with `tab`, `tab_sidebar_header`, `tab_sidebar_footer`, `tab_sidebar_bottom_bar`, `tab_bottom_accessory`, `content_toolbar` | the system's tab bar under the whole app, each tab a navigation stack of its own, with optional persisted tab customization (`.tabViewCustomization` via `@AppStorage` on iOS 18+ / macOS 15+), sidebar chrome (iOS 18+, adapting to a sidebar when configured), sidebar content toolbar (iOS 18.4+; no-op on macOS and non-sidebar contexts), and bottom accessory (iOS 26+) |
 | `more` | the next page of a long list |
 | `toggle`, `slider`, `stepper`, `picker`, `date_picker`, `color_picker` | controls |
 | `progress`, `gauge`, `labeled`, `divider` | how far, how full, words with an icon, a line |
@@ -52,6 +52,8 @@ end
 | `group_box`, `settings_form`, `control_group`, `layers`, `data_table` with `table_line`, `two_panes`, `split_navigation` (with `split_sidebar`, optional `split_content`, and `split_detail`), `first_that_fits`, `shape_view`, `gradient`, `mesh_gradient`, `canvas` (with `canvas_rect`, `canvas_oval`, `canvas_line`, `canvas_path`), `path_shape` | more arrangements and vector drawing (`shape_view "concentric"` from iOS 26, `mesh_gradient` from iOS 18, `two_panes` `ArrangementView` from iOS 27.1; each falls back cleanly before) |
 | `write_standing` | [how a record's write stands](../guides/write-status.md), with Amend, Retry and Let go |
 | `glass_group` | things `styled("glass")`, drawn as one piece of glass from iOS 26 |
+| `phase_animator`, `keyframe_animator` | declarative SwiftUI `PhaseAnimator` (`phases:`, `trigger:`, `duration:`, `animation:`) and `KeyframeAnimator` (`keyframes:`, `trigger:`, `repeating:`) containers respecting Reduce Motion |
+| `accessibility_children`, `accessibility_representation` (with `accessibility_content`) | custom `.accessibilityChildren` and `.accessibilityRepresentation` views alongside visual content |
 | `local_value`, `local_text`, `carousel`, `carousel_dots`, `drag_order` | [state the view keeps](motion.md#local-state), pages and an order under a finger |
 | `edit_button`, `rename_button` | in a toolbar (or `context_menu`), the system's Edit for `reorderable` rows and Rename for `styled("on-rename", ...)` |
 | `swift` | one of your [SwiftUI views](swiftui-views.md) |

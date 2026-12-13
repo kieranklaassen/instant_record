@@ -14,19 +14,38 @@ struct RootTabs: View {
         let items = Self.keyed(tabs.children(of: "tab"))
         let keys = items.map(\.key)
         let chrome = TabChrome.extract(from: tabs)
-        TabView(selection: Binding(get: { host.local(name, on: route) }, set: { host.write($0, to: name, on: route, moving: false) })) {
-            ForEach(items) { keyed in
-                TabStack(tab: keyed.node, host: host, token: tokens.entry(for: keyed.key), shown: host.local(name, on: route) == keyed.node.prop("value"))
-                    .tabItem { Label(keyed.node.text, systemImage: Icons.symbol(keyed.node.prop("image"))) }
-                    .tag(keyed.node.prop("value"))
-            }
-        }
+        let selection = Binding(get: { host.local(name, on: route) }, set: { host.write($0, to: name, on: route, moving: false) })
+        tabView(items: items, name: name, route: route, selection: selection)
         .modifier(SidebarAdaptableTabs(chrome: chrome, route: route, host: host))
         .modifier(TabBottomAccessoryModifier(node: chrome.bottomAccessory, route: route, host: host))
         .modifier(MinimizedBar())
         .onAppear { tokens.restore(to: host) }
         .onChange(of: keys) { _, now in tokens.prune(keeping: Set(now), from: host) }
         .onDisappear { tokens.clear(from: host) }
+    }
+
+    @ViewBuilder
+    private func tabView(items: [Node.Keyed], name: String, route: Route, selection: Binding<String>) -> some View {
+        if #available(iOS 18, macOS 15, *) {
+            TabView(selection: selection) {
+                ForEach(items) { keyed in
+                    Tab(value: keyed.node.prop("value")) {
+                        TabStack(tab: keyed.node, host: host, token: tokens.entry(for: keyed.key), shown: host.local(name, on: route) == keyed.node.prop("value"))
+                    } label: {
+                        Label(keyed.node.text, systemImage: Icons.symbol(keyed.node.prop("image")))
+                    }
+                    .customizationID(keyed.key)
+                }
+            }
+        } else {
+            TabView(selection: selection) {
+                ForEach(items) { keyed in
+                    TabStack(tab: keyed.node, host: host, token: tokens.entry(for: keyed.key), shown: host.local(name, on: route) == keyed.node.prop("value"))
+                        .tabItem { Label(keyed.node.text, systemImage: Icons.symbol(keyed.node.prop("image"))) }
+                        .tag(keyed.node.prop("value"))
+                }
+            }
+        }
     }
 
     /// Stable identities for each tab: `id` when set, else `value`, falling
@@ -196,6 +215,7 @@ private struct SidebarAdaptableTabs: ViewModifier {
         if #available(iOS 18, macOS 15, *), chrome.hasSidebarChrome {
             content
                 .tabViewStyle(.sidebarAdaptable)
+                .modifier(TabViewCustomizationModifier(storageKey: chrome.customizationStorageKey))
                 .modifier(TabSidebarHeaderModifier(node: chrome.sidebarHeader, route: route, host: host))
                 .modifier(TabSidebarFooterModifier(node: chrome.sidebarFooter, route: route, host: host))
                 .modifier(TabSidebarBottomBarModifier(node: chrome.sidebarBottomBar, route: route, host: host))
@@ -213,9 +233,10 @@ struct TabChrome: Equatable, Sendable {
     let sidebarBottomBar: Node?
     let bottomAccessory: Node?
     let contentToolbarItems: [Node]
+    let customizationStorageKey: String?
 
     nonisolated var hasSidebarChrome: Bool {
-        sidebarHeader != nil || sidebarFooter != nil || sidebarBottomBar != nil || !contentToolbarItems.isEmpty
+        sidebarHeader != nil || sidebarFooter != nil || sidebarBottomBar != nil || !contentToolbarItems.isEmpty || customizationStorageKey != nil
     }
 
     nonisolated static func extract(from tabs: Node) -> TabChrome {
@@ -227,7 +248,8 @@ struct TabChrome: Equatable, Sendable {
             sidebarFooter: slot("tab-sidebar-footer"),
             sidebarBottomBar: slot("tab-sidebar-bottom-bar"),
             bottomAccessory: slot("tab-bottom-accessory"),
-            contentToolbarItems: tabs.children(of: "content-toolbar").flatMap(\.children)
+            contentToolbarItems: tabs.children(of: "content-toolbar").flatMap(\.children),
+            customizationStorageKey: TabCustomizationSpec.storageKey(tabs.prop("customization"))
         )
     }
 }

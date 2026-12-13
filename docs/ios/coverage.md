@@ -6,8 +6,8 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 69 | 362 | 15 | from Ruby or a page now |
-| view | 9 | 21 | 31 | write it in SwiftUI and register the view |
+| covered | 71 | 365 | 15 | from Ruby or a page now |
+| view | 7 | 18 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
@@ -50,6 +50,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `GroupBox` | `group_box` |
 | `HStack` | `stack` |
 | `Image` | `image` |
+| `KeyframeAnimator` | `keyframe_animator` |
 | `Label` | `labeled` |
 | `LabeledContent` | `labeled_value` |
 | `LazyHGrid` | `grid` |
@@ -68,6 +69,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `OutlineGroup` | `outline` |
 | `PasteButton` | `paste_button` |
 | `Path` | `path_shape` |
+| `PhaseAnimator` | `phase_animator` |
 | `Picker` | `picker` |
 | `ProgressView` | `progress` |
 | `RadialGradient` | `gradient` |
@@ -99,7 +101,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 |---|---|
 | `Table` | data_table draws a Grid, which does not sort or select |
 
-`GeometryReader`, `InsettableShape`, `KeyframeAnimator`, `PhaseAnimator`, `RoundedRectangularShape`, `Shape`, `UIViewControllerRepresentable`, `UIViewRepresentable`
+`GeometryReader`, `InsettableShape`, `RoundedRectangularShape`, `Shape`, `UIViewControllerRepresentable`, `UIViewRepresentable`
 
 ### Views: internal
 
@@ -123,6 +125,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `accessibilityActivationPoint` | `styled accessibility-activation-point` |
 | `accessibilityAddTraits` | `styled heading`, `styled tap` |
 | `accessibilityAdjustableAction` | `star_rating` |
+| `accessibilityChildren` | `accessibility_children` |
 | `accessibilityCustomContent` | `styled custom-content` |
 | `accessibilityDefaultFocus` | `styled accessibility-default-focus` |
 | `accessibilityDirectTouch` | `styled accessibility-direct-touch` |
@@ -139,6 +142,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `accessibilityLabel` | `styled label` |
 | `accessibilityLinkedGroup` | `styled accessibility-linked-group` |
 | `accessibilityRemoveTraits` | `styled accessibility-remove-traits` |
+| `accessibilityRepresentation` | `accessibility_representation` |
 | `accessibilityRespondsToUserInteraction` | `styled accessibility-responds-to-user-interaction` |
 | `accessibilityRotor` | `styled accessibility-rotor` |
 | `accessibilityRotorEntry` | `styled accessibility-rotor-entry` |
@@ -432,6 +436,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `tableColumnHeaders` | `styled table-column-headers` |
 | `tableStyle` | `styled table-style` |
 | `tabViewBottomAccessory` | `tab_bottom_accessory` |
+| `tabViewCustomization` | `tab_view` |
 | `tabViewSearchActivation` | `styled tab-view-search-activation` |
 | `tabViewSidebarBottomBar` | `tab_sidebar_bottom_bar` |
 | `tabViewSidebarFooter` | `tab_sidebar_footer` |
@@ -488,7 +493,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `environment` | `styled scheme` sets the colour scheme, and nothing else can be set from Ruby |
 | `scrollInputBehavior` | every ScrollInputKind is watchOS- or visionOS-only |
 
-`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityRepresentation`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `layerEffect`, `onDragSessionUpdated`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `tabViewCustomization`, `textRenderer`
+`accessibilityChartDescriptor`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `layerEffect`, `onDragSessionUpdated`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `textRenderer`
 
 ### Modifiers: internal
 

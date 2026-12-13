@@ -347,10 +347,13 @@ module InstantRecord
       # and stays there when another is chosen. `name` is the local value that
       # says which tab is on show (`local_value name, first`): the bar writes
       # it, and a `local_set` elsewhere switches tabs. On the first screen,
-      # as the whole of its body.
-      def tab_view(name)
+      # as the whole of its body. Give `customization:` a non-empty key to
+      # persist sidebar/tab customization via `.tabViewCustomization` on iOS 18+
+      # / macOS 15+.
+      def tab_view(name, customization: "")
         node = add("tabs")
         node.set("name", name)
+        node.set("customization", customization)
         inside(node) { yield }
       end
 
@@ -1013,6 +1016,73 @@ module InstantRecord
       # of glass that parts and meets. Before iOS 26, a plain row.
       def glass_group
         inside(add("glass")) { yield }
+      end
+
+      # Animates its content through `phases` (semicolon-separated presets like
+      # "idle", "pulse", "bounce", "fade", "wiggle" or visual properties such as
+      # "scale=1.1, opacity=0.8"). Without `trigger:` it cycles continuously;
+      # with `trigger:` naming a local value (or `$name`), it runs each time
+      # that local changes. `duration:` sets seconds per transition and
+      # `animation:` sets the curve name or curve string.
+      def phase_animator(phases:, trigger: "", duration: "", animation: "")
+        node = add("phase-animator")
+        node.set("phases", phases)
+        node.set("trigger", trigger)
+        node.set("duration", duration)
+        node.set("animation", animation)
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # Animates its content along `keyframes` (semicolon-separated steps, each
+      # with a duration in seconds, optional interpolation "linear", "spring",
+      # "cubic" or "move", and visual properties such as "scale=1.2, opacity=0.8").
+      # With `trigger:` naming a local value it runs each time that local changes;
+      # otherwise it runs on appear and loops when `repeating: true`.
+      def keyframe_animator(keyframes:, trigger: "", repeating: false)
+        node = add("keyframe-animator")
+        node.set("keyframes", keyframes)
+        node.set("trigger", trigger)
+        node.set("repeating", "true") if repeating
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # Replaces or augments its content's accessibility children using SwiftUI's
+      # `.accessibilityChildren`. Put the replacement elements inside
+      # `accessibility_content` alongside the visual content. Omitting
+      # `accessibility_content` keeps the default accessibility children, whereas
+      # an empty `accessibility_content {}` replaces them with an empty
+      # container. Keep whether `accessibility_content` is declared stable across
+      # renders to preserve visual `@State`.
+      def accessibility_children
+        node = add("accessibility-children")
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # Provides an alternative accessibility representation for its content using
+      # SwiftUI's `.accessibilityRepresentation`. Put the representation inside
+      # `accessibility_content` alongside the visual content. Omitting
+      # `accessibility_content` keeps the default accessibility representation,
+      # whereas an empty `accessibility_content {}` replaces it with an empty
+      # container. Keep whether `accessibility_content` is declared stable across
+      # renders to preserve visual `@State`.
+      def accessibility_representation
+        node = add("accessibility-representation")
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # Accessibility elements declared inside `accessibility_children` or
+      # `accessibility_representation`. Omitting `accessibility_content` keeps
+      # default accessibility; declaring an empty `accessibility_content {}`
+      # replaces accessibility with an empty container. Keep the slot declaration
+      # stable across renders to preserve visual `@State`.
+      def accessibility_content
+        node = add("accessibility-content")
+        inside(node) { yield } if block_given?
+        node
       end
 
       # In a toolbar: the system's Edit, which shows the handles of a list's

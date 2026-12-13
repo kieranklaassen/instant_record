@@ -44,6 +44,7 @@ module InstantRecord
       def content_toolbar: () -> InstantRecord::Native::Node
       def toolbar_overflow_menu: () -> InstantRecord::Native::Node
       def safe_area_bar: (?edge: String, ?alignment: String, ?spacing: String) -> InstantRecord::Native::Node
+      def tab_view: (String name, ?customization: String) -> InstantRecord::Native::Node
       def tab_sidebar_header: () -> InstantRecord::Native::Node
       def tab_sidebar_footer: () -> InstantRecord::Native::Node
       def tab_sidebar_bottom_bar: () -> InstantRecord::Native::Node
@@ -97,6 +98,11 @@ module InstantRecord
       def skeleton: (?lines: String) -> InstantRecord::Native::Node
       def signature_pad: (String name, ?height: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def copy_button: (String label, String value) -> InstantRecord::Native::Node
+      def phase_animator: (phases: String, ?trigger: String, ?duration: String, ?animation: String) -> InstantRecord::Native::Node
+      def keyframe_animator: (keyframes: String, ?trigger: String, ?repeating: bool) -> InstantRecord::Native::Node
+      def accessibility_children: () -> InstantRecord::Native::Node
+      def accessibility_representation: () -> InstantRecord::Native::Node
+      def accessibility_content: () -> InstantRecord::Native::Node
       def edit_button: (?position: String) -> InstantRecord::Native::Node
       def rename_button: (?position: String) -> InstantRecord::Native::Node
       def toggle: (String name, ?label: String, ?on: bool, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
