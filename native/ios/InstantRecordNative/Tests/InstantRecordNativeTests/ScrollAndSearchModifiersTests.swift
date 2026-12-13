@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import XCTest
 @testable import InstantRecordNative
@@ -963,4 +964,153 @@ final class ScrollAndSearchModifiersTests: XCTestCase {
         XCTAssertGreaterThan(hosting.fittingSize.height, 0)
         #endif
     }
+
+    // MARK: - search-selection
+
+    func testSearchSelectionNextStoredValuePropagatesShortenedTextAndBackspaceUpdates() throws {
+        guard #available(iOS 18, macOS 15, *) else { return }
+
+        let spec = try XCTUnwrap(ScrollAndSearchModifiers.searchSelectionSpec("search_sel"))
+
+        // Backspace shrinks text from 11 chars ("hello world") to 10 chars ("hello worl"):
+        // stored "11..11" must not compare equal via clamping to new caret "10..10".
+        let backspaced = "hello worl"
+        let endCaret = TextSelection(insertionPoint: backspaced.endIndex)
+        XCTAssertEqual(
+            spec.nextStoredValue(selection: endCaret, currentStoredValue: "11..11", in: backspaced),
+            "10..10"
+        )
+        XCTAssertNil(
+            spec.nextStoredValue(selection: endCaret, currentStoredValue: "10..10", in: backspaced)
+        )
+
+        // Shrinking a full-string range ("0..11" -> "0..5" on "hello") must also propagate.
+        let shorter = "hello"
+        let fullRange = TextSelection(range: shorter.startIndex..<shorter.endIndex)
+        XCTAssertEqual(
+            spec.nextStoredValue(selection: fullRange, currentStoredValue: "0..11", in: shorter),
+            "0..5"
+        )
+
+        // Multi-selection shrink must also propagate.
+        let multiText = "hello wor"
+        let r1 = multiText.startIndex..<multiText.index(multiText.startIndex, offsetBy: 2)
+        let r2 = multiText.index(multiText.startIndex, offsetBy: 5)..<multiText.endIndex
+        var rangeSet = RangeSet<String.Index>()
+        rangeSet.insert(contentsOf: r1)
+        rangeSet.insert(contentsOf: r2)
+        let multiSel = TextSelection(ranges: rangeSet)
+        XCTAssertEqual(
+            spec.nextStoredValue(selection: multiSel, currentStoredValue: "0..2,5..11", in: multiText),
+            "0..2,5..9"
+        )
+        XCTAssertNil(
+            spec.nextStoredValue(selection: multiSel, currentStoredValue: "0..2, 5..9", in: multiText)
+        )
+
+        // Unclamped canonical comparison still suppresses shorthand, whitespace, and invalid-vs-empty writes.
+        let caretAt3 = TextSelection(insertionPoint: shorter.index(shorter.startIndex, offsetBy: 3))
+        XCTAssertNil(spec.nextStoredValue(selection: caretAt3, currentStoredValue: "3", in: shorter))
+        XCTAssertNil(spec.nextStoredValue(selection: caretAt3, currentStoredValue: " 3..3 ", in: shorter))
+        XCTAssertNil(spec.nextStoredValue(selection: nil, currentStoredValue: "invalid", in: shorter))
+        XCTAssertNil(spec.nextStoredValue(selection: nil, currentStoredValue: "", in: shorter))
+    }
+
+    #if os(macOS)
+    func testSearchSelectionDoesNotClobberLiveSelectionOnSearchTextKeystrokesAndAppliesProgrammaticWrites() throws {
+        guard #available(macOS 26, iOS 26, visionOS 26, *) else { return }
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+
+        let host = makeHost()
+        let route = host.root
+        host.locals.of(route).declare("""
+        search_sel 0..2
+        unrelated initial
+        """)
+
+        let navNode = Node(
+            kind: "navigation",
+            id: "search-root",
+            text: "",
+            action: "",
+            params: [:],
+            args: [:],
+            props: ["title": "Search", "with": "search-selection search_sel"],
+            children: [
+                Node(
+                    kind: "search-bar",
+                    id: "",
+                    text: "Search",
+                    action: "find",
+                    params: [:],
+                    args: [:],
+                    props: ["name": "q", "value": "hello"],
+                    children: []
+                ),
+            ]
+        )
+
+        let spec = try XCTUnwrap(ScrollAndSearchModifiers.searchSelectionSpec("search_sel"))
+        let step = SearchSelectionAvailableStep(spec: spec, node: navNode, route: route, host: host)
+
+        // Initial observation applies "0..2" against "hello".
+        let obsChanges = Counter()
+        let initialObs = withObservationTracking {
+            step.currentObservation
+        } onChange: {
+            obsChanges.increment()
+        }
+        XCTAssertEqual(initialObs.stored, "0..2")
+        var liveSelection: TextSelection?
+        XCTAssertTrue(step.syncSelection(from: initialObs, current: &liveSelection))
+        XCTAssertEqual(spec.encodeSelection(liveSelection, in: step.currentSearchText), "0..2")
+
+        // Calling syncSelection again with identical indices must be a no-op.
+        XCTAssertFalse(step.syncSelection(from: initialObs, current: &liveSelection))
+
+        // Simulate user typing into SearchableBar: host.typed updates synchronously
+        // while search_sel still holds stale "0..2" and SwiftUI advances liveSelection to caret at end.
+        host.typed[route, default: [:]]["q"] = "hello world"
+        let typedText = step.currentSearchText
+        XCTAssertEqual(typedText, "hello world")
+        liveSelection = TextSelection(insertionPoint: typedText.endIndex)
+
+        // Typing into host.typed or changing unrelated locals must NOT trigger observation
+        // or change currentObservation, so stale "0..2" never overwrites liveSelection.
+        host.write("changed", to: "unrelated", on: route, moving: false)
+        XCTAssertEqual(obsChanges.get(), 0, "typing or unrelated local writes must not re-fire search-selection observation")
+        XCTAssertEqual(step.currentObservation, initialObs, "observation must ignore search text changes")
+        XCTAssertEqual(spec.encodeSelection(liveSelection, in: typedText), "11..11")
+
+        // SwiftUI's selection change handler persists the new live caret against the latest search text.
+        step.handleSelectionChange(liveSelection)
+        XCTAssertEqual(host.local("search_sel", on: route), "11..11")
+        XCTAssertEqual(obsChanges.get(), 1)
+
+        // Programmatic local write updates observation and resolves dynamically against latest host.typed text.
+        let progChanges = Counter()
+        let beforeProgrammatic = withObservationTracking {
+            step.currentObservation
+        } onChange: {
+            progChanges.increment()
+        }
+        XCTAssertEqual(beforeProgrammatic.stored, "11..11")
+
+        host.write("6..11", to: "search_sel", on: route, moving: false)
+        XCTAssertEqual(progChanges.get(), 1)
+        let afterProgrammatic = step.currentObservation
+        XCTAssertEqual(afterProgrammatic.stored, "6..11")
+        XCTAssertTrue(step.syncSelection(from: afterProgrammatic, current: &liveSelection))
+        XCTAssertEqual(spec.encodeSelection(liveSelection, in: typedText), "6..11")
+
+        // Repeated sync with same indices (including shorthand equivalent) is a no-op.
+        XCTAssertFalse(step.syncSelection(from: afterProgrammatic, current: &liveSelection))
+    }
+    #endif
 }

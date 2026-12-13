@@ -1,0 +1,1193 @@
+import Foundation
+import Observation
+import SwiftUI
+import UniformTypeIdentifiers
+import XCTest
+@testable import InstantRecordNative
+
+final class FileDialogModifiersTests: XCTestCase {
+    private final class LockedBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: Value
+
+        init(_ initial: Value) {
+            self.storage = initial
+        }
+
+        func withValue<T>(_ body: (inout Value) -> T) -> T {
+            lock.withLock { body(&storage) }
+        }
+    }
+
+    private struct SampleError: LocalizedError {
+        let errorDescription: String?
+    }
+
+    // MARK: - file-importer Parser Parity & Plan Resolution
+
+    func testFileImporterSpecMatchesRubyVocabularyValidation() {
+        XCTAssertEqual(
+            FileDialogModifiers.fileImporterSpec("$importing; plain-text; imported"),
+            FileDialogModifiers.FileImporterSpec(
+                presented: "importing",
+                contentTypes: [.plainText],
+                allowsMultipleSelection: false,
+                action: "imported"
+            )
+        )
+        XCTAssertEqual(
+            FileDialogModifiers.fileImporterSpec("$open ; json, csv, pdf ; multiple ; local:set imported yes"),
+            FileDialogModifiers.FileImporterSpec(
+                presented: "open",
+                contentTypes: [.json, .csv, .pdf],
+                allowsMultipleSelection: true,
+                action: "local:set imported yes"
+            )
+        )
+        XCTAssertEqual(
+            FileDialogModifiers.fileImporterSpec("$open; data, item, folder; single; picked"),
+            FileDialogModifiers.FileImporterSpec(
+                presented: "open",
+                contentTypes: [.data, .item, .folder],
+                allowsMultipleSelection: false,
+                action: "picked"
+            )
+        )
+
+        for contentType in FileDialogModifiers.FileContentType.allCases {
+            XCTAssertNotNil(
+                FileDialogModifiers.fileImporterSpec("$open; \(contentType.rawValue); imported"),
+                "expected fileImporterSpec to accept content type \(contentType.rawValue)"
+            )
+        }
+
+        let invalid = [
+            "",
+            "   ",
+            " $open; json; act",
+            "$open; json; act ",
+            "\u{00A0}$open; json; act",
+            "$open; json; act\u{00A0}",
+            "$open; json; act\u{2003}",
+            "$open\n; json; act",
+            "$open; json\r; act",
+            "$open; json\u{000B}; act",
+            "$open; json\u{000C}; act",
+            "$open; json\u{0085}; act",
+            "$open; json\u{2028}; act",
+            "$open; json\u{2029}; act",
+            "open; json; act",
+            "$; json; act",
+            "$ ; json; act",
+            "$bad name; json; act",
+            "$bad\u{00A0}name; json; act",
+            "$open; json",
+            "$open; ; act",
+            "$open; json, ; act",
+            "$open; , json; act",
+            "$open; json, json; act",
+            "$open; unknown; act",
+            "$open; JSON; act",
+            "$open; json; multi; act",
+            "$open; json; ; act",
+            "$open; json;",
+            "$open; json;   ",
+            "$open; json; \u{00A0}",
+            "$open; json; multiple; act; extra",
+        ]
+        for raw in invalid {
+            XCTAssertNil(
+                FileDialogModifiers.fileImporterSpec(raw),
+                "expected fileImporterSpec to reject \(raw.debugDescription)"
+            )
+        }
+    }
+
+    func testFileImporterStylePlanResolvesLastValidEntry() {
+        let entries: [(name: String, value: String)] = [
+            ("file-importer", "$a; plain-text; first"),
+            ("file-importer", "$b; json, csv; multiple; second"),
+            ("file-importer", "$bad; unknown; third"),
+        ]
+        let plan = FileDialogModifiers.FileImporterStylePlan.resolve(from: entries)
+        XCTAssertEqual(
+            plan,
+            FileDialogModifiers.FileImporterStylePlan(
+                spec: FileDialogModifiers.FileImporterSpec(
+                    presented: "b",
+                    contentTypes: [.json, .csv],
+                    allowsMultipleSelection: true,
+                    action: "second"
+                ),
+                anchorIndex: 1
+            )
+        )
+        XCTAssertNil(FileDialogModifiers.FileImporterStylePlan.resolve(from: [("file-importer", "invalid")]))
+    }
+
+    // MARK: - file-importer Safe File Reading & Handlers
+
+    func testReadImportedURLsHandlesTextBinaryDirectoriesLimitsAndErrorsSafely() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("instant-record-importer-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let textFile = dir.appendingPathComponent("note.txt")
+        try "Hello café ☕".write(to: textFile, atomically: true, encoding: .utf8)
+
+        let jsonFile = dir.appendingPathComponent("data.json")
+        try #"{"ok":true}"#.write(to: jsonFile, atomically: true, encoding: .utf8)
+
+        let largeFile = dir.appendingPathComponent("large.txt")
+        try String(repeating: "a", count: 64).write(to: largeFile, atomically: true, encoding: .utf8)
+
+        let invalidUTF8File = dir.appendingPathComponent("bad-utf8.txt")
+        try Data([0xFF, 0xFE, 0xFD]).write(to: invalidUTF8File)
+
+        let binaryFile = dir.appendingPathComponent("pixel.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: binaryFile)
+
+        let subDir = dir.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        let missingFile = dir.appendingPathComponent("does-not-exist.txt")
+
+        let payload = FileDialogModifiers.readImportedURLs(
+            [textFile, jsonFile, largeFile, invalidUTF8File, binaryFile, subDir, missingFile],
+            maxInlineTextBytes: 32
+        )
+
+        XCTAssertEqual(payload["status"], "ok")
+        XCTAssertEqual(payload["count"], "7")
+        XCTAssertEqual(payload["name"], "note.txt")
+        XCTAssertEqual(payload["text"], "Hello café ☕")
+        XCTAssertEqual(payload["content_type"], UTType.plainText.identifier)
+        XCTAssertNil(payload["error"])
+
+        let filesData = try XCTUnwrap(payload["files"]?.data(using: .utf8))
+        let files = try XCTUnwrap(JSONSerialization.jsonObject(with: filesData) as? [[String: Any]])
+        XCTAssertEqual(files.count, 7)
+
+        XCTAssertEqual(files[0]["name"] as? String, "note.txt")
+        XCTAssertEqual(files[0]["text"] as? String, "Hello café ☕")
+        XCTAssertEqual(files[0]["truncated"] as? Bool, false)
+        XCTAssertEqual(files[0]["is_directory"] as? Bool, false)
+
+        XCTAssertEqual(files[1]["name"] as? String, "data.json")
+        XCTAssertEqual(files[1]["text"] as? String, #"{"ok":true}"#)
+
+        XCTAssertEqual(files[2]["name"] as? String, "large.txt")
+        XCTAssertNil(files[2]["text"])
+        XCTAssertEqual(files[2]["truncated"] as? Bool, true)
+
+        XCTAssertEqual(files[3]["name"] as? String, "bad-utf8.txt")
+        XCTAssertNil(files[3]["text"])
+
+        XCTAssertEqual(files[4]["name"] as? String, "pixel.png")
+        XCTAssertNil(files[4]["text"])
+        XCTAssertEqual(files[4]["size"] as? Int, 4)
+
+        XCTAssertEqual(files[5]["name"] as? String, "folder")
+        XCTAssertEqual(files[5]["is_directory"] as? Bool, true)
+        XCTAssertNil(files[5]["text"])
+
+        XCTAssertEqual(files[6]["name"] as? String, "does-not-exist.txt")
+        XCTAssertNotNil(files[6]["error"] as? String)
+    }
+
+    @MainActor
+    func testFileImporterHandleDeliversSuccessErrorAndCancelOnMainActor() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("instant-record-importer-handle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = dir.appendingPathComponent("hello.txt")
+        try "hi".write(to: file, atomically: true, encoding: .utf8)
+
+        let spec = try XCTUnwrap(FileDialogModifiers.fileImporterSpec("$importing; plain-text; imported"))
+
+        let successExp = expectation(description: "success delivered on MainActor")
+        var successPayload: [String: String]?
+        var onMain = false
+        spec.handle(result: .success([file])) { action, payload in
+            XCTAssertEqual(action, "imported")
+            onMain = Thread.isMainThread
+            successPayload = payload
+            successExp.fulfill()
+        }
+        wait(for: [successExp], timeout: 2.0)
+        XCTAssertTrue(onMain)
+        XCTAssertEqual(successPayload?["status"], "ok")
+        XCTAssertEqual(successPayload?["name"], "hello.txt")
+        XCTAssertEqual(successPayload?["text"], "hi")
+
+        let errorExp = expectation(description: "error delivered on MainActor")
+        var errorPayload: [String: String]?
+        spec.handle(result: .failure(SampleError(errorDescription: "Permission denied"))) { _, payload in
+            errorPayload = payload
+            errorExp.fulfill()
+        }
+        wait(for: [errorExp], timeout: 2.0)
+        XCTAssertEqual(errorPayload?["status"], "error")
+        XCTAssertEqual(errorPayload?["error"], "Permission denied")
+        XCTAssertEqual(errorPayload?["count"], "0")
+
+        let cancelExp = expectation(description: "cancel delivered on MainActor")
+        var cancelPayload: [String: String]?
+        spec.handleCancellation { _, payload in
+            cancelPayload = payload
+            cancelExp.fulfill()
+        }
+        wait(for: [cancelExp], timeout: 2.0)
+        XCTAssertEqual(cancelPayload, ["status": "cancelled", "count": "0", "files": "[]"])
+    }
+
+    // MARK: - file-exporter Parser Parity, Plan & Transferable
+
+    func testFileExporterSpecMatchesRubyVocabularyValidation() {
+        XCTAssertEqual(
+            FileDialogModifiers.fileExporterSpec("$exporting; $body; plain-text; exported"),
+            FileDialogModifiers.FileExporterSpec(
+                presented: "exporting",
+                contentLocal: "body",
+                contentType: .plainText,
+                defaultFilename: nil,
+                action: "exported"
+            )
+        )
+        XCTAssertEqual(
+            FileDialogModifiers.fileExporterSpec("$exporting ; $csv_data ; csv ; report-2026.csv ; local:set done true"),
+            FileDialogModifiers.FileExporterSpec(
+                presented: "exporting",
+                contentLocal: "csv_data",
+                contentType: .csv,
+                defaultFilename: "report-2026.csv",
+                action: "local:set done true"
+            )
+        )
+
+        for contentType in FileDialogModifiers.FileContentType.allCases {
+            let parsed = FileDialogModifiers.fileExporterSpec("$e; $c; \(contentType.rawValue); act")
+            if contentType.isExportable {
+                XCTAssertNotNil(parsed, "expected exportable type \(contentType.rawValue) to succeed")
+            } else {
+                XCTAssertNil(parsed, "expected non-exportable type \(contentType.rawValue) to be rejected")
+            }
+        }
+
+        let invalid = [
+            "",
+            "   ",
+            " $e; $c; json; act",
+            "$e; $c; json; act ",
+            "$e; $c; json; act\u{00A0}",
+            "$e\n; $c; json; act",
+            "$e; $c; json; act\u{2028}",
+            "e; $c; json; act",
+            "$e; c; json; act",
+            "$; $c; json; act",
+            "$e; $; json; act",
+            "$e; $a b; json; act",
+            "$e; $c; pdf; act",
+            "$e; $c; unknown; act",
+            "$e; $c; json",
+            "$e; $c; json;",
+            "$e; $c; json; ; act",
+            "$e; $c; json; .; act",
+            "$e; $c; json; ..; act",
+            "$e; $c; json; ../secret.json; act",
+            "$e; $c; json; sub/file.json; act",
+            "$e; $c; json; sub\\file.json; act",
+            "$e; $c; json; bad:name.json; act",
+            "$e; $c; json; bad\u{0000}name.json; act",
+            "$e; $c; json; file.json; ",
+            "$e; $c; json; file.json; act; extra",
+        ]
+        for raw in invalid {
+            XCTAssertNil(
+                FileDialogModifiers.fileExporterSpec(raw),
+                "expected fileExporterSpec to reject \(raw.debugDescription)"
+            )
+        }
+    }
+
+    func testFileExporterStylePlanResolvesLastValidEntry() {
+        let entries: [(name: String, value: String)] = [
+            ("file-exporter", "$a; $b; plain-text; first"),
+            ("file-exporter", "$x; $y; json; out.json; second"),
+            ("file-exporter", "$x; $y; json; ../escape.json; third"),
+        ]
+        let plan = FileDialogModifiers.FileExporterStylePlan.resolve(from: entries)
+        XCTAssertEqual(
+            plan,
+            FileDialogModifiers.FileExporterStylePlan(
+                spec: FileDialogModifiers.FileExporterSpec(
+                    presented: "x",
+                    contentLocal: "y",
+                    contentType: .json,
+                    defaultFilename: "out.json",
+                    action: "second"
+                ),
+                anchorIndex: 1
+            )
+        )
+        XCTAssertNil(FileDialogModifiers.FileExporterStylePlan.resolve(from: [("file-exporter", "invalid")]))
+    }
+
+    func testExportedTextDocumentExportsUTF8AndAdvertisesOnlyRequestedContentType() async throws {
+        for contentType in FileDialogModifiers.FileContentType.allCases where contentType.isExportable {
+            let doc = FileDialogModifiers.ExportedTextDocument(
+                text: "col1,col2\ncafé,42\n",
+                contentType: contentType
+            )
+            XCTAssertEqual(String(data: doc.utf8Data, encoding: .utf8), "col1,col2\ncafé,42\n")
+
+            let provider = NSItemProvider()
+            provider.register(doc)
+            XCTAssertEqual(
+                provider.registeredContentTypes.map(\.identifier),
+                [contentType.utType.identifier],
+                "ExportedTextDocument(\(contentType.rawValue)) must advertise only \(contentType.utType.identifier)"
+            )
+            XCTAssertEqual(
+                provider.registeredContentTypes(conformingTo: contentType.utType).map(\.identifier),
+                [contentType.utType.identifier]
+            )
+
+            if #available(macOS 15.2, iOS 18.2, *) {
+                let exported = try await doc.exported(as: contentType.utType)
+                XCTAssertEqual(String(data: exported, encoding: .utf8), "col1,col2\ncafé,42\n")
+            }
+        }
+
+        // Explicitly verify plain-text does not export as .csv and data does not export as .json.
+        let plainProvider = NSItemProvider()
+        plainProvider.register(
+            FileDialogModifiers.ExportedTextDocument(text: "hello", contentType: .plainText)
+        )
+        XCTAssertEqual(
+            plainProvider.registeredContentTypes(conformingTo: .plainText),
+            [.plainText]
+        )
+        XCTAssertFalse(plainProvider.hasItemConformingToTypeIdentifier(UTType.commaSeparatedText.identifier))
+
+        let dataProvider = NSItemProvider()
+        dataProvider.register(
+            FileDialogModifiers.ExportedTextDocument(text: "bytes", contentType: .data)
+        )
+        XCTAssertEqual(
+            dataProvider.registeredContentTypes(conformingTo: .data),
+            [.data]
+        )
+        XCTAssertFalse(dataProvider.hasItemConformingToTypeIdentifier(UTType.json.identifier))
+    }
+
+    @MainActor
+    func testFileExporterHandleDeliversFilenameErrorAndCancel() throws {
+        let spec = try XCTUnwrap(FileDialogModifiers.fileExporterSpec("$e; $c; json; out.json; exported"))
+
+        let okExp = expectation(description: "export ok")
+        var okPayload: [String: String]?
+        spec.handle(result: .success(URL(fileURLWithPath: "/private/var/mobile/Documents/out.json"))) { action, payload in
+            XCTAssertEqual(action, "exported")
+            okPayload = payload
+            okExp.fulfill()
+        }
+        wait(for: [okExp], timeout: 2.0)
+        XCTAssertEqual(okPayload, ["status": "ok", "filename": "out.json"])
+
+        let errExp = expectation(description: "export error")
+        var errPayload: [String: String]?
+        spec.handle(result: .failure(SampleError(errorDescription: "Disk full"))) { _, payload in
+            errPayload = payload
+            errExp.fulfill()
+        }
+        wait(for: [errExp], timeout: 2.0)
+        XCTAssertEqual(errPayload, ["status": "error", "error": "Disk full"])
+
+        let cancelExp = expectation(description: "export cancel")
+        var cancelPayload: [String: String]?
+        spec.handleCancellation { _, payload in
+            cancelPayload = payload
+            cancelExp.fulfill()
+        }
+        wait(for: [cancelExp], timeout: 2.0)
+        XCTAssertEqual(cancelPayload, ["status": "cancelled"])
+    }
+
+    // MARK: - file-mover Parser Parity & Sandbox Security Boundaries
+
+    func testFileMoverSpecMatchesRubyVocabularyValidationAndRejectsPathTraversal() {
+        XCTAssertEqual(
+            FileDialogModifiers.fileMoverSpec("$moving; documents/letters.txt; moved"),
+            FileDialogModifiers.FileMoverSpec(
+                presented: "moving",
+                source: .path(FileDialogModifiers.SandboxFilePath(root: .documents, components: ["letters.txt"])),
+                action: "moved"
+            )
+        )
+        XCTAssertEqual(
+            FileDialogModifiers.fileMoverSpec("$moving ; caches/exports/2026/summary.csv ; moved_nested"),
+            FileDialogModifiers.FileMoverSpec(
+                presented: "moving",
+                source: .path(FileDialogModifiers.SandboxFilePath(root: .caches, components: ["exports", "2026", "summary.csv"])),
+                action: "moved_nested"
+            )
+        )
+        XCTAssertEqual(
+            FileDialogModifiers.fileMoverSpec("$moving; temporary/draft.json; moved_tmp"),
+            FileDialogModifiers.FileMoverSpec(
+                presented: "moving",
+                source: .path(FileDialogModifiers.SandboxFilePath(root: .temporary, components: ["draft.json"])),
+                action: "moved_tmp"
+            )
+        )
+        XCTAssertEqual(
+            FileDialogModifiers.fileMoverSpec("$moving; $source_path; moved_dynamic"),
+            FileDialogModifiers.FileMoverSpec(
+                presented: "moving",
+                source: .local("source_path"),
+                action: "moved_dynamic"
+            )
+        )
+
+        let invalid = [
+            "",
+            "   ",
+            " $moving; documents/a.txt; moved",
+            "$moving; documents/a.txt; moved ",
+            "$moving; documents/a.txt; moved\u{00A0}",
+            "$moving\n; documents/a.txt; moved",
+            "$moving; documents/a.txt; moved\u{2028}",
+            "moving; documents/a.txt; moved",
+            "$; documents/a.txt; moved",
+            "$moving; $; moved",
+            "$moving; $bad path; moved",
+            "$moving; documents; moved",
+            "$moving; documents/; moved",
+            "$moving; /documents/a.txt; moved",
+            "$moving; /etc/passwd; moved",
+            "$moving; file:///etc/passwd; moved",
+            "$moving; ../etc/passwd; moved",
+            "$moving; documents/../secret.txt; moved",
+            "$moving; documents/a/../../secret.txt; moved",
+            "$moving; documents/./a.txt; moved",
+            "$moving; documents//a.txt; moved",
+            "$moving; documents/a\\b.txt; moved",
+            "$moving; documents/a:b.txt; moved",
+            "$moving; documents/a\u{0000}b.txt; moved",
+            "$moving; desktop/a.txt; moved",
+            "$moving; Documents/a.txt; moved",
+            "$moving; documents/a.txt;",
+            "$moving; documents/a.txt;   ",
+            "$moving; documents/a.txt; moved; extra",
+        ]
+        for raw in invalid {
+            XCTAssertNil(
+                FileDialogModifiers.fileMoverSpec(raw),
+                "expected fileMoverSpec to reject \(raw.debugDescription)"
+            )
+        }
+    }
+
+    func testSandboxFilePathRejectsSymlinkEscapesAtLeafAndIntermediateDirectories() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("instant-record-sandbox-\(UUID().uuidString)", isDirectory: true)
+        let sandbox = base.appendingPathComponent("documents", isDirectory: true)
+        let outside = base.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let safeFile = sandbox.appendingPathComponent("report.txt")
+        try "ok".write(to: safeFile, atomically: true, encoding: .utf8)
+
+        let outsideSecret = outside.appendingPathComponent("secret.txt")
+        try "secret".write(to: outsideSecret, atomically: true, encoding: .utf8)
+
+        let leafEscape = sandbox.appendingPathComponent("leaf-escape.txt")
+        try FileManager.default.createSymbolicLink(at: leafEscape, withDestinationURL: outsideSecret)
+
+        let dirEscape = sandbox.appendingPathComponent("dir-escape")
+        try FileManager.default.createSymbolicLink(at: dirEscape, withDestinationURL: outside)
+
+        let insideSymlink = sandbox.appendingPathComponent("inside-link.txt")
+        try FileManager.default.createSymbolicLink(at: insideSymlink, withDestinationURL: safeFile)
+
+        let canonicalSandbox: URL = try {
+            guard let ptr = realpath(sandbox.path, nil) else {
+                throw SampleError(errorDescription: "realpath failed for \(sandbox.path)")
+            }
+            defer { free(ptr) }
+            return URL(fileURLWithPath: String(cString: ptr), isDirectory: true)
+        }()
+        let canonicalSafeFile = canonicalSandbox.appendingPathComponent("report.txt", isDirectory: false)
+
+        // Normal in-sandbox file resolves cleanly to the true canonical path.
+        let safePath = try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/report.txt"))
+        let resolvedSafe = try XCTUnwrap(safePath.resolveURL(baseDirectoryOverride: sandbox))
+        XCTAssertEqual(resolvedSafe, canonicalSafeFile)
+
+        // In-sandbox symlink pointing inside the same root is allowed.
+        let inSandboxLinkPath = try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/inside-link.txt"))
+        XCTAssertEqual(
+            inSandboxLinkPath.resolveURL(baseDirectoryOverride: sandbox),
+            canonicalSafeFile
+        )
+
+        // Leaf symlink escaping sandbox root must be rejected.
+        let leafEscapePath = try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/leaf-escape.txt"))
+        XCTAssertNil(leafEscapePath.resolveURL(baseDirectoryOverride: sandbox))
+
+        // Intermediate symlink directory escaping sandbox root must be rejected
+        // both for existing and non-existing leaf filenames.
+        let dirEscapeExisting = try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/dir-escape/secret.txt"))
+        XCTAssertNil(dirEscapeExisting.resolveURL(baseDirectoryOverride: sandbox))
+
+        let dirEscapeNonExisting = try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/dir-escape/future.txt"))
+        XCTAssertNil(dirEscapeNonExisting.resolveURL(baseDirectoryOverride: sandbox))
+
+        // Dynamic $local source also enforces full sandbox validation.
+        let dynamicSpec = try XCTUnwrap(FileDialogModifiers.fileMoverSpec("$moving; $target; moved"))
+        XCTAssertEqual(
+            dynamicSpec.resolveURL(localValue: "documents/report.txt", baseDirectoryOverride: sandbox),
+            canonicalSafeFile
+        )
+        XCTAssertNil(dynamicSpec.resolveURL(localValue: "../outside/secret.txt", baseDirectoryOverride: sandbox))
+        XCTAssertNil(dynamicSpec.resolveURL(localValue: "/etc/passwd", baseDirectoryOverride: sandbox))
+        XCTAssertNil(dynamicSpec.resolveURL(localValue: "documents/../outside/secret.txt", baseDirectoryOverride: sandbox))
+        XCTAssertNil(dynamicSpec.resolveURL(localValue: "documents/leaf-escape.txt", baseDirectoryOverride: sandbox))
+        XCTAssertNil(dynamicSpec.resolveURL(localValue: "", baseDirectoryOverride: sandbox))
+
+        // Dangling leaf symlink escaping sandbox (relative & absolute) must be rejected.
+        let danglingLeafRel = sandbox.appendingPathComponent("dangling-leaf-rel.txt")
+        try FileManager.default.createSymbolicLink(
+            atPath: danglingLeafRel.path,
+            withDestinationPath: "../outside/does-not-exist.txt"
+        )
+        let danglingLeafAbs = sandbox.appendingPathComponent("dangling-leaf-abs.txt")
+        try FileManager.default.createSymbolicLink(
+            atPath: danglingLeafAbs.path,
+            withDestinationPath: outside.appendingPathComponent("never-created.txt").path
+        )
+        let absEtcSymlink = sandbox.appendingPathComponent("abs-etc.txt")
+        try FileManager.default.createSymbolicLink(
+            atPath: absEtcSymlink.path,
+            withDestinationPath: "/etc/does-not-exist"
+        )
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/dangling-leaf-rel.txt"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/dangling-leaf-abs.txt"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/abs-etc.txt"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+
+        // Dangling intermediate directory symlink escaping sandbox must be rejected.
+        let danglingDir = sandbox.appendingPathComponent("dangling-dir")
+        try FileManager.default.createSymbolicLink(
+            atPath: danglingDir.path,
+            withDestinationPath: "../outside/missing-dir"
+        )
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/dangling-dir/future.txt"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+
+        // Symlinks targeting root itself (relative or absolute) must be rejected.
+        let subDir = sandbox.appendingPathComponent("sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let selfRootLink = sandbox.appendingPathComponent("self-root")
+        try FileManager.default.createSymbolicLink(atPath: selfRootLink.path, withDestinationPath: ".")
+        let upToRootLink = subDir.appendingPathComponent("up-root")
+        try FileManager.default.createSymbolicLink(atPath: upToRootLink.path, withDestinationPath: "..")
+        let absRootLink = sandbox.appendingPathComponent("abs-sandbox-root")
+        try FileManager.default.createSymbolicLink(atPath: absRootLink.path, withDestinationPath: sandbox.path)
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/self-root"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/sub/up-root"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/sub/up-root/report.txt"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/abs-sandbox-root"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+
+        // Escape-and-bounce symlink (leaves sandbox into outside/ then points back) must be rejected.
+        let outsideBounce = outside.appendingPathComponent("bounce-back.txt")
+        try FileManager.default.createSymbolicLink(at: outsideBounce, withDestinationURL: safeFile)
+        let sneakyBounce = sandbox.appendingPathComponent("sneaky-bounce.txt")
+        try FileManager.default.createSymbolicLink(
+            atPath: sneakyBounce.path,
+            withDestinationPath: "../outside/bounce-back.txt"
+        )
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/sneaky-bounce.txt"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+
+        // Symlink loops (a -> b, b -> a and self -> self) must be rejected cleanly.
+        let loopA = sandbox.appendingPathComponent("loop-a")
+        let loopB = sandbox.appendingPathComponent("loop-b")
+        try FileManager.default.createSymbolicLink(atPath: loopA.path, withDestinationPath: "loop-b")
+        try FileManager.default.createSymbolicLink(atPath: loopB.path, withDestinationPath: "loop-a")
+        let selfLoop = sandbox.appendingPathComponent("self-loop")
+        try FileManager.default.createSymbolicLink(atPath: selfLoop.path, withDestinationPath: "self-loop")
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/loop-a"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/loop-a/child.txt"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+        XCTAssertNil(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/self-loop"))
+                .resolveURL(baseDirectoryOverride: sandbox)
+        )
+
+        // Valid relative in-sandbox symlinks and non-existent leaf paths inside valid directories succeed.
+        let relInsideLink = subDir.appendingPathComponent("rel-report.txt")
+        try FileManager.default.createSymbolicLink(atPath: relInsideLink.path, withDestinationPath: "../report.txt")
+        XCTAssertEqual(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/sub/rel-report.txt"))
+                .resolveURL(baseDirectoryOverride: sandbox),
+            canonicalSafeFile
+        )
+
+        let subDirLink = sandbox.appendingPathComponent("sub-link")
+        try FileManager.default.createSymbolicLink(atPath: subDirLink.path, withDestinationPath: "sub")
+        XCTAssertEqual(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/sub-link/future.txt"))
+                .resolveURL(baseDirectoryOverride: sandbox),
+            canonicalSandbox.appendingPathComponent("sub/future.txt", isDirectory: false)
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(FileDialogModifiers.SandboxFilePath.parse("documents/new-leaf.txt"))
+                .resolveURL(baseDirectoryOverride: sandbox),
+            canonicalSandbox.appendingPathComponent("new-leaf.txt", isDirectory: false)
+        )
+    }
+
+    func testFileMoverStylePlanResolvesLastValidEntry() {
+        let entries: [(name: String, value: String)] = [
+            ("file-mover", "$a; documents/first.txt; first"),
+            ("file-mover", "$b; temporary/second.json; second"),
+            ("file-mover", "$c; ../escape.txt; third"),
+        ]
+        let plan = FileDialogModifiers.FileMoverStylePlan.resolve(from: entries)
+        XCTAssertEqual(
+            plan,
+            FileDialogModifiers.FileMoverStylePlan(
+                spec: FileDialogModifiers.FileMoverSpec(
+                    presented: "b",
+                    source: .path(FileDialogModifiers.SandboxFilePath(root: .temporary, components: ["second.json"])),
+                    action: "second"
+                ),
+                anchorIndex: 1
+            )
+        )
+        XCTAssertNil(FileDialogModifiers.FileMoverStylePlan.resolve(from: [("file-mover", "$a; /etc/passwd; act")]))
+    }
+
+    // MARK: - file-dialog-url-enabled Parser Parity, Plan & Predicate Evaluation
+
+    func testFileDialogURLEnabledSpecMatchesRubyVocabularyValidation() {
+        XCTAssertEqual(
+            FileDialogModifiers.fileDialogURLEnabledSpec("directories"),
+            FileDialogModifiers.FileDialogURLEnabledSpec(
+                extensions: [],
+                prefixes: [],
+                contains: [],
+                allowDirectories: true
+            )
+        )
+        XCTAssertEqual(
+            FileDialogModifiers.fileDialogURLEnabledSpec("ext: txt, JSON, c++; prefix: report-, draft-; contains: 2026; directories"),
+            FileDialogModifiers.FileDialogURLEnabledSpec(
+                extensions: ["txt", "json", "c++"],
+                prefixes: ["report-", "draft-"],
+                contains: ["2026"],
+                allowDirectories: true
+            )
+        )
+
+        let invalid = [
+            "",
+            "   ",
+            " directories",
+            "directories ",
+            "\u{00A0}directories",
+            "directories\u{00A0}",
+            "ext: txt\n",
+            "ext: txt\u{2028}",
+            "directories; directories",
+            "ext: txt; ext: md",
+            "prefix: a; prefix: b",
+            "contains: a; contains: b",
+            "ext:",
+            "ext:   ",
+            "ext: .txt",
+            "ext: txt, ",
+            "ext: , txt",
+            "ext: txt, TXT",
+            "ext: a/b",
+            "ext: a b",
+            "ext: *",
+            "prefix:",
+            "prefix: a, a",
+            "prefix: a/b",
+            "prefix: a\\b",
+            "prefix: a:b",
+            "contains:",
+            "contains: x, x",
+            "contains: x/y",
+            "unknown: foo",
+            "just-a-word",
+            "ext: txt;",
+            "; ext: txt",
+        ]
+        for raw in invalid {
+            XCTAssertNil(
+                FileDialogModifiers.fileDialogURLEnabledSpec(raw),
+                "expected fileDialogURLEnabledSpec to reject \(raw.debugDescription)"
+            )
+        }
+    }
+
+    func testFileDialogURLEnabledStylePlanResolvesLastValidEntry() {
+        let entries: [(name: String, value: String)] = [
+            ("file-dialog-url-enabled", "ext: txt"),
+            ("file-dialog-url-enabled", "ext: json, csv; directories"),
+            ("file-dialog-url-enabled", "ext: .bad"),
+        ]
+        let plan = FileDialogModifiers.FileDialogURLEnabledStylePlan.resolve(from: entries)
+        XCTAssertEqual(
+            plan,
+            FileDialogModifiers.FileDialogURLEnabledStylePlan(
+                spec: FileDialogModifiers.FileDialogURLEnabledSpec(
+                    extensions: ["json", "csv"],
+                    prefixes: [],
+                    contains: [],
+                    allowDirectories: true
+                ),
+                anchorIndex: 1
+            )
+        )
+        XCTAssertNil(FileDialogModifiers.FileDialogURLEnabledStylePlan.resolve(from: [("file-dialog-url-enabled", "")]))
+    }
+
+    func testFileDialogURLEnabledPredicateEvaluatesRulesAndEncodesForXPC() throws {
+        let extAndDirs = try XCTUnwrap(FileDialogModifiers.fileDialogURLEnabledSpec("ext: json, csv, txt, ss, ini, gif, markdown; directories"))
+        let pred1 = extAndDirs.predicate()
+
+        XCTAssertTrue(try pred1.evaluate(URL(fileURLWithPath: "/tmp/export.json", isDirectory: false)))
+        XCTAssertTrue(try pred1.evaluate(URL(fileURLWithPath: "/tmp/export.Json", isDirectory: false)))
+        XCTAssertTrue(try pred1.evaluate(URL(fileURLWithPath: "/tmp/EXPORT.CSV", isDirectory: false)))
+        XCTAssertTrue(try pred1.evaluate(URL(fileURLWithPath: "/tmp/config.INI", isDirectory: false)))
+        XCTAssertTrue(try pred1.evaluate(URL(fileURLWithPath: "/tmp/anim.GIF", isDirectory: false)))
+        XCTAssertTrue(try pred1.evaluate(URL(fileURLWithPath: "/tmp/readme.Markdown", isDirectory: false)))
+        XCTAssertTrue(try pred1.evaluate(URL(fileURLWithPath: "/tmp/readme.MARKDOWN", isDirectory: false)))
+        XCTAssertTrue(try pred1.evaluate(URL(fileURLWithPath: "/tmp/folder", isDirectory: true)))
+        XCTAssertFalse(try pred1.evaluate(URL(fileURLWithPath: "/tmp/notes.md", isDirectory: false)))
+        XCTAssertFalse(try pred1.evaluate(URL(fileURLWithPath: "/tmp/export.jsonl", isDirectory: false)))
+        XCTAssertFalse(try pred1.evaluate(URL(fileURLWithPath: "/tmp/export.js", isDirectory: false)))
+        XCTAssertFalse(try pred1.evaluate(URL(fileURLWithPath: "/tmp/noext", isDirectory: false)))
+
+        // Reject diacritic and Unicode lookalikes that localizedStandardContains would falsely match.
+        XCTAssertFalse(try pred1.evaluate(URL(fileURLWithPath: "/tmp/file.jsön", isDirectory: false)))
+        XCTAssertFalse(try pred1.evaluate(URL(fileURLWithPath: "/tmp/file.çsv", isDirectory: false)))
+        XCTAssertFalse(try pred1.evaluate(URL(fileURLWithPath: "/tmp/file.t\u{0301}xt", isDirectory: false)))
+        XCTAssertFalse(try pred1.evaluate(URL(fileURLWithPath: "/tmp/file.ß", isDirectory: false)))
+        XCTAssertFalse(try pred1.evaluate(URL(fileURLWithPath: "/tmp/file.\u{0130}ni", isDirectory: false)))
+        XCTAssertFalse(try pred1.evaluate(URL(fileURLWithPath: "/tmp/file.\u{0131}ni", isDirectory: false)))
+
+        let dirsOnly = try XCTUnwrap(FileDialogModifiers.fileDialogURLEnabledSpec("directories"))
+        let pred2 = dirsOnly.predicate()
+        XCTAssertTrue(try pred2.evaluate(URL(fileURLWithPath: "/tmp/folder", isDirectory: true)))
+        XCTAssertFalse(try pred2.evaluate(URL(fileURLWithPath: "/tmp/export.json", isDirectory: false)))
+
+        let combined = try XCTUnwrap(
+            FileDialogModifiers.fileDialogURLEnabledSpec("ext: md; prefix: note-; contains: draft")
+        )
+        let pred3 = combined.predicate()
+        XCTAssertTrue(try pred3.evaluate(URL(fileURLWithPath: "/tmp/note-2026-DRAFT.MD", isDirectory: false)))
+        XCTAssertFalse(try pred3.evaluate(URL(fileURLWithPath: "/tmp/other-2026-draft.md", isDirectory: false)))
+        XCTAssertFalse(try pred3.evaluate(URL(fileURLWithPath: "/tmp/note-2026-final.md", isDirectory: false)))
+        XCTAssertFalse(try pred3.evaluate(URL(fileURLWithPath: "/tmp/note-2026-draft.txt", isDirectory: false)))
+        XCTAssertFalse(try pred3.evaluate(URL(fileURLWithPath: "/tmp/note-draft.md", isDirectory: true)))
+
+        // Verify the predicates BOTH encode AND decode cleanly with Foundation's
+        // standard XPC configuration (required by out-of-process file pickers).
+        var config = PredicateCodableConfiguration.standardConfiguration
+        config.allowKeyPath(\URL.hasDirectoryPath, identifier: "URL.hasDirectoryPath")
+        config.allowKeyPath(\URL.pathExtension, identifier: "URL.pathExtension")
+        config.allowKeyPath(\URL.lastPathComponent, identifier: "URL.lastPathComponent")
+
+        let encoded1 = try JSONEncoder().encode(pred1, configuration: config)
+        XCTAssertFalse(encoded1.isEmpty)
+        let decoded1 = try JSONDecoder().decode(Predicate<URL>.self, from: encoded1, configuration: config)
+        XCTAssertTrue(try decoded1.evaluate(URL(fileURLWithPath: "/tmp/config.INI", isDirectory: false)))
+        XCTAssertTrue(try decoded1.evaluate(URL(fileURLWithPath: "/tmp/export.Json", isDirectory: false)))
+        XCTAssertFalse(try decoded1.evaluate(URL(fileURLWithPath: "/tmp/file.jsön", isDirectory: false)))
+        XCTAssertFalse(try decoded1.evaluate(URL(fileURLWithPath: "/tmp/file.ß", isDirectory: false)))
+
+        let encoded3 = try JSONEncoder().encode(pred3, configuration: config)
+        XCTAssertFalse(encoded3.isEmpty)
+        let decoded3 = try JSONDecoder().decode(Predicate<URL>.self, from: encoded3, configuration: config)
+        XCTAssertTrue(try decoded3.evaluate(URL(fileURLWithPath: "/tmp/note-2026-DRAFT.MD", isDirectory: false)))
+        XCTAssertFalse(try decoded3.evaluate(URL(fileURLWithPath: "/tmp/note-2026-draft.txt", isDirectory: false)))
+    }
+
+    // MARK: - search-selection Parser Parity, Plan & TextSelection Codec
+
+    func testSearchSelectionSpecMatchesRubyVocabularyValidation() {
+        XCTAssertEqual(
+            ScrollAndSearchModifiers.searchSelectionSpec("search_sel"),
+            ScrollAndSearchModifiers.SearchSelectionSpec(local: "search_sel")
+        )
+        XCTAssertEqual(
+            ScrollAndSearchModifiers.searchSelectionSpec("range-1"),
+            ScrollAndSearchModifiers.SearchSelectionSpec(local: "range-1")
+        )
+
+        let invalid = [
+            "",
+            "   ",
+            "\t",
+            "\u{00A0}",
+            " search_sel",
+            "search_sel ",
+            "\u{00A0}search_sel",
+            "search_sel\u{00A0}",
+            "two words",
+            "two\u{00A0}words",
+            "$search_sel",
+            "line1\nline2",
+            "line1\rline2",
+            "line1\u{000B}line2",
+            "line1\u{000C}line2",
+            "line1\u{0085}line2",
+            "line1\u{2028}line2",
+            "line1\u{2029}line2",
+        ]
+        for raw in invalid {
+            XCTAssertNil(
+                ScrollAndSearchModifiers.searchSelectionSpec(raw),
+                "expected searchSelectionSpec to reject \(raw.debugDescription)"
+            )
+        }
+    }
+
+    func testSearchSelectionStylePlanResolvesLastValidEntry() {
+        let entries: [(name: String, value: String)] = [
+            ("search-selection", "first_sel"),
+            ("search-selection", "second_sel"),
+            ("search-selection", "$bad_prefix"),
+        ]
+        let plan = ScrollAndSearchModifiers.SearchSelectionStylePlan.resolve(from: entries)
+        XCTAssertEqual(
+            plan,
+            ScrollAndSearchModifiers.SearchSelectionStylePlan(
+                spec: ScrollAndSearchModifiers.SearchSelectionSpec(local: "second_sel"),
+                anchorIndex: 1
+            )
+        )
+        XCTAssertNil(ScrollAndSearchModifiers.SearchSelectionStylePlan.resolve(from: [("search-selection", "bad name")]))
+    }
+
+    func testSearchSelectionRoundTripsRangesInsertionPointsEmojiAndStaleIndicesSafely() throws {
+        guard #available(iOS 18, macOS 15, *) else { return }
+        let spec = ScrollAndSearchModifiers.SearchSelectionSpec(local: "sel")
+        let text = "Hi 👨‍👩‍👧‍👦 café" // 9 grapheme clusters
+
+        // Empty -> nil -> ""
+        XCTAssertNil(spec.resolvedSelection(storedValue: "", in: text))
+        XCTAssertEqual(spec.encodeSelection(nil, in: text), "")
+
+        // Shorthand insertion point "3" round-trips to "3..3" and does not trigger spurious writes.
+        let caret = try XCTUnwrap(spec.resolvedSelection(storedValue: "3", in: text))
+        XCTAssertTrue(caret.isInsertion)
+        XCTAssertEqual(spec.encodeSelection(caret, in: text), "3..3")
+        XCTAssertNil(spec.nextStoredValue(selection: caret, currentStoredValue: "3", in: text))
+        XCTAssertEqual(spec.nextStoredValue(selection: caret, currentStoredValue: "0..2", in: text), "3..3")
+
+        // Single range spanning multi-scalar emoji + accented chars.
+        let rangeSel = try XCTUnwrap(spec.resolvedSelection(storedValue: "3..8", in: text))
+        XCTAssertEqual(spec.encodeSelection(rangeSel, in: text), "3..8")
+
+        // Multi-selection ranges.
+        let multiSel = try XCTUnwrap(spec.resolvedSelection(storedValue: "0..2,5..9", in: text))
+        XCTAssertEqual(spec.encodeSelection(multiSel, in: text), "0..2,5..9")
+
+        // Out-of-bounds offsets clamp safely without trapping.
+        let clamped = try XCTUnwrap(spec.resolvedSelection(storedValue: "0..999", in: text))
+        XCTAssertEqual(spec.encodeSelection(clamped, in: text), "0..\(text.count)")
+
+        // Invalid range strings return nil safely.
+        for bad in ["-1..2", "5..2", "abc", "1..2..3", "1..", "..2", "1..2,", ",1..2"] {
+            XCTAssertNil(spec.resolvedSelection(storedValue: bad, in: text), "expected \(bad) to resolve to nil")
+        }
+
+        // Stale TextSelection from a longer string must not trap when encoded against a shorter string.
+        let longer = "a very long search query string"
+        let staleSel = try XCTUnwrap(spec.resolvedSelection(storedValue: "20..25", in: longer))
+        XCTAssertEqual(spec.encodeSelection(staleSel, in: "short"), "")
+    }
+
+    // MARK: - Fast-Path Exclusions & Structural Identity
+
+    @MainActor
+    func testNewModifiersAreExcludedFromBoxAndTypographyFastPaths() {
+        for style in [
+            "file-importer $importing; plain-text; imported",
+            "file-exporter $exporting; $body; plain-text; exported",
+            "file-mover $moving; documents/a.txt; moved",
+            "file-dialog-url-enabled ext: json; directories",
+            "search-selection search_sel",
+        ] {
+            let parsed = ParsedStyle.of(style)
+            XCTAssertNil(parsed.boxSpec, "\(style) must not match StyledBox fast path")
+            XCTAssertNil(parsed.typographySpec, "\(style) must not match StyledTypography fast path")
+        }
+    }
+
+    #if os(macOS)
+    private final class StateProbeBox {
+        var tokens: [UUID] = []
+        var appearCount = 0
+    }
+
+    private struct StatefulProbeView: View {
+        @State private var token = UUID()
+        let box: StateProbeBox
+
+        var body: some View {
+            let _ = record()
+            Text("Probe \(token.uuidString.prefix(4))")
+                .onAppear { box.appearCount += 1 }
+        }
+
+        private func record() {
+            if box.tokens.last != token {
+                box.tokens.append(token)
+            }
+        }
+    }
+
+    @MainActor
+    private func makeHost(views: Screens = Screens()) -> AppHost {
+        AppHost(
+            engine: FakeEngine(),
+            root: Route("files"),
+            views: views,
+            store: { _ in AppHost.Store(database: "", endpoint: "") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+    }
+
+    @MainActor
+    func testFileDialogAndSearchSelectionStepsTrackLocalStateBoxesDirectly() throws {
+        let host = makeHost()
+        host.locals.of(host.root).declare("""
+        importing false
+        exporting false
+        export_body initial
+        moving false
+        move_path documents/a.txt
+        """)
+        // Seed host.typed so we prove steps track LocalState.Box directly rather
+        // than short-circuiting through unobserved host.typed.
+        host.typed[host.root] = [
+            "importing": "false",
+            "exporting": "false",
+            "moving": "false",
+        ]
+
+        let importerSpec = try XCTUnwrap(FileDialogModifiers.fileImporterSpec("$importing; plain-text; imported"))
+        let importerStep = FileImporterStep(spec: importerSpec, route: host.root, host: host, args: [:])
+        let importChanges = LockedBox(0)
+        XCTAssertFalse(withObservationTracking { importerStep.isPresented } onChange: { importChanges.withValue { $0 += 1 } })
+        host.write("true", to: "importing", on: host.root, moving: false)
+        XCTAssertEqual(importChanges.withValue { $0 }, 1)
+        XCTAssertTrue(importerStep.isPresented)
+
+        let exporterSpec = try XCTUnwrap(FileDialogModifiers.fileExporterSpec("$exporting; $export_body; plain-text; exported"))
+        let exporterStep = FileExporterStep(spec: exporterSpec, route: host.root, host: host, args: [:])
+        let exportBodyChanges = LockedBox(0)
+        XCTAssertEqual(
+            withObservationTracking { exporterStep.contentText } onChange: { exportBodyChanges.withValue { $0 += 1 } },
+            "initial"
+        )
+        host.write("updated", to: "export_body", on: host.root, moving: false)
+        XCTAssertEqual(exportBodyChanges.withValue { $0 }, 1)
+        XCTAssertEqual(exporterStep.contentText, "updated")
+
+        let moverSpec = try XCTUnwrap(FileDialogModifiers.fileMoverSpec("$moving; $move_path; moved"))
+        let moverStep = FileMoverStep(spec: moverSpec, route: host.root, host: host, args: [:])
+
+        // While hidden (isPresented == false), presentedFileURL is nil and does not
+        // evaluate resolvedFileURL or subscribe to move_path changes.
+        let hiddenMoverChanges = LockedBox(0)
+        XCTAssertNil(withObservationTracking { moverStep.presentedFileURL } onChange: { hiddenMoverChanges.withValue { $0 += 1 } })
+        host.write("documents/b.txt", to: "move_path", on: host.root, moving: false)
+        XCTAssertEqual(hiddenMoverChanges.withValue { $0 }, 0, "hidden FileMoverStep must not resolve or observe source path")
+
+        // Transitioning to presented fires observation and resolves cleanly.
+        host.write("true", to: "moving", on: host.root, moving: false)
+        XCTAssertEqual(hiddenMoverChanges.withValue { $0 }, 1)
+        let presentedMoverChanges = LockedBox(0)
+        let presentedURL = withObservationTracking { moverStep.presentedFileURL } onChange: { presentedMoverChanges.withValue { $0 += 1 } }
+        XCTAssertEqual(presentedURL?.lastPathComponent, "b.txt")
+
+        // While presented, updating move_path notifies and invalid paths resolve to nil.
+        host.write("../etc/passwd", to: "move_path", on: host.root, moving: false)
+        XCTAssertEqual(presentedMoverChanges.withValue { $0 }, 1)
+        XCTAssertNil(moverStep.presentedFileURL)
+        XCTAssertNil(moverStep.resolvedFileURL)
+
+        // Direct resolvedFileURL remains callable even when hidden.
+        host.write("documents/a.txt", to: "move_path", on: host.root, moving: false)
+        host.write("false", to: "moving", on: host.root, moving: false)
+        XCTAssertNil(moverStep.presentedFileURL)
+        let moverChanges = LockedBox(0)
+        XCTAssertNotNil(withObservationTracking { moverStep.resolvedFileURL } onChange: { moverChanges.withValue { $0 += 1 } })
+        host.write("../etc/passwd", to: "move_path", on: host.root, moving: false)
+        XCTAssertEqual(moverChanges.withValue { $0 }, 1)
+        XCTAssertNil(moverStep.resolvedFileURL)
+    }
+
+    @MainActor
+    func testFileExporterStepDefersContentObservationAndDocumentConstructionUntilPresented() throws {
+        let host = makeHost()
+        host.locals.of(host.root).declare("""
+        exporting false
+        export_body initial
+        """)
+
+        let spec = try XCTUnwrap(FileDialogModifiers.fileExporterSpec("$exporting; $export_body; json; export.json; exported"))
+        let step = FileExporterStep(spec: spec, route: host.root, host: host, args: [:])
+
+        // While hidden (isPresented == false), presentedDocument is nil and does not
+        // observe contentLocal changes.
+        let hiddenChanges = LockedBox(0)
+        XCTAssertNil(withObservationTracking { step.presentedDocument } onChange: { hiddenChanges.withValue { $0 += 1 } })
+        host.write("{\"k\":1}", to: "export_body", on: host.root, moving: false)
+        XCTAssertEqual(hiddenChanges.withValue { $0 }, 0, "hidden FileExporterStep must not observe contentLocal")
+        XCTAssertNil(step.presentedDocument)
+
+        // Transitioning to presented notifies the hidden observation and populates the document.
+        host.write("true", to: "exporting", on: host.root, moving: false)
+        XCTAssertEqual(hiddenChanges.withValue { $0 }, 1)
+
+        let presentedChanges = LockedBox(0)
+        let doc = withObservationTracking { step.presentedDocument } onChange: { presentedChanges.withValue { $0 += 1 } }
+        XCTAssertEqual(
+            doc,
+            FileDialogModifiers.ExportedTextDocument(text: "{\"k\":1}", contentType: .json)
+        )
+
+        // While presented, updating contentLocal triggers observation and updates presentedDocument.
+        host.write("{\"k\":2}", to: "export_body", on: host.root, moving: false)
+        XCTAssertEqual(presentedChanges.withValue { $0 }, 1)
+        XCTAssertEqual(
+            step.presentedDocument,
+            FileDialogModifiers.ExportedTextDocument(text: "{\"k\":2}", contentType: .json)
+        )
+
+        // Returning to hidden drops the document and stops observing contentLocal again.
+        host.write("false", to: "exporting", on: host.root, moving: false)
+        let hiddenAgainChanges = LockedBox(0)
+        XCTAssertNil(withObservationTracking { step.presentedDocument } onChange: { hiddenAgainChanges.withValue { $0 += 1 } })
+        host.write("{\"k\":3}", to: "export_body", on: host.root, moving: false)
+        XCTAssertEqual(hiddenAgainChanges.withValue { $0 }, 0, "re-hidden FileExporterStep must not observe contentLocal")
+        XCTAssertNil(step.presentedDocument)
+    }
+
+    @MainActor
+    func testFileDialogAndSearchSelectionPreserveChildStateAcrossLocalWrites() throws {
+        let box = StateProbeBox()
+        var views = Screens()
+        views.register("FileDialogStateProbe") { _, _ in StatefulProbeView(box: box) }
+        let host = makeHost(views: views)
+        host.locals.of(host.root).declare("""
+        importing false
+        exporting false
+        export_body hello
+        moving false
+        move_path documents/draft.txt
+        search_sel
+        """)
+
+        let node = Node(
+            kind: "navigation",
+            id: "files-root",
+            text: "",
+            action: "",
+            params: [:],
+            args: [:],
+            props: [
+                "title": "Files",
+                "with": """
+                file-dialog-url-enabled ext: txt, json; directories
+                file-importer $importing; plain-text, json; imported
+                file-exporter $exporting; $export_body; plain-text; draft.txt; exported
+                file-mover $moving; $move_path; moved
+                search-selection search_sel
+                """,
+            ],
+            children: [
+                Node(kind: "search-bar", id: "", text: "Search", action: "find", params: [:], args: [:], props: ["name": "q", "value": "hello world"], children: []),
+                Node(kind: "swift", id: "", text: "FileDialogStateProbe", action: "", params: [:], args: [:], props: [:], children: []),
+            ]
+        )
+
+        let hosting = NSHostingView(rootView: NodeView(node: node, route: host.root, host: host).frame(width: 280, height: 180))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 280, height: 180),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func pump() {
+            for _ in 0..<3 {
+                hosting.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                hosting.layoutSubtreeIfNeeded()
+            }
+        }
+
+        pump()
+        let initialToken = try XCTUnwrap(box.tokens.first, "state probe should mount")
+        XCTAssertEqual(box.appearCount, 1)
+
+        // Updating export content, move path, and search selection locals must preserve child @State.
+        host.write("updated content", to: "export_body", on: host.root, moving: false)
+        host.write("documents/other.txt", to: "move_path", on: host.root, moving: false)
+        host.write("0..5", to: "search_sel", on: host.root, moving: false)
+        pump()
+        XCTAssertEqual(box.tokens, [initialToken], "updating file dialog and search selection locals must preserve child @State")
+        XCTAssertEqual(box.appearCount, 1)
+    }
+    #endif
+}

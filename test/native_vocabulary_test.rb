@@ -33,8 +33,13 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     on_drag: ["Letter #1", "  padded  "],
     on_drop: ["dropped", "$targeted; dropped", "$drop_over ; local:set dropped yes"],
     dismissal_confirmation: ["Discard changes?; $dirty; Discard; discard_draft", "Leave? ; $unsaved ; Leave ; local:set unsaved false"],
+    file_importer: ["$importing; plain-text; imported", "$importing; plain-text, json; multiple; imported_files"],
+    file_exporter: ["$exporting; $body; plain-text; exported", "$exporting; $csv; csv; report.csv; exported"],
+    file_mover: ["$moving; documents/report.txt; moved", "$moving; $source_path; moved"],
+    file_dialog_url_enabled: ["directories", "ext: json, csv; directories", "ext: md; prefix: note-; contains: draft"],
     cuttable: ["Snippet", "Two words", "Snippet; remove_item", "Snippet ; local:set cut true"],
     search_scopes: ["scope; All, Unread", "scope; all=All, unread=Unread", "scope ; all = All Mail , eq = a=b"],
+    search_selection: ["search_sel", "range-1"],
     web_url: ["https://example.com", "http://example.com/notes/1?a=1"],
     curve: ["spring", "spring 0.4 0.2 delay 0.1", "ease-in 1", "default", "delay 1"], effects: ["fade", "fade bottom", "none"], stagger: ["3", "3 0.08"], matched: ["hero", "hero follow"],
     phases: ["scale 1; scale 1.1 opacity 0.8"], frames: ["0.1 scale 1.3; 0.2 scale 1"], shown: ["open", "tab 2", "tab !2"],
@@ -74,8 +79,13 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     on_drag: ["", " ", "   ", "\t", "\u00A0", "\n", "a\nb"],
     on_drop: ["", "   ", " dropped", "dropped ", "drop\nped", "$", "$targeted", "$targeted;", "$; dropped", "$a b; dropped", "$a; b; c", "; dropped", "a; b"],
     dismissal_confirmation: ["", "   ", " Discard?; $dirty; Discard; act", "Discard?; $dirty; Discard; act ", "Discard?\n; $dirty; Discard; act", "Discard?; $dirty; Discard", "Discard?; dirty; Discard; act", "Discard?; $; Discard; act", "Discard?; $a b; Discard; act", "Discard?; $dirty; ; act", "Discard?; $dirty; Discard;"],
+    file_importer: ["", "   ", "open; plain-text; act", "$open; unknown; act", "$open; json, json; act", "$open; json; multi; act", "$open; json;"],
+    file_exporter: ["", "   ", "open; $body; plain-text; act", "$open; body; plain-text; act", "$open; $body; pdf; act", "$open; $body; plain-text; ../secret.txt; act", "$open; $body; plain-text;"],
+    file_mover: ["", "   ", "open; documents/a.txt; act", "$open; documents; act", "$open; /etc/passwd; act", "$open; documents/../secret.txt; act", "$open; documents/a.txt;"],
+    file_dialog_url_enabled: ["", "   ", "ext:", "ext: .txt", "ext: txt, TXT", "directories; directories", "unknown: foo", "prefix: a/b"],
     cuttable: ["", "   ", " Snippet", "Snippet ", "\u00A0Snippet", "Snippet\n", ";", "; remove", "Snippet;", "Snippet;   ", "a; b; c"],
     search_scopes: ["", "   ", "scope", "scope;", "; All", "two words; All", " scope; All", "scope; All ", "scope; All, ", "scope; =All", "scope; all=", "scope; all=All, all=Everything", "scope; All\n, Unread"],
+    search_selection: ["", "   ", " sel", "sel ", "two words", "$sel", "a\nb", "a\u00A0b"],
     web_url: ["", "   ", "/relative", "https://", "http:", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/a", " https://example.com ", "not a url"],
     curve: ["wobble", "spring fast", "spring 1 2 3", "spring delay", "spring delay -1"], effects: ["spin", "fade none"], stagger: ["x", "-1", "1 2 3"], matched: ["", "hero leads"],
     phases: ["scale 1", "scale; scale 1", "size 1; size 2"], frames: ["scale 1", "0.1", "-1 scale 2"], shown: [""],
@@ -966,12 +976,189 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_includes table, "| `dismissal-confirmation` | confirms before dismissing when its local is `true`, from iOS 27 (macOS 15): a title, `$` and a boolean local's name, a confirm button label, and an action's name, separated by `;` |"
   end
 
+  test "file-importer, file-exporter, file-mover, file-dialog-url-enabled and search-selection validate cleanly" do
+    assert_nil Vocabulary.problem("file-importer", "$importing; plain-text; imported")
+    assert_nil Vocabulary.problem("file-importer", "$open ; json, csv, pdf ; multiple ; local:set imported yes")
+    assert_nil Vocabulary.problem("file-importer", "$open; data, item, folder; single; picked")
+    Vocabulary::FILE_IMPORT_TYPES.each do |content_type|
+      assert_nil Vocabulary.problem("file-importer", "$open; #{content_type}; imported"), "expected #{content_type} to be valid"
+    end
+    [
+      "",
+      "   ",
+      " $open; json; act",
+      "$open; json; act ",
+      "\u00A0$open; json; act",
+      "$open; json; act\u00A0",
+      "$open; json; act\u2003",
+      "$open\n; json; act",
+      "$open; json\r; act",
+      "$open; json\v; act",
+      "$open; json\f; act",
+      "$open; json\u0085; act",
+      "$open; json\u2028; act",
+      "$open; json\u2029; act",
+      "open; json; act",
+      "$; json; act",
+      "$bad name; json; act",
+      "$bad\u00A0name; json; act",
+      "$open; json",
+      "$open; ; act",
+      "$open; json, ; act",
+      "$open; , json; act",
+      "$open; json, json; act",
+      "$open; unknown; act",
+      "$open; JSON; act",
+      "$open; json; multi; act",
+      "$open; json;",
+      "$open; json; multiple; act; extra"
+    ].each do |invalid|
+      assert Vocabulary.problem("file-importer", invalid), "expected file-importer to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("file-exporter", "$exporting; $body; plain-text; exported")
+    assert_nil Vocabulary.problem("file-exporter", "$exporting ; $csv ; csv ; report-2026.csv ; local:set done true")
+    Vocabulary::FILE_EXPORT_TYPES.each do |content_type|
+      assert_nil Vocabulary.problem("file-exporter", "$e; $c; #{content_type}; act"), "expected #{content_type} to be exportable"
+    end
+    (Vocabulary::FILE_IMPORT_TYPES - Vocabulary::FILE_EXPORT_TYPES).each do |content_type|
+      assert Vocabulary.problem("file-exporter", "$e; $c; #{content_type}; act"), "expected #{content_type} not to be exportable"
+    end
+    [
+      "",
+      "   ",
+      " $e; $c; json; act",
+      "$e; $c; json; act ",
+      "$e; $c; json; act\u00A0",
+      "$e\n; $c; json; act",
+      "$e; $c; json; act\u2028",
+      "e; $c; json; act",
+      "$e; c; json; act",
+      "$e; $a b; json; act",
+      "$e; $c; json",
+      "$e; $c; json;",
+      "$e; $c; json; .; act",
+      "$e; $c; json; ..; act",
+      "$e; $c; json; ../secret.json; act",
+      "$e; $c; json; sub/file.json; act",
+      "$e; $c; json; sub\\file.json; act",
+      "$e; $c; json; bad:name.json; act",
+      "$e; $c; json; bad\x00name.json; act",
+      "$e; $c; json; file.json; act; extra"
+    ].each do |invalid|
+      assert Vocabulary.problem("file-exporter", invalid), "expected file-exporter to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("file-mover", "$moving; documents/letters.txt; moved")
+    assert_nil Vocabulary.problem("file-mover", "$moving ; caches/exports/2026/summary.csv ; moved_nested")
+    assert_nil Vocabulary.problem("file-mover", "$moving; temporary/draft.json; moved_tmp")
+    assert_nil Vocabulary.problem("file-mover", "$moving; $source_path; moved_dynamic")
+    [
+      "",
+      "   ",
+      " $moving; documents/a.txt; moved",
+      "$moving; documents/a.txt; moved ",
+      "$moving; documents/a.txt; moved\u00A0",
+      "$moving\n; documents/a.txt; moved",
+      "$moving; documents/a.txt; moved\u2028",
+      "moving; documents/a.txt; moved",
+      "$moving; $; moved",
+      "$moving; $bad path; moved",
+      "$moving; documents; moved",
+      "$moving; documents/; moved",
+      "$moving; /documents/a.txt; moved",
+      "$moving; /etc/passwd; moved",
+      "$moving; file:///etc/passwd; moved",
+      "$moving; ../etc/passwd; moved",
+      "$moving; documents/../secret.txt; moved",
+      "$moving; documents/a/../../secret.txt; moved",
+      "$moving; documents/./a.txt; moved",
+      "$moving; documents//a.txt; moved",
+      "$moving; documents/a\\b.txt; moved",
+      "$moving; documents/a:b.txt; moved",
+      "$moving; documents/a\x00b.txt; moved",
+      "$moving; desktop/a.txt; moved",
+      "$moving; Documents/a.txt; moved",
+      "$moving; documents/a.txt;",
+      "$moving; documents/a.txt; moved; extra"
+    ].each do |invalid|
+      assert Vocabulary.problem("file-mover", invalid), "expected file-mover to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("file-dialog-url-enabled", "directories")
+    assert_nil Vocabulary.problem("file-dialog-url-enabled", "ext: txt, JSON, c++; prefix: report-, draft-; contains: 2026; directories")
+    [
+      "",
+      "   ",
+      " directories",
+      "directories ",
+      "\u00A0directories",
+      "directories\u00A0",
+      "ext: txt\n",
+      "ext: txt\u2028",
+      "directories; directories",
+      "ext: txt; ext: md",
+      "prefix: a; prefix: b",
+      "contains: a; contains: b",
+      "ext:",
+      "ext: .txt",
+      "ext: txt, ",
+      "ext: , txt",
+      "ext: txt, TXT",
+      "ext: a/b",
+      "ext: a b",
+      "ext: *",
+      "prefix:",
+      "prefix: a, a",
+      "prefix: a/b",
+      "prefix: a\\b",
+      "prefix: a:b",
+      "contains:",
+      "contains: x, x",
+      "contains: x/y",
+      "unknown: foo",
+      "just-a-word",
+      "ext: txt;",
+      "; ext: txt"
+    ].each do |invalid|
+      assert Vocabulary.problem("file-dialog-url-enabled", invalid), "expected file-dialog-url-enabled to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("search-selection", "search_sel")
+    assert_nil Vocabulary.problem("search-selection", "range-1")
+    [
+      "",
+      "   ",
+      "\t",
+      "\u00A0",
+      " search_sel",
+      "search_sel ",
+      "\u00A0search_sel",
+      "search_sel\u00A0",
+      "two words",
+      "two\u00A0words",
+      "$search_sel",
+      "line1\nline2",
+      "line1\rline2",
+      "line1\u2028line2"
+    ].each do |invalid|
+      assert Vocabulary.problem("search-selection", invalid), "expected search-selection to reject #{invalid.inspect}"
+    end
+
+    table = Vocabulary.table
+    assert_includes table, "| `file-dialog-url-enabled` | filters selectable URLs in file dialogs: one or more `;`-separated clauses: `directories`, `ext: <extensions>`, `prefix: <prefixes>`, or `contains: <substrings>` |"
+    assert_includes table, "| `file-importer` | presents a file importer when its local is `true`"
+    assert_includes table, "| `file-exporter` | exports a UTF-8 local string via a file exporter when its local is `true`"
+    assert_includes table, "| `file-mover` | moves a sandbox-confined file when its local is `true`"
+    assert_includes table, "| `search-selection` | syncs search bar text selection (`start..end`), from iOS 26 (macOS 26): a local's name |"
+  end
+
   test "the table and the Swift hold the same names" do
     assert_empty InstantRecord::Native::SdkAudit::Sources.new(ROOT).vocabulary
   end
 
   test "every word is one the Swift looks for" do
-    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,GeneratedModifiers,Motion,Gestures,AccessibilityAndLayoutModifiers,DropAndDialogModifiers}.swift")].map { |path| File.read(path) }.join
+    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,GeneratedModifiers,Motion,Gestures,AccessibilityAndLayoutModifiers,DropAndDialogModifiers,FileDialogModifiers}.swift")].map { |path| File.read(path) }.join
     words = Vocabulary.all.flat_map { |style| [style, *style.values].flat_map { |one| one.words.map { |word| [style.name, word] } } }
     words += {
       "a colour" => Vocabulary::COLORS,
@@ -984,6 +1171,9 @@ class NativeVocabularyTest < ActiveSupport::TestCase
       "a border" => %w[rectangle],
       "a key press" => Vocabulary::KEY_PRESS_KEYS,
       "an alignment guide" => Vocabulary::ALIGNMENT_GUIDES,
+      "a file import type" => Vocabulary::FILE_IMPORT_TYPES,
+      "a file export type" => Vocabulary::FILE_EXPORT_TYPES,
+      "a file dialog root" => Vocabulary::FILE_DIALOG_ROOTS,
       "when" => Vocabulary::SWAPPED
     }.flat_map { |name, list| list.map { |word| [name, word] } }
     assert_empty words.reject { |_, word| swift.include?("\"#{word}\"") }
