@@ -6,7 +6,7 @@ enum Motion {
     /// The styles this file draws. Modifiers.swift draws the others.
     static let names: Set<String> = [
         "enter", "leave", "appear", "stagger", "content", "matched", "opens", "scroll-effect", "parallax", "phases", "keyframes", "keyframes-loop",
-        "symbol-change", "haptic", "trigger", "shown", "when", "glass-id", "touches", "gesture",
+        "symbol-change", "haptic", "trigger", "shown", "when", "glass-id", "glass-union", "touches", "gesture",
     ]
 
     /// Reduce Motion, outside a view.
@@ -43,6 +43,16 @@ enum Motion {
     }
 
     static func number(_ text: String) -> Double? { Double(text).flatMap { $0.isFinite ? $0 : nil } }
+
+    /// Non-empty identifier for `glass-union` with no leading/trailing whitespace or newlines.
+    nonisolated static func glassUnionID(_ raw: String) -> String? {
+        guard !raw.isEmpty,
+              raw.trimmingCharacters(in: .whitespacesAndNewlines) == raw,
+              !raw.contains(where: \.isNewline) else {
+            return nil
+        }
+        return raw
+    }
 
     /// "fade bottom" as a transition. With Reduce Motion, all of them fade.
     static func transition(_ text: String, reduced: Bool) -> AnyTransition {
@@ -271,6 +281,7 @@ struct Moving: ViewModifier {
             case "matched": view = matched(view, value)
             case "opens": view = AnyView(opens(view))
             case "glass-id": view = AnyView(glass(view, value))
+            case "glass-union": view = AnyView(glassUnion(view, value))
             case "touches": view = AnyView(view.allowsHitTesting(value != "false"))
             case "haptic": if let feedback = feedback(value) { view = AnyView(view.sensoryFeedback(feedback, trigger: trigger)) }
             case "phases": if !reduced { view = phases(view, Motion.phases(value)) }
@@ -348,6 +359,18 @@ struct Moving: ViewModifier {
 
     @ViewBuilder private func glass(_ view: AnyView, _ name: String) -> some View {
         if #available(iOS 26, macOS 26, *), let space { view.glassEffectID(name, in: space) } else { view }
+    }
+
+    @ViewBuilder private func glassUnion(_ view: AnyView, _ raw: String) -> some View {
+        #if !os(visionOS)
+        if #available(iOS 26, macOS 26, *), let space, let id = Motion.glassUnionID(raw) {
+            view.glassEffectUnion(id: id, namespace: space)
+        } else {
+            view
+        }
+        #else
+        view
+        #endif
     }
 
     private func feedback(_ value: String) -> SensoryFeedback? {

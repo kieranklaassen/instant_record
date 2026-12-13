@@ -97,7 +97,7 @@ class LettersScreen < InstantRecord::Native::Screen
           canvas_path "M 84 8 L 108 8 L 96 30 Z", fill: "#112233", stroke: "red", line_width: "1"
         end
         path_shape "M 0 0 L 40 0 Q 50 20 40 40 Z", fill: "tint", stroke: "ink", line_width: "2", width: "60", height: "40"
-        glass_group { text("Glass").styled("glass") }
+        glass_group { text("Glass").styled("glass").styled("glass-union", "toolbar-glass") }
         clock_text
         countdown "2026-12-01T00:00:00Z"
         data_table { table_line { text "A" } }
@@ -127,10 +127,10 @@ class LettersScreen < InstantRecord::Native::Screen
         signature_pad "sign"
         settings_form { secure_field "pin" }
         copy_button "Copy", "text"
-        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("drop-destination", "dropped").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("transform", "1 0 0 1 4 0").styled("on-appear", "appeared").styled("on-disappear", "disappeared").styled("on-task", "load_once").styled("on-task", "v1; refresh_item").styled("on-change", "open open_changed").styled("on-change", "page; page_changed").styled("on-geometry", "measured").styled("on-hover", "hover_in; hover_out").styled("on-continuous-hover", "pointer_moved").styled("on-key-press", "return activate")
+        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("drop-destination", "dropped").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("transform", "1 0 0 1 4 0").styled("on-appear", "appeared").styled("on-disappear", "disappeared").styled("on-task", "load_once").styled("on-task", "v1; refresh_item").styled("on-change", "open open_changed").styled("on-change", "page; page_changed").styled("on-geometry", "measured").styled("on-pencil-double-tap", "pencil_tapped").styled("on-pencil-squeeze", "pencil_squeezed").styled("on-hover", "hover_in; hover_out").styled("on-continuous-hover", "pointer_moved").styled("on-key-press", "return activate")
         field("mail").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send").styled("dismiss-keyboard", "interactively").styled("focused", "focus_field=mail").styled("default-focus", "focus_field=mail")
         button("Save", action: "save").styled("shortcut", "s")
-        scroll("vertical", to: "last") { text("Last").keyed("last").styled("on-scroll-visibility", "0.5 mark_seen") }.styled("anchor", "bottom").styled("subtitle", "3 letters").styled("coordinate-space", "letters-scroll").styled("on-scroll-phase", "scroll_phase_changed")
+        scroll("vertical", to: "last") { text("Last").keyed("last").styled("on-scroll-visibility", "0.5 mark_seen") }.styled("anchor", "bottom").styled("subtitle", "3 letters").styled("coordinate-space", "letters-scroll").styled("on-scroll-phase", "scroll_phase_changed").styled("on-scroll-target-visibility", "0.5 targets_seen").styled("on-scroll-geometry", "scroll_moved").styled("accessibility-scroll-action", "scroll_page")
         local_value "open", "false"
         local_value "page", "0"
         button "More", action: local_toggle("open")
@@ -224,7 +224,7 @@ class LettersScreen < InstantRecord::Native::Screen
           item "About", sheet: "letters", params: place
         end
       end
-    end.styled("navigation-document", "https://example.com/letters").styled("user-activity", "com.example.letters.view Letters").styled("on-continue-user-activity", "com.example.letters.view open_handoff").styled("search-focused", "search_active").styled("find-navigator", "finding")
+    end.styled("navigation-document", "https://example.com/letters").styled("user-activity", "com.example.letters.view Letters").styled("on-continue-user-activity", "com.example.letters.view open_handoff").styled("external-events", "letters; letters, *").styled("search-focused", "search_active").styled("find-navigator", "finding")
   end
 
   # Where this screen is, built from its own params as a real screen does.

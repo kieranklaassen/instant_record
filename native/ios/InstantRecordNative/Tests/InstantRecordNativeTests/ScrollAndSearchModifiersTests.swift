@@ -386,7 +386,9 @@ final class ScrollAndSearchModifiersTests: XCTestCase {
     func testScrollAndSearchModifiersBypassFastPathsAndAreExcludedFromWidgets() {
         let styles = [
             "on-scroll-visibility 0.5 mark_seen",
+            "on-scroll-target-visibility 0.5 targets_seen",
             "on-scroll-phase scroll_phase_changed",
+            "on-scroll-geometry scroll_moved",
             "on-geometry measured",
             "find-navigator finding",
             "search-focused search_active",
@@ -730,4 +732,235 @@ final class ScrollAndSearchModifiersTests: XCTestCase {
         XCTAssertEqual(host.local("second_find", on: route), "false")
     }
     #endif
+
+    // MARK: - on-scroll-target-visibility
+
+    func testScrollTargetVisibilityDispatcherEncodesIDsAndDeduplicatesConsecutiveSnapshots() {
+        XCTAssertEqual(
+            ScrollAndSearchModifiers.ScrollTargetVisibilityDispatcher.encodeIDs([]),
+            "[]"
+        )
+        XCTAssertEqual(
+            ScrollAndSearchModifiers.ScrollTargetVisibilityDispatcher.encodeIDs(["a/1", "quote\"2", "café"]),
+            #"["a/1","quote\"2","café"]"#
+        )
+        XCTAssertEqual(
+            ScrollAndSearchModifiers.ScrollTargetVisibilityDispatcher.values(ids: ["a1", "b2"]),
+            ["ids": #"["a1","b2"]"#, "count": "2"]
+        )
+
+        let spec = ScrollAndSearchModifiers.ScrollVisibilitySpec(threshold: 0.5, action: "targets_seen")
+        var dispatcher = ScrollAndSearchModifiers.ScrollTargetVisibilityDispatcher()
+        var recorded: [(String, [String: String])] = []
+        let record: (String, [String: String]) -> Void = { recorded.append(($0, $1)) }
+
+        XCTAssertTrue(dispatcher.handle(spec: spec, ids: ["a1", "b2"], perform: record))
+        XCTAssertFalse(dispatcher.handle(spec: spec, ids: ["a1", "b2"], perform: record))
+        // Order change is a distinct snapshot.
+        XCTAssertTrue(dispatcher.handle(spec: spec, ids: ["b2", "a1"], perform: record))
+        // Empty visible set dispatches cleanly.
+        XCTAssertTrue(dispatcher.handle(spec: spec, ids: [], perform: record))
+        XCTAssertFalse(dispatcher.handle(spec: spec, ids: [], perform: record))
+
+        // Action change dispatches even for the same ID snapshot.
+        let otherSpec = ScrollAndSearchModifiers.ScrollVisibilitySpec(threshold: 0.25, action: "other_targets")
+        XCTAssertTrue(dispatcher.handle(spec: otherSpec, ids: [], perform: record))
+
+        XCTAssertEqual(recorded.count, 4)
+        XCTAssertEqual(recorded[0].0, "targets_seen")
+        XCTAssertEqual(recorded[0].1, ["ids": #"["a1","b2"]"#, "count": "2"])
+        XCTAssertEqual(recorded[1].1, ["ids": #"["b2","a1"]"#, "count": "2"])
+        XCTAssertEqual(recorded[2].1, ["ids": "[]", "count": "0"])
+        XCTAssertEqual(recorded[3].0, "other_targets")
+        XCTAssertEqual(recorded[3].1, ["ids": "[]", "count": "0"])
+    }
+
+    // MARK: - on-scroll-geometry
+
+    func testQuantizedScrollGeometryRoundsGuardsRangeAndRejectsInvalidInputs() {
+        XCTAssertEqual(
+            ScrollAndSearchModifiers.QuantizedScrollGeometry(
+                contentOffset: CGPoint(x: -12.4, y: 120.6),
+                visibleSize: CGSize(width: 375.2, height: 667.8),
+                contentSize: CGSize(width: 375.0, height: 2400.4)
+            ),
+            ScrollAndSearchModifiers.QuantizedScrollGeometry(
+                x: -12, y: 121, width: 375, height: 668, contentWidth: 375, contentHeight: 2400
+            )
+        )
+
+        // -0.0 and exact bounds normalize cleanly.
+        XCTAssertEqual(
+            ScrollAndSearchModifiers.QuantizedScrollGeometry(
+                contentOffset: CGPoint(x: -0.0, y: -1_000_000),
+                visibleSize: CGSize(width: 0, height: 1_000_000),
+                contentSize: CGSize(width: 1_000_000, height: 0)
+            ),
+            ScrollAndSearchModifiers.QuantizedScrollGeometry(
+                x: 0, y: -1_000_000, width: 0, height: 1_000_000, contentWidth: 1_000_000, contentHeight: 0
+            )
+        )
+
+        // Rejects non-finite values, out-of-range offsets, and negative dimensions.
+        XCTAssertNil(ScrollAndSearchModifiers.QuantizedScrollGeometry(
+            contentOffset: CGPoint(x: CGFloat.nan, y: 0),
+            visibleSize: CGSize(width: 100, height: 100),
+            contentSize: CGSize(width: 100, height: 100)
+        ))
+        XCTAssertNil(ScrollAndSearchModifiers.QuantizedScrollGeometry(
+            contentOffset: CGPoint(x: 0, y: CGFloat.infinity),
+            visibleSize: CGSize(width: 100, height: 100),
+            contentSize: CGSize(width: 100, height: 100)
+        ))
+        XCTAssertNil(ScrollAndSearchModifiers.QuantizedScrollGeometry(
+            contentOffset: CGPoint(x: 1_000_000.6, y: 0),
+            visibleSize: CGSize(width: 100, height: 100),
+            contentSize: CGSize(width: 100, height: 100)
+        ))
+        XCTAssertNil(ScrollAndSearchModifiers.QuantizedScrollGeometry(
+            contentOffset: CGPoint(x: 0, y: -1_000_000.6),
+            visibleSize: CGSize(width: 100, height: 100),
+            contentSize: CGSize(width: 100, height: 100)
+        ))
+        XCTAssertNil(ScrollAndSearchModifiers.QuantizedScrollGeometry(
+            contentOffset: .zero,
+            visibleSize: CGSize(width: -1, height: 100),
+            contentSize: CGSize(width: 100, height: 100)
+        ))
+        XCTAssertNil(ScrollAndSearchModifiers.QuantizedScrollGeometry(
+            contentOffset: .zero,
+            visibleSize: CGSize(width: 100, height: 100),
+            contentSize: CGSize(width: 100, height: -0.5)
+        ))
+        XCTAssertNil(ScrollAndSearchModifiers.QuantizedScrollGeometry(
+            contentOffset: .zero,
+            visibleSize: CGSize(width: 1_000_001, height: 100),
+            contentSize: CGSize(width: 100, height: 100)
+        ))
+        XCTAssertNil(ScrollAndSearchModifiers.QuantizedScrollGeometry(
+            contentOffset: .zero,
+            visibleSize: CGSize(width: 100, height: 100),
+            contentSize: CGSize(width: 100, height: 1_000_001)
+        ))
+
+        if #available(iOS 18, macOS 15, *) {
+            let swiftUIGeometry = ScrollGeometry(
+                contentOffset: CGPoint(x: 10.4, y: 42.6),
+                contentSize: CGSize(width: 320, height: 1200),
+                contentInsets: EdgeInsets(),
+                containerSize: CGSize(width: 320, height: 480)
+            )
+            XCTAssertEqual(
+                ScrollAndSearchModifiers.QuantizedScrollGeometry(swiftUIGeometry),
+                ScrollAndSearchModifiers.QuantizedScrollGeometry(
+                    x: 10, y: 43, width: 320, height: 480, contentWidth: 320, contentHeight: 1200
+                )
+            )
+        }
+    }
+
+    func testScrollGeometrySpecAndDispatcherFormatValuesAndDeduplicate() {
+        XCTAssertEqual(
+            ScrollAndSearchModifiers.scrollGeometrySpec("scroll_moved"),
+            ScrollAndSearchModifiers.ScrollGeometrySpec(action: "scroll_moved")
+        )
+        XCTAssertEqual(
+            ScrollAndSearchModifiers.scrollGeometrySpec("  local:set scrolled true  "),
+            ScrollAndSearchModifiers.ScrollGeometrySpec(action: "local:set scrolled true")
+        )
+        XCTAssertNil(ScrollAndSearchModifiers.scrollGeometrySpec(""))
+        XCTAssertNil(ScrollAndSearchModifiers.scrollGeometrySpec("   "))
+
+        let spec = ScrollAndSearchModifiers.ScrollGeometrySpec(action: "scroll_moved")
+        let first = ScrollAndSearchModifiers.QuantizedScrollGeometry(
+            x: 0, y: 40, width: 320, height: 500, contentWidth: 320, contentHeight: 1600
+        )
+        let second = ScrollAndSearchModifiers.QuantizedScrollGeometry(
+            x: 0, y: 80, width: 320, height: 500, contentWidth: 320, contentHeight: 1600
+        )
+
+        var dispatcher = ScrollAndSearchModifiers.ScrollGeometryDispatcher()
+        var recorded: [(String, [String: String])] = []
+        let record: (String, [String: String]) -> Void = { recorded.append(($0, $1)) }
+
+        // Nil geometry is ignored without mutating state.
+        XCTAssertFalse(dispatcher.handle(spec: spec, geometry: nil, perform: record))
+        XCTAssertTrue(dispatcher.handle(spec: spec, geometry: first, perform: record))
+        XCTAssertFalse(dispatcher.handle(spec: spec, geometry: first, perform: record))
+        XCTAssertFalse(dispatcher.handle(spec: spec, geometry: nil, perform: record))
+        XCTAssertFalse(dispatcher.handle(spec: spec, geometry: first, perform: record))
+        XCTAssertTrue(dispatcher.handle(spec: spec, geometry: second, perform: record))
+
+        let otherSpec = ScrollAndSearchModifiers.ScrollGeometrySpec(action: "other_scroll")
+        XCTAssertTrue(dispatcher.handle(spec: otherSpec, geometry: second, perform: record))
+
+        XCTAssertEqual(recorded.count, 3)
+        XCTAssertEqual(recorded[0].0, "scroll_moved")
+        XCTAssertEqual(
+            recorded[0].1,
+            [
+                "x": "0",
+                "y": "40",
+                "width": "320",
+                "height": "500",
+                "content_width": "320",
+                "content_height": "1600",
+            ]
+        )
+        XCTAssertEqual(recorded[1].1["y"], "80")
+        XCTAssertEqual(recorded[2].0, "other_scroll")
+    }
+
+    func testNewScrollModifiersBypassFastPathsAndRenderCleanly() {
+        for raw in [
+            "on-scroll-target-visibility 0.5 targets_seen",
+            "font title\non-scroll-target-visibility targets_seen",
+            "on-scroll-geometry scroll_moved",
+            "padding 8\non-scroll-geometry scroll_moved",
+        ] {
+            let parsed = ParsedStyle.of(raw)
+            XCTAssertNil(parsed.boxSpec, "boxSpec should not match \(raw)")
+            XCTAssertNil(parsed.typographySpec, "typographySpec should not match \(raw)")
+            XCTAssertLessThan(parsed.textTailStart, parsed.entries.count, "textTailStart must leave modifier on outer chain for \(raw)")
+            XCTAssertNil(parsed.textTailBoxSpec, "textTailBoxSpec should not match \(raw)")
+        }
+
+        let host = makeHost()
+        let scrollNode = Node(
+            kind: "scroll",
+            id: "scroll-targets",
+            text: "",
+            action: "",
+            params: [:],
+            args: [:],
+            props: [
+                "axis": "vertical",
+                "with": "on-scroll-target-visibility 0.5 targets_seen\non-scroll-target-visibility nan bad\non-scroll-geometry scroll_moved\non-scroll-geometry",
+            ],
+            children: [
+                Node(kind: "text", id: "item-1", text: "One", action: "", params: [:], args: [:], props: [:], children: []),
+            ]
+        )
+        let image = ImageRenderer(
+            content: NodeView(node: scrollNode, route: host.root, host: host)
+                .frame(width: 200, height: 120)
+                .environment(\.theme, .system)
+        ).cgImage
+        XCTAssertNotNil(image)
+
+        #if os(macOS)
+        let (window, hosting) = hostInWindow(
+            NodeView(node: scrollNode, route: host.root, host: host)
+                .environment(\.theme, .system),
+            width: 200,
+            height: 120,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertGreaterThan(hosting.fittingSize.height, 0)
+        #endif
+    }
 }

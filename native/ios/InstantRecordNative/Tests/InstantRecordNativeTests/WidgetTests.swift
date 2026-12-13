@@ -415,15 +415,22 @@ final class WidgetTests: XCTestCase {
         XCTAssertFalse(WidgetNodeView.modifiers.contains("drop-destination"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-continuous-hover"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-scroll-visibility"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-scroll-target-visibility"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-scroll-phase"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-scroll-geometry"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-geometry"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-pencil-double-tap"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-pencil-squeeze"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("glass-union"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("external-events"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("accessibility-scroll-action"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("find-navigator"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("search-focused"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("coordinate-space"))
     }
 
     @MainActor func testInputLabelsDrawsAndInteractiveLifecycleModifiersAreIgnoredInWidget() throws {
-        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\non-appear load\non-disappear close\non-rename rename\non-task load_task\non-change open changed\nfocused active=inbox\ndefault-focus active=inbox\ndrop-destination dropped\non-hover $hovered\non-continuous-hover pointer_moved\non-scroll-visibility 0.5 mark_seen\non-scroll-phase scroll_phase_changed\non-geometry measured\nfind-navigator finding\nsearch-focused search_active\ncoordinate-space letters-scroll\non-key-press return open\non-continue-user-activity com.example.inbox open_handoff\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
+        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\non-appear load\non-disappear close\non-rename rename\non-task load_task\non-change open changed\nfocused active=inbox\ndefault-focus active=inbox\ndrop-destination dropped\non-hover $hovered\non-continuous-hover pointer_moved\non-scroll-visibility 0.5 mark_seen\non-scroll-target-visibility 0.5 targets_seen\non-scroll-phase scroll_phase_changed\non-scroll-geometry scroll_moved\non-geometry measured\non-pencil-double-tap pencil_tapped\non-pencil-squeeze pencil_squeezed\nglass-union toolbar-glass\nexternal-events letters; *\naccessibility-scroll-action scroll_page\nfind-navigator finding\nsearch-focused search_active\ncoordinate-space letters-scroll\non-key-press return open\non-continue-user-activity com.example.inbox open_handoff\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
         let emptyLabels = node("text", text: "Draft", props: #"{"with":"input-labels  , , \ncustom-content invalid\ntransform 1 0 0 1 nan 0"}"#)
         let interactiveNodes = [
             node("split-navigation", children: [

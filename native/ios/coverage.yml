@@ -188,6 +188,7 @@ modifiers:
     accessibilityLabel: styled label
     accessibilityRemoveTraits: styled accessibility-remove-traits
     accessibilityRespondsToUserInteraction: styled accessibility-responds-to-user-interaction
+    accessibilityScrollAction: styled accessibility-scroll-action
     accessibilityScrollStatus: styled accessibility-scroll-status
     accessibilityShowsLargeContentViewer: styled accessibility-shows-large-content-viewer
     accessibilitySortPriority: styled accessibility-sort-priority
@@ -280,6 +281,7 @@ modifiers:
     glassEffect: styled glass
     glassEffectID: styled glass-id
     glassEffectTransition: styled glass-effect-transition
+    glassEffectUnion: styled glass-union
     grayscale: styled grayscale
     gridCellAnchor: styled grid-cell-anchor
     gridCellColumns: styled grid-cell-columns
@@ -287,6 +289,7 @@ modifiers:
     gridColumnAlignment: styled grid-column-alignment
     groupBoxStyle: styled group-box-style
     handGestureShortcut: styled hand-gesture-shortcut
+    handlesExternalEvents: styled external-events
     headerProminence: styled header-prominence
     help: styled help
     hidden: styled hidden
@@ -363,7 +366,11 @@ modifiers:
     onKeyPress: styled on-key-press
     onLongPressGesture: styled long-press, gesture on_hold
     onOpenURL: styled on-open-url
+    onPencilDoubleTap: styled on-pencil-double-tap
+    onPencilSqueeze: styled on-pencil-squeeze
+    onScrollGeometryChange: styled on-scroll-geometry
     onScrollPhaseChange: styled on-scroll-phase
+    onScrollTargetVisibilityChange: styled on-scroll-target-visibility
     onScrollVisibilityChange: styled on-scroll-visibility
     onSubmit: search_field
     onTapGesture: styled tap, gesture on_taps
@@ -504,7 +511,6 @@ modifiers:
     accessibilityRepresentation:
     accessibilityRotor:
     accessibilityRotorEntry:
-    accessibilityScrollAction:
     alignmentGuide:
     asyncImageURLSession:
     attributedTextFormattingDefinition:
@@ -523,8 +529,6 @@ modifiers:
     fileExporter:
     fileImporter:
     fileMover:
-    glassEffectUnion:
-    handlesExternalEvents:
     highPriorityGesture:
     layerEffect:
     onDrag:
@@ -533,10 +537,6 @@ modifiers:
     onDropSessionUpdated:
     onHingeChange:
     onInteractiveResizeChange:
-    onPencilDoubleTap:
-    onPencilSqueeze:
-    onScrollGeometryChange:
-    onScrollTargetVisibilityChange:
     pasteDestination:
     projectionEffect:
     reorderContainer:

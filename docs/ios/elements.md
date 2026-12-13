@@ -105,8 +105,12 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `on-task` | an action's name, or an id and an action with `;` between |
 | `on-change` | a local's name and an action's name, with a space or `;` between |
 | `on-scroll-visibility` | from iOS 18 (macOS 15): an action's name, or a visibility threshold from `0` to `1` and an action's name |
+| `on-scroll-target-visibility` | reports visible target ids (`ids` JSON array, `count`), from iOS 18 (macOS 15): an action's name, or a visibility threshold from `0` to `1` and an action's name |
 | `on-scroll-phase` | from iOS 18 (macOS 15): an action's name, or `$` and a local's name |
+| `on-scroll-geometry` | reports quantized scroll geometry (`x`, `y`, `width`, `height`, `content_width`, `content_height`), from iOS 18 (macOS 15): an action's name |
 | `on-geometry` | reports quantized view size (`width`, `height`, and previous `old_width`, `old_height` on resize): an action's name |
+| `on-pencil-double-tap` | runs when Apple Pencil is double-tapped (passes `x`, `y` when hovering), from iOS 17.5 (macOS 14.5): an action's name |
+| `on-pencil-squeeze` | runs when Apple Pencil is squeezed (`phase` = `active`, `ended`, or `failed`, plus `x`, `y` when hovering), from iOS 17.5 (macOS 14.5): an action's name |
 | `on-hover` | an action's name, two with `;` between for enter and leave, or `$` and a local's name |
 | `on-continuous-hover` | tracks pointer movement and exit over the view: an action's name |
 | `on-key-press` | a key (one character or `return`, `escape`, `space`, `tab`, `delete`, `delete-forward`, `up`, `down`, `left`, `right`, `home`, `end`, `page-up`, `page-down`) and an action's name |
@@ -148,6 +152,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `shown` | a local's name, then the value it must have, or `!` and one it must not |
 | `when` | a local's name, its value, a style and its value, and `else` with another |
 | `glass-id` | in a `glass_group`, from iOS 26: words |
+| `glass-union` | joins glass views into one shape in a `glass_group`, from iOS 26: a union identifier |
 
 ### Lists
 
@@ -172,6 +177,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `id` | words, or nothing |
 | `input-labels` | for Voice Control: one or more labels with commas between |
 | `custom-content` | extra detail VoiceOver reads on demand: a label and value with `:` between (such as `Author: Ada`) |
+| `accessibility-scroll-action` | runs on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`): an action's name |
 | `heading` | no value |
 | `decorative` | no value |
 
@@ -197,6 +203,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `navigation-document` | on `navigation`, the document URL for sharing and drag-and-drop: an `http` or `https` URL |
 | `user-activity` | advertises an `NSUserActivity` for Handoff while on show: a reverse-DNS activity type (such as `com.example.view`), with an optional title after a space |
 | `on-continue-user-activity` | handles an incoming Handoff or Spotlight `NSUserActivity`: a reverse-DNS activity type (such as `com.example.view`) and an action's name |
+| `external-events` | routes incoming URLs or Handoff activities to this view's scene: comma-separated event patterns for `preferring`, optionally followed by `;` and comma-separated patterns for `allowing` (defaults to `preferring`) |
 | `subtitle` | on `navigation`, from iOS 26 (macOS 11): words |
 | `scheme` | `dark`, `light` |
 | `safe` | no value |

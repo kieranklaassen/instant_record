@@ -98,8 +98,12 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `on-task` | an action performed as a SwiftUI `.task`, or `<id>; <action>` to re-run when the id changes |
 | `on-change` | `<local> <action>` or `<local>; <action>` to observe a local value and run an action when it changes (passes `<local>`, `value`, `old` in `values`) |
 | `on-scroll-visibility` | `<action>` or `<threshold> <action>` (threshold in `0`..`1`, default `0.5`) to fire when a scrolled view crosses visibility (passes `visible` = `"true"`/`"false"`, from iOS 18) |
+| `on-scroll-target-visibility` | `<action>` or `<threshold> <action>` (threshold in `0`..`1`, default `0.5`) to report visible scroll target IDs (`ids` JSON array, `count`, from iOS 18) |
 | `on-scroll-phase` | `<action>` (passes `old` and `phase` = `idle`, `tracking`, `interacting`, `decelerating`, `animating`) or `$local` to track scroll phase, from iOS 18 |
+| `on-scroll-geometry` | an action performed when quantized scroll geometry changes (passes `x`, `y`, `width`, `height`, `content_width`, `content_height`, from iOS 18) |
 | `on-geometry` | an action performed when the view's quantized size changes (passes `width`, `height`, and `old_width`/`old_height` on resize) |
+| `on-pencil-double-tap` | an action performed on Apple Pencil double-tap (passes `x`, `y` when hovering, from iOS 17.5 / macOS 14.5) |
+| `on-pencil-squeeze` | an action performed on Apple Pencil squeeze (`phase` = `active`, `ended`, or `failed`, plus `x`, `y` when hovering, from iOS 17.5 / macOS 14.5) |
 | `on-hover` | an action on pointer enter, two separated by `;` for enter and leave, or `$local` to track hover state in a local |
 | `on-continuous-hover` | an action performed on continuous pointer hover updates (`phase` = `active` with `x`/`y`, or `ended`) |
 | `focused` | `<local>` (`"true"`/`"false"`) or `<local>=<value>` for two-way focus binding with local state |
@@ -110,10 +114,13 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `on-key-press` | a key (`return`, `escape`, `space`, `tab`, `delete`, `up`, `down`, `left`, `right`, or one character) and an action (pair with `styled("focusable", "true automatic")` on non-interactive views) |
 | `input-labels` | comma-separated spoken names for Voice Control |
 | `custom-content` | `Label: Value` detail VoiceOver reads on demand |
+| `accessibility-scroll-action` | an action performed on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`) |
+| `glass-union` | an identifier joining glass views into one shape inside a `glass_group`, from iOS 26 |
 | `transform` | six numbers (`a b c d tx ty`) for a 2D affine transform |
 | `navigation-document` | on `navigation`, an `http` or `https` URL for sharing and drag-and-drop |
 | `user-activity` | a reverse-DNS `NSUserActivity` type with an optional title after a space |
 | `on-continue-user-activity` | a reverse-DNS `NSUserActivity` type and an action to run when continuing an incoming activity |
+| `external-events` | comma-separated `preferring` patterns, optionally followed by `;` and comma-separated `allowing` patterns (defaults to `preferring`) |
 | `subtitle` | on `navigation`, the words under its title, from iOS 26 |
 
 ## Where a link goes
