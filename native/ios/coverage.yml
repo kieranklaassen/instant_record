@@ -236,6 +236,7 @@ modifiers:
     contrast: styled contrast
     controlGroupStyle: styled control-group-style
     controlSize: styled size
+    coordinateSpace: styled coordinate-space
     copyable: styled copyable
     datePickerStyle: styled date-picker-style
     defaultAdaptableTabBarPlacement: styled default-adaptable-tab-bar-placement
@@ -260,6 +261,7 @@ modifiers:
     fileDialogMessage: styled file-dialog-message
     fileExporterFilenameLabel: styled file-exporter-filename-label
     findDisabled: styled find-disabled
+    findNavigator: styled find-navigator
     fixedSize: styled fixed
     flipsForRightToLeftLayoutDirection: styled flips-for-right-to-left-layout-direction
     focusable: styled focusable
@@ -356,10 +358,13 @@ modifiers:
     onContinueUserActivity: styled on-continue-user-activity
     onContinuousHover: styled on-continuous-hover
     onDisappear: styled on-disappear
+    onGeometryChange: styled on-geometry
     onHover: styled on-hover
     onKeyPress: styled on-key-press
     onLongPressGesture: styled long-press, gesture on_hold
     onOpenURL: styled on-open-url
+    onScrollPhaseChange: styled on-scroll-phase
+    onScrollVisibilityChange: styled on-scroll-visibility
     onSubmit: search_field
     onTapGesture: styled tap, gesture on_taps
     opacity: styled opacity
@@ -413,6 +418,7 @@ modifiers:
     searchable: search_bar
     searchCompletion: styled search-completion
     searchDictationBehavior: styled search-dictation-behavior
+    searchFocused: styled search-focused
     searchPresentationToolbarBehavior: styled search-presentation-toolbar-behavior
     searchSuggestions: styled search-suggestions
     searchToolbarBehavior: styled search-toolbar-behavior
@@ -504,7 +510,6 @@ modifiers:
     attributedTextFormattingDefinition:
     colorEffect:
     contentToolbar:
-    coordinateSpace:
     cuttable:
     dismissalConfirmationDialog:
     distortionEffect:
@@ -518,7 +523,6 @@ modifiers:
     fileExporter:
     fileImporter:
     fileMover:
-    findNavigator:
     glassEffectUnion:
     handlesExternalEvents:
     highPriorityGesture:
@@ -527,22 +531,18 @@ modifiers:
     onDragSessionUpdated:
     onDrop:
     onDropSessionUpdated:
-    onGeometryChange:
     onHingeChange:
     onInteractiveResizeChange:
     onPencilDoubleTap:
     onPencilSqueeze:
     onScrollGeometryChange:
-    onScrollPhaseChange:
     onScrollTargetVisibilityChange:
-    onScrollVisibilityChange:
     pasteDestination:
     projectionEffect:
     reorderContainer:
     safeAreaBar:
     sceneAccessory:
     scrollInputBehavior: "every ScrollInputKind is watchOS- or visionOS-only"
-    searchFocused:
     searchScopes:
     searchSelection:
     sectionActions:

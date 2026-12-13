@@ -982,6 +982,21 @@ final class ModifiersTests: XCTestCase {
         drop-destination
         on-continuous-hover pointer_moved
         on-continuous-hover
+        on-scroll-visibility mark_seen
+        on-scroll-visibility 0.5 mark_seen
+        on-scroll-visibility nan mark_seen
+        on-scroll-phase scroll_phase_changed
+        on-scroll-phase $scroll_phase
+        on-scroll-phase $bad phase
+        on-geometry measured
+        on-geometry
+        find-navigator finding
+        find-navigator two words
+        search-focused search_active
+        search-focused active=search
+        search-focused invalid=
+        coordinate-space letters-scroll
+        coordinate-space
         input-labels Save, Keep
         input-labels ,
         custom-content Author: Ada

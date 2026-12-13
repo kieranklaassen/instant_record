@@ -97,10 +97,16 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `on-appear`, `on-disappear`, `on-rename` | an action performed when the view appears, disappears, or a `rename_button` fires |
 | `on-task` | an action performed as a SwiftUI `.task`, or `<id>; <action>` to re-run when the id changes |
 | `on-change` | `<local> <action>` or `<local>; <action>` to observe a local value and run an action when it changes (passes `<local>`, `value`, `old` in `values`) |
+| `on-scroll-visibility` | `<action>` or `<threshold> <action>` (threshold in `0`..`1`, default `0.5`) to fire when a scrolled view crosses visibility (passes `visible` = `"true"`/`"false"`, from iOS 18) |
+| `on-scroll-phase` | `<action>` (passes `old` and `phase` = `idle`, `tracking`, `interacting`, `decelerating`, `animating`) or `$local` to track scroll phase, from iOS 18 |
+| `on-geometry` | an action performed when the view's quantized size changes (passes `width`, `height`, and `old_width`/`old_height` on resize) |
 | `on-hover` | an action on pointer enter, two separated by `;` for enter and leave, or `$local` to track hover state in a local |
 | `on-continuous-hover` | an action performed on continuous pointer hover updates (`phase` = `active` with `x`/`y`, or `ended`) |
 | `focused` | `<local>` (`"true"`/`"false"`) or `<local>=<value>` for two-way focus binding with local state |
 | `default-focus` | nothing, `true`, `false`, `<local>`, or `<local>=<value>` to set default focus (and optionally sync with local state) |
+| `search-focused` | `<local>` (`"true"`/`"false"`) or `<local>=<value>` for two-way search bar focus binding (from iOS 18) |
+| `find-navigator` | `<local>` (`"true"`/`"false"`) for two-way find navigator presentation (from iOS 16, macOS 26) |
+| `coordinate-space` | a non-empty name to attach a named coordinate space to the view |
 | `on-key-press` | a key (`return`, `escape`, `space`, `tab`, `delete`, `up`, `down`, `left`, `right`, or one character) and an action (pair with `styled("focusable", "true automatic")` on non-interactive views) |
 | `input-labels` | comma-separated spoken names for Voice Control |
 | `custom-content` | `Label: Value` detail VoiceOver reads on demand |
