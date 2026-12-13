@@ -26,3 +26,4 @@ Things to try:
 - **Offline** — stop the Rails server, create issues (they stay `pending`), reload the tab (still there), restart the server and watch them drain.
 - **Sessions and permissions** — open `/auth`, sign in as Ada, Ben or Cleo, and watch which notes this browser holds. Sign out and they leave it. "Ask the sync server for everything" shows what a browser with that cookie can get by asking directly.
 - **Rejection** — create an issue titled `reject me`. It appears optimistically, the server refuses it, and it disappears on reconcile.
+- **On an iPhone** — the same demos as an app whose screens are Ruby, with no web view: [native/ios/README.md](../../native/ios/README.md#the-demo-app).
