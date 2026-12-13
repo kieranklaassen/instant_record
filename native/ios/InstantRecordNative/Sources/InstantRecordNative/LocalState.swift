@@ -73,6 +73,10 @@ final class LocalState: @unchecked Sendable {
         lock.withLock { declared[name] != nil }
     }
 
+    func hasValue(_ name: String) -> Bool {
+        lock.withLock { declared[name] != nil || written.contains(name) }
+    }
+
     func box(_ name: String) -> Box {
         lock.withLock { boxLocked(name) }
     }
@@ -169,6 +173,10 @@ final class Locals: @unchecked Sendable {
 
     func declares(_ name: String, on route: Route) -> Bool {
         lock.withLock { states[route] }?.declares(name) ?? false
+    }
+
+    func hasValue(_ name: String, on route: Route) -> Bool {
+        lock.withLock { states[route] }?.hasValue(name) ?? false
     }
 
     func forget(_ route: Route) {

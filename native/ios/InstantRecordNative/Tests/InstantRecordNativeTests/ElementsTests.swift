@@ -1,3 +1,4 @@
+import Accessibility
 import Foundation
 import SceneKit
 import SwiftUI
@@ -338,6 +339,121 @@ final class ElementsTests: XCTestCase {
         XCTAssertEqual(ElementView.scrollTarget("  section 2  "), "section 2")
         XCTAssertNil(ElementView.scrollTarget(""))
         XCTAssertNil(ElementView.scrollTarget("   \n\t "))
+    }
+
+    // MARK: - ChartAccessibilityDescriptor
+
+    func testChartAccessibilityDescriptorBuildsDefaultsCustomLabelsMultiSeriesAndPieClamping() throws {
+        // 1. Custom labels and continuous line series
+        let customNode = node(
+            "chart",
+            props: [
+                "style": "line",
+                "title": "  Weekly Orders  ",
+                "summary": "  Orders climbed through Wednesday  ",
+                "x_label": "Day",
+                "y_label": "Orders",
+            ],
+            children: [
+                node("point", text: "Mon", props: ["value": " 4 ", "series": "Online"]),
+                node("point", text: "Tue", props: ["value": "9", "series": "Online"]),
+                node("point", text: "Mon", props: ["value": "2", "series": "Store"]),
+                node("point", text: "Tue", props: ["value": "6", "series": "Store"]),
+            ]
+        )
+        let customPoints = ChartPoint.points(from: customNode)
+        let customDesc = ChartAccessibilityDescriptor(node: customNode, points: customPoints)
+        XCTAssertTrue(customDesc.isContinuous)
+        XCTAssertEqual(customDesc.categoryOrder, ["Mon", "Tue"])
+        XCTAssertEqual(customDesc.valueRange, 2...9)
+        XCTAssertEqual(customDesc.seriesGroups.map(\.name), ["Online", "Store"])
+
+        let axCustom = customDesc.makeChartDescriptor()
+        XCTAssertEqual(axCustom.title, "Weekly Orders")
+        XCTAssertEqual(axCustom.summary, "Orders climbed through Wednesday")
+        let xAxis = try XCTUnwrap(axCustom.xAxis as? AXCategoricalDataAxisDescriptor)
+        XCTAssertEqual(xAxis.title, "Day")
+        XCTAssertEqual(xAxis.categoryOrder, ["Mon", "Tue"])
+        let yAxis = try XCTUnwrap(axCustom.yAxis)
+        XCTAssertEqual(yAxis.title, "Orders")
+        XCTAssertEqual(yAxis.range, 2...9)
+        XCTAssertEqual(yAxis.valueDescriptionProvider(7), "7")
+        XCTAssertEqual(axCustom.series.count, 2)
+        XCTAssertEqual(axCustom.series[0].name, "Online")
+        XCTAssertTrue(axCustom.series[0].isContinuous)
+        XCTAssertEqual(axCustom.series[0].dataPoints.map { $0.xValue.__category }, ["Mon", "Tue"])
+        XCTAssertEqual(axCustom.series[0].dataPoints.map { $0.yValue?.__number }, [4, 9])
+        XCTAssertEqual(axCustom.series[1].name, "Store")
+        XCTAssertEqual(axCustom.series[1].dataPoints.map { $0.yValue?.__number }, [2, 6])
+
+        // 2. Default labels, auto summary, and pie chart clamping of negative/non-finite values
+        let pieNode = node("chart", props: ["style": "pie"], children: [
+            node("point", text: "Rent", props: ["value": "900"]),
+            node("point", text: "Credit", props: ["value": "-50"]),
+            node("point", text: "Bad", props: ["value": "nan"]),
+        ])
+        let pieDesc = ChartAccessibilityDescriptor(node: pieNode, points: ChartPoint.points(from: pieNode))
+        XCTAssertFalse(pieDesc.isContinuous)
+        XCTAssertEqual(pieDesc.resolvedXLabel, "Category")
+        XCTAssertEqual(pieDesc.resolvedYLabel, "Value")
+        XCTAssertEqual(pieDesc.valueRange, 0...900)
+        let axPie = pieDesc.makeChartDescriptor()
+        XCTAssertEqual(axPie.summary, "3 points, from 0 to 900")
+        XCTAssertNil(axPie.title)
+        XCTAssertEqual(axPie.series.count, 1)
+        XCTAssertEqual(axPie.series[0].name, "Data")
+        XCTAssertEqual(axPie.series[0].dataPoints.map { $0.xValue.__category }, ["Rent", "Credit", "Bad"])
+        XCTAssertEqual(axPie.series[0].dataPoints.map { $0.yValue?.__number }, [900, 0, 0])
+        XCTAssertEqual(pieDesc.effectiveValue(.nan), 0)
+        XCTAssertEqual(pieDesc.effectiveValue(.infinity), 0)
+        XCTAssertEqual(pieDesc.effectiveValue(-12), 0)
+        XCTAssertEqual(customDesc.effectiveValue(-12), -12)
+
+        // 3. Equal-value range expands upper bound cleanly, empty chart, and live updateChartDescriptor
+        let flatNode = node("chart", props: ["style": "bar", "title": "Steady"], children: [
+            node("point", text: "Only", props: ["value": "5"]),
+        ])
+        let flatDesc = ChartAccessibilityDescriptor(node: flatNode, points: ChartPoint.points(from: flatNode))
+        XCTAssertEqual(flatDesc.valueRange, 5...6)
+        let axFlat = flatDesc.makeChartDescriptor()
+        XCTAssertEqual(axFlat.summary, "1 point, value 5")
+        XCTAssertEqual(axFlat.series[0].name, "Steady")
+
+        // Live updates mutate an existing AXChartDescriptor in place.
+        flatDesc.updateChartDescriptor(axCustom)
+        XCTAssertEqual(axCustom.title, "Steady")
+        XCTAssertEqual(axCustom.summary, "1 point, value 5")
+        let updatedX = try XCTUnwrap(axCustom.xAxis as? AXCategoricalDataAxisDescriptor)
+        XCTAssertEqual(updatedX.title, "Category")
+        XCTAssertEqual(updatedX.categoryOrder, ["Only"])
+        XCTAssertEqual(axCustom.yAxis?.range, 5...6)
+        XCTAssertEqual(axCustom.series.count, 1)
+        XCTAssertEqual(axCustom.series[0].name, "Steady")
+        XCTAssertEqual(axCustom.series[0].dataPoints.map { $0.yValue?.__number }, [5])
+
+        // Multi-series auto-summary with mixed named/unnamed series and ChartPoint.points limit boundaries.
+        let mixedNode = node("chart", props: ["style": "bar"], children: [
+            node("text", text: "ignored sibling"),
+            node("point", text: "Q1", props: ["value": "10", "series": "West"]),
+            node("point", text: "Q2", props: ["value": "25"]),
+            node("point", text: "Q3", props: ["value": "30", "series": "West"]),
+        ])
+        XCTAssertTrue(ChartPoint.points(from: mixedNode, limit: 0).isEmpty)
+        XCTAssertTrue(ChartPoint.points(from: mixedNode, limit: -1).isEmpty)
+        let limited = ChartPoint.points(from: mixedNode, limit: 2)
+        XCTAssertEqual(limited.map(\.label), ["Q1", "Q2"])
+        let mixedDesc = ChartAccessibilityDescriptor(node: mixedNode, points: limited)
+        XCTAssertEqual(mixedDesc.seriesGroups.map(\.name), ["West", "Series"])
+        XCTAssertEqual(mixedDesc.makeChartDescriptor().summary, "2 series, 2 points, from 10 to 25")
+
+        let emptyNode = node("chart", props: ["style": "area"])
+        let emptyDesc = ChartAccessibilityDescriptor(node: emptyNode, points: ChartPoint.points(from: emptyNode))
+        XCTAssertTrue(emptyDesc.isContinuous)
+        XCTAssertEqual(emptyDesc.valueRange, 0...1)
+        let axEmpty = emptyDesc.makeChartDescriptor()
+        XCTAssertEqual(axEmpty.summary, "Empty chart")
+        XCTAssertEqual(axEmpty.series.count, 1)
+        XCTAssertTrue(axEmpty.series[0].dataPoints.isEmpty)
     }
 
     #if os(macOS)

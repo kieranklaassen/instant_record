@@ -514,11 +514,17 @@ module InstantRecord
       end
 
       # `style` is "bar", "line", "area", "point" or "pie". The block holds
-      # its points.
-      def chart(style: "bar", height: "")
+      # its points. `title:`, `summary:`, `x_label:` and `y_label:` describe
+      # the chart for VoiceOver Audio Graphs (sensible defaults are derived
+      # from the points when omitted).
+      def chart(style: "bar", height: "", title: "", summary: "", x_label: "", y_label: "")
         node = add("chart")
         node.set("style", style)
         node.set("height", height)
+        node.set("title", title)
+        node.set("summary", summary)
+        node.set("x_label", x_label)
+        node.set("y_label", y_label)
         inside(node) { yield }
       end
 
@@ -847,15 +853,50 @@ module InstantRecord
         node
       end
 
-      # Rows of `table_line`s. With `head: true` the first is their titles.
-      def data_table(head: true)
+      # Rows of `table_line`s. Without columns, sorting, or selection, draws a
+      # static `Grid` where `head: true` makes the first `table_line` titles.
+      # Adding `table_column`s, `selection:`, `multiple:`, `sort:`,
+      # `sort_order:`, `sortable:`, `action:`, or `sort_action:` renders
+      # SwiftUI's native sortable and selectable `Table`.
+      def data_table(head: true, selection: "", multiple: false, sort: "", sort_order: "", sortable: false, action: "", sort_action: "", args: Node.strings, height: "")
         node = add("table")
+        node.action = action
+        node.args = args
         node.set("head", "true") if head
-        inside(node) { yield }
+        node.set("selection", selection)
+        node.set("multiple", "true") if multiple
+        node.set("sort", sort)
+        node.set("sort_order", sort_order)
+        node.set("sortable", "true") if sortable
+        node.set("sort_action", sort_action)
+        node.set("height", height)
+        inside(node) { yield } if block_given?
+        node
       end
 
-      def table_line
-        inside(add("line")) { yield }
+      # One column in a `data_table`. `key:` identifies the column in
+      # `sort_order:` / `sort_values:` (defaults to `title`). `sort_type:` is
+      # "text", "number", or "date" and implies `sortable: true`.
+      def table_column(title, key: "", sortable: false, sort_type: "", width: "", min_width: "", max_width: "")
+        node = add("table-column", title)
+        node.set("key", key)
+        node.set("sortable", "true") if sortable
+        node.set("sort_type", sort_type)
+        node.set("width", width)
+        node.set("min_width", min_width)
+        node.set("max_width", max_width)
+        node
+      end
+
+      # One row in a `data_table`. `id:` identifies the row for selection;
+      # `sort_values:` maps column keys to explicit sortable strings when a
+      # cell's formatted text differs from its sort key.
+      def table_line(id: "", sort_values: Node.strings)
+        node = add("line")
+        node.id = id
+        node.args = sort_values
+        inside(node) { yield } if block_given?
+        node
       end
 
       # Several days, as "2026-11-28,2026-11-29".

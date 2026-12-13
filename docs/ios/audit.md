@@ -23,13 +23,13 @@ How common iOS design patterns are reached from this package, and why. Every Vie
 | Maps with pins | Built in |
 | Picture, video, share sheet | Built in |
 | Confirmations | Built in, from `confirm` in a Ruby screen or a page |
-| Alerts | Built in, from a page |
+| Alerts | Built in, from `alert` in a Ruby screen or a page |
 | Offline, errors, retry, conflicts | Built in |
-| Dark mode, Dynamic Type, VoiceOver labels | Built in |
-| Search field in the screen, context menu, popover, dragging out | Built in |
-| Two panes side by side | Built in |
-| Search in the bar, dropping in, full-screen cover | View |
-| Split navigation, inspector, multiple windows | View |
+| Dark mode, Dynamic Type, VoiceOver labels and chart audio graphs | Built in |
+| Search field and search in the bar, context menu, popover, dragging out and dropping in | Built in |
+| Two panes side by side, split navigation, inspector, full-screen cover | Built in |
+| Sortable and selectable tables | Built in |
+| Multiple windows | View |
 | Matched and zoom transitions, springs, phases, key frames, scroll effects, haptics | Built in: [motion](motion.md) |
 | Drag, swipe away, hold, pinch, turn, reorder outside a list | Built in |
 | State that lives in the view | Built in |

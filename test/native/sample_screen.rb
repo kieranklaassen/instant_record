@@ -102,6 +102,16 @@ class LettersScreen < InstantRecord::Native::Screen
         clock_text
         countdown "2026-12-01T00:00:00Z"
         data_table { table_line { text "A" } }
+        data_table(selection: "selected_letter", sort: "letter_sort", sort_order: "from:asc", height: "180") do
+          table_column "From", key: "from", sortable: true
+          table_column "Count", key: "count", sortable: true, sort_type: "number", width: "80"
+          @box.letters.each do |letter|
+            table_line id: letter.id, sort_values: { "from" => letter.from, "count" => letter.subject.length.to_s } do
+              text letter.from
+              text letter.subject.length.to_s
+            end
+          end
+        end
         days_picker "days"
         paste_button "pasted"
         reorderable(action: "sort") { row(id: "r1") { text "Row" } }
@@ -201,7 +211,7 @@ class LettersScreen < InstantRecord::Native::Screen
         share_link "Share", url: "/letters"
         video "/a.mp4"
         model_3d "/a.usdz", label: "Box"
-        chart style: "line" do
+        chart style: "line", title: "Weekly letters", summary: "One sample point", x_label: "Day", y_label: "Letters" do
           point "Mon", "3", series: "a"
         end
         map_view do

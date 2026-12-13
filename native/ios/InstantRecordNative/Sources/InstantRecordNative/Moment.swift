@@ -219,9 +219,8 @@ enum Moment {
             else { return nil }
 
             guard year >= 1600,
-                  (1...12).contains(month),
-                  day >= 1, day <= daysInMonth(year: year, month: month),
-                  hour <= 23, minute <= 59, second <= 59
+                  hour <= 23, minute <= 59, second <= 59,
+                  let days = daysSinceUnixEpoch(year: year, month: month, day: day)
             else { return nil }
 
             var index = 19
@@ -264,20 +263,27 @@ enum Moment {
                 return nil
             }
 
-            let y = month <= 2 ? year - 1 : year
-            let era = y / 400
-            let yoe = y - era * 400
-            let m = month > 2 ? month - 3 : month + 9
-            let doy = (153 * m + 2) / 5 + day - 1
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-            let days = Int64(era * 146097 + doe - 719468)
             let wholeSeconds = days * 86400 + Int64(hour * 3600 + minute * 60 + second - offsetSeconds)
             return Date(timeIntervalSince1970: Double(wholeSeconds) + Double(milliseconds) / 1000.0)
         }
     }
 
     @inline(__always)
-    private static func digits2(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int) -> Int? {
+    static func daysSinceUnixEpoch(year: Int, month: Int, day: Int) -> Int64? {
+        guard year >= 1, (1...12).contains(month), day >= 1, day <= daysInMonth(year: year, month: month) else {
+            return nil
+        }
+        let y = month <= 2 ? year - 1 : year
+        let era = y / 400
+        let yoe = y - era * 400
+        let m = month > 2 ? month - 3 : month + 9
+        let doy = (153 * m + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return Int64(era * 146097 + doe - 719468)
+    }
+
+    @inline(__always)
+    static func digits2(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int) -> Int? {
         let a = bytes[i], b = bytes[i + 1]
         guard a >= UInt8(ascii: "0"), a <= UInt8(ascii: "9"),
               b >= UInt8(ascii: "0"), b <= UInt8(ascii: "9") else { return nil }
@@ -285,7 +291,7 @@ enum Moment {
     }
 
     @inline(__always)
-    private static func digits4(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int) -> Int? {
+    static func digits4(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int) -> Int? {
         guard let hi = digits2(bytes, at: i), let lo = digits2(bytes, at: i + 2) else { return nil }
         return hi * 100 + lo
     }
