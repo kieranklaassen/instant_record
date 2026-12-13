@@ -31,6 +31,8 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     accessibility_rotor: ["Headings; intro, body", "Unread; a1: First, b2: Second"],
     interactive_resize: ["resize_changed", "resize_started; resize_ended", "$resizing"],
     on_drag: ["Letter #1", "  padded  "],
+    on_drop: ["dropped", "$targeted; dropped", "$drop_over ; local:set dropped yes"],
+    dismissal_confirmation: ["Discard changes?; $dirty; Discard; discard_draft", "Leave? ; $unsaved ; Leave ; local:set unsaved false"],
     cuttable: ["Snippet", "Two words", "Snippet; remove_item", "Snippet ; local:set cut true"],
     search_scopes: ["scope; All, Unread", "scope; all=All, unread=Unread", "scope ; all = All Mail , eq = a=b"],
     web_url: ["https://example.com", "http://example.com/notes/1?a=1"],
@@ -70,6 +72,8 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     accessibility_rotor: ["", "   ", "Headings", "Headings;", "; intro", "Headings; intro, ", "Headings; : Intro", "Headings; intro:", "Headings; intro, intro", "Headings;\nintro"],
     interactive_resize: ["", "   ", " act", "act ", "a\nb", "$", "$a b", "$a;b", ";", "; end", "start;", "a; b; c"],
     on_drag: ["", " ", "   ", "\t", "\u00A0", "\n", "a\nb"],
+    on_drop: ["", "   ", " dropped", "dropped ", "drop\nped", "$", "$targeted", "$targeted;", "$; dropped", "$a b; dropped", "$a; b; c", "; dropped", "a; b"],
+    dismissal_confirmation: ["", "   ", " Discard?; $dirty; Discard; act", "Discard?; $dirty; Discard; act ", "Discard?\n; $dirty; Discard; act", "Discard?; $dirty; Discard", "Discard?; dirty; Discard; act", "Discard?; $; Discard; act", "Discard?; $a b; Discard; act", "Discard?; $dirty; ; act", "Discard?; $dirty; Discard;"],
     cuttable: ["", "   ", " Snippet", "Snippet ", "\u00A0Snippet", "Snippet\n", ";", "; remove", "Snippet;", "Snippet;   ", "a; b; c"],
     search_scopes: ["", "   ", "scope", "scope;", "; All", "two words; All", " scope; All", "scope; All ", "scope; All, ", "scope; =All", "scope; all=", "scope; all=All, all=Everything", "scope; All\n, Unread"],
     web_url: ["", "   ", "/relative", "https://", "http:", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/a", " https://example.com ", "not a url"],
@@ -847,12 +851,127 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_includes table, "| `on-drag` | starts a drag carrying plain text: a non-empty plain-text payload |"
   end
 
+  test "on-drop, file-dialog-directory, dismissal-confirmation and gesture priority validate cleanly" do
+    assert_nil Vocabulary.problem("on-drop", "dropped")
+    assert_nil Vocabulary.problem("on-drop", "local:set status dropped")
+    assert_nil Vocabulary.problem("on-drop", "$targeted; dropped")
+    assert_nil Vocabulary.problem("on-drop", "$drop_over ; local:set dropped yes")
+    [
+      "",
+      "   ",
+      "\t",
+      "\u00A0",
+      " dropped",
+      "dropped ",
+      "\u00A0dropped",
+      "dropped\u00A0",
+      "dropped\u2003",
+      "drop\nped",
+      "drop\rped",
+      "drop\vped",
+      "drop\fped",
+      "drop\u0085ped",
+      "drop\u2028ped",
+      "drop\u2029ped",
+      "$",
+      "$targeted",
+      "$targeted;",
+      "$targeted;   ",
+      "$targeted; \u00A0",
+      "$; dropped",
+      "$ ; dropped",
+      "$bad name; dropped",
+      "$bad\u00A0name; dropped",
+      "$targeted; a; b",
+      "; dropped",
+      "a; b",
+      "dropped;"
+    ].each do |invalid|
+      assert Vocabulary.problem("on-drop", invalid), "expected on-drop to reject #{invalid.inspect}"
+    end
+
+    %w[documents caches temporary].each do |dir|
+      assert_nil Vocabulary.problem("file-dialog-directory", dir)
+    end
+    [
+      "",
+      "   ",
+      "Documents",
+      " documents",
+      "documents ",
+      "\u00A0documents",
+      "documents\u00A0",
+      "/tmp",
+      "../documents",
+      "desktop",
+      "home"
+    ].each do |invalid|
+      assert Vocabulary.problem("file-dialog-directory", invalid), "expected file-dialog-directory to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("dismissal-confirmation", "Discard changes?; $dirty; Discard; discard_draft")
+    assert_nil Vocabulary.problem("dismissal-confirmation", "Leave? ; $unsaved ; Leave ; local:set unsaved false")
+    [
+      "",
+      "   ",
+      " Discard?; $dirty; Discard; act",
+      "Discard?; $dirty; Discard; act ",
+      "\u00A0Discard?; $dirty; Discard; act",
+      "Discard?; $dirty; Discard; act\u00A0",
+      "Discard?; $dirty; Discard; act\u2003",
+      "Discard?\nNow; $dirty; Discard; act",
+      "Discard?; $dirty\r; Discard; act",
+      "Discard?; $dirty\v; Discard; act",
+      "Discard?; $dirty\f; Discard; act",
+      "Discard?; $dirty\u0085; Discard; act",
+      "Discard?; $dirty\u2028; Discard; act",
+      "Discard?; $dirty\u2029; Discard; act",
+      "Discard?",
+      "Discard?; $dirty",
+      "Discard?; $dirty; Discard",
+      "Discard?; $dirty; Discard; act; extra",
+      "; $dirty; Discard; act",
+      "   ; $dirty; Discard; act",
+      "\u00A0; $dirty; Discard; act",
+      "Discard?; dirty; Discard; act",
+      "Discard?; $; Discard; act",
+      "Discard?; $ ; Discard; act",
+      "Discard?; $bad name; Discard; act",
+      "Discard?; $bad\u00A0name; Discard; act",
+      "Discard?; $dirty; ; act",
+      "Discard?; $dirty; \u00A0; act",
+      "Discard?; $dirty; Discard;",
+      "Discard?; $dirty; Discard;   ",
+      "Discard?; $dirty; Discard; \u00A0"
+    ].each do |invalid|
+      assert Vocabulary.problem("dismissal-confirmation", invalid), "expected dismissal-confirmation to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("gesture", '{"kind":"taps","props":{"count":"2","priority":"high"}}')
+    assert_nil Vocabulary.problem("gesture", '{"kind":"drag","props":{"axis":"horizontal","priority":"high"}}')
+    assert_nil Vocabulary.problem("gesture", '{"kind":"swipe","props":{"edge":"leading","priority":"high"}}')
+    assert_nil Vocabulary.problem("gesture", '{"kind":"hold","props":{"seconds":"0.5"}}')
+    assert_nil Vocabulary.problem("gesture", '{"kind":"pull","props":{}}')
+    assert_nil Vocabulary.problem("gesture", '{"kind":"pull","props":{"priority":""}}')
+    assert Vocabulary.problem("gesture", '{"kind":"taps","props":{"count":"2","priority":"low"}}')
+    assert Vocabulary.problem("gesture", '{"kind":"drag","props":{"axis":"horizontal","priority":"HIGH"}}')
+    assert Vocabulary.problem("gesture", '{"kind":"pull","props":{"priority":"high"}}')
+    assert Vocabulary.problem("gesture", '{"kind":"taps","props":{"count":"2","priority":null}}')
+    assert Vocabulary.problem("gesture", '{"kind":"taps","props":{"count":"2","priority":123}}')
+    assert Vocabulary.problem("gesture", '{"kind":"drag","props":{"axis":"horizontal","priority":true}}')
+
+    table = Vocabulary.table
+    assert_includes table, "| `on-drop` | accepts dropped plain text via `NSItemProvider` (passes `text`, JSON `items`, and `count`, pairs with `on-drag`): an action's name, or `$` and a local's name followed by `;` and an action's name |"
+    assert_includes table, "| `file-dialog-directory` | default directory for file dialogs: `documents`, `caches`, `temporary` |"
+    assert_includes table, "| `dismissal-confirmation` | confirms before dismissing when its local is `true`, from iOS 27 (macOS 15): a title, `$` and a boolean local's name, a confirm button label, and an action's name, separated by `;` |"
+  end
+
   test "the table and the Swift hold the same names" do
     assert_empty InstantRecord::Native::SdkAudit::Sources.new(ROOT).vocabulary
   end
 
   test "every word is one the Swift looks for" do
-    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,GeneratedModifiers,Motion,Gestures,AccessibilityAndLayoutModifiers}.swift")].map { |path| File.read(path) }.join
+    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,GeneratedModifiers,Motion,Gestures,AccessibilityAndLayoutModifiers,DropAndDialogModifiers}.swift")].map { |path| File.read(path) }.join
     words = Vocabulary.all.flat_map { |style| [style, *style.values].flat_map { |one| one.words.map { |word| [style.name, word] } } }
     words += {
       "a colour" => Vocabulary::COLORS,

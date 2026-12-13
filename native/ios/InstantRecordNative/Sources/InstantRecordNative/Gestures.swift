@@ -38,6 +38,8 @@ enum Touch {
 
     static func amount(_ touch: Node, _ name: String, _ usual: Double) -> Double { Motion.number(touch.prop(name)) ?? usual }
 
+    nonisolated static func isHighPriority(_ touch: Node) -> Bool { touch.prop("priority") == "high" }
+
     static func written(_ number: Double) -> String {
         guard number.isFinite else { return "0" }
         let rounded = (number * 100).rounded() / 100
@@ -146,9 +148,17 @@ struct CountedTaps: ViewModifier {
 
     func body(content: Content) -> some View {
         touches.filter { $0.kind == "taps" }.sorted { Touch.amount($0, "count", 2) > Touch.amount($1, "count", 2) }.reduce(AnyView(content)) { view, touch in
-            AnyView(view.contentShape(Rectangle()).onTapGesture(count: Int(min(max(Touch.amount(touch, "count", 2), 1), 10))) {
+            let count = Int(min(max(Touch.amount(touch, "count", 2), 1), 10))
+            let high = Touch.isHighPriority(touch)
+            let tap = TapGesture(count: count).onEnded {
                 host.perform(touch.action, args: touch.args, on: route)
-            })
+            }
+            return AnyView(
+                view
+                    .contentShape(Rectangle())
+                    .gesture(tap, isEnabled: !high)
+                    .highPriorityGesture(tap, isEnabled: high)
+            )
         }
     }
 }
@@ -173,7 +183,17 @@ struct Gestures: ViewModifier {
     func body(content: Content) -> some View {
         var view = AnyView(content)
         if first("pinch") != nil || first("turn") != nil { view = AnyView(view.modifier(Pinched(pinch: first("pinch"), turn: first("turn"), perform: perform))) }
-        if let hold = first("hold") { view = AnyView(view.contentShape(Rectangle()).onLongPressGesture(minimumDuration: max(0.1, Touch.amount(hold, "seconds", 0.5))) { perform(hold) }) }
+        if let hold = first("hold") {
+            let duration = max(0.1, Touch.amount(hold, "seconds", 0.5))
+            let high = Touch.isHighPriority(hold)
+            let longPress = LongPressGesture(minimumDuration: duration).onEnded { _ in perform(hold) }
+            view = AnyView(
+                view
+                    .contentShape(Rectangle())
+                    .gesture(longPress, isEnabled: !high)
+                    .highPriorityGesture(longPress, isEnabled: high)
+            )
+        }
         let swipes = touches.filter { $0.kind == "swipe" }
         if !swipes.isEmpty || first("drag") != nil { view = AnyView(view.contentShape(Rectangle()).modifier(Dragged(node: node, swipes: swipes, drag: first("drag"), perform: perform, afterwards: host.afterwards))) }
         if let pull = first("pull") {
@@ -199,21 +219,31 @@ private struct Pinched: ViewModifier {
     @GestureState private var scale = 1.0
     @GestureState private var angle = Angle.zero
 
+    private var magnify: some Gesture {
+        MagnifyGesture()
+            .updating($scale) { now, scale, _ in if let pinch { scale = Touch.scale(pinch, now.magnification) } }
+            .onEnded { now in if let pinch { perform(pinch, ["scale": Touch.written(Touch.scale(pinch, now.magnification))]) } }
+    }
+
+    private var rotate: some Gesture {
+        RotateGesture()
+            .updating($angle) { now, angle, _ in angle = now.rotation }
+            .onEnded { now in if let turn { perform(turn, ["degrees": Touch.written(now.rotation.degrees)]) } }
+    }
+
     func body(content: Content) -> some View {
+        let highPinch = pinch.map(Touch.isHighPriority) ?? false
+        let highTurn = turn.map(Touch.isHighPriority) ?? false
+        let bothHigh = pinch != nil && turn != nil && highPinch && highTurn
         content
             .scaleEffect(scale)
             .rotationEffect(angle)
             .animation(.spring(duration: 0.3), value: scale == 1 && angle == .zero)
-            .gesture(
-                MagnifyGesture()
-                    .updating($scale) { now, scale, _ in if let pinch { scale = Touch.scale(pinch, now.magnification) } }
-                    .onEnded { now in if let pinch { perform(pinch, ["scale": Touch.written(Touch.scale(pinch, now.magnification))]) } },
-                isEnabled: pinch != nil)
-            .simultaneousGesture(
-                RotateGesture()
-                    .updating($angle) { now, angle, _ in angle = now.rotation }
-                    .onEnded { now in if let turn { perform(turn, ["degrees": Touch.written(now.rotation.degrees)]) } },
-                isEnabled: turn != nil)
+            .gesture(magnify, isEnabled: pinch != nil && !highPinch)
+            .highPriorityGesture(magnify, isEnabled: pinch != nil && highPinch && !bothHigh)
+            .simultaneousGesture(rotate, isEnabled: turn != nil && !highTurn)
+            .highPriorityGesture(rotate, isEnabled: turn != nil && highTurn && !bothHigh)
+            .highPriorityGesture(magnify.simultaneously(with: rotate), isEnabled: bothHigh)
             .modifier(ZoomAction(pinch: pinch, perform: perform))
     }
 }
@@ -258,6 +288,7 @@ struct Dragged: ViewModifier {
 
     private var across: Bool { swipes.contains { ["leading", "trailing"].contains($0.prop("edge")) } || drag.map { $0.prop("axis") != "vertical" } ?? false }
     private var down: Bool { swipes.contains { ["top", "bottom"].contains($0.prop("edge")) } || drag.map { $0.prop("axis") != "horizontal" } ?? false }
+    private var highPriority: Bool { (drag.map(Touch.isHighPriority) ?? false) || swipes.contains(where: Touch.isHighPriority) }
 
     func body(content: Content) -> some View {
         content
@@ -272,7 +303,7 @@ struct Dragged: ViewModifier {
                 leaving = false
                 way = .zero
             }
-            .modifier(Pan(across: across, down: down, moved: moved, ended: ended, cancelled: rest))
+            .modifier(Pan(across: across, down: down, highPriority: highPriority, moved: moved, ended: ended, cancelled: rest))
     }
 
     // It gives little towards an edge that it cannot leave by.
@@ -328,16 +359,39 @@ struct Dragged: ViewModifier {
 private struct Pan: ViewModifier {
     let across: Bool
     let down: Bool
+    let highPriority: Bool
     let moved: (CGSize) -> Void
     let ended: (CGSize, CGSize) -> Void
     let cancelled: () -> Void
     @GestureState private var held = false
     @State private var begun: Bool?
 
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 14)
+            .updating($held) { _, held, _ in held = true }
+            .onChanged { now in
+                if begun == nil { begun = Touch.begins(speed: .zero, translation: CGPoint(x: now.translation.width, y: now.translation.height), across: across, down: down) }
+                if begun == true { moved(now.translation) }
+            }
+            .onEnded { now in
+                if begun == true { ended(now.translation, now.predictedEndTranslation) }
+                begun = nil
+            }
+    }
+
     func body(content: Content) -> some View {
         #if os(iOS)
         if #available(iOS 18, *) {
-            content.gesture(AxisPan(across: across, down: down, moved: moved, ended: ended, cancelled: cancelled))
+            content
+                .gesture(AxisPan(across: across, down: down, enabled: !highPriority, moved: moved, ended: ended, cancelled: cancelled))
+                .highPriorityGesture(dragGesture, isEnabled: highPriority)
+                .onChange(of: held) { _, now in
+                    guard !now else { return }
+                    DispatchQueue.main.async {
+                        if begun == true { cancelled() }
+                        begun = nil
+                    }
+                }
         } else {
             dragged(content)
         }
@@ -348,16 +402,8 @@ private struct Pan: ViewModifier {
 
     private func dragged(_ content: Content) -> some View {
         content
-            .gesture(DragGesture(minimumDistance: 14)
-                .updating($held) { _, held, _ in held = true }
-                .onChanged { now in
-                    if begun == nil { begun = Touch.begins(speed: .zero, translation: CGPoint(x: now.translation.width, y: now.translation.height), across: across, down: down) }
-                    if begun == true { moved(now.translation) }
-                }
-                .onEnded { now in
-                    if begun == true { ended(now.translation, now.predictedEndTranslation) }
-                    begun = nil
-                })
+            .gesture(dragGesture, isEnabled: !highPriority)
+            .highPriorityGesture(dragGesture, isEnabled: highPriority)
             .onChange(of: held) { _, now in
                 // Taken from it by what scrolls.
                 guard !now else { return }
@@ -374,6 +420,7 @@ private struct Pan: ViewModifier {
 private struct AxisPan: UIGestureRecognizerRepresentable {
     let across: Bool
     let down: Bool
+    let enabled: Bool
     let moved: (CGSize) -> Void
     let ended: (CGSize, CGSize) -> Void
     let cancelled: () -> Void
@@ -391,6 +438,7 @@ private struct AxisPan: UIGestureRecognizerRepresentable {
     func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
         let pan = UIPanGestureRecognizer()
         pan.maximumNumberOfTouches = 1
+        pan.isEnabled = enabled
         pan.delegate = context.coordinator
         context.coordinator.across = across
         context.coordinator.down = down
@@ -398,6 +446,7 @@ private struct AxisPan: UIGestureRecognizerRepresentable {
     }
 
     func updateUIGestureRecognizer(_ pan: UIPanGestureRecognizer, context: Context) {
+        pan.isEnabled = enabled
         context.coordinator.across = across
         context.coordinator.down = down
     }

@@ -26,6 +26,7 @@ struct RootTabs: View {
         .modifier(TabSidebarFooterModifier(node: chrome.sidebarFooter, route: route, host: host))
         .modifier(TabSidebarBottomBarModifier(node: chrome.sidebarBottomBar, route: route, host: host))
         .modifier(TabBottomAccessoryModifier(node: chrome.bottomAccessory, route: route, host: host))
+        .modifier(TabContentToolbarModifier(items: chrome.contentToolbarItems, route: route, host: host))
         .modifier(MinimizedBar())
         .onAppear { tokens.restore(to: host) }
         .onChange(of: keys) { _, now in tokens.prune(keeping: Set(now), from: host) }
@@ -172,6 +173,7 @@ struct TabChrome: Equatable, Sendable {
     let sidebarFooter: Node?
     let sidebarBottomBar: Node?
     let bottomAccessory: Node?
+    let contentToolbarItems: [Node]
 
     nonisolated static func extract(from tabs: Node) -> TabChrome {
         func slot(_ kind: String) -> Node? {
@@ -181,7 +183,8 @@ struct TabChrome: Equatable, Sendable {
             sidebarHeader: slot("tab-sidebar-header"),
             sidebarFooter: slot("tab-sidebar-footer"),
             sidebarBottomBar: slot("tab-sidebar-bottom-bar"),
-            bottomAccessory: slot("tab-bottom-accessory")
+            bottomAccessory: slot("tab-bottom-accessory"),
+            contentToolbarItems: tabs.children(of: "content-toolbar").flatMap(\.children)
         )
     }
 }
@@ -256,6 +259,29 @@ private struct TabBottomAccessoryModifier: ViewModifier {
         } else if #available(iOS 26, *), let node {
             content.tabViewBottomAccessory {
                 NodeView(node: node, route: route, host: host)
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+private struct TabContentToolbarModifier: ViewModifier {
+    let items: [Node]
+    let route: Route
+    let host: AppHost
+
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 18.4, *) {
+            let keyed = Node.keyed(items)
+            content.contentToolbar(for: .tabViewSidebar) {
+                if !keyed.isEmpty {
+                    ForEach(keyed) { NodeView(node: $0.node, route: route, host: host) }
+                }
             }
         } else {
             content

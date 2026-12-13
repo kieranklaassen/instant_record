@@ -387,13 +387,17 @@ struct PageNodeView: View {
     private static let leadingEdge = ToolbarItemPlacement.navigation
     #endif
 
+    nonisolated static let chromeKinds: Set<String> = [
+        "toolbar", "bottom", "search-bar", "safe-area-bar", "content-toolbar", "toolbar-overflow-menu",
+    ]
+
     @ViewBuilder var body: some View {
-        let content = node.keyed.filter {
-            $0.node.kind != "toolbar" && $0.node.kind != "bottom" && $0.node.kind != "search-bar" && $0.node.kind != "safe-area-bar"
-        }
+        let content = node.keyed.filter { !Self.chromeKinds.contains($0.node.kind) }
         let controls = node.children(of: "toolbar").flatMap(\.children)
         let leading = Node.keyed(controls.filter { $0.prop("position") == "leading" })
         let trailing = Node.keyed(controls.filter { $0.prop("position") != "leading" })
+        let contentToolbarItems = Node.keyed(node.children(of: "content-toolbar").flatMap(\.children))
+        let overflowMenuItems = Node.keyed(node.children(of: "toolbar-overflow-menu").flatMap(\.children))
         let under = node.children(of: "bottom").flatMap(\.children)
         let safeAreaBars = node.children(of: "safe-area-bar").filter { !$0.children.isEmpty }
         let searchBar = node.children(of: "search-bar").last
@@ -412,6 +416,8 @@ struct PageNodeView: View {
             ToolbarItemGroup(placement: Self.leadingEdge) { each(leading) }
             ToolbarItemGroup(placement: .primaryAction) { each(trailing) }
         }
+        .modifier(ContentToolbarModifier(items: contentToolbarItems, context: context))
+        .modifier(ToolbarOverflowMenuModifier(items: overflowMenuItems, context: context))
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !under.isEmpty {
                 BottomBarView(under: under, host: context.host, context: context)

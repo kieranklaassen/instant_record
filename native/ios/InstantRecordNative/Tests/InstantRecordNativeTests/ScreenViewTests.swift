@@ -2515,6 +2515,76 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertEqual(box.tokens, [initialToken], "removing section-actions must preserve Section and row @State")
         XCTAssertEqual(box.appearCount, 1, "row inside Section should never tear down and reappear")
     }
+
+    @MainActor
+    func testContentToolbarAndOverflowMenuExtractFromPageAndPreservePageState() throws {
+        let box = StateProbeBox()
+        var toolbarDraws = 0
+        var overflowDraws = 0
+        var views = Screens()
+        views.register("ToolbarPageProbe") { _, _ in StatefulProbeView(box: box) }
+        views.register("ContentToolbarProbe") { _, _ -> Text in
+            toolbarDraws += 1
+            return Text("Content Toolbar Probe")
+        }
+        views.register("OverflowMenuProbe") { _, _ -> Text in
+            overflowDraws += 1
+            return Text("Overflow Menu Probe")
+        }
+        let host = makeHost(views: views)
+
+        func makePage(contentToolbar: [Node], overflowMenu: [Node]) -> Node {
+            Self.makeNode("screen", children: [
+                Self.makeNode("navigation", props: ["title": "Editor"], children: [
+                    Self.makeNode("swift", text: "ToolbarPageProbe"),
+                    Self.makeNode("text", text: "Document"),
+                ] + contentToolbar + overflowMenu),
+            ])
+        }
+
+        let model = DynamicNodeModel(makePage(contentToolbar: [], overflowMenu: []))
+        let (window, hosting) = hostInWindow(
+            DynamicNodeHost(model: model, route: host.root, host: host, first: true).frame(height: 360),
+            height: 360
+        )
+        defer { window.orderOut(nil) }
+        pumpLayout(hosting)
+
+        let initialToken = try XCTUnwrap(box.tokens.first, "page state probe should mount")
+        XCTAssertEqual(box.appearCount, 1)
+
+        // Toggle content-toolbar and toolbar-overflow-menu from empty -> populated -> multiple -> empty.
+        model.node = makePage(
+            contentToolbar: [
+                Self.makeNode("content-toolbar", children: [
+                    Self.makeNode("swift", text: "ContentToolbarProbe"),
+                    Self.makeNode("button", text: "Filter", action: "filter"),
+                ]),
+            ],
+            overflowMenu: [
+                Self.makeNode("toolbar-overflow-menu", children: [
+                    Self.makeNode("swift", text: "OverflowMenuProbe"),
+                    Self.makeNode("button", text: "Export", action: "export"),
+                ]),
+            ]
+        )
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "adding content-toolbar and toolbar-overflow-menu must preserve page @State")
+        XCTAssertEqual(toolbarDraws, 0, "content-toolbar must not render inside regular page body")
+        XCTAssertEqual(overflowDraws, 0, "toolbar-overflow-menu must not render inside regular page body")
+
+        model.node = makePage(
+            contentToolbar: [Self.makeNode("content-toolbar")],
+            overflowMenu: [Self.makeNode("toolbar-overflow-menu")]
+        )
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "emptying content-toolbar and toolbar-overflow-menu must preserve page @State")
+
+        model.node = makePage(contentToolbar: [], overflowMenu: [])
+        pumpLayout(hosting)
+        XCTAssertEqual(box.tokens, [initialToken], "removing content-toolbar and toolbar-overflow-menu must preserve page @State")
+        XCTAssertEqual(box.appearCount, 1, "page child should never tear down during toolbar slot transitions")
+    }
     #endif
 
     // MARK: - SectionNodeView & SafeAreaBarSpec
@@ -2570,15 +2640,36 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertFalse(SafeAreaBarSpec.isHorizontalEdge("bottom"))
         XCTAssertFalse(SafeAreaBarSpec.isHorizontalEdge(""))
 
-        // SplitNavigation.isRoot ignores safe-area-bar chrome just like bottom/toolbar/search-bar.
+        // SplitNavigation.isRoot ignores safe-area-bar, content-toolbar, and toolbar-overflow-menu chrome just like bottom/toolbar/search-bar.
         let splitScreen = Self.makeNode("screen", children: [
             Self.makeNode("split-navigation", children: [
                 Self.makeNode("split-sidebar"),
                 Self.makeNode("split-detail"),
             ]),
             Self.makeNode("safe-area-bar", props: ["edge": "bottom"], children: [Self.makeNode("text", text: "Bar")]),
+            Self.makeNode("content-toolbar", children: [Self.makeNode("button", text: "Filter", action: "filter")]),
+            Self.makeNode("toolbar-overflow-menu", children: [Self.makeNode("button", text: "Export", action: "export")]),
         ])
         XCTAssertTrue(SplitNavigation.isRoot(splitScreen))
+
+        let navSplitScreen = Self.makeNode("screen", children: [
+            Self.makeNode("navigation", props: ["title": "Split"], children: [
+                Self.makeNode("split-navigation", children: [
+                    Self.makeNode("split-sidebar"),
+                    Self.makeNode("split-detail"),
+                ]),
+                Self.makeNode("content-toolbar", children: [Self.makeNode("button", text: "Filter", action: "filter")]),
+                Self.makeNode("toolbar-overflow-menu", children: [Self.makeNode("button", text: "Export", action: "export")]),
+            ]),
+        ])
+        XCTAssertTrue(SplitNavigation.isRoot(navSplitScreen))
+
+        // TabChrome also extracts content-toolbar items attached to tab_view.
+        let tabsWithContentToolbar = Self.makeNode("tabs", props: ["name": "tab"], children: [
+            Self.makeNode("content-toolbar", children: [Self.makeNode("button", text: "Filter", action: "filter")]),
+            Self.makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
+        ])
+        XCTAssertEqual(TabChrome.extract(from: tabsWithContentToolbar).contentToolbarItems.map(\.text), ["Filter"])
     }
 
     func testSafeAreaBarBucketsPartitionsAllFourEdgesAndSkipsEmptyBars() {

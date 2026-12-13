@@ -6,8 +6,8 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 69 | 351 | 15 | from Ruby or a page now |
-| view | 9 | 32 | 31 | write it in SwiftUI and register the view |
+| covered | 69 | 357 | 15 | from Ruby or a page now |
+| view | 9 | 26 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
@@ -187,6 +187,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `containerShape` | `styled container-shape` |
 | `contentMargins` | `carousel` |
 | `contentShape` | `styled tap` |
+| `contentToolbar` | `content_toolbar` |
 | `contentTransition` | `styled number`, `styled content` |
 | `contextMenu` | `context_menu` |
 | `contrast` | `styled contrast` |
@@ -207,6 +208,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `dialogSuppressionToggle` | `alert`, `confirm` |
 | `disabled` | `styled disabled` |
 | `disclosureGroupStyle` | `styled disclosure-group-style` |
+| `dismissalConfirmationDialog` | `styled dismissal-confirmation` |
 | `draggable` | `styled draggable` |
 | `drawingGroup` | `styled drawing-group` |
 | `dropDestination` | `styled drop-destination` |
@@ -214,6 +216,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `fileDialogBrowserOptions` | `styled file-dialog-browser-options` |
 | `fileDialogConfirmationLabel` | `styled file-dialog-confirmation-label` |
 | `fileDialogCustomizationID` | `styled file-dialog-customization-id` |
+| `fileDialogDefaultDirectory` | `styled file-dialog-directory` |
 | `fileDialogImportsUnresolvedAliases` | `styled file-dialog-imports-unresolved-aliases` |
 | `fileDialogMessage` | `styled file-dialog-message` |
 | `fileExporterFilenameLabel` | `styled file-exporter-filename-label` |
@@ -249,6 +252,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `headerProminence` | `styled header-prominence` |
 | `help` | `styled help` |
 | `hidden` | `styled hidden` |
+| `highPriorityGesture` | `gesture on_taps`, `gesture on_drag`, `gesture on_hold`, `gesture on_swipe_away`, `gesture on_pinch`, `gesture on_turn` |
 | `hoverEffect` | `styled hover-effect` |
 | `hoverEffectDisabled` | `styled hover-effect-disabled` |
 | `hueRotation` | `styled hue` |
@@ -318,6 +322,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `onContinuousHover` | `styled on-continuous-hover` |
 | `onDisappear` | `styled on-disappear` |
 | `onDrag` | `styled on-drag` |
+| `onDrop` | `styled on-drop` |
 | `onGeometryChange` | `styled on-geometry` |
 | `onHover` | `styled on-hover` |
 | `onInteractiveResizeChange` | `styled on-interactive-resize` |
@@ -447,6 +452,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `toolbarMinimizationBehavior` | `styled toolbar-minimization-behavior` |
 | `toolbarMinimizationRestoration` | `styled toolbar-minimization-restoration` |
 | `toolbarMinimizationSafeAreaAdjustment` | `styled toolbar-minimization-safe-area-adjustment` |
+| `toolbarOverflowMenu` | `toolbar_overflow_menu` |
 | `toolbarRole` | `styled toolbar-role` |
 | `toolbarTitleAlignment` | `styled toolbar-title-alignment` |
 | `toolbarTitleDisplayMode` | `styled toolbar-title-display-mode` |
@@ -477,7 +483,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `environment` | `styled scheme` sets the colour scheme, and nothing else can be set from Ruby |
 | `scrollInputBehavior` | every ScrollInputKind is watchOS- or visionOS-only |
 
-`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityRepresentation`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `contentToolbar`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `highPriorityGesture`, `layerEffect`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `searchSelection`, `tabViewCustomization`, `textRenderer`, `toolbarOverflowMenu`
+`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityRepresentation`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `layerEffect`, `onDragSessionUpdated`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `searchSelection`, `tabViewCustomization`, `textRenderer`
 
 ### Modifiers: internal
 

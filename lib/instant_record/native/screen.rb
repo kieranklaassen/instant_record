@@ -309,6 +309,20 @@ module InstantRecord
         inside(add("toolbar")) { yield }
       end
 
+      # Controls in a view's content toolbar (such as a tab view's sidebar toolbar on iOS 18.4+).
+      def content_toolbar
+        node = add("content-toolbar")
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # Controls placed in the navigation bar's overflow menu on iOS 27+.
+      def toolbar_overflow_menu
+        node = add("toolbar-overflow-menu")
+        inside(node) { yield } if block_given?
+        node
+      end
+
       # A bar pinned under the screen, above the keyboard: a reply box.
       def bottom
         inside(add("bottom")) { yield }

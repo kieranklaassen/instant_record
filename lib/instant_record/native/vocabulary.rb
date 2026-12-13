@@ -64,6 +64,8 @@ module InstantRecord
         accessibility_rotor: "a rotor label, `;`, and one or more comma-separated entries (`id` or `id: Label`)",
         interactive_resize: "an action's name, two with `;` between for start and end, or `$` and a local's name",
         on_drag: "a non-empty plain-text payload",
+        on_drop: "an action's name, or `$` and a local's name followed by `;` and an action's name",
+        dismissal_confirmation: "a title, `$` and a boolean local's name, a confirm button label, and an action's name, separated by `;`",
         cuttable: "text to cut, optionally followed by `;` and an action's name",
         search_scopes: "a local's name, `;`, and one or more comma-separated scopes (`Label` or `value=Label`)",
         web_url: "an `http` or `https` URL",
@@ -153,6 +155,8 @@ module InstantRecord
         when :accessibility_rotor then accessibility_rotor?(value)
         when :interactive_resize then interactive_resize?(value)
         when :on_drag then on_drag?(value)
+        when :on_drop then on_drop?(value)
+        when :dismissal_confirmation then dismissal_confirmation?(value)
         when :cuttable then cuttable?(value)
         when :search_scopes then search_scopes?(value)
         when :web_url then web_url?(value)
@@ -507,6 +511,37 @@ module InstantRecord
         !value.empty? && !value.match?(UNICODE_NEWLINE) && !strip_unicode(value).empty?
       end
 
+      def on_drop?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        if value.start_with?("$")
+          segments = value.split(";", -1)
+          return false unless segments.size == 2
+
+          local = strip_unicode(segments[0]).delete_prefix("$")
+          action = strip_unicode(segments[1])
+          !local.empty? && !local.match?(/\p{Space}/) && !action.empty?
+        else
+          !value.include?(";")
+        end
+      end
+
+      def dismissal_confirmation?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        segments = value.split(";", -1)
+        return false unless segments.size == 4
+
+        title = strip_unicode(segments[0])
+        presented_raw = strip_unicode(segments[1])
+        confirm_label = strip_unicode(segments[2])
+        action = strip_unicode(segments[3])
+        return false if title.empty? || !presented_raw.start_with?("$") || confirm_label.empty? || action.empty?
+
+        presented = presented_raw.delete_prefix("$")
+        !presented.empty? && !presented.match?(/\p{Space}/)
+      end
+
       def focus?(value)
         return false if value.empty? || value.strip != value
 
@@ -557,6 +592,8 @@ module InstantRecord
       end
 
       def ways?(kind, given)
+        priority = given.fetch("priority", "")
+        return false unless priority == "" || (priority == "high" && kind != "pull")
         return %w[horizontal vertical any].include?(given.fetch("axis", "any")) if kind == "drag"
 
         kind != "swipe" || %w[leading trailing top bottom].include?(given["edge"])
@@ -743,8 +780,11 @@ module InstantRecord
         add.call "Other", :cuttable, "cuttable", says: "from iOS 27 (macOS 13)"
         add.call "Other", :action, "paste-destination", says: "accepts pasted text (passes `text`, JSON `items`, and `count`), from iOS 27 (macOS 13)"
         add.call "Other", :text, "dialog-icon", optional: true, says: "on `alert` or `confirm`, an icon name or SF Symbol"
+        add.call "Other", :dismissal_confirmation, "dismissal-confirmation", says: "confirms before dismissing when its local is `true`, from iOS 27 (macOS 15)"
+        add.call "Other", :words, "file-dialog-directory", words: "documents caches temporary", says: "default directory for file dialogs"
         add.call "Other", :text, "draggable"
         add.call "Other", :on_drag, "on-drag", says: "starts a drag carrying plain text"
+        add.call "Other", :on_drop, "on-drop", says: "accepts dropped plain text via `NSItemProvider` (passes `text`, JSON `items`, and `count`, pairs with `on-drag`)"
         add.call "Other", :action, "drop-destination", says: "accepts dropped text (pairs with `draggable`)"
         add.call "Other", :web_url, "navigation-document", says: "on `navigation`, the document URL for sharing and drag-and-drop"
         add.call "Other", :user_activity, "user-activity", says: "advertises an `NSUserActivity` for Handoff while on show"

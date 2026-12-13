@@ -254,3 +254,51 @@ private struct HorizontalSafeAreaBarEdgeModifier: ViewModifier {
         }
     }
 }
+
+/// Attaches `content-toolbar` children unconditionally on iOS 18.4+ using
+/// `.contentToolbar(for: .tabViewSidebar)` so toggling between empty and
+/// populated never changes structural view identity.
+struct ContentToolbarModifier: ViewModifier {
+    let items: [Node.Keyed]
+    let context: RenderContext
+
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 18.4, *) {
+            content.contentToolbar(for: .tabViewSidebar) {
+                if !items.isEmpty {
+                    ForEach(items) { NodeBodyView(node: $0.node, context: context) }
+                }
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+/// Attaches `toolbar-overflow-menu` children unconditionally on iOS 27+ using
+/// `.toolbarOverflowMenu` so toggling between empty and populated never changes
+/// structural view identity.
+struct ToolbarOverflowMenuModifier: ViewModifier {
+    let items: [Node.Keyed]
+    let context: RenderContext
+
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 27, *) {
+            content.toolbarOverflowMenu {
+                if !items.isEmpty {
+                    ForEach(items) { NodeBodyView(node: $0.node, context: context) }
+                }
+            }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
