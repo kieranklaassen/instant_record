@@ -26,6 +26,11 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     external_events: ["inbox", "inbox, draft", "inbox; *", "inbox, draft; *, archive"],
     transform: ["1 0 0 1 0 0", "1 0.2 0 1 12 -6.5", "-1 0 0 1 .5 1e2"],
     projection: ["1 0 0 1 0 0", "1 0.2 0 1 12 -6.5", "1 0 0 0.002 0 1 0 0 0 0 1 0 10 20 0 1"],
+    alignment_guide: ["leading 8", "center -4", "trailing 0", "top 12.5", "center-y -2.5", "bottom 6", "first-text-baseline 2", "last-text-baseline -1"],
+    accessibility_id: ["card-group", "item 1"],
+    accessibility_rotor: ["Headings; intro, body", "Unread; a1: First, b2: Second"],
+    interactive_resize: ["resize_changed", "resize_started; resize_ended", "$resizing"],
+    on_drag: ["Letter #1", "  padded  "],
     cuttable: ["Snippet", "Two words", "Snippet; remove_item", "Snippet ; local:set cut true"],
     search_scopes: ["scope; All, Unread", "scope; all=All, unread=Unread", "scope ; all = All Mail , eq = a=b"],
     web_url: ["https://example.com", "http://example.com/notes/1?a=1"],
@@ -60,6 +65,11 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     external_events: ["", "   ", ",", ", ,", "inbox, ", ", inbox", "inbox,,draft", ";", "; inbox", "inbox;", "inbox;   ", "inbox; *, ", "inbox; , *", "a; b; c", " inbox", "inbox "],
     transform: ["", "1 0 0 1", "1 0 0 1 0 0 0", "1 0 0 1 nan 0", "1 0 0 1 inf 0", "1 0 0 1 1e309 0", "1 0 0 1 a b"],
     projection: ["", "1 0 0 1", "1 0 0 1 0 0 0", "1 0 0 1 1E2 0", "1 0 0 1 +4 0", "1 0 0 1 nan 0", "1 0 0 1 1e309 0", " 1 0 0 1 0 0", "1 0 0 1 0\n0"],
+    alignment_guide: ["", "   ", "leading", "leading  8", "leading\t8", " leading 8", "leading 8 ", "unknown 8", "leading nan", "leading +8", "leading 1E2", "leading 1e309"],
+    accessibility_id: ["", "   ", " id", "id ", "\u00A0id", "a\nb", "a\u2028b"],
+    accessibility_rotor: ["", "   ", "Headings", "Headings;", "; intro", "Headings; intro, ", "Headings; : Intro", "Headings; intro:", "Headings; intro, intro", "Headings;\nintro"],
+    interactive_resize: ["", "   ", " act", "act ", "a\nb", "$", "$a b", "$a;b", ";", "; end", "start;", "a; b; c"],
+    on_drag: ["", " ", "   ", "\t", "\u00A0", "\n", "a\nb"],
     cuttable: ["", "   ", " Snippet", "Snippet ", "\u00A0Snippet", "Snippet\n", ";", "; remove", "Snippet;", "Snippet;   ", "a; b; c"],
     search_scopes: ["", "   ", "scope", "scope;", "; All", "two words; All", " scope; All", "scope; All ", "scope; All, ", "scope; =All", "scope; all=", "scope; all=All, all=Everything", "scope; All\n, Unread"],
     web_url: ["", "   ", "/relative", "https://", "http:", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/a", " https://example.com ", "not a url"],
@@ -651,12 +661,198 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_includes table, "| `projection` | six numbers (`a b c d tx ty`) for an affine transform or sixteen numbers (`m11` through `m44`) for a 3D projection matrix |"
   end
 
+  test "accessibility-linked-group, accessibility-rotor-entry, accessibility-rotor, alignment-guide, on-interactive-resize and on-drag validate cleanly" do
+    %w[accessibility-linked-group accessibility-rotor-entry].each do |style_name|
+      assert_nil Vocabulary.problem(style_name, "header-group")
+      assert_nil Vocabulary.problem(style_name, "row item 1")
+      assert_nil Vocabulary.problem(style_name, "café-1")
+      [
+        "",
+        "   ",
+        "\t",
+        "\u00A0",
+        " header-group",
+        "header-group ",
+        "\u00A0header-group",
+        "header-group\u00A0",
+        "header-group\u2003",
+        "header\ngroup",
+        "header\rgroup",
+        "header\vgroup",
+        "header\fgroup",
+        "header\u0085group",
+        "header\u2028group",
+        "header\u2029group"
+      ].each do |invalid|
+        assert Vocabulary.problem(style_name, invalid), "expected #{style_name} to reject #{invalid.inspect}"
+      end
+    end
+
+    assert_nil Vocabulary.problem("accessibility-rotor", "Headings; intro")
+    assert_nil Vocabulary.problem("accessibility-rotor", "Headings; intro, body")
+    assert_nil Vocabulary.problem("accessibility-rotor", "Unread; a1: First, b2: Second")
+    assert_nil Vocabulary.problem("accessibility-rotor", "Replies; m1: Re: Hello")
+    assert_nil Vocabulary.problem("accessibility-rotor", "Items ; a : Alpha , b : Beta")
+    [
+      "",
+      "   ",
+      "Headings",
+      "Headings;",
+      "Headings;   ",
+      "Headings; \u00A0",
+      "; intro",
+      "   ; intro",
+      "\u00A0; intro",
+      " Headings; intro",
+      "Headings; intro ",
+      "\u00A0Headings; intro",
+      "Headings; intro\u00A0",
+      "Headings; intro\u2003",
+      "Headings;\nintro",
+      "Headings; intro\r, body",
+      "Headings; intro\v, body",
+      "Headings; intro\f, body",
+      "Headings; intro\u0085, body",
+      "Headings; intro\u2028, body",
+      "Headings; intro\u2029, body",
+      "Headings; intro; extra",
+      "Headings; , intro",
+      "Headings; intro, ",
+      "Headings; intro, , body",
+      "Headings; : Intro",
+      "Headings; intro:",
+      "Headings;  : ",
+      "Headings; \u00A0: Intro",
+      "Headings; intro:\u00A0",
+      "Headings; intro, intro",
+      "Headings; intro: A, intro: B",
+      "Headings; intro, intro: Intro"
+    ].each do |invalid|
+      assert Vocabulary.problem("accessibility-rotor", invalid), "expected accessibility-rotor to reject #{invalid.inspect}"
+    end
+
+    %w[leading center trailing top center-y bottom first-text-baseline last-text-baseline].each do |guide|
+      assert_nil Vocabulary.problem("alignment-guide", "#{guide} 0")
+      assert_nil Vocabulary.problem("alignment-guide", "#{guide} 12.5")
+      assert_nil Vocabulary.problem("alignment-guide", "#{guide} -8")
+    end
+    assert_nil Vocabulary.problem("alignment-guide", "leading .5")
+    assert_nil Vocabulary.problem("alignment-guide", "leading 1.")
+    assert_nil Vocabulary.problem("alignment-guide", "leading 1e2")
+    assert_nil Vocabulary.problem("alignment-guide", "leading -2.5e-1")
+    assert_nil Vocabulary.problem("alignment-guide", "leading 1.7976931348623157e308")
+    assert_nil Vocabulary.problem("alignment-guide", "leading 0e9999")
+    [
+      "",
+      "   ",
+      "leading",
+      "leading ",
+      " leading 8",
+      "leading 8 ",
+      "\u00A0leading 8",
+      "leading 8\u00A0",
+      "leading  8",
+      "leading\t8",
+      "leading\u00A08",
+      "leading\n8",
+      "leading\r8",
+      "leading\u20288",
+      "leading 8 4",
+      "unknown 8",
+      "center-x 8",
+      "baseline 8",
+      "leading +8",
+      "leading 1E2",
+      "leading 0x10",
+      "leading 0x1p2",
+      "leading 1_000",
+      "leading 1e",
+      "leading -",
+      "leading .",
+      "leading nan",
+      "leading inf",
+      "leading -inf",
+      "leading 1e309",
+      "leading -1e309",
+      "leading 1.7976931348623159e308"
+    ].each do |invalid|
+      assert Vocabulary.problem("alignment-guide", invalid), "expected alignment-guide to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("on-interactive-resize", "resize_changed")
+    assert_nil Vocabulary.problem("on-interactive-resize", "local:set resizing true")
+    assert_nil Vocabulary.problem("on-interactive-resize", "resize_started; resize_ended")
+    assert_nil Vocabulary.problem("on-interactive-resize", "resize_started ; resize_ended")
+    assert_nil Vocabulary.problem("on-interactive-resize", "$resizing")
+    [
+      "",
+      "   ",
+      " resize_changed",
+      "resize_changed ",
+      "\u00A0resize_changed",
+      "resize_changed\u00A0",
+      "resize_changed\u2003",
+      "resize\nchanged",
+      "resize\rchanged",
+      "resize\vchanged",
+      "resize\fchanged",
+      "resize\u0085changed",
+      "resize\u2028changed",
+      "resize\u2029changed",
+      "$",
+      "$a b",
+      "$a\u00A0b",
+      "$a;b",
+      "$a; $b",
+      ";",
+      "; resize_ended",
+      "   ; resize_ended",
+      "\u00A0; resize_ended",
+      "resize_started;",
+      "resize_started;   ",
+      "resize_started; \u00A0",
+      "a; b; c"
+    ].each do |invalid|
+      assert Vocabulary.problem("on-interactive-resize", invalid), "expected on-interactive-resize to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("on-drag", "Letter #1")
+    assert_nil Vocabulary.problem("on-drag", "  padded  ")
+    assert_nil Vocabulary.problem("on-drag", "café ☕")
+    [
+      "",
+      " ",
+      "   ",
+      "\t",
+      "\u00A0",
+      "\u2003",
+      "\n",
+      "line1\nline2",
+      "line1\rline2",
+      "line1\vline2",
+      "line1\fline2",
+      "line1\u0085line2",
+      "line1\u2028line2",
+      "line1\u2029line2"
+    ].each do |invalid|
+      assert Vocabulary.problem("on-drag", invalid), "expected on-drag to reject #{invalid.inspect}"
+    end
+
+    table = Vocabulary.table
+    assert_includes table, "| `accessibility-linked-group` | links related accessibility elements into one group: a non-empty identifier |"
+    assert_includes table, "| `accessibility-rotor-entry` | marks a target for an accessibility rotor: a non-empty identifier |"
+    assert_includes table, "| `accessibility-rotor` | adds a custom accessibility rotor targeting `accessibility-rotor-entry` views: a rotor label, `;`, and one or more comma-separated entries (`id` or `id: Label`) |"
+    assert_includes table, "| `alignment-guide` | a guide (`leading`, `center`, `trailing`, `top`, `center-y`, `bottom`, `first-text-baseline`, `last-text-baseline`) and a finite offset |"
+    assert_includes table, "| `on-interactive-resize` | runs when interactive resizing starts or stops (passes `resizing` = `true`/`false` for a single action), from iOS 26 (macOS 26): an action's name, two with `;` between for start and end, or `$` and a local's name |"
+    assert_includes table, "| `on-drag` | starts a drag carrying plain text: a non-empty plain-text payload |"
+  end
+
   test "the table and the Swift hold the same names" do
     assert_empty InstantRecord::Native::SdkAudit::Sources.new(ROOT).vocabulary
   end
 
   test "every word is one the Swift looks for" do
-    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,GeneratedModifiers,Motion,Gestures}.swift")].map { |path| File.read(path) }.join
+    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,GeneratedModifiers,Motion,Gestures,AccessibilityAndLayoutModifiers}.swift")].map { |path| File.read(path) }.join
     words = Vocabulary.all.flat_map { |style| [style, *style.values].flat_map { |one| one.words.map { |word| [style.name, word] } } }
     words += {
       "a colour" => Vocabulary::COLORS,
@@ -668,6 +864,7 @@ class NativeVocabularyTest < ActiveSupport::TestCase
       "a line height" => Vocabulary::LINE_HEIGHT_PRESETS + %w[multiple exact leading],
       "a border" => %w[rectangle],
       "a key press" => Vocabulary::KEY_PRESS_KEYS,
+      "an alignment guide" => Vocabulary::ALIGNMENT_GUIDES,
       "when" => Vocabulary::SWAPPED
     }.flat_map { |name, list| list.map { |word| [name, word] } }
     assert_empty words.reject { |_, word| swift.include?("\"#{word}\"") }

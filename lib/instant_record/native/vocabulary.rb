@@ -27,6 +27,7 @@ module InstantRecord
       LINE_HEIGHT_PRESETS = %w[normal tight loose variable].freeze
       DETENTS = %w[medium large].freeze
       KEY_PRESS_KEYS = %w[return escape space tab delete delete-forward up down left right home end page-up page-down].freeze
+      ALIGNMENT_GUIDES = %w[leading center trailing top center-y bottom first-text-baseline last-text-baseline].freeze
       # What a style is while `when` does not hold. One that is not here
       # needs an `else`.
       RESTS = {
@@ -58,6 +59,11 @@ module InstantRecord
         external_events: "comma-separated event patterns for `preferring`, optionally followed by `;` and comma-separated patterns for `allowing` (defaults to `preferring`)",
         transform: "six numbers (`a b c d tx ty`) for an affine transform",
         projection: "six numbers (`a b c d tx ty`) for an affine transform or sixteen numbers (`m11` through `m44`) for a 3D projection matrix",
+        alignment_guide: "a guide (`#{ALIGNMENT_GUIDES.join("`, `")}`) and a finite offset",
+        accessibility_id: "a non-empty identifier",
+        accessibility_rotor: "a rotor label, `;`, and one or more comma-separated entries (`id` or `id: Label`)",
+        interactive_resize: "an action's name, two with `;` between for start and end, or `$` and a local's name",
+        on_drag: "a non-empty plain-text payload",
         cuttable: "text to cut, optionally followed by `;` and an action's name",
         search_scopes: "a local's name, `;`, and one or more comma-separated scopes (`Label` or `value=Label`)",
         web_url: "an `http` or `https` URL",
@@ -142,6 +148,11 @@ module InstantRecord
         when :external_events then external_events?(value)
         when :transform then transform?(value)
         when :projection then projection?(value)
+        when :alignment_guide then alignment_guide?(value)
+        when :accessibility_id then namespace_id?(value)
+        when :accessibility_rotor then accessibility_rotor?(value)
+        when :interactive_resize then interactive_resize?(value)
+        when :on_drag then on_drag?(value)
         when :cuttable then cuttable?(value)
         when :search_scopes then search_scopes?(value)
         when :web_url then web_url?(value)
@@ -438,8 +449,62 @@ module InstantRecord
         !value.empty? && value.strip == value
       end
 
+      def namespace_id?(value)
+        !value.empty? && !value.match?(UNICODE_NEWLINE) && !value.match?(UNICODE_EDGE_SPACE)
+      end
+
       def glass_union?(value)
-        !value.empty? && value.strip == value && !value.match?(/\A\p{Space}|\p{Space}\z|[\r\n\v\f\u0085\u2028\u2029]/)
+        namespace_id?(value)
+      end
+
+      def accessibility_rotor?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        segments = value.split(";", -1)
+        return false unless segments.size == 2
+
+        label = strip_unicode(segments[0])
+        return false if label.empty?
+
+        items = segments[1].split(",", -1)
+        return false if items.empty?
+
+        seen = {}
+        items.all? do |item|
+          trimmed = strip_unicode(item)
+          next false if trimmed.empty?
+
+          if trimmed.include?(":")
+            entry_id, entry_label = trimmed.split(":", 2)
+            entry_id = strip_unicode(entry_id)
+            entry_label = strip_unicode(entry_label)
+            next false if entry_id.empty? || entry_label.empty?
+          else
+            entry_id = trimmed
+          end
+          next false if seen.key?(entry_id)
+
+          seen[entry_id] = true
+        end
+      end
+
+      def alignment_guide?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        parts = value.split(/ /, -1)
+        parts.size == 2 && ALIGNMENT_GUIDES.include?(parts[0]) && finite_number?(parts[1])
+      end
+
+      def interactive_resize?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+        return value.match?(/\A\$[^\p{Space};]+\z/) if value.start_with?("$")
+
+        parts = value.split(";", -1)
+        parts.size <= 2 && parts.all? { |one| !strip_unicode(one).empty? }
+      end
+
+      def on_drag?(value)
+        !value.empty? && !value.match?(UNICODE_NEWLINE) && !strip_unicode(value).empty?
       end
 
       def focus?(value)
@@ -574,6 +639,7 @@ module InstantRecord
         add.call "Room", :none, "fixed"
         add.call "Room", :number, "ratio offset-x offset-y priority z"
         add.call "Room", :coordinate_space, "coordinate-space"
+        add.call "Room", :alignment_guide, "alignment-guide"
 
         add.call "Look", :color, "color background"
         add.call "Look", :color, "tint", optional: true
@@ -605,6 +671,7 @@ module InstantRecord
         add.call "Behaviour", :scroll_phase, "on-scroll-phase", says: "from iOS 18 (macOS 15)"
         add.call "Behaviour", :action, "on-scroll-geometry", says: "reports quantized scroll geometry (`x`, `y`, `width`, `height`, `content_width`, `content_height`), from iOS 18 (macOS 15)"
         add.call "Behaviour", :action, "on-geometry", says: "reports quantized view size (`width`, `height`, and previous `old_width`, `old_height` on resize)"
+        add.call "Behaviour", :interactive_resize, "on-interactive-resize", says: "runs when interactive resizing starts or stops (passes `resizing` = `true`/`false` for a single action), from iOS 26 (macOS 26)"
         add.call "Behaviour", :action, "on-pencil-double-tap", says: "runs when Apple Pencil is double-tapped (passes `x`, `y` when hovering), from iOS 17.5 (macOS 14.5)"
         add.call "Behaviour", :action, "on-pencil-squeeze", says: "runs when Apple Pencil is squeezed (`phase` = `active`, `ended`, or `failed`, plus `x`, `y` when hovering), from iOS 17.5 (macOS 14.5)"
         add.call "Behaviour", :hover, "on-hover"
@@ -658,6 +725,9 @@ module InstantRecord
         add.call "Spoken", :input_labels, "input-labels", says: "for Voice Control"
         add.call "Spoken", :custom_content, "custom-content", says: "extra detail VoiceOver reads on demand"
         add.call "Spoken", :action, "accessibility-scroll-action", says: "runs on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`)"
+        add.call "Spoken", :accessibility_id, "accessibility-linked-group", says: "links related accessibility elements into one group"
+        add.call "Spoken", :accessibility_id, "accessibility-rotor-entry", says: "marks a target for an accessibility rotor"
+        add.call "Spoken", :accessibility_rotor, "accessibility-rotor", says: "adds a custom accessibility rotor targeting `accessibility-rotor-entry` views"
         add.call "Spoken", :focus, "accessibility-focused", says: "syncs assistive focus with local state"
         add.call "Spoken", :default_focus, "accessibility-default-focus", optional: true, says: "sets default assistive focus, from iOS 26 (macOS 26)"
         add.call "Spoken", :none, "heading decorative"
@@ -674,6 +744,7 @@ module InstantRecord
         add.call "Other", :action, "paste-destination", says: "accepts pasted text (passes `text`, JSON `items`, and `count`), from iOS 27 (macOS 13)"
         add.call "Other", :text, "dialog-icon", optional: true, says: "on `alert` or `confirm`, an icon name or SF Symbol"
         add.call "Other", :text, "draggable"
+        add.call "Other", :on_drag, "on-drag", says: "starts a drag carrying plain text"
         add.call "Other", :action, "drop-destination", says: "accepts dropped text (pairs with `draggable`)"
         add.call "Other", :web_url, "navigation-document", says: "on `navigation`, the document URL for sharing and drag-and-drop"
         add.call "Other", :user_activity, "user-activity", says: "advertises an `NSUserActivity` for Handoff while on show"

@@ -61,6 +61,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `priority` | a number |
 | `z` | a number |
 | `coordinate-space` | a coordinate space name |
+| `alignment-guide` | a guide (`leading`, `center`, `trailing`, `top`, `center-y`, `bottom`, `first-text-baseline`, `last-text-baseline`) and a finite offset |
 
 ### Look
 
@@ -110,6 +111,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `on-scroll-phase` | from iOS 18 (macOS 15): an action's name, or `$` and a local's name |
 | `on-scroll-geometry` | reports quantized scroll geometry (`x`, `y`, `width`, `height`, `content_width`, `content_height`), from iOS 18 (macOS 15): an action's name |
 | `on-geometry` | reports quantized view size (`width`, `height`, and previous `old_width`, `old_height` on resize): an action's name |
+| `on-interactive-resize` | runs when interactive resizing starts or stops (passes `resizing` = `true`/`false` for a single action), from iOS 26 (macOS 26): an action's name, two with `;` between for start and end, or `$` and a local's name |
 | `on-pencil-double-tap` | runs when Apple Pencil is double-tapped (passes `x`, `y` when hovering), from iOS 17.5 (macOS 14.5): an action's name |
 | `on-pencil-squeeze` | runs when Apple Pencil is squeezed (`phase` = `active`, `ended`, or `failed`, plus `x`, `y` when hovering), from iOS 17.5 (macOS 14.5): an action's name |
 | `on-hover` | an action's name, two with `;` between for enter and leave, or `$` and a local's name |
@@ -180,6 +182,9 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `input-labels` | for Voice Control: one or more labels with commas between |
 | `custom-content` | extra detail VoiceOver reads on demand: a label and value with `:` between (such as `Author: Ada`) |
 | `accessibility-scroll-action` | runs on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`): an action's name |
+| `accessibility-linked-group` | links related accessibility elements into one group: a non-empty identifier |
+| `accessibility-rotor-entry` | marks a target for an accessibility rotor: a non-empty identifier |
+| `accessibility-rotor` | adds a custom accessibility rotor targeting `accessibility-rotor-entry` views: a rotor label, `;`, and one or more comma-separated entries (`id` or `id: Label`) |
 | `accessibility-focused` | syncs assistive focus with local state: a local's name, or a local's name and value with `=` between |
 | `accessibility-default-focus` | sets default assistive focus, from iOS 26 (macOS 26): `true`, `false`, a local's name, or a local's name and value with `=` between, or nothing |
 | `heading` | no value |
@@ -205,6 +210,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `paste-destination` | accepts pasted text (passes `text`, JSON `items`, and `count`), from iOS 27 (macOS 13): an action's name |
 | `dialog-icon` | on `alert` or `confirm`, an icon name or SF Symbol: words, or nothing |
 | `draggable` | words |
+| `on-drag` | starts a drag carrying plain text: a non-empty plain-text payload |
 | `drop-destination` | accepts dropped text (pairs with `draggable`): an action's name |
 | `navigation-document` | on `navigation`, the document URL for sharing and drag-and-drop: an `http` or `https` URL |
 | `user-activity` | advertises an `NSUserActivity` for Handoff while on show: a reverse-DNS activity type (such as `com.example.view`), with an optional title after a space |

@@ -399,6 +399,7 @@ final class WidgetTests: XCTestCase {
         XCTAssertTrue(WidgetNodeView.modifiers.contains("custom-content"))
         XCTAssertTrue(WidgetNodeView.modifiers.contains("transform"))
         XCTAssertTrue(WidgetNodeView.modifiers.contains("projection"))
+        XCTAssertTrue(WidgetNodeView.modifiers.contains("alignment-guide"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("copyable"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("cuttable"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("paste-destination"))
@@ -432,12 +433,17 @@ final class WidgetTests: XCTestCase {
         XCTAssertFalse(WidgetNodeView.modifiers.contains("search-scopes"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("accessibility-focused"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("accessibility-default-focus"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("accessibility-linked-group"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("accessibility-rotor-entry"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("accessibility-rotor"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-interactive-resize"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-drag"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("coordinate-space"))
     }
 
     @MainActor func testInputLabelsDrawsAndInteractiveLifecycleModifiersAreIgnoredInWidget() throws {
-        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\nprojection 1 0 0 1 4 0\non-appear load\non-disappear close\non-rename rename\non-task load_task\non-change open changed\nfocused active=inbox\ndefault-focus active=inbox\naccessibility-focused a11y=inbox\naccessibility-default-focus a11y=inbox\ndrop-destination dropped\npaste-destination pasted\ncuttable Inbox; cut_inbox\non-hover $hovered\non-continuous-hover pointer_moved\non-scroll-visibility 0.5 mark_seen\non-scroll-target-visibility 0.5 targets_seen\non-scroll-phase scroll_phase_changed\non-scroll-geometry scroll_moved\non-geometry measured\non-pencil-double-tap pencil_tapped\non-pencil-squeeze pencil_squeezed\nglass-union toolbar-glass\nexternal-events letters; *\naccessibility-scroll-action scroll_page\nfind-navigator finding\nsearch-focused search_active\nsearch-scopes scope; all=All, unread=Unread\ncoordinate-space letters-scroll\non-key-press return open\non-continue-user-activity com.example.inbox open_handoff\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
-        let emptyLabels = node("text", text: "Draft", props: #"{"with":"input-labels  , , \ncustom-content invalid\ntransform 1 0 0 1 nan 0\nprojection 1 0 0 1 nan 0"}"#)
+        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\nprojection 1 0 0 1 4 0\nalignment-guide leading 8\non-appear load\non-disappear close\non-rename rename\non-task load_task\non-change open changed\nfocused active=inbox\ndefault-focus active=inbox\naccessibility-focused a11y=inbox\naccessibility-default-focus a11y=inbox\naccessibility-linked-group inbox-group\naccessibility-rotor-entry inbox-entry\naccessibility-rotor Items; inbox-entry: Inbox\ndrop-destination dropped\non-drag Inbox\npaste-destination pasted\ncuttable Inbox; cut_inbox\non-hover $hovered\non-continuous-hover pointer_moved\non-scroll-visibility 0.5 mark_seen\non-scroll-target-visibility 0.5 targets_seen\non-scroll-phase scroll_phase_changed\non-scroll-geometry scroll_moved\non-geometry measured\non-interactive-resize resize_changed\non-pencil-double-tap pencil_tapped\non-pencil-squeeze pencil_squeezed\nglass-union toolbar-glass\nexternal-events letters; *\naccessibility-scroll-action scroll_page\nfind-navigator finding\nsearch-focused search_active\nsearch-scopes scope; all=All, unread=Unread\ncoordinate-space letters-scroll\non-key-press return open\non-continue-user-activity com.example.inbox open_handoff\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
+        let emptyLabels = node("text", text: "Draft", props: #"{"with":"input-labels  , , \ncustom-content invalid\ntransform 1 0 0 1 nan 0\nprojection 1 0 0 1 nan 0\nalignment-guide leading nan"}"#)
         let interactiveNodes = [
             node("split-navigation", children: [
                 node("split-sidebar", children: [node("text", text: "Side")]),
@@ -479,6 +485,24 @@ final class WidgetTests: XCTestCase {
         XCTAssertEqual(plain, invalidProjection)
         XCTAssertNotEqual(plain, shifted)
         XCTAssertNotEqual(plain, projected)
+
+        func widgetAlignedPixels(with style: String) throws -> Data? {
+            let first = node("shape", props: #"{"style":"rectangle","color":"red","width":"16","height":"16"}"#)
+            let second = node("shape", props: "{\"style\":\"rectangle\",\"color\":\"blue\",\"width\":\"16\",\"height\":\"16\",\"with\":\"\(style)\"}")
+            let tree = try Node(json: node("screen", children: [first, second]))
+            return ImageRenderer(
+                content: WidgetNodeView(node: tree, size: .small, scheme: "s")
+                    .frame(width: 80, height: 60, alignment: .topLeading)
+                    .background(Color.white)
+            ).cgImage?.dataProvider?.data as Data?
+        }
+
+        let plainAligned = try widgetAlignedPixels(with: "")
+        let shiftedAligned = try widgetAlignedPixels(with: "alignment-guide leading -16")
+        let invalidAligned = try widgetAlignedPixels(with: "alignment-guide leading nan")
+        XCTAssertNotNil(plainAligned)
+        XCTAssertEqual(plainAligned, invalidAligned)
+        XCTAssertNotEqual(plainAligned, shiftedAligned)
     }
 
     @MainActor func testConcentricShapeAndMeshGradientDrawInWidget() throws {

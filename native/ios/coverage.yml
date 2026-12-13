@@ -188,8 +188,11 @@ modifiers:
     accessibilityIgnoresInvertColors: styled accessibility-ignores-invert-colors
     accessibilityInputLabels: styled input-labels
     accessibilityLabel: styled label
+    accessibilityLinkedGroup: styled accessibility-linked-group
     accessibilityRemoveTraits: styled accessibility-remove-traits
     accessibilityRespondsToUserInteraction: styled accessibility-responds-to-user-interaction
+    accessibilityRotor: styled accessibility-rotor
+    accessibilityRotorEntry: styled accessibility-rotor-entry
     accessibilityScrollAction: styled accessibility-scroll-action
     accessibilityScrollStatus: styled accessibility-scroll-status
     accessibilityShowsLargeContentViewer: styled accessibility-shows-large-content-viewer
@@ -198,6 +201,7 @@ modifiers:
     accessibilityValue: styled value
     accessibilityZoomAction: gesture on_pinch
     alert: alert
+    alignmentGuide: styled alignment-guide
     allowedDynamicRange: styled allowed-dynamic-range
     allowsHitTesting: styled touches
     allowsTightening: styled allows-tightening
@@ -364,8 +368,10 @@ modifiers:
     onContinueUserActivity: styled on-continue-user-activity
     onContinuousHover: styled on-continuous-hover
     onDisappear: styled on-disappear
+    onDrag: styled on-drag
     onGeometryChange: styled on-geometry
     onHover: styled on-hover
+    onInteractiveResizeChange: styled on-interactive-resize
     onKeyPress: styled on-key-press
     onLongPressGesture: styled long-press, gesture on_hold
     onOpenURL: styled on-open-url
@@ -511,11 +517,7 @@ modifiers:
   view:
     accessibilityChartDescriptor:
     accessibilityChildren:
-    accessibilityLinkedGroup:
     accessibilityRepresentation:
-    accessibilityRotor:
-    accessibilityRotorEntry:
-    alignmentGuide:
     asyncImageURLSession:
     attributedTextFormattingDefinition:
     colorEffect:
@@ -534,12 +536,10 @@ modifiers:
     fileMover:
     highPriorityGesture:
     layerEffect:
-    onDrag:
     onDragSessionUpdated:
     onDrop:
     onDropSessionUpdated:
     onHingeChange:
-    onInteractiveResizeChange:
     reorderContainer:
     safeAreaBar:
     sceneAccessory:
