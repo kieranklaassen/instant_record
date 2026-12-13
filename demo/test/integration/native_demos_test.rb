@@ -199,7 +199,8 @@ class NativeDemosTest < ActionDispatch::IntegrationTest
 
   def phone(visitor)
     @headers = { "X-Instant-Record-Scope" => visitor }
-    NativePhone.new(@binary, File.join(@folder, "#{visitor}.sqlite3"), self, headers: @headers).tap { |phone| @phones << phone }
+    @phones << NativePhone.new(@binary, File.join(@folder, "#{visitor}.sqlite3"), self, headers: @headers)
+    @phones.last
   end
 
   # What DemoSession does on the phone: ask the server to change the session,
