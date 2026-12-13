@@ -103,7 +103,10 @@ final class DemosUITests: SimulatorTests {
         app.buttons["Amend"].tap()
         let title = row("amend-title")
         XCTAssertTrue(title.waitForExistence(timeout: 5))
+        // The tap that gives the field the keyboard leaves the caret before
+        // the title. A second, past its end, puts the caret after it.
         title.tap()
+        title.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
         title.typeText(" not")
         app.buttons["Send"].firstMatch.tap()
 
@@ -161,12 +164,15 @@ final class DemosUITests: SimulatorTests {
 
         mine.tap()
         XCTAssertTrue(app.navigationBars["Thread"].waitForExistence(timeout: 5))
+        let answers = spoken("Max Baseline")
         write("Asking for a friend", in: "body", then: "Send")
         XCTAssertTrue(text("Asking for a friend").waitForExistence(timeout: 5))
         eventually("the reply did not go out", within: 20) { !self.text("Waiting to send").exists }
+        // A reply in a thread is answered in the thread.
+        eventually("Max did not answer in the thread", within: 30) { self.spoken("Max Baseline") > answers }
         ask("shot chat-thread")
         back()
-        XCTAssertTrue(text("1 reply").waitForExistence(timeout: 5))
+        XCTAssertTrue(text("2 replies").waitForExistence(timeout: 5))
     }
 
     /// How many messages on show have this name over them.
