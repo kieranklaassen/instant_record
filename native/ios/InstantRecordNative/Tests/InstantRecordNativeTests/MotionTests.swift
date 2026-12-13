@@ -224,7 +224,7 @@ final class MotionTests: XCTestCase {
         host.locals.of(host.root).declare("open true")
         let good = ["enter": "fade top", "leave": "fade", "appear": "bottom", "stagger": "2 0.05", "content": "number", "matched": "hero", "opens": "zoom", "scroll-effect": "fade scale",
                     "parallax": "20", "phases": "scale 1; scale 2", "keyframes": "0.1 scale 2; 0.1 scale 1", "keyframes-loop": "0.1 scale 2", "symbol-change": "bounce", "haptic": "success",
-                    "trigger": "$open", "shown": "open", "when": "open true zoom 1.1", "glass-id": "one", "touches": "false", "gesture": #"{"kind":"hold","id":"","text":"","action":"a","params":{},"args":{},"props":{},"children":[]}"#]
+                    "trigger": "$open", "shown": "open", "when": "open true zoom 1.1", "glass-id": "one", "glass-union": "toolbar-glass", "touches": "false", "gesture": #"{"kind":"hold","id":"","text":"","action":"a","params":{},"args":{},"props":{},"children":[]}"#]
         XCTAssertEqual(Motion.names, Set(good.keys))
         for (name, value) in good {
             for given in [value, "nonsense", ""] where !(name == "shown" && given == "nonsense") && name != "appear" {
@@ -232,6 +232,49 @@ final class MotionTests: XCTestCase {
                 XCTAssertNotNil(ImageRenderer(content: NodeView(node: node, route: host.root, host: host)).cgImage, "\(name) \(given)")
             }
         }
+    }
+
+    @MainActor
+    func testGlassUnionIDRejectsBlankOuterWhitespaceAndNewlinesAndTriggersMotionPath() {
+        XCTAssertEqual(Motion.glassUnionID("toolbar-glass"), "toolbar-glass")
+        XCTAssertEqual(Motion.glassUnionID("pill group"), "pill group")
+        for invalid in [
+            "",
+            "   ",
+            "   \t\n ",
+            " toolbar-glass",
+            "toolbar-glass ",
+            " toolbar ",
+            "\ttoolbar-glass",
+            "toolbar-glass\t",
+            "\n",
+            "toolbar-glass\n",
+            "\ntoolbar-glass",
+            "toolbar\nglass",
+            "toolbar\rglass",
+            "toolbar\r\nglass",
+        ] {
+            XCTAssertNil(Motion.glassUnionID(invalid), "should reject \(invalid.debugDescription)")
+        }
+
+        let parsed = ParsedStyle.of("glass-union toolbar-glass")
+        XCTAssertTrue(parsed.hasMotion)
+        XCTAssertNil(parsed.boxSpec)
+        XCTAssertNil(parsed.typographySpec)
+        XCTAssertEqual(parsed.textTailStart, 0)
+        XCTAssertNil(parsed.textTailBoxSpec)
+
+        let host = makeHost()
+        let unionNode = makeNode("text", text: "Glass", props: ["with": "glass\nglass-union toolbar-glass"])
+        let blankUnionNode = makeNode("text", text: "Blank", props: ["with": "glass\nglass-union    "])
+        let paddedUnionNode = makeNode("text", text: "Padded", props: ["with": "glass\nglass-union toolbar-glass "])
+        let content = VStack {
+            NodeView(node: unionNode, route: host.root, host: host)
+            NodeView(node: blankUnionNode, route: host.root, host: host)
+            NodeView(node: paddedUnionNode, route: host.root, host: host)
+        }
+        .modifier(MotionScreen())
+        XCTAssertNotNil(ImageRenderer(content: content).cgImage)
     }
 
     #if os(macOS)

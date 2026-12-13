@@ -958,6 +958,40 @@ class NativeScreenTest < ActiveSupport::TestCase
     InstantRecord::Native::Vocabulary.unwatch
   end
 
+  test "on-scroll-target-visibility, on-scroll-geometry, pencil, glass-union, external-events and accessibility-scroll-action build their nodes cleanly" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        navigation title: "Canvas" do
+          scroll("vertical") do
+            glass_group do
+              text("Brush")
+                .styled("glass")
+                .styled("glass-union", "toolbar-glass")
+                .styled("on-pencil-double-tap", "pencil_tapped")
+                .styled("on-pencil-squeeze", "pencil_squeezed")
+            end
+          end
+            .styled("on-scroll-target-visibility", "0.5 targets_seen")
+            .styled("on-scroll-geometry", "scroll_moved")
+            .styled("accessibility-scroll-action", "scroll_page")
+        end.styled("external-events", "canvas; canvas, *")
+      end
+    end
+
+    nav = screen.new.render.children.sole
+    scroll_node = nav.children.sole
+    brush_node = scroll_node.children.sole.children.sole
+
+    assert_empty told
+    assert_equal "external-events canvas; canvas, *", nav.props["with"]
+    assert_equal "on-scroll-target-visibility 0.5 targets_seen\non-scroll-geometry scroll_moved\naccessibility-scroll-action scroll_page", scroll_node.props["with"]
+    assert_equal "glass\nglass-union toolbar-glass\non-pencil-double-tap pencil_tapped\non-pencil-squeeze pencil_squeezed", brush_node.props["with"]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
+
   test "Node#json and Node.quote handle empty, plain, escaped, C0 control and multi-byte UTF-8 strings" do
     c0_all = (0..0x1f).map(&:chr).join
     plain = "Plain ASCII 123 / <> & 'ok'"

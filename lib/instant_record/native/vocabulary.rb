@@ -55,6 +55,7 @@ module InstantRecord
         custom_content: "a label and value with `:` between (such as `Author: Ada`)",
         user_activity: "a reverse-DNS activity type (such as `com.example.view`), with an optional title after a space",
         continue_user_activity: "a reverse-DNS activity type (such as `com.example.view`) and an action's name",
+        external_events: "comma-separated event patterns for `preferring`, optionally followed by `;` and comma-separated patterns for `allowing` (defaults to `preferring`)",
         transform: "six numbers (`a b c d tx ty`) for an affine transform",
         web_url: "an `http` or `https` URL",
         curve: "`default`, `#{CURVES.join("`, `")}`, then seconds, bounce and `delay` with seconds",
@@ -65,6 +66,7 @@ module InstantRecord
         frames: "frames with `;` between, each its seconds and a list as for `phases`",
         shown: "a local's name, then the value it must have, or `!` and one it must not",
         when: "a local's name, its value, a style and its value, and `else` with another",
+        glass_union: "a union identifier",
         key: "one character, pressed with Command, or `return` or `escape`",
         hover: "an action's name, two with `;` between for enter and leave, or `$` and a local's name",
         key_press: "a key (one character or `#{KEY_PRESS_KEYS.join("`, `")}`) and an action's name",
@@ -134,6 +136,7 @@ module InstantRecord
         when :custom_content then custom_content?(value)
         when :user_activity then user_activity?(value)
         when :continue_user_activity then continue_user_activity?(value)
+        when :external_events then external_events?(value)
         when :transform then transform?(value)
         when :web_url then web_url?(value)
         when :words then (style.words + [style.usual].compact).include?(value)
@@ -154,6 +157,7 @@ module InstantRecord
         when :scroll_phase then scroll_phase?(value)
         when :local then local_name?(value)
         when :coordinate_space then coordinate_space?(value)
+        when :glass_union then glass_union?(value)
         when :focus then focus?(value)
         when :default_focus then default_focus?(value)
         when :given then given?(style.values, value)
@@ -281,6 +285,18 @@ module InstantRecord
         REVERSE_DNS.match?(type.to_s) && !action.nil? && !action.strip.empty?
       end
 
+      def external_events?(value)
+        return false if value.empty? || value.strip != value
+
+        segments = value.split(";", -1)
+        return false if segments.size > 2
+
+        segments.all? do |segment|
+          patterns = segment.split(",", -1)
+          patterns.any? && patterns.all? { |one| !one.strip.empty? }
+        end
+      end
+
       def transform?(value)
         parts = value.split
         parts.size == 6 && parts.all? { |one| finite_number?(one) }
@@ -358,6 +374,10 @@ module InstantRecord
 
       def coordinate_space?(value)
         !value.empty? && value.strip == value
+      end
+
+      def glass_union?(value)
+        !value.empty? && value.strip == value && !value.match?(/\A\p{Space}|\p{Space}\z|[\r\n\v\f\u0085\u2028\u2029]/)
       end
 
       def focus?(value)
@@ -518,8 +538,12 @@ module InstantRecord
         add.call "Behaviour", :task, "on-task"
         add.call "Behaviour", :on_change, "on-change"
         add.call "Behaviour", :scroll_visibility, "on-scroll-visibility", says: "from iOS 18 (macOS 15)"
+        add.call "Behaviour", :scroll_visibility, "on-scroll-target-visibility", says: "reports visible target ids (`ids` JSON array, `count`), from iOS 18 (macOS 15)"
         add.call "Behaviour", :scroll_phase, "on-scroll-phase", says: "from iOS 18 (macOS 15)"
+        add.call "Behaviour", :action, "on-scroll-geometry", says: "reports quantized scroll geometry (`x`, `y`, `width`, `height`, `content_width`, `content_height`), from iOS 18 (macOS 15)"
         add.call "Behaviour", :action, "on-geometry", says: "reports quantized view size (`width`, `height`, and previous `old_width`, `old_height` on resize)"
+        add.call "Behaviour", :action, "on-pencil-double-tap", says: "runs when Apple Pencil is double-tapped (passes `x`, `y` when hovering), from iOS 17.5 (macOS 14.5)"
+        add.call "Behaviour", :action, "on-pencil-squeeze", says: "runs when Apple Pencil is squeezed (`phase` = `active`, `ended`, or `failed`, plus `x`, `y` when hovering), from iOS 17.5 (macOS 14.5)"
         add.call "Behaviour", :hover, "on-hover"
         add.call "Behaviour", :action, "on-continuous-hover", says: "tracks pointer movement and exit over the view"
         add.call "Behaviour", :key_press, "on-key-press"
@@ -555,6 +579,7 @@ module InstantRecord
         add.call "Motion", :shown, "shown"
         add.call "Motion", :when, "when"
         add.call "Motion", :text, "glass-id", says: "in a `glass_group`, from iOS 26"
+        add.call "Motion", :glass_union, "glass-union", says: "joins glass views into one shape in a `glass_group`, from iOS 26"
 
         add.call "Lists", :words, "separator", words: "hidden", usual: "visible"
         add.call "Lists", :color, "row-background"
@@ -568,6 +593,7 @@ module InstantRecord
         add.call "Spoken", :text, "label hint value id", optional: true
         add.call "Spoken", :input_labels, "input-labels", says: "for Voice Control"
         add.call "Spoken", :custom_content, "custom-content", says: "extra detail VoiceOver reads on demand"
+        add.call "Spoken", :action, "accessibility-scroll-action", says: "runs on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`)"
         add.call "Spoken", :none, "heading decorative"
 
         add.call "Typing", :words, "content-type", words: "name username password new-password code email phone url organization address city postcode country"
@@ -584,6 +610,7 @@ module InstantRecord
         add.call "Other", :web_url, "navigation-document", says: "on `navigation`, the document URL for sharing and drag-and-drop"
         add.call "Other", :user_activity, "user-activity", says: "advertises an `NSUserActivity` for Handoff while on show"
         add.call "Other", :continue_user_activity, "on-continue-user-activity", says: "handles an incoming Handoff or Spotlight `NSUserActivity`"
+        add.call "Other", :external_events, "external-events", says: "routes incoming URLs or Handoff activities to this view's scene"
         add.call "Other", :text, "subtitle", says: "on `navigation`, from iOS 26 (macOS 11)"
         add.call "Other", :words, "scheme", words: "dark", usual: "light"
         add.call "Other", :none, "safe redacted private"

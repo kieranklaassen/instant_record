@@ -2,7 +2,8 @@ import Foundation
 import SwiftUI
 
 /// Scroll observation, geometry reporting, find-navigator, search-focus, and
-/// coordinate-space modifiers (`on-scroll-visibility`, `on-scroll-phase`,
+/// coordinate-space modifiers (`on-scroll-visibility`,
+/// `on-scroll-target-visibility`, `on-scroll-phase`, `on-scroll-geometry`,
 /// `on-geometry`, `find-navigator`, `search-focused`, `coordinate-space`)
 /// dispatched from `RareStyleStep`.
 enum ScrollAndSearchModifiers {
@@ -34,6 +35,146 @@ enum ScrollAndSearchModifiers {
             }
             last = (spec.action, visible)
             perform(spec.action, spec.values(visible: visible))
+            return true
+        }
+    }
+
+    /// Deduplicates consecutive identical visible target ID snapshots for the
+    /// same action and encodes IDs as a JSON string array.
+    struct ScrollTargetVisibilityDispatcher: Sendable {
+        private var last: (action: String, ids: [String])?
+
+        nonisolated init() {}
+
+        nonisolated static func encodeIDs(_ ids: [String]) -> String {
+            guard let data = try? JSONSerialization.data(withJSONObject: ids, options: [.withoutEscapingSlashes]),
+                  let encoded = String(data: data, encoding: .utf8) else {
+                return "[]"
+            }
+            return encoded
+        }
+
+        nonisolated static func values(ids: [String]) -> [String: String] {
+            [
+                "ids": encodeIDs(ids),
+                "count": String(ids.count),
+            ]
+        }
+
+        @discardableResult
+        nonisolated mutating func handle(
+            spec: ScrollVisibilitySpec,
+            ids: [String],
+            perform: (String, [String: String]) -> Void
+        ) -> Bool {
+            if let last, last.action == spec.action, last.ids == ids {
+                return false
+            }
+            last = (spec.action, ids)
+            perform(spec.action, Self.values(ids: ids))
+            return true
+        }
+    }
+
+    /// Whole-point quantized scroll geometry, finite- and range-guarded so
+    /// sub-pixel scroll jitter cannot flood the engine thread or trap on
+    /// integer conversion.
+    struct QuantizedScrollGeometry: Equatable, Sendable {
+        static let maxMagnitude: Double = 1_000_000
+
+        let x: Int
+        let y: Int
+        let width: Int
+        let height: Int
+        let contentWidth: Int
+        let contentHeight: Int
+
+        nonisolated init(x: Int, y: Int, width: Int, height: Int, contentWidth: Int, contentHeight: Int) {
+            self.x = x
+            self.y = y
+            self.width = max(0, width)
+            self.height = max(0, height)
+            self.contentWidth = max(0, contentWidth)
+            self.contentHeight = max(0, contentHeight)
+        }
+
+        nonisolated init?(contentOffset: CGPoint, visibleSize: CGSize, contentSize: CGSize) {
+            guard let ox = Self.quantizeSigned(contentOffset.x),
+                  let oy = Self.quantizeSigned(contentOffset.y),
+                  let vw = Self.quantizeNonNegative(visibleSize.width),
+                  let vh = Self.quantizeNonNegative(visibleSize.height),
+                  let cw = Self.quantizeNonNegative(contentSize.width),
+                  let ch = Self.quantizeNonNegative(contentSize.height) else {
+                return nil
+            }
+            self.x = ox
+            self.y = oy
+            self.width = vw
+            self.height = vh
+            self.contentWidth = cw
+            self.contentHeight = ch
+        }
+
+        @available(iOS 18, macOS 15, *)
+        nonisolated init?(_ geometry: ScrollGeometry) {
+            self.init(
+                contentOffset: geometry.contentOffset,
+                visibleSize: CGSize(width: geometry.visibleRect.width, height: geometry.visibleRect.height),
+                contentSize: geometry.contentSize
+            )
+        }
+
+        private nonisolated static func quantizeSigned(_ value: CGFloat) -> Int? {
+            let d = Double(value)
+            guard d.isFinite else { return nil }
+            let rounded = d.rounded()
+            guard rounded >= -Self.maxMagnitude, rounded <= Self.maxMagnitude else { return nil }
+            return Int(rounded)
+        }
+
+        private nonisolated static func quantizeNonNegative(_ value: CGFloat) -> Int? {
+            let d = Double(value)
+            guard d.isFinite, d >= 0 else { return nil }
+            let rounded = d.rounded()
+            guard rounded <= Self.maxMagnitude else { return nil }
+            return Int(rounded)
+        }
+    }
+
+    struct ScrollGeometrySpec: Equatable, Sendable {
+        let action: String
+
+        nonisolated func values(geometry: QuantizedScrollGeometry) -> [String: String] {
+            [
+                "x": String(geometry.x),
+                "y": String(geometry.y),
+                "width": String(geometry.width),
+                "height": String(geometry.height),
+                "content_width": String(geometry.contentWidth),
+                "content_height": String(geometry.contentHeight),
+            ]
+        }
+    }
+
+    /// Deduplicates identical quantized scroll geometries per action and
+    /// ignores non-finite or out-of-range snapshots without clearing state.
+    struct ScrollGeometryDispatcher: Sendable {
+        private var last: (action: String, geometry: QuantizedScrollGeometry)?
+
+        nonisolated init() {}
+
+        @discardableResult
+        nonisolated mutating func handle(
+            spec: ScrollGeometrySpec,
+            geometry: QuantizedScrollGeometry?,
+            perform: (String, [String: String]) -> Void
+        ) -> Bool {
+            guard let geometry else { return false }
+            if let last, last.action == spec.action, last.geometry == geometry {
+                return false
+            }
+            last = (spec.action, geometry)
+            perform(spec.action, spec.values(geometry: geometry))
             return true
         }
     }
@@ -299,6 +440,10 @@ enum ScrollAndSearchModifiers {
         Modified.actionName(raw).map(GeometrySpec.init)
     }
 
+    nonisolated static func scrollGeometrySpec(_ raw: String) -> ScrollGeometrySpec? {
+        Modified.actionName(raw).map(ScrollGeometrySpec.init)
+    }
+
     nonisolated static func findNavigatorSpec(_ raw: String) -> FindNavigatorSpec? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
@@ -325,6 +470,51 @@ struct OnScrollVisibilityStep: ViewModifier {
         if #available(iOS 18, macOS 15, *) {
             content.onScrollVisibilityChange(threshold: spec.threshold) { visible in
                 state.dispatcher.handle(spec: spec, visible: visible, perform: perform)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+@MainActor
+struct OnScrollTargetVisibilityStep: ViewModifier {
+    private final class StateBox {
+        var dispatcher = ScrollAndSearchModifiers.ScrollTargetVisibilityDispatcher()
+    }
+
+    let spec: ScrollAndSearchModifiers.ScrollVisibilitySpec
+    let perform: (String, [String: String]) -> Void
+    @State private var state = StateBox()
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 18, macOS 15, *) {
+            content.onScrollTargetVisibilityChange(idType: String.self, threshold: spec.threshold) { ids in
+                state.dispatcher.handle(spec: spec, ids: ids, perform: perform)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+@MainActor
+struct OnScrollGeometryStep: ViewModifier {
+    private final class StateBox {
+        var dispatcher = ScrollAndSearchModifiers.ScrollGeometryDispatcher()
+    }
+
+    let spec: ScrollAndSearchModifiers.ScrollGeometrySpec
+    let perform: (String, [String: String]) -> Void
+    @State private var state = StateBox()
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 18, macOS 15, *) {
+            content.onScrollGeometryChange(
+                for: ScrollAndSearchModifiers.QuantizedScrollGeometry?.self,
+                of: { geometry in ScrollAndSearchModifiers.QuantizedScrollGeometry(geometry) }
+            ) { _, newGeometry in
+                state.dispatcher.handle(spec: spec, geometry: newGeometry, perform: perform)
             }
         } else {
             content

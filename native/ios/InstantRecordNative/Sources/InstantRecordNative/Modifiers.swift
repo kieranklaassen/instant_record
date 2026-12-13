@@ -1297,6 +1297,12 @@ private struct RareStyleStep: ViewModifier {
             } else {
                 view
             }
+        case "accessibility-scroll-action":
+            if let spec = PencilAndEventModifiers.accessibilityScrollActionSpec(value) {
+                view.modifier(AccessibilityScrollActionStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
         case "heading": view.accessibilityAddTraits(.isHeader)
         case "decorative": view.accessibilityHidden(true)
         case "id": view.accessibilityIdentifier(value)
@@ -1363,15 +1369,39 @@ private struct RareStyleStep: ViewModifier {
             } else {
                 view
             }
+        case "on-scroll-target-visibility":
+            if let spec = ScrollAndSearchModifiers.scrollVisibilitySpec(value) {
+                view.modifier(OnScrollTargetVisibilityStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
         case "on-scroll-phase":
             if let spec = ScrollAndSearchModifiers.scrollPhaseSpec(value) {
                 view.modifier(OnScrollPhaseStep(spec: spec, perform: perform))
             } else {
                 view
             }
+        case "on-scroll-geometry":
+            if let spec = ScrollAndSearchModifiers.scrollGeometrySpec(value) {
+                view.modifier(OnScrollGeometryStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
         case "on-geometry":
             if let spec = ScrollAndSearchModifiers.geometrySpec(value) {
                 view.modifier(OnGeometryStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
+        case "on-pencil-double-tap":
+            if let spec = PencilAndEventModifiers.pencilDoubleTapSpec(value) {
+                view.modifier(OnPencilDoubleTapStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
+        case "on-pencil-squeeze":
+            if let spec = PencilAndEventModifiers.pencilSqueezeSpec(value) {
+                view.modifier(OnPencilSqueezeStep(spec: spec, perform: perform))
             } else {
                 view
             }
@@ -1442,6 +1472,13 @@ private struct RareStyleStep: ViewModifier {
                 view.onContinueUserActivity(spec.type) { _ in
                     act(spec.action)
                 }
+            } else {
+                view
+            }
+        case "external-events":
+            if let plan = PencilAndEventModifiers.ExternalEventsStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(ExternalEventsStep(spec: plan.spec))
             } else {
                 view
             }

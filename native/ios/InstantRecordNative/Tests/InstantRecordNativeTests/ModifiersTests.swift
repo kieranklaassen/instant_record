@@ -985,11 +985,24 @@ final class ModifiersTests: XCTestCase {
         on-scroll-visibility mark_seen
         on-scroll-visibility 0.5 mark_seen
         on-scroll-visibility nan mark_seen
+        on-scroll-target-visibility targets_seen
+        on-scroll-target-visibility 0.5 targets_seen
+        on-scroll-target-visibility nan targets_seen
         on-scroll-phase scroll_phase_changed
         on-scroll-phase $scroll_phase
         on-scroll-phase $bad phase
+        on-scroll-geometry scroll_moved
+        on-scroll-geometry
         on-geometry measured
         on-geometry
+        on-pencil-double-tap pencil_tapped
+        on-pencil-double-tap
+        on-pencil-squeeze pencil_squeezed
+        on-pencil-squeeze
+        external-events letters; letters, *
+        external-events bad;
+        accessibility-scroll-action scroll_page
+        accessibility-scroll-action
         find-navigator finding
         find-navigator two words
         search-focused search_active

@@ -23,6 +23,7 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     custom_content: ["Author: Ada", "Updated: 12:30 PM", "Status:Open"],
     user_activity: ["com.example.view", "com.example.app.view-letter Night shift", "io.instantrecord.note_1 Draft #4"],
     continue_user_activity: ["com.example.view open_handoff", "com.example.app.view-letter local:toggle opened"],
+    external_events: ["inbox", "inbox, draft", "inbox; *", "inbox, draft; *, archive"],
     transform: ["1 0 0 1 0 0", "1 0.2 0 1 12 -6.5", "-1 0 0 1 .5 1e2"],
     web_url: ["https://example.com", "http://example.com/notes/1?a=1"],
     curve: ["spring", "spring 0.4 0.2 delay 0.1", "ease-in 1", "default", "delay 1"], effects: ["fade", "fade bottom", "none"], stagger: ["3", "3 0.08"], matched: ["hero", "hero follow"],
@@ -36,6 +37,7 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     scroll_phase: ["scroll_phase_changed", "local:set scrolling true", "$scroll_phase"],
     local: ["finding", "show_find"],
     coordinate_space: ["letters-scroll", "main scroll"],
+    glass_union: ["toolbar-glass", "pill group"],
     focus: ["email_focus", "active=email", "active=first name", "active = email"],
     default_focus: ["", "true", "false", "email_focus", "active=email", "active=first name"],
     none: [""]
@@ -52,6 +54,7 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     custom_content: ["", "   ", "Author", ":", ": Value", "   : Value", "Author:", "Author:   "],
     user_activity: ["", "   ", "view", ".com.example", "com..example", "com.example.", "com.example/bad", " com.example.view", "com.example.view ", "com.-bad.view"],
     continue_user_activity: ["", "   ", "com.example.view", "com.example.view   ", "view open", "com..example open", " com.example.view open", "com.example.view open "],
+    external_events: ["", "   ", ",", ", ,", "inbox, ", ", inbox", "inbox,,draft", ";", "; inbox", "inbox;", "inbox;   ", "inbox; *, ", "inbox; , *", "a; b; c", " inbox", "inbox "],
     transform: ["", "1 0 0 1", "1 0 0 1 0 0 0", "1 0 0 1 nan 0", "1 0 0 1 inf 0", "1 0 0 1 1e309 0", "1 0 0 1 a b"],
     web_url: ["", "   ", "/relative", "https://", "http:", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/a", " https://example.com ", "not a url"],
     curve: ["wobble", "spring fast", "spring 1 2 3", "spring delay", "spring delay -1"], effects: ["spin", "fade none"], stagger: ["x", "-1", "1 2 3"], matched: ["", "hero leads"],
@@ -65,6 +68,7 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     scroll_phase: ["", "   ", "$", "$two words", "$a;b", " scroll_phase", "scroll_phase "],
     local: ["", "   ", "two words", " finding", "finding "],
     coordinate_space: ["", "   ", " letters-scroll", "letters-scroll "],
+    glass_union: ["", "   ", "   \t\n ", " toolbar-glass", "toolbar-glass ", " toolbar ", "\ttoolbar-glass", "toolbar-glass\t", "\n", "toolbar-glass\n", "\ntoolbar-glass", "toolbar\nglass", "toolbar\rglass", "toolbar\r\nglass"],
     focus: ["", "   ", "two words", "=email", "active=", "active=   ", "two words=email", " email", "email "],
     default_focus: ["   ", "two words", "=email", "active=", "active=   ", "two words=email", " true", "true "],
     none: ["x"]
@@ -428,6 +432,69 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_includes table, "| `find-navigator` | presents the find navigator when true, from iOS 16 (macOS 26): a local's name |"
     assert_includes table, "| `search-focused` | syncs search bar focus, from iOS 18 (macOS 15): a local's name, or a local's name and value with `=` between |"
     assert_includes table, "| `coordinate-space` | a coordinate space name |"
+  end
+
+  test "on-scroll-target-visibility, on-scroll-geometry, on-pencil-double-tap, on-pencil-squeeze, glass-union, external-events and accessibility-scroll-action are checked by the vocabulary" do
+    assert_nil Vocabulary.problem("on-scroll-target-visibility", "targets_seen")
+    assert_nil Vocabulary.problem("on-scroll-target-visibility", "0.5 targets_seen")
+    assert_nil Vocabulary.problem("on-scroll-target-visibility", "1 local:set seen true")
+    assert Vocabulary.problem("on-scroll-target-visibility", "")
+    assert Vocabulary.problem("on-scroll-target-visibility", "0.5")
+    assert Vocabulary.problem("on-scroll-target-visibility", "1.5 targets_seen")
+    assert Vocabulary.problem("on-scroll-target-visibility", "nan targets_seen")
+
+    %w[on-scroll-geometry on-pencil-double-tap on-pencil-squeeze accessibility-scroll-action].each do |style|
+      assert_nil Vocabulary.problem(style, "handled")
+      assert_nil Vocabulary.problem(style, "local:set active true")
+      assert Vocabulary.problem(style, "")
+      assert Vocabulary.problem(style, "   ")
+    end
+
+    assert_nil Vocabulary.problem("glass-union", "toolbar-glass")
+    assert_nil Vocabulary.problem("glass-union", "pill group")
+    [
+      "",
+      "   ",
+      "   \t\n ",
+      " toolbar-glass",
+      "toolbar-glass ",
+      " toolbar ",
+      "\ttoolbar-glass",
+      "toolbar-glass\t",
+      "\n",
+      "toolbar-glass\n",
+      "\ntoolbar-glass",
+      "toolbar\nglass",
+      "toolbar\rglass",
+      "toolbar\r\nglass"
+    ].each do |invalid|
+      assert Vocabulary.problem("glass-union", invalid), "expected glass-union to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("external-events", "inbox")
+    assert_nil Vocabulary.problem("external-events", "inbox, draft")
+    assert_nil Vocabulary.problem("external-events", "inbox; *")
+    assert_nil Vocabulary.problem("external-events", "inbox, draft; *, archive")
+    assert Vocabulary.problem("external-events", "")
+    assert Vocabulary.problem("external-events", "   ")
+    assert Vocabulary.problem("external-events", "inbox, ")
+    assert Vocabulary.problem("external-events", ", inbox")
+    assert Vocabulary.problem("external-events", "inbox,,draft")
+    assert Vocabulary.problem("external-events", "inbox;")
+    assert Vocabulary.problem("external-events", "; *")
+    assert Vocabulary.problem("external-events", "inbox; *, ")
+    assert Vocabulary.problem("external-events", "a; b; c")
+    assert Vocabulary.problem("external-events", " inbox")
+    assert Vocabulary.problem("external-events", "inbox ")
+
+    table = Vocabulary.table
+    assert_includes table, "| `on-scroll-target-visibility` | reports visible target ids (`ids` JSON array, `count`), from iOS 18 (macOS 15): an action's name, or a visibility threshold from `0` to `1` and an action's name |"
+    assert_includes table, "| `on-scroll-geometry` | reports quantized scroll geometry (`x`, `y`, `width`, `height`, `content_width`, `content_height`), from iOS 18 (macOS 15): an action's name |"
+    assert_includes table, "| `on-pencil-double-tap` | runs when Apple Pencil is double-tapped (passes `x`, `y` when hovering), from iOS 17.5 (macOS 14.5): an action's name |"
+    assert_includes table, "| `on-pencil-squeeze` | runs when Apple Pencil is squeezed (`phase` = `active`, `ended`, or `failed`, plus `x`, `y` when hovering), from iOS 17.5 (macOS 14.5): an action's name |"
+    assert_includes table, "| `glass-union` | joins glass views into one shape in a `glass_group`, from iOS 26: a union identifier |"
+    assert_includes table, "| `external-events` | routes incoming URLs or Handoff activities to this view's scene: comma-separated event patterns for `preferring`, optionally followed by `;` and comma-separated patterns for `allowing` (defaults to `preferring`) |"
+    assert_includes table, "| `accessibility-scroll-action` | runs on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`): an action's name |"
   end
 
   test "the table and the Swift hold the same names" do
