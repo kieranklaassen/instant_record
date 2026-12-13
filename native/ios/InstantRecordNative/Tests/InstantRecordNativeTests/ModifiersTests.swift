@@ -832,6 +832,72 @@ final class ModifiersTests: XCTestCase {
         defer { invalidWindow.orderOut(nil) }
         XCTAssertGreaterThan(invalidHosting.fittingSize.width, 0)
     }
+
+    @MainActor
+    func testOnTaskSpecParsingFastPathExclusionAndLiveDispatchInWindow() {
+        XCTAssertEqual(Modified.taskSpec("load"), Modified.TaskSpec(id: nil, action: "load"))
+        XCTAssertEqual(Modified.taskSpec("  local:set loaded true  "), Modified.TaskSpec(id: nil, action: "local:set loaded true"))
+        XCTAssertEqual(Modified.taskSpec("v1; refresh"), Modified.TaskSpec(id: "v1", action: "refresh"))
+        XCTAssertEqual(Modified.taskSpec("  item-2 ; local:toggle ready  "), Modified.TaskSpec(id: "item-2", action: "local:toggle ready"))
+        for bad in ["", "   ", "; load", "v1;", "v1;   ", "a; b; c"] {
+            XCTAssertNil(Modified.taskSpec(bad), "Expected nil for '\(bad)'")
+        }
+
+        // on-task must never collapse into StyledBox or StyledTypography fast paths.
+        let parsed = Modified.parse("on-task v1; load")
+        XCTAssertNil(ParsedStyle.BoxSpec.match(parsed[...]))
+        XCTAssertNil(ParsedStyle.TypographySpec.match(parsed[...]))
+
+        struct TaskHost: View {
+            let label: String
+            let style: String
+            let onAction: (String) -> Void
+
+            var body: some View {
+                Text(label)
+                    .modifier(Modified(list: Modified.parse(style), act: onAction))
+            }
+        }
+
+        var fired: [String] = []
+        let (window, hosting) = hostInWindow(
+            TaskHost(label: "First", style: "on-task v1; load_item", onAction: { fired.append($0) }),
+            width: 160,
+            height: 80
+        )
+        defer { window.orderOut(nil) }
+        for _ in 0..<5 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertEqual(fired, ["load_item"])
+
+        // Unrelated redraw with identical task id must not re-fire.
+        hosting.rootView = AnyView(
+            TaskHost(label: "Redrawn", style: "on-task v1; load_item", onAction: { fired.append($0) })
+                .frame(width: 160)
+        )
+        hosting.layoutSubtreeIfNeeded()
+        for _ in 0..<5 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertEqual(fired, ["load_item"])
+
+        // Changing the task id re-fires once.
+        hosting.rootView = AnyView(
+            TaskHost(label: "Next", style: "on-task v2; load_item", onAction: { fired.append($0) })
+                .frame(width: 160)
+        )
+        hosting.layoutSubtreeIfNeeded()
+        for _ in 0..<5 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertEqual(fired, ["load_item", "load_item"])
+
+        // Invalid/blank on-task dispatches nothing.
+        var blankFired: [String] = []
+        let (blankWindow, _) = hostInWindow(
+            TaskHost(label: "Blank", style: "on-task   \non-task ; bad", onAction: { blankFired.append($0) }),
+            width: 160,
+            height: 80
+        )
+        defer { blankWindow.orderOut(nil) }
+        for _ in 0..<4 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertTrue(blankFired.isEmpty)
+    }
     #endif
 
     func testModifiedBodyAppliesValidAndEdgeCaseModifiersWithoutCrashing() {
@@ -897,6 +963,10 @@ final class ModifiersTests: XCTestCase {
         on-appear
         on-disappear disappeared
         on-rename rename
+        on-task load_once
+        on-task v1; refresh_item
+        on-task ; invalid
+        on-task
         input-labels Save, Keep
         input-labels ,
         custom-content Author: Ada

@@ -54,12 +54,21 @@ module InstantRecord
       def confirm: (String label, title: String, yes: String, action: String, ?args: Hash[String, String], ?note: String, ?role: String, ?suppress: String, ?suppress_label: String) -> InstantRecord::Native::Node
       def alert: (String label, title: String, yes: String, action: String, ?args: Hash[String, String], ?note: String, ?role: String, ?cancel: String, ?suppress: String, ?suppress_label: String) -> InstantRecord::Native::Node
       def popover: (String label, ?image: String) -> InstantRecord::Native::Node
+      def full_screen: (?String label, ?link: String, ?params: Hash[String, String], ?presented: String, ?image: String, ?close: String) -> InstantRecord::Native::Node
+      def inspector: (presented: String) -> InstantRecord::Native::Node
+      def inspector_content: () -> InstantRecord::Native::Node
       def empty_state: (String title, image: String, ?note: String) -> InstantRecord::Native::Node
       def labeled_value: (String label, String value) -> InstantRecord::Native::Node
       def web_link: (String label, url: String) -> InstantRecord::Native::Node
       def shape_view: (?String style, ?color: String, ?width: String, ?height: String) -> InstantRecord::Native::Node
       def gradient: (String colors, ?style: String, ?height: String) -> InstantRecord::Native::Node
       def mesh_gradient: (String colors, ?columns: String, ?rows: String, ?smooth: bool, ?height: String) -> InstantRecord::Native::Node
+      def canvas: (?width: String, ?height: String) -> InstantRecord::Native::Node
+      def canvas_rect: (x: String, y: String, width: String, height: String, ?fill: String, ?stroke: String, ?line_width: String, ?corner: String) -> InstantRecord::Native::Node
+      def canvas_oval: (x: String, y: String, width: String, height: String, ?fill: String, ?stroke: String, ?line_width: String) -> InstantRecord::Native::Node
+      def canvas_line: (from_x: String, from_y: String, to_x: String, to_y: String, ?color: String, ?line_width: String) -> InstantRecord::Native::Node
+      def canvas_path: (String commands, ?fill: String, ?stroke: String, ?line_width: String) -> InstantRecord::Native::Node
+      def path_shape: (String commands, ?fill: String, ?stroke: String, ?line_width: String, ?width: String, ?height: String) -> InstantRecord::Native::Node
       def countdown: (String to) -> InstantRecord::Native::Node
       def data_table: (?head: bool) -> InstantRecord::Native::Node
       def days_picker: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node

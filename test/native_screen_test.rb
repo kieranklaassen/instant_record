@@ -832,6 +832,64 @@ class NativeScreenTest < ActiveSupport::TestCase
     InstantRecord::Native::Vocabulary.unwatch
   end
 
+  test "canvas, path_shape, inspector, full_screen and on-task produce valid nodes" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        canvas width: "160", height: "80" do
+          canvas_rect x: "4", y: "6", width: "40", height: "20", fill: "tint", stroke: "ink", line_width: "2", corner: "6"
+          canvas_oval x: "52", y: "6", width: "24", height: "24", stroke: "#112233", line_width: "1.5"
+          canvas_line from_x: "4", from_y: "50", to_x: "120", to_y: "50", color: "red", line_width: "2"
+          canvas_path "M 90 10 L 110 10 L 100 30 Z", fill: "blue"
+        end
+        path_shape "M 0 0 L 20 20 Q 30 0 40 20 Z", fill: "tint", stroke: "ink", line_width: "2", width: "40", height: "20"
+        inspector presented: "inspecting" do
+          text("Main").styled("on-task", "load_once").styled("on-task", "v1; refresh_item")
+          inspector_content do
+            text "Details"
+          end.styled("inspector-column-width", "240 280 360")
+        end
+        full_screen "Preview", image: "photo", close: "Close" do
+          text "Inline cover"
+        end
+        full_screen "Compose", link: "compose", params: { "draft" => "1" }, presented: "composing"
+      end
+    end
+
+    canvas_node, path_node, inspector_node, inline_cover, linked_cover = screen.new.render.children
+
+    assert_empty told
+    assert_equal ["canvas", { "width" => "160", "height" => "80" }], [canvas_node.kind, canvas_node.props]
+    assert_equal %w[canvas-rect canvas-oval canvas-line canvas-path], canvas_node.children.map(&:kind)
+    assert_equal({ "x" => "4", "y" => "6", "width" => "40", "height" => "20", "fill" => "tint", "stroke" => "ink", "line_width" => "2", "corner" => "6" }, canvas_node.children[0].props)
+    assert_equal({ "x" => "52", "y" => "6", "width" => "24", "height" => "24", "stroke" => "#112233", "line_width" => "1.5" }, canvas_node.children[1].props)
+    assert_equal({ "from_x" => "4", "from_y" => "50", "to_x" => "120", "to_y" => "50", "color" => "red", "line_width" => "2" }, canvas_node.children[2].props)
+    assert_equal ["M 90 10 L 110 10 L 100 30 Z", { "fill" => "blue", "line_width" => "1" }], [canvas_node.children[3].text, canvas_node.children[3].props]
+
+    assert_equal ["path", "M 0 0 L 20 20 Q 30 0 40 20 Z", { "fill" => "tint", "stroke" => "ink", "line_width" => "2", "width" => "40", "height" => "20" }], [path_node.kind, path_node.text, path_node.props]
+
+    assert_equal ["inspector", { "presented" => "inspecting" }], [inspector_node.kind, inspector_node.props]
+    main_text, panel = inspector_node.children
+    assert_equal "on-task load_once\non-task v1; refresh_item", main_text.props["with"]
+    assert_equal ["inspector-content", { "with" => "inspector-column-width 240 280 360" }], [panel.kind, panel.props]
+
+    assert_equal ["full-screen", "Preview", { "image" => "photo", "close" => "Close" }], [inline_cover.kind, inline_cover.text, inline_cover.props]
+    assert_equal ["Inline cover"], inline_cover.children.map(&:text)
+    assert_equal ["full-screen", "Compose", { "draft" => "1" }, { "link" => "compose", "presented" => "composing", "close" => "Done" }], [linked_cover.kind, linked_cover.text, linked_cover.link_params, linked_cover.props]
+
+    assert_raises(ArgumentError) do
+      Class.new(InstantRecord::Native::Screen) do
+        def body
+          inspector { text "Main" }
+        end
+      end.new.render
+    end
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
+
   test "Node#json and Node.quote handle empty, plain, escaped, C0 control and multi-byte UTF-8 strings" do
     c0_all = (0..0x1f).map(&:chr).join
     plain = "Plain ASCII 123 / <> & 'ok'"

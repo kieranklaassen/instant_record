@@ -408,16 +408,26 @@ final class WidgetTests: XCTestCase {
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-continue-user-activity"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-hover"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-key-press"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-task"))
     }
 
     @MainActor func testInputLabelsDrawsAndInteractiveLifecycleModifiersAreIgnoredInWidget() throws {
-        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\non-appear load\non-disappear close\non-rename rename\non-hover $hovered\non-key-press return open\non-continue-user-activity com.example.inbox open_handoff\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
+        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\non-appear load\non-disappear close\non-rename rename\non-task load_task\non-hover $hovered\non-key-press return open\non-continue-user-activity com.example.inbox open_handoff\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
         let emptyLabels = node("text", text: "Draft", props: #"{"with":"input-labels  , , \ncustom-content invalid\ntransform 1 0 0 1 nan 0"}"#)
         let interactiveNodes = [
             node("split-navigation", children: [
                 node("split-sidebar", children: [node("text", text: "Side")]),
                 node("split-detail", children: [node("text", text: "Detail")]),
             ]),
+            node("inspector", props: #"{"presented":"open"}"#, children: [
+                node("text", text: "Main"),
+                node("inspector-content", children: [node("text", text: "Panel")]),
+            ]),
+            node("full-screen", text: "Cover", props: #"{"link":"compose"}"#),
+            node("canvas", props: #"{"width":"40","height":"20"}"#, children: [
+                node("canvas-rect", props: #"{"x":"0","y":"0","width":"20","height":"10","fill":"tint"}"#),
+            ]),
+            node("path", text: "M 0 0 L 20 20", props: #"{"stroke":"tint"}"#),
             node("alert", text: "Erase", props: #"{"title":"Erase?","yes":"Erase","suppress":"skip_erase"}"#),
         ]
         let widget = try Node(json: node("screen", children: [labeled, emptyLabels] + interactiveNodes))

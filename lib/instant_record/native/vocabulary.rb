@@ -68,6 +68,7 @@ module InstantRecord
         key: "one character, pressed with Command, or `return` or `escape`",
         hover: "an action's name, two with `;` between for enter and leave, or `$` and a local's name",
         key_press: "a key (one character or `#{KEY_PRESS_KEYS.join("`, `")}`) and an action's name",
+        task: "an action's name, or an id and an action with `;` between",
         gesture: "written by the `on_` methods",
         given: "values in order, with `-` for Swift's own",
         words: "one of"
@@ -140,6 +141,7 @@ module InstantRecord
         when :key then value.length == 1 || %w[return escape].include?(value)
         when :hover then hover?(value)
         when :key_press then key_press?(value)
+        when :task then task?(value)
         when :given then given?(style.values, value)
         end
       end
@@ -287,6 +289,13 @@ module InstantRecord
         KEY_PRESS_KEYS.include?(key) || (key.length == 1 && !key.match?(/\A[\s\x00-\x1f\x7f]\z/))
       end
 
+      def task?(value)
+        return false if value.empty? || value.strip != value
+
+        parts = value.split(";", -1)
+        parts.size <= 2 && parts.all? { |one| !one.strip.empty? }
+      end
+
       def web_url?(value)
         require "uri"
         return false if value.empty? || value.strip != value
@@ -422,6 +431,7 @@ module InstantRecord
         add.call "Look", :words, "rendering", words: "hierarchical palette multicolor", usual: "monochrome"
 
         add.call "Behaviour", :action, "tap long-press on-appear on-disappear on-rename"
+        add.call "Behaviour", :task, "on-task"
         add.call "Behaviour", :hover, "on-hover"
         add.call "Behaviour", :key_press, "on-key-press"
         add.call "Behaviour", :words, "button", words: "prominent bordered plain glass glass-prominent", usual: "borderless", says: "`glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before)"

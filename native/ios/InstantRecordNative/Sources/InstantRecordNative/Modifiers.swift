@@ -441,6 +441,25 @@ struct Modified: ViewModifier {
         }
     }
 
+    struct TaskSpec: Hashable, Sendable {
+        let id: String?
+        let action: String
+    }
+
+    nonisolated static func taskSpec(_ raw: String) -> TaskSpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: ";", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
+        if parts.count == 1 {
+            return TaskSpec(id: nil, action: trimmed)
+        }
+        let id = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        let action = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !action.isEmpty else { return nil }
+        return TaskSpec(id: id, action: action)
+    }
+
     nonisolated static func keyEquivalent(_ raw: String) -> KeyEquivalent? {
         switch raw {
         case "return": return .return
@@ -1050,6 +1069,18 @@ private struct ReducedAnimateEffect: ViewModifier {
     }
 }
 
+@MainActor
+private struct OnTaskStep: ViewModifier {
+    let spec: Modified.TaskSpec
+    let act: (String) -> Void
+
+    func body(content: Content) -> some View {
+        content.task(id: spec) {
+            act(spec.action)
+        }
+    }
+}
+
 private struct StyleStep: ViewModifier {
     let name: String
     let value: String
@@ -1253,6 +1284,12 @@ private struct RareStyleStep: ViewModifier {
         case "on-appear": if let action = Modified.actionName(value) { view.onAppear { act(action) } } else { view }
         case "on-disappear": if let action = Modified.actionName(value) { view.onDisappear { act(action) } } else { view }
         case "on-rename": if let action = Modified.actionName(value) { view.renameAction { act(action) } } else { view }
+        case "on-task":
+            if let spec = Modified.taskSpec(value) {
+                view.modifier(OnTaskStep(spec: spec, act: act))
+            } else {
+                view
+            }
         case "on-hover":
             if let spec = Modified.hoverSpec(value) {
                 view.onHover { hovering in
