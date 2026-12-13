@@ -6,13 +6,13 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 71 | 365 | 15 | from Ruby or a page now |
+| covered | 71 | 364 | 15 | from Ruby or a page now |
 | view | 7 | 18 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
 | internal | 73 | 26 | 77 | plumbing, nothing to reach |
-| wont | 2 | 3 | 12 | left out, for the reason given |
+| wont | 2 | 4 | 12 | left out, for the reason given |
 | all | 153 | 412 | 314 | |
 
 A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go to `.styled(name, value)` on any element, `gesture` names are called on one, `capability` is [the device's](capabilities.md), and `page` is a helper of a [Rails page](rails-pages.md).
@@ -462,7 +462,6 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `toolbarMinimizationBehavior` | `styled toolbar-minimization-behavior` |
 | `toolbarMinimizationRestoration` | `styled toolbar-minimization-restoration` |
 | `toolbarMinimizationSafeAreaAdjustment` | `styled toolbar-minimization-safe-area-adjustment` |
-| `toolbarOverflowMenu` | `toolbar_overflow_menu` |
 | `toolbarRole` | `styled toolbar-role` |
 | `toolbarTitleAlignment` | `styled toolbar-title-alignment` |
 | `toolbarTitleDisplayMode` | `styled toolbar-title-display-mode` |
@@ -506,6 +505,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `documentBrowserContextMenu` | an app here keeps its records in SQLite and is not built on documents |
 | `documentLaunchSubtitle` | an app here keeps its records in SQLite and is not built on documents |
 | `documentLaunchTitle` | an app here keeps its records in SQLite and is not built on documents |
+| `toolbarOverflowMenu` | it shows a More button also when it is empty, so `toolbar_overflow_menu` puts a ToolbarOverflowMenu in the bar |
 
 ## Frameworks
 

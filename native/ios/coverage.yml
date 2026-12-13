@@ -511,7 +511,6 @@ modifiers:
     toolbarMinimizationBehavior: styled toolbar-minimization-behavior
     toolbarMinimizationRestoration: styled toolbar-minimization-restoration
     toolbarMinimizationSafeAreaAdjustment: styled toolbar-minimization-safe-area-adjustment
-    toolbarOverflowMenu: toolbar_overflow_menu
     toolbarRole: styled toolbar-role
     toolbarTitleAlignment: styled toolbar-title-alignment
     toolbarTitleDisplayMode: styled toolbar-title-display-mode
@@ -584,6 +583,7 @@ modifiers:
     documentBrowserContextMenu: an app here keeps its records in SQLite and is not built on documents
     documentLaunchSubtitle: an app here keeps its records in SQLite and is not built on documents
     documentLaunchTitle: an app here keeps its records in SQLite and is not built on documents
+    toolbarOverflowMenu: "it shows a More button also when it is empty, so `toolbar_overflow_menu` puts a ToolbarOverflowMenu in the bar"
 
 frameworks:
   covered:
