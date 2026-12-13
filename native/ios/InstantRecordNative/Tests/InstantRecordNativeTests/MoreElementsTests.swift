@@ -1261,7 +1261,7 @@ final class MoreElementsTests: XCTestCase {
     }
 
     @MainActor
-    func testInspectorAndFullScreenCoverHelpersAndCoverRouteTracker() {
+    func testInspectorAndFullScreenCoverHelpersAndModalRouteState() {
         XCTAssertEqual(InspectorView.presentedKey("inspecting"), "inspecting")
         XCTAssertEqual(InspectorView.presentedKey("  inspecting  "), "inspecting")
         XCTAssertNil(InspectorView.presentedKey(""))
@@ -1331,7 +1331,7 @@ final class MoreElementsTests: XCTestCase {
         modalOpens.replace?(Route("root2"))
         XCTAssertEqual(modalState.routes, [Route("root2"), Route("nested")])
 
-        // CoverRouteTracker opens once, does not duplicate open on re-appear, replaces cleanly, and evicts on disappear.
+        // ModalRouteState with opensRoot: true opens once, does not duplicate open on re-appear, replaces cleanly, and evicts on disappear.
         let engine = FakeEngine()
         let host = AppHost(
             engine: engine,
@@ -1345,37 +1345,37 @@ final class MoreElementsTests: XCTestCase {
         host.start()
         host.settle()
 
-        let tracker = CoverRouteTracker()
         let first = Route("compose", ["id": "1"])
         let second = Route("compose", ["id": "2"])
+        let coverState = ModalRouteState(root: first, opensRoot: true)
 
         engine.calls = []
-        tracker.appear(route: first, on: host)
+        coverState.attach(to: host, parent: nil)
         host.settle()
         XCTAssertNotNil(host.screens[first])
         XCTAssertEqual(engine.calls.filter { $0 == "action compose id=1 open" }.count, 1)
 
-        // Disappear + re-appear on same route restores without re-firing open.
+        // Leave + re-attach on same route restores without re-firing open.
         engine.calls = []
-        tracker.disappear(from: host)
+        coverState.leave(from: host)
         host.settle()
         XCTAssertNil(host.screens[first])
 
-        tracker.appear(route: first, on: host)
+        coverState.attach(to: host, parent: nil)
         host.settle()
         XCTAssertNotNil(host.screens[first])
         XCTAssertEqual(engine.calls.filter { $0 == "action compose id=1 open" }.count, 0)
 
-        // Changing to a new route evicts the old route and opens the new route once.
+        // Resetting to a new root evicts the old route and opens the new route once.
         engine.calls = []
-        tracker.change(to: second, on: host)
+        coverState.reset(root: second, on: host)
         host.settle()
         XCTAssertNil(host.screens[first])
         XCTAssertNotNil(host.screens[second])
         XCTAssertEqual(engine.calls.filter { $0 == "action compose id=2 open" }.count, 1)
 
-        // Final disappear cleans up completely.
-        tracker.disappear(from: host)
+        // Final leave cleans up completely.
+        coverState.leave(from: host)
         host.settle()
         XCTAssertNil(host.screens[second])
     }
@@ -1924,6 +1924,7 @@ final class MoreElementsTests: XCTestCase {
         pump(host, rounds: 8)
         XCTAssertNil(host.screens[pushed], "Replacing pushed route in inline cover must evict the previous route")
         XCTAssertNotNil(host.screens[replaced], "Replacing pushed route in inline cover must register and render the new route")
+        XCTAssertEqual(engine.calls.filter { $0 == "action alternate id=2 open" }.count, 1, "\(engine.calls)")
 
         engine.calls = []
         try XCTUnwrap(opens.sheet)(nestedSheet)

@@ -28,12 +28,34 @@ struct AppliedCoverCloseKey: PreferenceKey {
         if next.placement != .none { value = next }
     }
 }
+
+enum AppliedPresentationBackground: Equatable, Sendable {
+    case none
+    case system
+    case page(Color)
+}
+
+struct AppliedPresentationBackgroundKey: PreferenceKey {
+    static let defaultValue = AppliedPresentationBackground.none
+    static func reduce(value: inout AppliedPresentationBackground, nextValue: () -> AppliedPresentationBackground) {
+        let next = nextValue()
+        if next != .none { value = next }
+    }
+}
 #endif
 
 private extension View {
     @ViewBuilder func reportAppliedCoverClose(_ placement: CoverClosePlacement, action: @escaping @MainActor () -> Void) -> some View {
         #if DEBUG
         preference(key: AppliedCoverCloseKey.self, value: AppliedCoverClose(placement: placement, hook: CoverCloseHook(action)))
+        #else
+        self
+        #endif
+    }
+
+    @ViewBuilder func reportAppliedPresentationBackground(_ page: Color?) -> some View {
+        #if DEBUG
+        preference(key: AppliedPresentationBackgroundKey.self, value: page.map(AppliedPresentationBackground.page) ?? .system)
         #else
         self
         #endif
@@ -85,17 +107,26 @@ struct CoverCloseOverlay: ViewModifier {
     }
 }
 
-/// Shared modal navigation state for `SheetView` and inline `FullScreenCoverView`.
+/// Shared modal navigation state for `SheetView`, `CoverRouteHost`, and inline
+/// `FullScreenCoverView`. Owns a single `AppHost.guests` entry per presented
+/// modal so root replacement, pushed route replacement, nested sheet dismissal,
+/// and modal teardown all stay synchronized without stale guest routes.
 @MainActor
 final class ModalRouteState: ObservableObject {
     @Published var root: Route?
     @Published var path: [Route] = []
     @Published var over: Route?
+    private let opensRoot: Bool
+    private var openedRoot: Route?
+    private var pendingOpen: Route?
+    private var isAttached = false
     private weak var host: AppHost?
+    private weak var parent: ModalRouteState?
     private weak var nested: ModalRouteState?
 
-    init(root: Route? = nil) {
+    init(root: Route? = nil, opensRoot: Bool = false) {
         self.root = root
+        self.opensRoot = opensRoot
     }
 
     var id: ObjectIdentifier { ObjectIdentifier(self) }
@@ -105,37 +136,129 @@ final class ModalRouteState: ObservableObject {
     }
 
     func attach(to host: AppHost?, parent: ModalRouteState?) {
+        isAttached = true
         self.host = host
+        self.parent = parent
         parent?.nested = self
-        host?.visited(routes, in: id, opening: false)
+        let pending = pendingOpen
+        pendingOpen = nil
+        let openRoute: Route?
+        if let pending, routes.contains(pending) {
+            if pending == root {
+                openedRoot = root
+            }
+            openRoute = pending
+        } else if opensRoot, let root, openedRoot != root {
+            openedRoot = root
+            openRoute = root
+        } else {
+            openRoute = nil
+        }
+        host?.visited(routes, in: id, openingRoute: openRoute)
     }
 
     func update(on host: AppHost?) {
+        guard isAttached else { return }
         self.host = host
         host?.visited(routes, in: id)
     }
 
-    func leave(from host: AppHost?) {
+    func push(_ target: Route) {
+        path.append(target)
+        if !isAttached {
+            pendingOpen = target
+        }
+    }
+
+    /// Replaces the top pushed route when `path` is non-empty, or the modal's
+    /// root route otherwise (including inline covers whose initial `root` was
+    /// `nil`), keeping replacement scoped inside the modal and firing `open`
+    /// once for the newly shown route.
+    func replace(with target: Route, on host: AppHost?) {
+        let activeHost = host ?? self.host
+        if !path.isEmpty {
+            guard path[path.count - 1] != target else { return }
+            path[path.count - 1] = target
+        } else {
+            guard root != target else { return }
+            root = target
+            openedRoot = isAttached ? target : nil
+        }
+        if isAttached {
+            self.host = activeHost
+            activeHost?.visited(routes, in: id, openingRoute: target)
+        } else {
+            pendingOpen = target
+        }
+    }
+
+    func presentSheet(_ target: Route, on host: AppHost?) {
+        guard over != target else { return }
+        let replacing = over != nil
+        over = target
+        if !isAttached {
+            pendingOpen = target
+        } else if replacing {
+            let activeHost = host ?? self.host
+            self.host = activeHost
+            activeHost?.visited(routes, in: id, openingRoute: target)
+        }
+    }
+
+    func dismissOver(on host: AppHost?) {
+        let activeHost = host ?? self.host
+        let dismissed = over
         over = nil
-        nested?.leave(from: host ?? self.host)
+        if let dismissed, pendingOpen == dismissed {
+            pendingOpen = nil
+        }
+        nested?.leave(from: activeHost)
         nested = nil
-        (host ?? self.host)?.visited([], in: id)
+        if isAttached {
+            self.host = activeHost
+            activeHost?.visited(routes, in: id, opening: false)
+        }
+    }
+
+    func reset(root next: Route?, on host: AppHost?) {
+        let activeHost = host ?? self.host
+        over = nil
+        nested?.leave(from: activeHost)
+        nested = nil
+        path = []
+        root = next
+        pendingOpen = nil
+        guard isAttached else {
+            openedRoot = nil
+            return
+        }
+        self.host = activeHost
+        if opensRoot, let next {
+            openedRoot = next
+            activeHost?.visited(routes, in: id, openingRoute: next)
+        } else {
+            openedRoot = nil
+            activeHost?.visited(routes, in: id, opening: false)
+        }
+    }
+
+    func leave(from host: AppHost?) {
+        let activeHost = host ?? self.host
+        isAttached = false
+        pendingOpen = nil
+        over = nil
+        nested?.leave(from: activeHost)
+        nested = nil
+        if parent?.nested === self { parent?.nested = nil }
+        parent = nil
+        activeHost?.visited([], in: id, opening: false)
     }
 
     func opens(host: AppHost?) -> Opens {
         Opens(
-            push: { [weak self] target in self?.path.append(target) },
-            sheet: { [weak self] target in self?.over = target },
-            replace: { [weak self] target in
-                guard let self else { return }
-                if !self.path.isEmpty {
-                    self.path[self.path.count - 1] = target
-                } else if self.root != nil {
-                    self.root = target
-                } else {
-                    host?.replace(with: target)
-                }
-            }
+            push: { [weak self] target in self?.push(target) },
+            sheet: { [weak self] target in self?.presentSheet(target, on: host) },
+            replace: { [weak self] target in self?.replace(with: target, on: host) }
         )
     }
 }
@@ -144,7 +267,7 @@ private struct ModalParentStateKey: EnvironmentKey {
     static let defaultValue: ModalRouteState? = nil
 }
 
-private extension EnvironmentValues {
+extension EnvironmentValues {
     var modalParentState: ModalRouteState? {
         get { self[ModalParentStateKey.self] }
         set { self[ModalParentStateKey.self] = newValue }
@@ -177,10 +300,12 @@ struct ModalNavigationStack<Root: View>: View {
     }
 }
 
-/// Shared modal presentation host for `SheetView` and inline `FullScreenCoverView`.
-/// Owns modal `path`, nested `.sheet` presentation, `\.opens` routing, theme
-/// environment, and `AppHost.visited` lifecycle registration.
+/// Shared modal presentation host for `SheetView`, `CoverRouteHost`, and inline
+/// `FullScreenCoverView`. Owns modal `path`, nested `.sheet` presentation,
+/// `\.opens` routing, theme environment, presentation background, and
+/// `AppHost.visited` lifecycle registration.
 struct ModalPresentation<Content: View>: View {
+    let initialRoot: Route?
     let host: AppHost?
     let site: HybridSite?
     let views: Screens
@@ -191,30 +316,34 @@ struct ModalPresentation<Content: View>: View {
 
     init(
         root: Route? = nil,
+        opensRoot: Bool = false,
         host: AppHost?,
         site: HybridSite?,
         views: Screens,
         theme: Theme,
         @ViewBuilder content: @escaping (ModalRouteState, Binding<[Route]>) -> Content
     ) {
+        self.initialRoot = root
         self.host = host
         self.site = site
         self.views = views
         self.theme = theme
-        _state = StateObject(wrappedValue: ModalRouteState(root: root))
+        _state = StateObject(wrappedValue: ModalRouteState(root: root, opensRoot: opensRoot))
         self.content = content
     }
 
     var body: some View {
         content(state, $state.path)
+            .presentationBackground(theme.page.map(AnyShapeStyle.init) ?? AnyShapeStyle(.background))
+            .reportAppliedPresentationBackground(theme.page)
             .tint(theme.tint)
             .environment(\.theme, theme)
             .environment(\.opens, state.opens(host: host))
-            .environment(\.modalParentState, state)
+            .environment(\.modalParentState, nil)
             #if DEBUG
             .developmentTrouble(host)
             #endif
-            .sheet(isPresented: Binding(get: { state.over != nil }, set: { if !$0 { state.over = nil } })) {
+            .sheet(isPresented: Binding(get: { state.over != nil }, set: { if !$0 { state.dismissOver(on: host) } })) {
                 // Erased, because the view is inside itself.
                 if let over = state.over {
                     AnyView(
@@ -224,6 +353,7 @@ struct ModalPresentation<Content: View>: View {
                 }
             }
             .onAppear { state.attach(to: host, parent: parentState) }
+            .onChange(of: initialRoot) { _, next in state.reset(root: next, on: host) }
             .onChange(of: state.routes) { _, _ in state.update(on: host) }
             .onDisappear { state.leave(from: host) }
     }
@@ -296,52 +426,37 @@ struct InspectorView: View {
     }
 }
 
-@MainActor
-final class CoverRouteTracker: ObservableObject {
-    private(set) var route: Route?
-    private var openedRoute: Route?
-    var id: ObjectIdentifier { ObjectIdentifier(self) }
-
-    func appear(route target: Route, on host: AppHost) {
-        let shouldOpen = openedRoute != target
-        route = target
-        openedRoute = target
-        host.visited([target], in: id, opening: shouldOpen)
-    }
-
-    func change(to target: Route, on host: AppHost) {
-        guard route != target else { return }
-        route = nil
-        host.visited([], in: id, opening: false)
-        route = target
-        openedRoute = target
-        host.visited([target], in: id, opening: true)
-    }
-
-    func disappear(from host: AppHost) {
-        guard route != nil else { return }
-        route = nil
-        host.visited([], in: id)
-    }
-}
-
 struct CoverRouteHost: View {
     let route: Route
     @ObservedObject var host: AppHost
     let theme: Theme
     var close: String? = nil
     var onClose: (@MainActor () -> Void)? = nil
-    @StateObject private var tracker = CoverRouteTracker()
 
     var body: some View {
-        SheetView(route: route, host: host, site: host.site, views: host.views, theme: theme, close: close, onClose: onClose)
-            .id(route)
-            .onAppear { tracker.appear(route: route, on: host) }
-            .onChange(of: route) { _, next in tracker.change(to: next, on: host) }
-            .onDisappear { tracker.disappear(from: host) }
+        SheetView(
+            route: route,
+            host: host,
+            site: host.site,
+            views: host.views,
+            theme: theme,
+            close: close,
+            onClose: onClose,
+            opensRoot: true
+        )
+        .id(route)
     }
 }
 
+/// Hosts an inline `full-screen` cover inside `ModalPresentation`.
+///
+/// Initially renders `node.children` (wrapped in `ModalNavigationStack` unless
+/// the sole child is `split-navigation` or `swift`). When a child triggers
+/// `Opens.replace(target)` with an empty `path` — from either a wrapped or
+/// unwrapped inline cover — `ModalRouteState` sets `state.root = target` rather
+/// than mutating `host.root` behind the still-open cover, and this host swaps
+/// its cover root to `ModalRootContent` while preserving the cover's close
+/// control and modal lifecycle cleanup.
 struct InlineCoverHost: View {
     let node: Node
     let route: Route
@@ -355,35 +470,51 @@ struct InlineCoverHost: View {
     }
 
     var body: some View {
-        ModalPresentation(host: host, site: host.site, views: host.views, theme: theme) { _, path in
-            let bodyContent = Group {
-                if node.children.isEmpty {
-                    EmptyView()
-                } else if FullScreenCoverView.shouldUnwrapChildren(node.children) {
-                    NodeView(node: node.children[0], route: route, host: host)
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(node.keyed) { NodeView(node: $0.node, route: route, host: host) }
-                    }
-                    .padding()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                }
-            }
-            if FullScreenCoverView.wrapsInlineInNavigationStack(node.children) {
-                ModalNavigationStack(
+        ModalPresentation(host: host, site: host.site, views: host.views, theme: theme) { state, path in
+            if let replaced = state.root {
+                ModalRootContent(
+                    route: replaced,
                     path: path,
                     host: host,
                     site: host.site,
                     views: host.views,
                     close: resolvedClose,
                     onClose: onClose
-                ) {
-                    bodyContent
-                }
+                )
             } else {
-                bodyContent
-                    .modifier(CoverCloseOverlay(label: resolvedClose, action: onClose))
+                inlineContent(path: path)
             }
+        }
+    }
+
+    @ViewBuilder private func inlineContent(path: Binding<[Route]>) -> some View {
+        let bodyContent = Group {
+            if node.children.isEmpty {
+                EmptyView()
+            } else if FullScreenCoverView.shouldUnwrapChildren(node.children) {
+                NodeView(node: node.children[0], route: route, host: host)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(node.keyed) { NodeView(node: $0.node, route: route, host: host) }
+                }
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+        }
+        if FullScreenCoverView.wrapsInlineInNavigationStack(node.children) {
+            ModalNavigationStack(
+                path: path,
+                host: host,
+                site: host.site,
+                views: host.views,
+                close: resolvedClose,
+                onClose: onClose
+            ) {
+                bodyContent
+            }
+        } else {
+            bodyContent
+                .modifier(CoverCloseOverlay(label: resolvedClose, action: onClose))
         }
     }
 }

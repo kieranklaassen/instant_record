@@ -12,6 +12,7 @@ struct SheetView: View {
     let theme: Theme
     let close: String?
     let onClose: (@MainActor () -> Void)?
+    let opensRoot: Bool
 
     init(
         route: Route,
@@ -20,7 +21,8 @@ struct SheetView: View {
         views: Screens,
         theme: Theme,
         close: String? = nil,
-        onClose: (@MainActor () -> Void)? = nil
+        onClose: (@MainActor () -> Void)? = nil,
+        opensRoot: Bool = false
     ) {
         self.initialRoute = route
         self.host = host
@@ -29,6 +31,7 @@ struct SheetView: View {
         self.theme = theme
         self.close = FullScreenCoverView.closeLabel(close)
         self.onClose = onClose
+        self.opensRoot = opensRoot
     }
 
     private var resolvedClose: String? {
@@ -53,22 +56,18 @@ struct SheetView: View {
     }
 
     var body: some View {
-        ModalPresentation(root: initialRoute, host: host, site: site, views: views, theme: theme) { state, path in
+        ModalPresentation(root: initialRoute, opensRoot: opensRoot, host: host, site: site, views: views, theme: theme) { state, path in
             let current = state.root ?? initialRoute
-            Group {
-                if current.isScreen, let host {
-                    RubySheet(route: current, host: host, close: resolvedClose, onClose: onClose) {
-                        stack(route: current, path: path)
-                    }
-                } else if current.viewName != nil {
-                    place(current)
-                        .modifier(CoverCloseOverlay(label: resolvedClose, action: onClose))
-                } else {
-                    stack(route: current, path: path)
-                }
-            }
+            ModalRootContent(
+                route: current,
+                path: path,
+                host: host,
+                site: site,
+                views: views,
+                close: resolvedClose,
+                onClose: onClose
+            )
             .modifier(SheetDetents(route: current, host: host))
-            .presentationBackground(theme.page.map(AnyShapeStyle.init) ?? AnyShapeStyle(.background))
         }
     }
 
@@ -118,22 +117,48 @@ struct SheetView: View {
             return true
         }
     }
+}
 
-    private func stack(route: Route, path: Binding<[Route]>) -> some View {
-        ModalNavigationStack(
-            path: path,
-            host: host,
-            site: site,
-            views: views,
-            close: resolvedClose,
-            onClose: onClose
-        ) {
-            place(route)
+/// Shared modal root renderer for `SheetView`, `CoverRouteHost`, and replaced
+/// `InlineCoverHost` roots.
+struct ModalRootContent: View {
+    let route: Route
+    @Binding var path: [Route]
+    let host: AppHost?
+    let site: HybridSite?
+    let views: Screens
+    let close: String?
+    let onClose: (@MainActor () -> Void)?
+
+    var body: some View {
+        if route.isScreen, let host {
+            RubySheet(route: route, host: host, close: close, onClose: onClose) {
+                stack
+            }
+        } else if route.viewName != nil {
+            place
+                .modifier(CoverCloseOverlay(label: close, action: onClose))
+        } else {
+            stack
         }
     }
 
-    private func place(_ route: Route) -> some View {
+    private var stack: some View {
+        ModalNavigationStack(
+            path: $path,
+            host: host,
+            site: site,
+            views: views,
+            close: close,
+            onClose: onClose
+        ) {
+            place
+        }
+    }
+
+    private var place: some View {
         PlaceView(route: route, host: host, site: site, views: views)
+            .id(route)
     }
 }
 
@@ -208,6 +233,7 @@ private struct RubySheet<Stack: View>: View {
                 .modifier(CoverCloseOverlay(label: close, action: onClose))
         } else if SheetView.isBareScreen(host.screens[route]) {
             ScreenView(route: route, host: host, first: false)
+                .id(route)
                 .modifier(CoverCloseOverlay(label: close, action: onClose))
         } else {
             stack()
