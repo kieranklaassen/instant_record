@@ -413,6 +413,7 @@ modifiers:
     replaceDisabled: styled replace-disabled
     rotation3DEffect: styled rotate-3d
     rotationEffect: styled rotate
+    safeAreaBar: safe_area_bar
     safeAreaInset: bottom
     safeAreaPadding: styled safe-area-padding
     saturation: styled saturation
@@ -441,6 +442,7 @@ modifiers:
     searchScopes: styled search-scopes
     searchSuggestions: styled search-suggestions
     searchToolbarBehavior: styled search-toolbar-behavior
+    sectionActions: section_actions
     sectionIndexLabel: styled section-index-label
     selectionDisabled: styled selection-disabled
     sensoryFeedback: styled haptic
@@ -470,7 +472,11 @@ modifiers:
     tabBarMinimizeBehavior: styled tab-bar-minimize-behavior
     tableColumnHeaders: styled table-column-headers
     tableStyle: styled table-style
+    tabViewBottomAccessory: tab_bottom_accessory
     tabViewSearchActivation: styled tab-view-search-activation
+    tabViewSidebarBottomBar: tab_sidebar_bottom_bar
+    tabViewSidebarFooter: tab_sidebar_footer
+    tabViewSidebarHeader: tab_sidebar_header
     tabViewStyle: pages
     task: styled on-task
     textCase: styled case
@@ -541,16 +547,10 @@ modifiers:
     onDropSessionUpdated:
     onHingeChange:
     reorderContainer:
-    safeAreaBar:
     sceneAccessory:
     scrollInputBehavior: "every ScrollInputKind is watchOS- or visionOS-only"
     searchSelection:
-    sectionActions:
-    tabViewBottomAccessory:
     tabViewCustomization:
-    tabViewSidebarBottomBar:
-    tabViewSidebarFooter:
-    tabViewSidebarHeader:
     textRenderer:
     toolbarOverflowMenu:
   internal:

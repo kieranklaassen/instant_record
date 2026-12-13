@@ -1140,4 +1140,58 @@ class NativeScreenTest < ActiveSupport::TestCase
     fresh.on_pull("refresh")
     assert_equal "gesture ", fresh.props["with"][0, 8]
   end
+
+  test "section_actions, safe_area_bar, and tab chrome build their nodes cleanly" do
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        navigation title: "Chrome" do
+          list do
+            section "Open" do
+              section_actions do
+                button "Mark Read", action: "mark_read"
+              end
+              section_actions
+              row(id: "r1") { text "Item" }
+            end
+          end
+          safe_area_bar { text "Default" }
+          safe_area_bar(edge: "top", alignment: "leading", spacing: "12") { text "Banner" }
+          safe_area_bar(edge: "trailing", alignment: "bottom")
+        end
+        tab_view "tab" do
+          tab_sidebar_header { text "Mailboxes" }
+          tab_sidebar_footer { text "Synced" }
+          tab_sidebar_bottom_bar { button "Settings", action: "settings" }
+          tab_bottom_accessory { text "Now Playing" }
+          tab_sidebar_header
+          tab("Inbox", value: "inbox", image: "inbox") { text "Inbox" }
+        end
+      end
+    end
+
+    nav, tabs = screen.new.render.children
+    list_node, default_bar, top_bar, empty_bar = nav.children
+    section = list_node.children.sole
+    actions, empty_actions, row_node = section.children
+
+    assert_equal ["section-actions", {}, ["button"]], [actions.kind, actions.props, actions.children.map(&:kind)]
+    assert_equal ["section-actions", {}, []], [empty_actions.kind, empty_actions.props, empty_actions.children]
+    assert_equal "r1", row_node.id
+
+    assert_equal ["safe-area-bar", { "edge" => "bottom", "alignment" => "center" }, ["Default"]],
+                 [default_bar.kind, default_bar.props, default_bar.children.map(&:text)]
+    assert_equal ["safe-area-bar", { "edge" => "top", "alignment" => "leading", "spacing" => "12" }, ["Banner"]],
+                 [top_bar.kind, top_bar.props, top_bar.children.map(&:text)]
+    assert_equal ["safe-area-bar", { "edge" => "trailing", "alignment" => "bottom" }, []],
+                 [empty_bar.kind, empty_bar.props, empty_bar.children]
+
+    header, footer, bottom_bar, accessory, empty_header, inbox_tab = tabs.children
+    assert_equal %w[tab-sidebar-header tab-sidebar-footer tab-sidebar-bottom-bar tab-bottom-accessory tab-sidebar-header tab],
+                 [header, footer, bottom_bar, accessory, empty_header, inbox_tab].map(&:kind)
+    assert_equal ["Mailboxes"], header.children.map(&:text)
+    assert_equal ["Synced"], footer.children.map(&:text)
+    assert_equal ["Settings"], bottom_bar.children.map(&:text)
+    assert_equal ["Now Playing"], accessory.children.map(&:text)
+    assert_empty empty_header.children
+  end
 end

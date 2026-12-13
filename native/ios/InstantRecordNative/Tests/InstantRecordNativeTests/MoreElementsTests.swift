@@ -439,6 +439,20 @@ final class MoreElementsTests: XCTestCase {
             node("outline"),
             node("outline-branch", text: "Standalone Leaf"),
             node("outline-branch", text: "Standalone Icon Leaf", props: ["image": "folder"]),
+            node("section-actions", children: [node("button", text: "Clear", action: "clear")]),
+            node("safe-area-bar", props: ["edge": "bottom", "alignment": "center", "spacing": "8"], children: [
+                node("text", text: "Summary"),
+                node("button", text: "Go", action: "go"),
+            ]),
+            node("safe-area-bar", props: ["edge": "trailing", "alignment": "top"], children: [
+                node("text", text: "Rail"),
+                node("text", text: "Item"),
+            ]),
+            node("safe-area-bar", props: ["edge": "top"], children: [node("text", text: "Single")]),
+            node("tab-sidebar-header", children: [node("text", text: "Workspace")]),
+            node("tab-sidebar-footer", children: [node("text", text: "Status"), node("text", text: "Online")]),
+            node("tab-sidebar-bottom-bar", children: [node("button", text: "Settings", action: "settings")]),
+            node("tab-bottom-accessory", children: [node("text", text: "Playing"), node("button", text: "Pause", action: "pause")]),
             node("unknown-more"),
         ]
 

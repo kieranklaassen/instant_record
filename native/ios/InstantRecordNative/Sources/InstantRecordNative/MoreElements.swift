@@ -6,7 +6,8 @@ import SwiftUI
 struct MoreElementView: View {
     static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "alert", "popover", "full-screen", "inspector", "inspector-content", "empty", "group", "labeled", "web-link", "layers",
                                      "shape", "gradient", "mesh", "canvas", "path", "clock", "table", "days", "paste", "reorder", "split", "split-navigation", "split-sidebar", "split-content", "split-detail", "fit", "controls", "form",
-                                     "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit", "rename", "outline", "outline-branch"]
+                                     "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit", "rename", "outline", "outline-branch",
+                                     "section-actions", "safe-area-bar", "tab-sidebar-header", "tab-sidebar-footer", "tab-sidebar-bottom-bar", "tab-bottom-accessory"]
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
@@ -122,6 +123,10 @@ struct MoreElementView: View {
             } else {
                 Label(node.text, systemImage: Icons.symbol(node.prop("image")))
             }
+        case "section-actions": children
+        case "safe-area-bar": safeAreaBarContent
+        case "tab-sidebar-header", "tab-sidebar-footer": verticalChromeContent
+        case "tab-sidebar-bottom-bar", "tab-bottom-accessory": horizontalChromeContent
         default: EmptyView()
         }
     }
@@ -148,6 +153,38 @@ struct MoreElementView: View {
             NodeView(node: only, route: route, host: host)
         } else {
             VStack(alignment: .leading, spacing: 8) { children }
+        }
+    }
+
+    @ViewBuilder private var safeAreaBarContent: some View {
+        if node.children.isEmpty {
+            EmptyView()
+        } else if node.children.count == 1, let only = node.children.first {
+            NodeView(node: only, route: route, host: host)
+        } else if SafeAreaBarSpec.isHorizontalEdge(node.prop("edge")) {
+            VStack(alignment: .center, spacing: 10) { children }
+        } else {
+            HStack(alignment: .center, spacing: 10) { children }
+        }
+    }
+
+    @ViewBuilder private var verticalChromeContent: some View {
+        if node.children.isEmpty {
+            EmptyView()
+        } else if node.children.count == 1, let only = node.children.first {
+            NodeView(node: only, route: route, host: host)
+        } else {
+            VStack(alignment: .leading, spacing: 8) { children }
+        }
+    }
+
+    @ViewBuilder private var horizontalChromeContent: some View {
+        if node.children.isEmpty {
+            EmptyView()
+        } else if node.children.count == 1, let only = node.children.first {
+            NodeView(node: only, route: route, host: host)
+        } else {
+            HStack(alignment: .center, spacing: 10) { children }
         }
     }
 
@@ -546,12 +583,12 @@ struct SplitNavigation: View {
 
     nonisolated static func isRoot(_ screen: Node?) -> Bool {
         guard let screen else { return false }
-        let content = screen.children.filter { $0.kind != "toolbar" && $0.kind != "bottom" && $0.kind != "search-bar" }
+        let content = screen.children.filter { $0.kind != "toolbar" && $0.kind != "bottom" && $0.kind != "search-bar" && $0.kind != "safe-area-bar" }
         guard content.count == 1 else { return false }
         let first = content[0]
         if first.kind == "split-navigation" { return true }
         if first.kind == "navigation" {
-            let inner = first.children.filter { $0.kind != "toolbar" && $0.kind != "bottom" && $0.kind != "search-bar" }
+            let inner = first.children.filter { $0.kind != "toolbar" && $0.kind != "bottom" && $0.kind != "search-bar" && $0.kind != "safe-area-bar" }
             return inner.count == 1 && inner[0].kind == "split-navigation"
         }
         return false

@@ -127,6 +127,13 @@ module InstantRecord
         inside(add("section", title)) { yield }
       end
 
+      # Actions shown beside a section's header on iOS 18+ / macOS 15+.
+      def section_actions
+        node = add("section-actions")
+        inside(node) { yield } if block_given?
+        node
+      end
+
       # One line of a list. `id` is the record it shows, which is how the list
       # keeps its place when it is drawn again. `link` names the screen a tap
       # opens over this one ("thread"), or a SwiftUI view ("swift:MapView") or
@@ -307,6 +314,20 @@ module InstantRecord
         inside(add("bottom")) { yield }
       end
 
+      # A bar inset along an edge of the screen (`edge:` is "top", "bottom",
+      # "leading" or "trailing"; `alignment:` is "leading", "center" or
+      # "trailing" for vertical edges, and "top", "center" or "bottom" for
+      # horizontal edges; `spacing:` is points). Uses `.safeAreaBar` on
+      # iOS 26+ / macOS 26+ and falls back to `.safeAreaInset` before.
+      def safe_area_bar(edge: "bottom", alignment: "center", spacing: "")
+        node = add("safe-area-bar")
+        node.set("edge", edge)
+        node.set("alignment", alignment)
+        node.set("spacing", spacing)
+        inside(node) { yield } if block_given?
+        node
+      end
+
       # The system's tab bar, under the whole app. Each `tab` is drawn in a
       # navigation stack of its own, so what a row opens is pushed in that tab
       # and stays there when another is chosen. `name` is the local value that
@@ -326,6 +347,34 @@ module InstantRecord
         node.set("value", value)
         node.set("image", image)
         inside(node) { yield }
+      end
+
+      # Content shown at the top of a sidebar-style `tab_view` on iOS 18+ / macOS 15+.
+      def tab_sidebar_header
+        node = add("tab-sidebar-header")
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # Content shown at the end of a sidebar-style `tab_view` on iOS 18+ / macOS 15+.
+      def tab_sidebar_footer
+        node = add("tab-sidebar-footer")
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # Content pinned at the bottom of a sidebar-style `tab_view` on iOS 18+ / macOS 15+.
+      def tab_sidebar_bottom_bar
+        node = add("tab-sidebar-bottom-bar")
+        inside(node) { yield } if block_given?
+        node
+      end
+
+      # Accessory view shown above the tab bar inside `tab_view` on iOS 26+.
+      def tab_bottom_accessory
+        node = add("tab-bottom-accessory")
+        inside(node) { yield } if block_given?
+        node
       end
 
       # A box to type in. `label` is what it shows while empty and what it is

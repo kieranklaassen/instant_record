@@ -6,8 +6,8 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 69 | 345 | 15 | from Ruby or a page now |
-| view | 9 | 38 | 31 | write it in SwiftUI and register the view |
+| covered | 69 | 351 | 15 | from Ruby or a page now |
+| view | 9 | 32 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
@@ -362,6 +362,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `replaceDisabled` | `styled replace-disabled` |
 | `rotation3DEffect` | `styled rotate-3d` |
 | `rotationEffect` | `styled rotate` |
+| `safeAreaBar` | `safe_area_bar` |
 | `safeAreaInset` | `bottom` |
 | `safeAreaPadding` | `styled safe-area-padding` |
 | `saturation` | `styled saturation` |
@@ -390,6 +391,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `searchScopes` | `styled search-scopes` |
 | `searchSuggestions` | `styled search-suggestions` |
 | `searchToolbarBehavior` | `styled search-toolbar-behavior` |
+| `sectionActions` | `section_actions` |
 | `sectionIndexLabel` | `styled section-index-label` |
 | `selectionDisabled` | `styled selection-disabled` |
 | `sensoryFeedback` | `styled haptic` |
@@ -419,7 +421,11 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `tabBarMinimizeBehavior` | `styled tab-bar-minimize-behavior` |
 | `tableColumnHeaders` | `styled table-column-headers` |
 | `tableStyle` | `styled table-style` |
+| `tabViewBottomAccessory` | `tab_bottom_accessory` |
 | `tabViewSearchActivation` | `styled tab-view-search-activation` |
+| `tabViewSidebarBottomBar` | `tab_sidebar_bottom_bar` |
+| `tabViewSidebarFooter` | `tab_sidebar_footer` |
+| `tabViewSidebarHeader` | `tab_sidebar_header` |
 | `tabViewStyle` | `pages` |
 | `task` | `styled on-task` |
 | `textCase` | `styled case` |
@@ -471,7 +477,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `environment` | `styled scheme` sets the colour scheme, and nothing else can be set from Ruby |
 | `scrollInputBehavior` | every ScrollInputKind is watchOS- or visionOS-only |
 
-`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityRepresentation`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `contentToolbar`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `highPriorityGesture`, `layerEffect`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `safeAreaBar`, `sceneAccessory`, `searchSelection`, `sectionActions`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `textRenderer`, `toolbarOverflowMenu`
+`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityRepresentation`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `contentToolbar`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `highPriorityGesture`, `layerEffect`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `searchSelection`, `tabViewCustomization`, `textRenderer`, `toolbarOverflowMenu`
 
 ### Modifiers: internal
 

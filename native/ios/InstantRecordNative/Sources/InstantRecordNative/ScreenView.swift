@@ -326,7 +326,7 @@ private struct OtherNodeView: View {
         switch node.kind {
         case "screen", "navigation": PageNodeView(node: node, context: context.plain)
         case "list": list
-        case "section": section
+        case "section": SectionNodeView(node: node, context: context)
         case "button": ButtonNodeView(node: node, context: context)
         case "item": ItemNodeView(node: node, context: context.plain)
         case "field": FieldNodeView(node: node, route: route, host: host, renderTheme: context.renderTheme)
@@ -354,14 +354,6 @@ private struct OtherNodeView: View {
             rows.refreshable { await host.refresh() }
         } else {
             rows
-        }
-    }
-
-    @ViewBuilder private var section: some View {
-        if node.text.isEmpty {
-            Section { ListChildrenView(nodes: node.children, context: context.plain) }
-        } else {
-            Section(node.text) { ListChildrenView(nodes: node.children, context: context.plain) }
         }
     }
 
@@ -396,11 +388,14 @@ struct PageNodeView: View {
     #endif
 
     @ViewBuilder var body: some View {
-        let content = node.keyed.filter { $0.node.kind != "toolbar" && $0.node.kind != "bottom" && $0.node.kind != "search-bar" }
+        let content = node.keyed.filter {
+            $0.node.kind != "toolbar" && $0.node.kind != "bottom" && $0.node.kind != "search-bar" && $0.node.kind != "safe-area-bar"
+        }
         let controls = node.children(of: "toolbar").flatMap(\.children)
         let leading = Node.keyed(controls.filter { $0.prop("position") == "leading" })
         let trailing = Node.keyed(controls.filter { $0.prop("position") != "leading" })
         let under = node.children(of: "bottom").flatMap(\.children)
+        let safeAreaBars = node.children(of: "safe-area-bar").filter { !$0.children.isEmpty }
         let searchBar = node.children(of: "search-bar").last
         let page = Group {
             if content.allSatisfy({ Self.isFullBleed($0.node) }) {
@@ -422,6 +417,7 @@ struct PageNodeView: View {
                 BottomBarView(under: under, host: context.host, context: context)
             }
         }
+        .modifier(SafeAreaBarsModifier(bars: safeAreaBars, context: context))
         // `.searchable` has no off switch in SwiftUI, so attach it only when the
         // page carries a `search-bar` node (page-level `with` modifiers belong on
         // the surrounding `navigation` node, not on `search-bar`).

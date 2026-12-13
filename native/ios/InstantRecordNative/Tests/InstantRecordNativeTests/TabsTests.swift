@@ -166,9 +166,9 @@ final class TabsTests: XCTestCase {
     }
 
     @MainActor
-    private func hostWindow<V: View>(_ view: V) -> (window: NSWindow, hosting: NSHostingView<V>) {
+    private func hostWindow<V: View>(_ view: V, width: CGFloat = 390, height: CGFloat = 700) -> (window: NSWindow, hosting: NSHostingView<V>) {
         let hosting = NSHostingView(rootView: view)
-        hosting.frame = NSRect(x: 0, y: 0, width: 390, height: 700)
+        hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
         let window = NSWindow(
             contentRect: hosting.frame,
             styleMask: [.titled],
@@ -467,6 +467,234 @@ final class TabsTests: XCTestCase {
         XCTAssertNotNil(host.screens[thread2], "surviving second tab's pushed route must remain tracked")
         XCTAssertFalse(engine.calls.contains("render thread id=1"), "engine should stop rendering evicted leading tab route: \(engine.calls)")
         XCTAssertTrue(engine.calls.contains("render thread id=2"), "engine should keep rendering surviving second tab route: \(engine.calls)")
+    }
+    #endif
+
+    func testTabChromeExtractFindsNonEmptySlotsAndIgnoresEmptyOrMissingOnes() {
+        let emptyTabs = makeNode("tabs", props: ["name": "tab"], children: [
+            makeNode("tab-sidebar-header"),
+            makeNode("tab-sidebar-footer"),
+            makeNode("tab-sidebar-bottom-bar"),
+            makeNode("tab-bottom-accessory"),
+            makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
+        ])
+        let emptyChrome = TabChrome.extract(from: emptyTabs)
+        XCTAssertNil(emptyChrome.sidebarHeader)
+        XCTAssertNil(emptyChrome.sidebarFooter)
+        XCTAssertNil(emptyChrome.sidebarBottomBar)
+        XCTAssertNil(emptyChrome.bottomAccessory)
+
+        let firstHeader = makeNode("tab-sidebar-header", children: [makeNode("text", text: "Old")])
+        let finalHeader = makeNode("tab-sidebar-header", children: [makeNode("text", text: "Workspace")])
+        let footer = makeNode("tab-sidebar-footer", children: [makeNode("text", text: "Synced")])
+        let bottomBar = makeNode("tab-sidebar-bottom-bar", children: [makeNode("text", text: "Settings")])
+        let accessory = makeNode("tab-bottom-accessory", children: [makeNode("text", text: "Now Playing")])
+        let trailingEmptyHeader = makeNode("tab-sidebar-header")
+
+        let populated = makeNode("tabs", props: ["name": "tab"], children: [
+            firstHeader,
+            finalHeader,
+            trailingEmptyHeader,
+            footer,
+            bottomBar,
+            accessory,
+            makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
+        ])
+        let chrome = TabChrome.extract(from: populated)
+        XCTAssertEqual(chrome.sidebarHeader, finalHeader)
+        XCTAssertEqual(chrome.sidebarFooter, footer)
+        XCTAssertEqual(chrome.sidebarBottomBar, bottomBar)
+        XCTAssertEqual(chrome.bottomAccessory, accessory)
+    }
+
+    #if os(macOS)
+    private final class TabStateBox {
+        var tokens: [UUID] = []
+        var opens: Opens?
+    }
+
+    private struct StatefulTabProbe: View {
+        @State private var token = UUID()
+        @Environment(\.opens) private var opens
+        let box: TabStateBox
+
+        var body: some View {
+            let _ = record()
+            Color.clear
+                .frame(width: 10, height: 10)
+                .onAppear { box.opens = opens }
+                .task { box.opens = opens }
+        }
+
+        private func record() {
+            if box.tokens.last != token {
+                box.tokens.append(token)
+            }
+        }
+    }
+
+    @MainActor
+    func testRootTabsRendersWithSidebarChromeAndBottomAccessoryWithoutBreakingTabSelection() throws {
+        let engine = TabsEngine()
+        var headerDraws = 0
+        var footerDraws = 0
+        var bottomBarDraws = 0
+        var views = Screens()
+        views.register("SidebarHeaderProbe") { _, _ -> Text in
+            headerDraws += 1
+            return Text("Mailboxes")
+        }
+        views.register("SidebarFooterProbe") { _, _ -> Text in
+            footerDraws += 1
+            return Text("Up to date")
+        }
+        views.register("SidebarBottomBarProbe") { _, _ -> Text in
+            bottomBarDraws += 1
+            return Text("Account")
+        }
+
+        let json = Self.jsonNode("screen", props: ["local": "tab inbox"], [
+            Self.jsonNode("tabs", props: ["name": "tab"], [
+                Self.jsonNode("tab-sidebar-header", [Self.jsonNode("swift", text: "SidebarHeaderProbe")]),
+                Self.jsonNode("tab-sidebar-footer", [Self.jsonNode("swift", text: "SidebarFooterProbe")]),
+                Self.jsonNode("tab-sidebar-bottom-bar", [Self.jsonNode("swift", text: "SidebarBottomBarProbe")]),
+                Self.jsonNode("tab-bottom-accessory", [Self.jsonNode("text", text: "Now Playing")]),
+                Self.jsonNode("tab", text: "Inbox", props: ["value": "inbox", "image": "inbox"], [
+                    Self.jsonNode("navigation", props: ["title": "Inbox"], [Self.jsonNode("text", text: "Inbox body")]),
+                ]),
+                Self.jsonNode("tab", text: "Sent", props: ["value": "sent", "image": "paperplane"], [
+                    Self.jsonNode("navigation", props: ["title": "Sent"], [Self.jsonNode("text", text: "Sent body")]),
+                ]),
+            ]),
+        ])
+        engine.serve("home", json: json)
+        let host = makeHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+        pump(host, rounds: 2)
+
+        let screen = try XCTUnwrap(host.screens[host.root])
+        let tabs = try XCTUnwrap(RootTabs.of(screen))
+        XCTAssertEqual(["Inbox", "Sent"], tabs.children(of: "tab").map(\.text))
+
+        let (window, hosting) = hostWindow(AppView(host: host), width: 900, height: 700)
+        defer { window.orderOut(nil) }
+        pump(host, rounds: 5)
+        XCTAssertGreaterThan(hosting.fittingSize.width, 0)
+        XCTAssertGreaterThan(headerDraws, 0, "sidebarAdaptable TabView must render tabViewSidebarHeader at runtime")
+        XCTAssertGreaterThan(footerDraws, 0, "sidebarAdaptable TabView must render tabViewSidebarFooter at runtime")
+        XCTAssertGreaterThan(bottomBarDraws, 0, "sidebarAdaptable TabView must render tabViewSidebarBottomBar at runtime")
+
+        host.write("sent", to: "tab", on: host.root, moving: false)
+        pump(host, rounds: 2)
+        XCTAssertEqual("sent", host.local("tab", on: host.root))
+    }
+
+    @MainActor
+    func testTogglingTabChromePreservesTabViewIdentityStackPathAndVisitedRoutes() throws {
+        func screenJSON(withChrome: Bool) -> String {
+            var children: [String] = []
+            if withChrome {
+                children += [
+                    Self.jsonNode("tab-sidebar-header", [Self.jsonNode("text", text: "Mailboxes")]),
+                    Self.jsonNode("tab-sidebar-footer", [Self.jsonNode("text", text: "Up to date")]),
+                    Self.jsonNode("tab-sidebar-bottom-bar", [Self.jsonNode("text", text: "Account")]),
+                    Self.jsonNode("tab-bottom-accessory", [Self.jsonNode("text", text: "Now Playing")]),
+                ]
+            }
+            children += [
+                Self.jsonNode("tab", text: "Inbox", props: ["value": "inbox", "image": "inbox"], [
+                    Self.jsonNode("navigation", props: ["title": "Inbox"], [Self.jsonNode("swift", text: "InboxStateProbe")]),
+                ]),
+                Self.jsonNode("tab", text: "Sent", props: ["value": "sent", "image": "paperplane"], [
+                    Self.jsonNode("navigation", props: ["title": "Sent"], [Self.jsonNode("text", text: "Sent body")]),
+                ]),
+            ]
+            return Self.jsonNode("screen", props: ["local": "tab inbox"], [
+                Self.jsonNode("tabs", props: ["name": "tab"], children),
+            ])
+        }
+
+        let engine = TabsEngine()
+        engine.serve("home", json: screenJSON(withChrome: false))
+        engine.serve("other", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Other"], [Self.jsonNode("text", text: "Plain screen")]),
+        ]))
+
+        let inboxBox = TabStateBox()
+        var views = Screens()
+        views.register("InboxStateProbe") { _, _ in StatefulTabProbe(box: inboxBox) }
+
+        let host = makeHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+        pump(host, rounds: 2)
+
+        let (window, _) = hostWindow(AppView(host: host), width: 900, height: 700)
+        defer { window.orderOut(nil) }
+        pump(host, rounds: 5)
+
+        let settledTokens = inboxBox.tokens
+        XCTAssertFalse(settledTokens.isEmpty, "tab probe should mount")
+        let initialOpens = try XCTUnwrap(inboxBox.opens, "tab probe should expose Opens")
+
+        let thread1 = Route("thread", ["id": "1"])
+        try XCTUnwrap(initialOpens.push)(thread1)
+        pump(host, rounds: 5)
+        XCTAssertEqual(inboxBox.tokens, settledTokens, "pushing a route must keep TabStack identity stable")
+        XCTAssertNotNil(host.screens[thread1], "initial pushed route must be tracked")
+
+        // Toggle chrome slots from absent to populated.
+        engine.serve("home", json: screenJSON(withChrome: true))
+        host.perform("reload", on: host.root)
+        pump(host, rounds: 8)
+
+        XCTAssertEqual(inboxBox.tokens, settledTokens, "enabling tab chrome must preserve TabView/TabStack identity")
+        XCTAssertNotNil(host.screens[thread1], "pushed route must stay tracked after enabling tab chrome")
+
+        // Push a second route onto the same TabStack: if TabStack's path had reset to [],
+        // recording [thread2] would evict thread1 instead of keeping [thread1, thread2].
+        let thread2 = Route("thread", ["id": "2"])
+        try XCTUnwrap(inboxBox.opens?.push)(thread2)
+        pump(host, rounds: 5)
+        XCTAssertNotNil(host.screens[thread1], "TabStack path must still contain thread1 after chrome appeared")
+        XCTAssertNotNil(host.screens[thread2], "new push must append onto surviving TabStack path")
+
+        // Toggle chrome slots back from populated to absent.
+        engine.serve("home", json: screenJSON(withChrome: false))
+        host.perform("reload", on: host.root)
+        pump(host, rounds: 8)
+
+        XCTAssertEqual(inboxBox.tokens, settledTokens, "removing tab chrome must preserve TabView/TabStack identity")
+
+        let thread3 = Route("thread", ["id": "3"])
+        try XCTUnwrap(inboxBox.opens?.push)(thread3)
+        pump(host, rounds: 5)
+
+        engine.calls = []
+        host.perform("ping", on: host.root)
+        pump(host, rounds: 4)
+
+        XCTAssertNotNil(host.screens[thread1])
+        XCTAssertNotNil(host.screens[thread2])
+        XCTAssertNotNil(host.screens[thread3])
+        XCTAssertTrue(engine.calls.contains("render thread id=1"), "\(engine.calls)")
+        XCTAssertTrue(engine.calls.contains("render thread id=2"), "\(engine.calls)")
+        XCTAssertTrue(engine.calls.contains("render thread id=3"), "\(engine.calls)")
+
+        // Leaving RootTabs must evict all pushed routes cleanly with no orphaned TabTokens entries.
+        host.replace(with: Route("other"))
+        pump(host, rounds: 8)
+        engine.calls = []
+        host.perform("ping", on: host.root)
+        pump(host, rounds: 4)
+
+        XCTAssertNil(host.screens[thread1])
+        XCTAssertNil(host.screens[thread2])
+        XCTAssertNil(host.screens[thread3])
+        XCTAssertFalse(engine.calls.contains("render thread id=1"), "\(engine.calls)")
+        XCTAssertFalse(engine.calls.contains("render thread id=2"), "\(engine.calls)")
+        XCTAssertFalse(engine.calls.contains("render thread id=3"), "\(engine.calls)")
     }
     #endif
 }

@@ -13,6 +13,7 @@ struct RootTabs: View {
         let route = host.root
         let items = Self.keyed(tabs.children(of: "tab"))
         let keys = items.map(\.key)
+        let chrome = TabChrome.extract(from: tabs)
         TabView(selection: Binding(get: { host.local(name, on: route) }, set: { host.write($0, to: name, on: route, moving: false) })) {
             ForEach(items) { keyed in
                 TabStack(tab: keyed.node, host: host, token: tokens.entry(for: keyed.key), shown: host.local(name, on: route) == keyed.node.prop("value"))
@@ -20,6 +21,11 @@ struct RootTabs: View {
                     .tag(keyed.node.prop("value"))
             }
         }
+        .modifier(SidebarAdaptableTabs())
+        .modifier(TabSidebarHeaderModifier(node: chrome.sidebarHeader, route: route, host: host))
+        .modifier(TabSidebarFooterModifier(node: chrome.sidebarFooter, route: route, host: host))
+        .modifier(TabSidebarBottomBarModifier(node: chrome.sidebarBottomBar, route: route, host: host))
+        .modifier(TabBottomAccessoryModifier(node: chrome.bottomAccessory, route: route, host: host))
         .modifier(MinimizedBar())
         .onAppear { tokens.restore(to: host) }
         .onChange(of: keys) { _, now in tokens.prune(keeping: Set(now), from: host) }
@@ -139,6 +145,118 @@ private struct MinimizedBar: ViewModifier {
         #if os(iOS)
         if #available(iOS 26.0, *) {
             content.tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+/// Tabs that adapt into a sidebar where the platform has room for one, keeping
+/// sidebar chrome slots reachable without changing `TabView` identity.
+private struct SidebarAdaptableTabs: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18, macOS 15, *) {
+            content.tabViewStyle(.sidebarAdaptable)
+        } else {
+            content
+        }
+    }
+}
+
+/// Optional sidebar chrome and bottom accessory slots attached to a `tab_view`.
+struct TabChrome: Equatable, Sendable {
+    let sidebarHeader: Node?
+    let sidebarFooter: Node?
+    let sidebarBottomBar: Node?
+    let bottomAccessory: Node?
+
+    nonisolated static func extract(from tabs: Node) -> TabChrome {
+        func slot(_ kind: String) -> Node? {
+            tabs.children(of: kind).last(where: { !$0.children.isEmpty })
+        }
+        return TabChrome(
+            sidebarHeader: slot("tab-sidebar-header"),
+            sidebarFooter: slot("tab-sidebar-footer"),
+            sidebarBottomBar: slot("tab-sidebar-bottom-bar"),
+            bottomAccessory: slot("tab-bottom-accessory")
+        )
+    }
+}
+
+private struct TabSidebarHeaderModifier: ViewModifier {
+    let node: Node?
+    let route: Route
+    let host: AppHost
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 18, macOS 15, *) {
+            content.tabViewSidebarHeader {
+                if let node {
+                    NodeView(node: node, route: route, host: host)
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private struct TabSidebarFooterModifier: ViewModifier {
+    let node: Node?
+    let route: Route
+    let host: AppHost
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 18, macOS 15, *) {
+            content.tabViewSidebarFooter {
+                if let node {
+                    NodeView(node: node, route: route, host: host)
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private struct TabSidebarBottomBarModifier: ViewModifier {
+    let node: Node?
+    let route: Route
+    let host: AppHost
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 18, macOS 15, *) {
+            content.tabViewSidebarBottomBar {
+                if let node {
+                    NodeView(node: node, route: route, host: host)
+                }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private struct TabBottomAccessoryModifier: ViewModifier {
+    let node: Node?
+    let route: Route
+    let host: AppHost
+
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(iOS)
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: node != nil) {
+                if let node {
+                    NodeView(node: node, route: route, host: host)
+                }
+            }
+        } else if #available(iOS 26, *), let node {
+            content.tabViewBottomAccessory {
+                NodeView(node: node, route: route, host: host)
+            }
         } else {
             content
         }
