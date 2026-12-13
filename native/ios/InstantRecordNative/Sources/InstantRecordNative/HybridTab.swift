@@ -21,6 +21,12 @@ public final class HybridTab: NSObject, ObservableObject {
     /// The native places this page opened over itself, oldest first.
     @Published var path: [Route] = []
     @Published var sheet: Route?
+    struct PendingReplace: Equatable {
+        let id = UUID()
+        let route: Route
+    }
+    @Published var pendingReplace: PendingReplace?
+    var forwardsReplace = false
 
     public let web: WKWebView
     private let site: HybridSite
@@ -124,9 +130,15 @@ public final class HybridTab: NSObject, ObservableObject {
         guard let url = URL(string: href, relativeTo: web.url ?? server)?.absoluteURL else { return }
         if let place = site.place(at: url) {
             if place.sheet {
-                sheet = place.route
-            } else if replace, !path.isEmpty {
-                path[path.count - 1] = place.route
+                if sheet != place.route { sheet = place.route }
+            } else if replace {
+                if !path.isEmpty {
+                    if path[path.count - 1] != place.route { path[path.count - 1] = place.route }
+                } else if forwardsReplace {
+                    pendingReplace = PendingReplace(route: place.route)
+                } else {
+                    path.append(place.route)
+                }
             } else {
                 path.append(place.route)
             }
@@ -241,24 +253,24 @@ public final class HybridTab: NSObject, ObservableObject {
     /// The database under a page that shares it is another file.
     func databaseReplaced() {
         guard site.local?.shares == true else { return }
-        reloadLocal(fenceAll: false)
+        reloadLocal()
     }
 
     /// What is on show is another account's.
     func accountChanged() {
         path = []
         sheet = nil
-        site.app?.visited([], in: ObjectIdentifier(self))
+        pendingReplace = nil
+        site.activeApp?.visited([], in: ObjectIdentifier(self))
         signals = nil
         toast = nil
         sharing = nil
         canGoBack = false
         forms.removeAllObjects()
-        reloadLocal(fenceAll: true)
-        if failure != nil { failure = nil }
+        reloadForAccountChange()
     }
 
-    private func reloadLocal(fenceAll: Bool) {
+    private func reloadLocal() {
         let hadPending = pendingNavigation != nil
         if hasCommittedScheme(LocalPages.scheme), failure == nil {
             let current = web.url
@@ -272,10 +284,7 @@ public final class HybridTab: NSObject, ObservableObject {
         }
         let localTarget = asked?.scheme == LocalPages.scheme ? asked : (web.url?.scheme == LocalPages.scheme ? web.url : nil)
         let pendingStart = !isCommitted && started && site.local != nil && (hadPending || asked == nil)
-        guard localTarget != nil || pendingStart else {
-            if fenceAll { beginNavigation() }
-            return
-        }
+        guard localTarget != nil || pendingStart else { return }
         beginNavigation(stopLoading: true)
         failure = nil
         if let localTarget {
@@ -283,6 +292,39 @@ public final class HybridTab: NSObject, ObservableObject {
             asked = localTarget
             provisionalNavigation = web.load(URLRequest(url: localTarget))
         } else {
+            go(start)
+        }
+    }
+
+    private func reloadForAccountChange() {
+        let hadPending = pendingNavigation != nil
+        if isCommitted, failure == nil, let current = web.url, site.owns(current) {
+            beginNavigation()
+            committedURL = nil
+            asked = current
+            if let navigation = web.reload() {
+                provisionalNavigation = navigation
+            } else {
+                provisionalNavigation = web.load(URLRequest(url: current))
+            }
+            return
+        }
+        let target: URL? = if let asked, site.owns(asked) {
+            asked
+        } else if let current = web.url, site.owns(current) {
+            current
+        } else {
+            nil
+        }
+        let pendingStart = !isCommitted && started && (hadPending || asked == nil)
+        beginNavigation(stopLoading: true)
+        committedURL = nil
+        provisionalNavigation = nil
+        failure = nil
+        if let target {
+            asked = target
+            provisionalNavigation = web.load(URLRequest(url: target))
+        } else if pendingStart {
             go(start)
         }
     }
@@ -350,7 +392,7 @@ public final class HybridTab: NSObject, ObservableObject {
     }
 
     fileprivate func answer(_ message: WKScriptMessage) async -> (Any?, String?) {
-        guard trusts(message), let body = message.body as? [String: Any], let name = body["name"] as? String else { return (nil, "Not allowed") }
+        guard committedURL != nil, trusts(message), let body = message.body as? [String: Any], let name = body["name"] as? String else { return (nil, "Not allowed") }
         guard let capabilities = site.capabilities else { return (nil, "This app was given no capabilities") }
         do {
             let said = try await capabilities.call(name, Capabilities.arguments(body["arguments"]))

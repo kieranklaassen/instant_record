@@ -258,7 +258,8 @@ final class ModalRouteState: ObservableObject {
         Opens(
             push: { [weak self] target in self?.push(target) },
             sheet: { [weak self] target in self?.presentSheet(target, on: host) },
-            replace: { [weak self] target in self?.replace(with: target, on: host) }
+            replace: { [weak self] target in self?.replace(with: target, on: host) },
+            canReplace: { true }
         )
     }
 }

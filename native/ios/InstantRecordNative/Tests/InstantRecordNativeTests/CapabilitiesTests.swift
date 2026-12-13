@@ -292,22 +292,27 @@ final class CapabilitiesTests: XCTestCase {
     }
 
     func testAPageCallsAndIsAnsweredAndAnotherServersIsNot() async throws {
-        func page(at base: String) -> HybridTab {
+        func page(at base: String, guarded: Bool = true) -> HybridTab {
             let site = HybridSite(server: URL(string: "http://localhost:3999")!, data: .nonPersistent(), outside: { _ in })
             let capabilities = Capabilities(standard: false)
             capabilities.add("add") { ["sum": Int($0["a"]!)! + 1] }
             site.capabilities = capabilities
             let tab = HybridTab(site: site, path: "/")
-            tab.web.navigationDelegate = nil
+            if !guarded { tab.web.navigationDelegate = nil }
             tab.web.loadSimulatedRequest(URLRequest(url: URL(string: base)!), responseHTML: "<body></body>")
             return tab
         }
         let call = "try { return JSON.stringify(await InstantRecord.call(name, { a: 2 })) } catch (error) { return 'refused ' + error.message }"
         func said(_ tab: HybridTab, _ name: String) async throws -> String? {
-            try await wait("the page") { try await tab.web.callAsyncJavaScript("return !!window.InstantRecord", contentWorld: .page) as? Bool == true }
+            try await wait("the page") {
+                guard !tab.web.isLoading else { return false }
+                return try await tab.web.callAsyncJavaScript("return !!window.InstantRecord", contentWorld: .page) as? Bool == true
+            }
             return try await tab.web.callAsyncJavaScript(call, arguments: ["name": name], contentWorld: .page) as? String
         }
-        let ours = page(at: "http://localhost:3999/"), theirs = page(at: "http://evil.test/")
+        let ours = page(at: "http://localhost:3999/"), theirs = page(at: "http://evil.test/", guarded: false)
+        try await wait("other server page") { !theirs.web.isLoading && theirs.web.url?.host == "evil.test" }
+        theirs.webView(theirs.web, didCommit: nil)
         let answer = try await said(ours, "add"), unknown = try await said(ours, "none"), refused = try await said(theirs, "add")
         XCTAssertEqual(answer, #"{"sum":3}"#)
         XCTAssertEqual(unknown, "refused This app has no none")

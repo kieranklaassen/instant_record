@@ -1034,16 +1034,30 @@ final class HybridTabTests: XCTestCase {
             failedTab.signals?.navbar?.title == "Recovered B" && failedTab.failure == nil
         }
 
-        // Part 3: Remote page clears UI state, failure, and forms tracking while preserving committed state.
-        let remoteTab = page("<title>List</title><body><p>list</p>")
-        try await wait("remote list signals") { remoteTab.signals != nil }
+        // Part 3: Remote page clears UI state, failure, and forms tracking, fences committedURL,
+        // reloads from the server for Account B, and resumes JS visits once Account B commits.
+        let remoteServer = try LoopbackHTTPServer { path, hit in
+            switch path {
+            case "/orders/1":
+                return "<title>List</title><body><p>list</p></body>"
+            case "/done":
+                return hit == 1
+                    ? "<title>Done B</title><div data-native='{\"navbar\":{\"title\":\"Done B\",\"pullToRefresh\":true,\"buttons\":[],\"segments\":[]}}'></div><p>done b</p>"
+                    : "<title>Done B Again</title><div data-native='{\"navbar\":{\"title\":\"Done B Again\",\"pullToRefresh\":true,\"buttons\":[],\"segments\":[]}}'></div>"
+            default:
+                return "<title>Page</title><body><p>\(path)</p></body>"
+            }
+        }
+        defer { remoteServer.stop() }
+        let remoteSite = HybridSite(server: remoteServer.url, data: .nonPersistent(), outside: { _ in })
+        let remoteTab = HybridTab(site: remoteSite, path: "/orders/1")
+        remoteTab.load()
+        try await wait("remote list signals") { remoteTab.web.url?.path == "/orders/1" && remoteTab.signals != nil }
         _ = try await js(remoteTab, ##"history.pushState({}, '', '/new'); document.body.innerHTML = '<div data-native="{&quot;form&quot;:true}"></div><div data-native="{&quot;toast&quot;:{&quot;message&quot;:&quot;Draft&quot;}}"></div>'"##)
         try await wait("remote form recorded") { remoteTab.signals?.form == true && remoteTab.toast?.message == "Draft" }
         _ = try await js(remoteTab, "history.pushState({}, '', '/done'); document.body.innerHTML = '<p>done</p>'")
         try await wait("remote done ready") { remoteTab.signals?.url.hasSuffix("/done") == true && remoteTab.canGoBack }
-        remoteTab.sharing = URL(string: "http://localhost:3999/done")
-        remoteTab.webView(remoteTab.web, didFailProvisionalNavigation: nil, withError: URLError(.notConnectedToInternet))
-        XCTAssertNotNil(remoteTab.failure)
+        remoteTab.sharing = remoteServer.url.appending(path: "done")
 
         remoteTab.accountChanged()
 
@@ -1053,16 +1067,20 @@ final class HybridTabTests: XCTestCase {
         XCTAssertNil(remoteTab.failure)
         XCTAssertFalse(remoteTab.canGoBack)
 
+        try await wait("remote tab reloaded /done for account B") {
+            remoteTab.signals?.navbar?.title == "Done B" && remoteTab.failure == nil
+        }
+
         // Because forms was cleared, back() goes to /new instead of skipping over the previous account's form.
         remoteTab.back()
         try await wait("back landed on /new instead of skipping cleared form") { remoteTab.web.url?.path == "/new" }
 
-        // Remote tab stayed committed (not reloaded), so same-origin visit still uses JS visit.
+        // Once Account B committed, same-origin visit uses JS visit again.
         _ = try await js(remoteTab, "window.recordedVisit = null; window.instantRecordHybrid.visit = (u, r) => { window.recordedVisit = [u, r] }")
         remoteTab.visit("/orders/9", replace: true)
-        try await wait("remote JS visit still works after accountChanged") {
+        try await wait("remote JS visit works after Account B commits") {
             let visit = try await self.js(remoteTab, "return window.recordedVisit") as? [Any]
-            return visit?.first as? String == "http://localhost:3999/orders/9" && visit?.last as? Bool == true
+            return visit?.first as? String == remoteServer.url.appending(path: "orders/9").absoluteString && visit?.last as? Bool == true
         }
     }
 
@@ -1250,6 +1268,511 @@ final class HybridTabTests: XCTestCase {
         )
         tab.tap(segment)
         XCTAssertEqual(tab.path, [Route("thread", ["thread": "1"]), .view("Map", ["at": "10"])])
+    }
+
+    func testAccountChangedOnRemotePageFencesLateMessagesReloadsAndCommitsAccountB() async throws {
+        // Part 1: drawsPages == false app (wired via site.watchSwitch) with a committed remote HTTP page
+        // and an auxiliary PagePlace-held tab.
+        let reloadGate = DispatchSemaphore(value: 0)
+        defer { reloadGate.signal() }
+        let remoteServer = try LoopbackHTTPServer { path, hit in
+            switch path {
+            case "/orders":
+                return #"<title>Account A</title><div data-native='{"tabs":true,"badges":{"orders":"7"},"navbar":{"title":"Account A","pullToRefresh":true,"buttons":[],"segments":[]}}'></div><p>account a</p>"#
+            case "/orders/2":
+                if hit == 1 {
+                    reloadGate.wait()
+                }
+                return #"<title>Account B</title><div data-native='{"tabs":true,"badges":{"orders":"1"},"navbar":{"title":"Account B","pullToRefresh":true,"buttons":[],"segments":[]}}'></div><p>account b</p>"#
+            default:
+                return "<title>Other</title><p>\(path)</p>"
+            }
+        }
+        defer { remoteServer.stop() }
+
+        let engine = FakeEngine()
+        engine.syncs = false
+        let app = AppHost(
+            engine: engine,
+            root: Route("mailbox", ["account": "1"]),
+            store: { route in
+                let account = route.params["account"] ?? "1"
+                return AppHost.Store(database: "db-\(account)", endpoint: "https://example.test/\(account)")
+            },
+            follows: false,
+            exchange: { _ in "0\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        app.start()
+        app.settle()
+
+        let suite = "hybrid-tab-remote-account-\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let defaults = UserDefaults(suiteName: suite)!
+        let configJSON = #"""
+        {
+          "tabs": [
+            {"title": "Orders", "path": "/orders", "icon": "bag", "key": "orders"}
+          ],
+          "routes": [
+            {"path": "/inbox/:thread", "screen": "thread"}
+          ]
+        }
+        """#
+        _ = HybridConfigStore(server: remoteServer.url, defaults: defaults, exchange: { _ in "200\n" + configJSON }).fetch()
+
+        let remoteSite = HybridSite(server: remoteServer.url, data: .nonPersistent(), outside: { _ in })
+        let capabilities = Capabilities(standard: false)
+        var pingCalls = 0
+        capabilities.add("ping") { _ in
+            pingCalls += 1
+            return ["ok": true]
+        }
+        remoteSite.capabilities = capabilities
+        let host = HybridHost(
+            site: remoteSite,
+            app: app,
+            screens: ["thread"],
+            views: Screens(),
+            defaults: defaults,
+            exchange: { _ in "0\n" }
+        )
+        XCTAssertNil(host.site.local)
+        XCTAssertNil(host.site.app)
+
+        let tab = try XCTUnwrap(host.shown.first?.page)
+        try await wait("Account A remote /orders committed") {
+            tab.web.url?.path == "/orders" && tab.signals?.navbar?.title == "Account A" && !tab.web.isLoading
+        }
+
+        // Also register an auxiliary tab (as PagePlace does) with a guest screen on app.
+        let auxiliaryTab = HybridTab(site: host.site, path: "/orders")
+        let auxiliaryRoute = Route("thread", ["id": "aux-1"])
+        auxiliaryTab.path = [auxiliaryRoute]
+        app.visited([auxiliaryRoute], in: ObjectIdentifier(auxiliaryTab))
+        try await wait("auxiliary guest screen drawn") { app.screens[auxiliaryRoute] != nil }
+
+        _ = try await js(tab, ##"""
+        history.pushState({}, '', '/orders/2')
+        document.body.insertAdjacentHTML('beforeend', '<div data-native="{&quot;toast&quot;:{&quot;message&quot;:&quot;Account A Toast&quot;}}"></div>')
+        """##)
+        try await wait("Account A pushed /orders/2 with toast and canGoBack") {
+            tab.web.url?.path == "/orders/2" && tab.toast?.message == "Account A Toast" && tab.canGoBack
+        }
+        tab.sharing = remoteServer.url.appending(path: "orders/2")
+
+        // Switch to Account B while the remote reload of /orders/2 is blocked on the server.
+        app.replace(with: Route("mailbox", ["account": "2"]))
+        try await wait("Account B remote reload requested") {
+            host.accountGeneration == 1 && remoteServer.requestedPaths.contains("/orders/2")
+        }
+
+        XCTAssertNil(tab.signals)
+        XCTAssertNil(tab.toast)
+        XCTAssertNil(tab.sharing)
+        XCTAssertFalse(tab.canGoBack)
+        XCTAssertEqual(tab.path, [])
+        XCTAssertEqual(auxiliaryTab.path, [])
+        try await wait("auxiliary tab guest route cleared even when drawsPages == false") {
+            app.screens[auxiliaryRoute] == nil
+        }
+
+        // Fire late Account A JS messages and stale delegate callbacks while Account B has not committed.
+        _ = try await js(tab, ##"""
+        document.body.insertAdjacentHTML('beforeend', '<div data-native="{&quot;tabs&quot;:true,&quot;badges&quot;:{&quot;orders&quot;:&quot;99&quot;}}"></div><div data-native="{&quot;toast&quot;:{&quot;message&quot;:&quot;Late A&quot;}}"></div>')
+        window.instantRecordHybrid.gather()
+        window.InstantRecord.share('/secret')
+        window.InstantRecord.visit('/inbox/42')
+        window.InstantRecord.back()
+        """##)
+        tab.webView(tab.web, didFinish: nil)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertNil(tab.signals, "late Account A remote signals must be fenced before Account B commits")
+        XCTAssertNil(tab.toast, "late Account A remote toast must be fenced before Account B commits")
+        XCTAssertNil(tab.sharing, "late Account A remote share must be fenced before Account B commits")
+        XCTAssertFalse(tab.canGoBack, "late Account A callbacks must not restore canGoBack before Account B commits")
+        XCTAssertEqual(tab.path, [], "late Account A remote visit must be fenced before Account B commits")
+
+        let fencedCallResult = try await js(tab, """
+        try {
+            return JSON.stringify(await window.InstantRecord.call('ping', {}))
+        } catch (error) {
+            return 'refused:' + error.message
+        }
+        """) as? String
+        XCTAssertEqual(fencedCallResult, "refused:Not allowed", "InstantRecord.call must be rejected while Account B reload is uncommitted")
+        XCTAssertEqual(pingCalls, 0, "fenced capability handler must not run before Account B commits")
+
+        // Release Account B's response and verify clean commit.
+        reloadGate.signal()
+        try await wait("Account B remote page committed") {
+            tab.signals?.navbar?.title == "Account B" && tab.signals?.badges["orders"] == "1"
+        }
+        XCTAssertNil(tab.toast)
+        XCTAssertNil(tab.sharing)
+        XCTAssertNil(tab.failure)
+
+        let committedCallResult = try await js(tab, """
+        try {
+            return JSON.stringify(await window.InstantRecord.call('ping', {}))
+        } catch (error) {
+            return 'refused:' + error.message
+        }
+        """) as? String
+        XCTAssertEqual(committedCallResult, #"{"ok":true}"#, "InstantRecord.call must succeed once Account B commits")
+        XCTAssertEqual(pingCalls, 1)
+
+        // Part 2: Remote-only route in a compiled app (drawsPages == true, site.local != nil)
+        // also reloads and fences cleanly on accountChanged().
+        let compiledGate = DispatchSemaphore(value: 0)
+        defer { compiledGate.signal() }
+        let compiledRemoteServer = try LoopbackHTTPServer { path, hit in
+            guard path == "/remote-only" else { return "<title>Other</title>" }
+            if hit == 1 {
+                return #"<title>Remote A</title><div data-native='{"navbar":{"title":"Remote A","pullToRefresh":true,"buttons":[],"segments":[]}}'></div>"#
+            }
+            compiledGate.wait()
+            return #"<title>Remote B</title><div data-native='{"navbar":{"title":"Remote B","pullToRefresh":true,"buttons":[],"segments":[]}}'></div>"#
+        }
+        defer { compiledRemoteServer.stop() }
+
+        let localEngine = LocalTestEngine()
+        let folder = FileManager.default.temporaryDirectory.appending(path: "hybrid-tab-remote-only-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: folder.appending(path: "Pages"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let compiledApp = AppHost(engine: localEngine, root: Route("orders"), store: { _ in AppHost.Store(database: "d", endpoint: "e") }, exchange: { _ in "0\n" }, reachability: ManualReachability())
+        compiledApp.start()
+        let compiledSite = HybridSite(server: compiledRemoteServer.url, data: .nonPersistent(), outside: { _ in })
+        compiledSite.draw(with: compiledApp, pages: LocalPages(app: compiledApp, server: compiledRemoteServer.url, bundled: folder.appending(path: "Pages"), copies: folder.appending(path: "copies")))
+        try await waitForLocalRoutes(compiledSite)
+
+        let compiledTab = HybridTab(site: compiledSite, path: "/remote-only")
+        compiledTab.load()
+        try await wait("remote-only route committed in compiled app") {
+            compiledTab.web.url?.scheme == "http" && compiledTab.signals?.navbar?.title == "Remote A"
+        }
+
+        compiledTab.accountChanged()
+        try await wait("compiled app remote-only reload requested") {
+            compiledRemoteServer.requestedPaths.filter { $0 == "/remote-only" }.count >= 2
+        }
+        XCTAssertNil(compiledTab.signals)
+        _ = try await js(compiledTab, "window.instantRecordHybrid.gather()")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(compiledTab.signals, "late signals from remote-only route in compiled app must be fenced")
+
+        compiledGate.signal()
+        try await wait("compiled app remote-only Account B committed") {
+            compiledTab.signals?.navbar?.title == "Remote B"
+        }
+    }
+
+    func testAccountChangedDuringInFlightAndFailedRemoteLoadsStopsStaleAndReloadsAccountB() async throws {
+        // Part 1: Account switch during an initial in-flight remote load stops Account A's load and loads Account B.
+        let inFlightGate = DispatchSemaphore(value: 0)
+        defer { inFlightGate.signal() }
+        let inFlightServer = try LoopbackHTTPServer { path, hit in
+            guard path == "/slow" else { return "<title>Other</title>" }
+            if hit == 1 {
+                inFlightGate.wait()
+                return #"<title>Stale A</title><div data-native='{"navbar":{"title":"Stale A","pullToRefresh":true,"buttons":[],"segments":[]}}'></div>"#
+            }
+            return #"<title>Fresh B</title><div data-native='{"navbar":{"title":"Fresh B","pullToRefresh":true,"buttons":[],"segments":[]}}'></div>"#
+        }
+        defer { inFlightServer.stop() }
+
+        let inFlightSite = HybridSite(server: inFlightServer.url, data: .nonPersistent(), outside: { _ in })
+        let inFlightTab = HybridTab(site: inFlightSite, path: "/slow")
+        inFlightTab.load()
+        try await wait("initial remote load in flight") {
+            inFlightServer.requestedPaths.contains("/slow") && inFlightTab.web.isLoading
+        }
+
+        inFlightTab.accountChanged()
+        try await wait("Account B reload started and committed") {
+            inFlightTab.signals?.navbar?.title == "Fresh B" && inFlightTab.failure == nil
+        }
+        inFlightGate.signal()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(inFlightTab.signals?.navbar?.title, "Fresh B")
+        XCTAssertGreaterThanOrEqual(inFlightServer.requestedPaths.filter { $0 == "/slow" }.count, 2)
+
+        // Part 2: Account switch during a failed remote load clears failure and reloads Account B cleanly.
+        let failFlag = SendableFlag(true)
+        let flakyServer = try LoopbackHTTPServer { path, _ in
+            guard path == "/flaky" else { return "<title>Other</title>" }
+            if failFlag.on {
+                return nil // Drop connections until Account B switch so automatic HTTP retries also fail.
+            }
+            return #"<title>Recovered B</title><div data-native='{"navbar":{"title":"Recovered B","pullToRefresh":true,"buttons":[],"segments":[]}}'></div>"#
+        }
+        defer { flakyServer.stop() }
+
+        let flakySite = HybridSite(server: flakyServer.url, data: .nonPersistent(), outside: { _ in })
+        let flakyTab = HybridTab(site: flakySite, path: "/flaky")
+        flakyTab.load()
+        try await wait("initial remote load failed") { flakyTab.failure != nil }
+
+        let failedHits = flakyServer.requestedPaths.filter { $0 == "/flaky" }.count
+        failFlag.on = false
+        flakyTab.accountChanged()
+        XCTAssertNil(flakyTab.failure, "accountChanged must clear stale failure overlay immediately")
+        try await wait("failed remote tab recovered for Account B") {
+            flakyTab.signals?.navbar?.title == "Recovered B" && flakyTab.failure == nil
+        }
+        XCTAssertGreaterThan(flakyServer.requestedPaths.filter { $0 == "/flaky" }.count, failedHits)
+
+        // Part 3: Account switch during an in-flight provisional navigation over an already-committed remote page
+        // fences late JS from the committed Account A page and loads Account B's target.
+        let slowNextA = DispatchSemaphore(value: 0)
+        let slowNextB = DispatchSemaphore(value: 0)
+        defer {
+            slowNextA.signal()
+            slowNextB.signal()
+        }
+        let committedInFlightServer = try LoopbackHTTPServer { path, hit in
+            switch path {
+            case "/first":
+                return #"<title>First A</title><div data-native='{"navbar":{"title":"First A","pullToRefresh":true,"buttons":[],"segments":[]}}'></div>"#
+            case "/next":
+                if hit == 1 {
+                    _ = slowNextA.wait(timeout: .now() + 10)
+                    return #"<title>Next A</title><div data-native='{"navbar":{"title":"Next A","pullToRefresh":true,"buttons":[],"segments":[]}}'></div>"#
+                }
+                if hit == 2 {
+                    _ = slowNextB.wait(timeout: .now() + 10)
+                }
+                return #"<title>Next B</title><div data-native='{"navbar":{"title":"Next B","pullToRefresh":true,"buttons":[],"segments":[]}}'></div>"#
+            default:
+                return "<title>Other</title>"
+            }
+        }
+        defer { committedInFlightServer.stop() }
+
+        let committedInFlightSite = HybridSite(server: committedInFlightServer.url, data: .nonPersistent(), outside: { _ in })
+        let committedInFlightTab = HybridTab(site: committedInFlightSite, path: "/first")
+        committedInFlightTab.load()
+        try await wait("first remote page committed") {
+            committedInFlightTab.signals?.navbar?.title == "First A" && !committedInFlightTab.web.isLoading
+        }
+
+        // Start provisional navigation to /next (which stays in flight while /first remains displayed).
+        _ = committedInFlightTab.web.load(URLRequest(url: committedInFlightServer.url.appending(path: "next")))
+        try await wait("provisional /next hit 1 in flight") {
+            committedInFlightServer.requestedPaths.contains("/next") && committedInFlightTab.web.isLoading
+        }
+
+        committedInFlightTab.accountChanged()
+        try await wait("Account B /next reload started") {
+            committedInFlightServer.requestedPaths.filter { $0 == "/next" }.count >= 2
+        }
+        XCTAssertNil(committedInFlightTab.signals)
+
+        // Late JS from the still-visible /first page must be fenced while Account B's /next has not committed.
+        _ = try await js(committedInFlightTab, "window.instantRecordHybrid.gather()")
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertNil(committedInFlightTab.signals)
+
+        slowNextA.signal()
+        slowNextB.signal()
+        try await wait("Account B /next committed") {
+            committedInFlightTab.signals?.navbar?.title == "Next B" && committedInFlightTab.failure == nil
+        }
+    }
+}
+
+private final class SendableFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ initial: Bool) {
+        value = initial
+    }
+
+    var on: Bool {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
+
+/// Minimal concurrent loopback HTTP/1.1 test server on an ephemeral 127.0.0.1 port.
+private final class LoopbackHTTPServer: @unchecked Sendable {
+    let port: UInt16
+    var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
+
+    private let listening: Int32
+    private let wakeRead: Int32
+    private var wakeWrite: Int32
+    private let lock = NSLock()
+    private let acceptGroup = DispatchGroup()
+    private let queue = DispatchQueue(label: "instant-record.hybrid-tab-loopback", attributes: .concurrent)
+    private var paths: [String] = []
+    private var hitsByPath: [String: Int] = [:]
+    private var stopped = false
+    private let handler: @Sendable (String, Int) -> String?
+
+    var requestedPaths: [String] { lock.withLock { paths } }
+    private var isStopped: Bool { lock.withLock { stopped } }
+
+    init(_ handler: @escaping @Sendable (String, Int) -> String?) throws {
+        self.handler = handler
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw URLError(.cannotConnectToHost) }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let boundPort = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr -> Bool in
+                bind(fd, ptr, length) == 0 && listen(fd, 64) == 0 && getsockname(fd, ptr, &length) == 0
+            }
+        } ? UInt16(bigEndian: address.sin_port) : 0
+        guard boundPort != 0 else {
+            close(fd)
+            throw URLError(.cannotConnectToHost)
+        }
+        let listenFlags = fcntl(fd, F_GETFL, 0)
+        if listenFlags >= 0 {
+            _ = fcntl(fd, F_SETFL, listenFlags | O_NONBLOCK)
+        }
+        var wakePipe: [Int32] = [-1, -1]
+        guard pipe(&wakePipe) == 0 else {
+            close(fd)
+            throw URLError(.cannotConnectToHost)
+        }
+        self.listening = fd
+        self.wakeRead = wakePipe[0]
+        self.wakeWrite = wakePipe[1]
+        self.port = boundPort
+
+        acceptGroup.enter()
+        let listeningFD = self.listening
+        let wakeReadFD = self.wakeRead
+        let group = self.acceptGroup
+        Thread.detachNewThread { [weak self] in
+            defer {
+                close(listeningFD)
+                close(wakeReadFD)
+                group.leave()
+            }
+            Self.acceptLoop(listening: listeningFD, wakeRead: wakeReadFD) { [weak self] in self }
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    func stop() {
+        let wakeFD: Int32 = lock.withLock {
+            if stopped { return -1 }
+            stopped = true
+            let fd = wakeWrite
+            wakeWrite = -1
+            return fd
+        }
+        if wakeFD >= 0 {
+            var byte: UInt8 = 1
+            _ = write(wakeFD, &byte, 1)
+            close(wakeFD)
+        }
+        acceptGroup.wait()
+    }
+
+    private static func acceptLoop(
+        listening: Int32,
+        wakeRead: Int32,
+        server: @escaping @Sendable () -> LoopbackHTTPServer?
+    ) {
+        while server()?.isStopped == false {
+            var fds = [
+                pollfd(fd: listening, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0),
+            ]
+            let ready = poll(&fds, nfds_t(fds.count), -1)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                return
+            }
+            guard (fds[0].revents & Int16(POLLIN)) != 0 else {
+                if (fds[0].revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 { return }
+                continue
+            }
+            while true {
+                let client = accept(listening, nil, nil)
+                if client < 0 {
+                    if errno == EINTR {
+                        if server()?.isStopped == false { continue }
+                        return
+                    }
+                    if errno == EAGAIN || errno == EWOULDBLOCK { break }
+                    return
+                }
+                let clientFlags = fcntl(client, F_GETFL, 0)
+                if clientFlags >= 0, (clientFlags & O_NONBLOCK) != 0 {
+                    _ = fcntl(client, F_SETFL, clientFlags & ~O_NONBLOCK)
+                }
+                guard let current = server(), !current.isStopped else {
+                    close(client)
+                    return
+                }
+                current.enqueue(client)
+            }
+        }
+    }
+
+    private func enqueue(_ client: Int32) {
+        queue.async { [weak self] in
+            guard let self else {
+                close(client)
+                return
+            }
+            self.serve(client)
+        }
+    }
+
+    private func serve(_ client: Int32) {
+        defer {
+            shutdown(client, SHUT_WR)
+            close(client)
+        }
+        var off: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &off, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        var received: Int
+        repeat {
+            received = recv(client, &buffer, buffer.count, 0)
+        } while received < 0 && errno == EINTR
+        guard received > 0 else { return }
+        let request = String(decoding: buffer[..<received], as: UTF8.self)
+        let firstLine = request.split(separator: "\r\n", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+        let rawTarget = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+        let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
+
+        let hit: Int = lock.withLock {
+            paths.append(path)
+            let next = hitsByPath[path, default: 0] + 1
+            hitsByPath[path] = next
+            return next
+        }
+
+        guard let body = handler(path, hit) else { return }
+        let bodyData = Data(body.utf8)
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        var payload = Array(header.utf8)
+        payload.append(contentsOf: bodyData)
+        _ = payload.withUnsafeBytes { bytes in
+            send(client, bytes.baseAddress, bytes.count, 0)
+        }
     }
 }
 

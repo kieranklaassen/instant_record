@@ -568,7 +568,8 @@ struct SplitNavigation: View {
                 detailPath.append(target)
             },
             sheet: outerOpens.sheet ?? { host.sheet = $0 },
-            replace: outerOpens.replace
+            replace: outerOpens.replace,
+            canReplace: outerOpens.canReplace
         )
     }
 

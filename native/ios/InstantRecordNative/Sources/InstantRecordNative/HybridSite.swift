@@ -94,6 +94,7 @@ public final class HybridSite {
 
     private(set) weak var app: AppHost?
     private weak var switchApp: AppHost?
+    var activeApp: AppHost? { app ?? switchApp }
     private var taking = false
     var opening: Releases?
     var heeding = false
