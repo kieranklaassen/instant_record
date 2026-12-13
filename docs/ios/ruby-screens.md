@@ -142,13 +142,15 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 
 ## Where a link goes
 
-`link:` on a row, and `link:` and `sheet:` on a menu item, take an address of any of the three kinds:
+`link:` on a row, and `link:` and `sheet:` on a button or a menu item, take an address of any of the three kinds:
 
 ```ruby
 row link: "product", params: { "id" => product.id.to_s }   # a Ruby screen
 row link: "swift:MapView", params: { "at" => shop.place }  # a SwiftUI view
 row link: "page:/orders/#{order.id}"                       # a Rails page
 ```
+
+`replace:`, on a button or a menu item, puts a Ruby screen in the first screen's place instead of over this one. Nothing is left under it to go back to. Use it where the next screen keeps its data in another database, as another account's does.
 
 ## Testing
 

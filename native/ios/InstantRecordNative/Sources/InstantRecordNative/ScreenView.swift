@@ -484,19 +484,24 @@ private struct BottomBarView: View {
     }
 }
 
-// A button: a label and an action for this screen. One that holds items opens
-// them as a menu.
+// A button: a label and an action for this screen, or the screen it opens. One
+// that holds items opens them as a menu.
 private struct ButtonNodeView: View {
     let node: Node
     let context: RenderContext
     private var theme: Theme { context.theme }
+    @Environment(\.opens) private var opens
 
     private var role: ButtonRole? { node.prop("role") == "destructive" ? .destructive : nil }
 
     @ViewBuilder var body: some View {
         let items = node.children.isEmpty ? [] : node.keyed.filter { $0.node.kind == "item" }
         if items.isEmpty {
-            Button(role: role) { context.host.perform(node.action, args: node.args, on: context.route) } label: { label(image: node.prop("image")) }
+            Button(role: role) {
+                if !ItemNodeView.open(node, opens: opens, host: context.host) {
+                    context.host.perform(node.action, args: node.args, on: context.route)
+                }
+            } label: { label(image: node.prop("image")) }
                 .disabled(context.idle)
         } else {
             let menuContext = context.plain
@@ -541,17 +546,27 @@ struct ItemNodeView: View {
         }
     }
 
+    /// Opens the screen a button or an item names, the way it names it.
+    /// False when it names none, and is an action.
+    @MainActor
+    static func open(_ node: Node, opens: Opens, host: AppHost) -> Bool {
+        if !node.prop("replace").isEmpty {
+            replace(Route(node.prop("replace"), node.params), opens: opens, host: host)
+        } else if !node.prop("sheet").isEmpty {
+            let target = Route(node.prop("sheet"), node.params)
+            if let sheet = opens.sheet { sheet(target) } else { host.sheet = target }
+        } else if !node.prop("link").isEmpty {
+            let target = Route(node.prop("link"), node.params)
+            if let push = opens.push { push(target) } else { host.path.append(target) }
+        } else {
+            return false
+        }
+        return true
+    }
+
     var body: some View {
         Button(role: role) {
-            if !node.prop("replace").isEmpty {
-                Self.replace(Route(node.prop("replace"), node.params), opens: opens, host: host)
-            } else if !node.prop("sheet").isEmpty {
-                let target = Route(node.prop("sheet"), node.params)
-                if let sheet = opens.sheet { sheet(target) } else { host.sheet = target }
-            } else if !node.prop("link").isEmpty {
-                let target = Route(node.prop("link"), node.params)
-                if let push = opens.push { push(target) } else { host.path.append(target) }
-            } else {
+            if !Self.open(node, opens: opens, host: host) {
                 host.perform(node.action, args: node.args, on: route)
             }
         } label: {
