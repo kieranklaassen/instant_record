@@ -233,7 +233,10 @@ struct WriteStanding: View {
         if status.unsettled || status.state == .returned || (status.state == .settled && node.prop("settled") == "true") {
             let fields = Self.amendFields(node.prop("amend"), wrote: status.wrote)
             VStack(alignment: .leading, spacing: 4) {
-                Label(status.label, systemImage: symbol(status.state))
+                // Not a Label: a list's row sets a label's words in its own
+                // column, to the right of the lines under them.
+                HStack(spacing: 6) { Image(systemName: symbol(status.state)); Text(status.label) }
+                    .accessibilityElement(children: .combine)
                     .foregroundStyle(status.state == .returned ? AnyShapeStyle(.red) : AnyShapeStyle(theme.muted))
                     .accessibilityIdentifier("write-\(status.state.rawValue)-\(status.recordId)")
                 if status.state == .returned, !status.reason.isEmpty { Text(status.reason).foregroundStyle(theme.ink) }
