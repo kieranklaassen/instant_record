@@ -121,6 +121,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `default-focus` | `true`, `false`, a local's name, or a local's name and value with `=` between, or nothing |
 | `search-focused` | syncs search bar focus, from iOS 18 (macOS 15): a local's name, or a local's name and value with `=` between |
 | `search-scopes` | shows scope buttons in the search bar: a local's name, `;`, and one or more comma-separated scopes (`Label` or `value=Label`) |
+| `search-selection` | syncs search bar text selection (`start..end`), from iOS 26 (macOS 26): a local's name |
 | `find-navigator` | presents the find navigator when true, from iOS 16 (macOS 26): a local's name |
 | `button` | `glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before): `prominent`, `bordered`, `plain`, `glass`, `glass-prominent`, `borderless` |
 | `size` | `mini`, `small`, `large`, `extraLarge`, `regular` |
@@ -211,6 +212,10 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `dialog-icon` | on `alert` or `confirm`, an icon name or SF Symbol: words, or nothing |
 | `dismissal-confirmation` | confirms before dismissing when its local is `true`, from iOS 27 (macOS 15): a title, `$` and a boolean local's name, a confirm button label, and an action's name, separated by `;` |
 | `file-dialog-directory` | default directory for file dialogs: `documents`, `caches`, `temporary` |
+| `file-dialog-url-enabled` | filters selectable URLs in file dialogs: one or more `;`-separated clauses: `directories`, `ext: <extensions>`, `prefix: <prefixes>`, or `contains: <substrings>` |
+| `file-importer` | presents a file importer when its local is `true` (passes `status`, `count`, `files` JSON, and first file metadata/text): `$` and a boolean local's name, one or more comma-separated content types (`plain-text`, `utf8-text`, `json`, `csv`, `tsv`, `html`, `xml`, `pdf`, `image`, `png`, `jpeg`, `audio`, `movie`, `zip`, `folder`, `data`, `item`), optional `single` or `multiple`, and an action's name, separated by `;` |
+| `file-exporter` | exports a UTF-8 local string via a file exporter when its local is `true` (passes `status`, `filename` or `error`): `$` and a boolean local's name, `$` and a content local's name, a content type (`plain-text`, `utf8-text`, `json`, `csv`, `tsv`, `html`, `xml`, `data`), optional default filename, and an action's name, separated by `;` |
+| `file-mover` | moves a sandbox-confined file when its local is `true` (passes `status`, `filename` or `error`): `$` and a boolean local's name, a sandbox path (`documents`, `caches`, `temporary` followed by `/<path>`) or `$` and a path local's name, and an action's name, separated by `;` |
 | `draggable` | words |
 | `on-drag` | starts a drag carrying plain text: a non-empty plain-text payload |
 | `on-drop` | accepts dropped plain text via `NSItemProvider` (passes `text`, JSON `items`, and `count`, pairs with `on-drag`): an action's name, or `$` and a local's name followed by `;` and an action's name |

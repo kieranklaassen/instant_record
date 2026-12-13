@@ -28,6 +28,9 @@ module InstantRecord
       DETENTS = %w[medium large].freeze
       KEY_PRESS_KEYS = %w[return escape space tab delete delete-forward up down left right home end page-up page-down].freeze
       ALIGNMENT_GUIDES = %w[leading center trailing top center-y bottom first-text-baseline last-text-baseline].freeze
+      FILE_IMPORT_TYPES = %w[plain-text utf8-text json csv tsv html xml pdf image png jpeg audio movie zip folder data item].freeze
+      FILE_EXPORT_TYPES = %w[plain-text utf8-text json csv tsv html xml data].freeze
+      FILE_DIALOG_ROOTS = %w[documents caches temporary].freeze
       # What a style is while `when` does not hold. One that is not here
       # needs an `else`.
       RESTS = {
@@ -66,8 +69,13 @@ module InstantRecord
         on_drag: "a non-empty plain-text payload",
         on_drop: "an action's name, or `$` and a local's name followed by `;` and an action's name",
         dismissal_confirmation: "a title, `$` and a boolean local's name, a confirm button label, and an action's name, separated by `;`",
+        file_importer: "`$` and a boolean local's name, one or more comma-separated content types (`#{FILE_IMPORT_TYPES.join("`, `")}`), optional `single` or `multiple`, and an action's name, separated by `;`",
+        file_exporter: "`$` and a boolean local's name, `$` and a content local's name, a content type (`#{FILE_EXPORT_TYPES.join("`, `")}`), optional default filename, and an action's name, separated by `;`",
+        file_mover: "`$` and a boolean local's name, a sandbox path (`#{FILE_DIALOG_ROOTS.join("`, `")}` followed by `/<path>`) or `$` and a path local's name, and an action's name, separated by `;`",
+        file_dialog_url_enabled: "one or more `;`-separated clauses: `directories`, `ext: <extensions>`, `prefix: <prefixes>`, or `contains: <substrings>`",
         cuttable: "text to cut, optionally followed by `;` and an action's name",
         search_scopes: "a local's name, `;`, and one or more comma-separated scopes (`Label` or `value=Label`)",
+        search_selection: "a local's name",
         web_url: "an `http` or `https` URL",
         curve: "`default`, `#{CURVES.join("`, `")}`, then seconds, bounce and `delay` with seconds",
         effects: "one or more of `#{EFFECTS.join("`, `")}`, or `none`",
@@ -157,8 +165,13 @@ module InstantRecord
         when :on_drag then on_drag?(value)
         when :on_drop then on_drop?(value)
         when :dismissal_confirmation then dismissal_confirmation?(value)
+        when :file_importer then file_importer?(value)
+        when :file_exporter then file_exporter?(value)
+        when :file_mover then file_mover?(value)
+        when :file_dialog_url_enabled then file_dialog_url_enabled?(value)
         when :cuttable then cuttable?(value)
         when :search_scopes then search_scopes?(value)
+        when :search_selection then search_selection?(value)
         when :web_url then web_url?(value)
         when :words then (style.words + [style.usual].compact).include?(value)
         when :curve then curve?(value)
@@ -542,6 +555,151 @@ module InstantRecord
         !presented.empty? && !presented.match?(/\p{Space}/)
       end
 
+      FILE_EXTENSION_TOKEN = /\A[A-Za-z0-9][A-Za-z0-9_+-]*\z/
+      UNSAFE_PATH_CHAR = %r{[\x00-\x1f\x7f/\\:]}
+
+      def dollar_local?(token)
+        return false unless token.start_with?("$")
+
+        local = token.delete_prefix("$")
+        !local.empty? && !local.match?(/\p{Space}/)
+      end
+
+      def safe_path_component?(name)
+        !name.empty? && name != "." && name != ".." && !name.match?(UNSAFE_PATH_CHAR) && !name.match?(UNICODE_NEWLINE)
+      end
+
+      def sandbox_file_path?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        segments = value.split("/", -1)
+        return false if segments.size < 2
+        return false unless FILE_DIALOG_ROOTS.include?(segments[0])
+
+        segments.drop(1).all? { |component| safe_path_component?(component) }
+      end
+
+      def file_importer?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        segments = value.split(";", -1)
+        return false unless segments.size == 3 || segments.size == 4
+        return false unless dollar_local?(strip_unicode(segments[0]))
+
+        types = segments[1].split(",", -1)
+        return false if types.empty?
+
+        seen = {}
+        valid_types = types.all? do |item|
+          token = strip_unicode(item)
+          next false unless FILE_IMPORT_TYPES.include?(token) && !seen.key?(token)
+
+          seen[token] = true
+        end
+        return false unless valid_types
+
+        if segments.size == 4
+          mode = strip_unicode(segments[2])
+          return false unless %w[single multiple].include?(mode)
+
+          action = strip_unicode(segments[3])
+        else
+          action = strip_unicode(segments[2])
+        end
+        !action.empty?
+      end
+
+      def file_exporter?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        segments = value.split(";", -1)
+        return false unless segments.size == 4 || segments.size == 5
+        return false unless dollar_local?(strip_unicode(segments[0]))
+        return false unless dollar_local?(strip_unicode(segments[1]))
+        return false unless FILE_EXPORT_TYPES.include?(strip_unicode(segments[2]))
+
+        if segments.size == 5
+          filename = strip_unicode(segments[3])
+          return false unless safe_path_component?(filename)
+
+          action = strip_unicode(segments[4])
+        else
+          action = strip_unicode(segments[3])
+        end
+        !action.empty?
+      end
+
+      def file_mover?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        segments = value.split(";", -1)
+        return false unless segments.size == 3
+        return false unless dollar_local?(strip_unicode(segments[0]))
+
+        source = strip_unicode(segments[1])
+        valid_source = source.start_with?("$") ? dollar_local?(source) : sandbox_file_path?(source)
+        return false unless valid_source
+
+        !strip_unicode(segments[2]).empty?
+      end
+
+      def file_dialog_url_enabled?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        clauses = value.split(";", -1)
+        return false if clauses.empty?
+
+        seen_clauses = {}
+        clauses.all? do |clause|
+          trimmed = strip_unicode(clause)
+          next false if trimmed.empty?
+
+          if trimmed == "directories"
+            next false if seen_clauses.key?("directories")
+
+            next seen_clauses["directories"] = true
+          end
+
+          key, body = trimmed.split(":", 2)
+          next false if body.nil?
+
+          key = strip_unicode(key)
+          body = strip_unicode(body)
+          next false if body.empty? || seen_clauses.key?(key)
+
+          items = body.split(",", -1)
+          next false if items.empty?
+
+          seen_items = {}
+          valid = case key
+          when "ext"
+            items.all? do |item|
+              token = strip_unicode(item)
+              lowered = token.downcase
+              next false unless FILE_EXTENSION_TOKEN.match?(token) && !seen_items.key?(lowered)
+
+              seen_items[lowered] = true
+            end
+          when "prefix", "contains"
+            items.all? do |item|
+              token = strip_unicode(item)
+              next false if token.empty? || token.match?(UNSAFE_PATH_CHAR) || seen_items.key?(token)
+
+              seen_items[token] = true
+            end
+          else
+            false
+          end
+          next false unless valid
+
+          seen_clauses[key] = true
+        end
+      end
+
+      def search_selection?(value)
+        !value.empty? && !value.start_with?("$") && !value.match?(UNICODE_NEWLINE) && !value.match?(/\p{Space}/)
+      end
+
       def focus?(value)
         return false if value.empty? || value.strip != value
 
@@ -718,6 +876,7 @@ module InstantRecord
         add.call "Behaviour", :default_focus, "default-focus", optional: true
         add.call "Behaviour", :focus, "search-focused", says: "syncs search bar focus, from iOS 18 (macOS 15)"
         add.call "Behaviour", :search_scopes, "search-scopes", says: "shows scope buttons in the search bar"
+        add.call "Behaviour", :search_selection, "search-selection", says: "syncs search bar text selection (`start..end`), from iOS 26 (macOS 26)"
         add.call "Behaviour", :local, "find-navigator", says: "presents the find navigator when true, from iOS 16 (macOS 26)"
         add.call "Behaviour", :words, "button", words: "prominent bordered plain glass glass-prominent", usual: "borderless", says: "`glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before)"
         add.call "Behaviour", :words, "size", words: "mini small large extraLarge", usual: "regular"
@@ -782,6 +941,10 @@ module InstantRecord
         add.call "Other", :text, "dialog-icon", optional: true, says: "on `alert` or `confirm`, an icon name or SF Symbol"
         add.call "Other", :dismissal_confirmation, "dismissal-confirmation", says: "confirms before dismissing when its local is `true`, from iOS 27 (macOS 15)"
         add.call "Other", :words, "file-dialog-directory", words: "documents caches temporary", says: "default directory for file dialogs"
+        add.call "Other", :file_dialog_url_enabled, "file-dialog-url-enabled", says: "filters selectable URLs in file dialogs"
+        add.call "Other", :file_importer, "file-importer", says: "presents a file importer when its local is `true` (passes `status`, `count`, `files` JSON, and first file metadata/text)"
+        add.call "Other", :file_exporter, "file-exporter", says: "exports a UTF-8 local string via a file exporter when its local is `true` (passes `status`, `filename` or `error`)"
+        add.call "Other", :file_mover, "file-mover", says: "moves a sandbox-confined file when its local is `true` (passes `status`, `filename` or `error`)"
         add.call "Other", :text, "draggable"
         add.call "Other", :on_drag, "on-drag", says: "starts a drag carrying plain text"
         add.call "Other", :on_drop, "on-drop", says: "accepts dropped plain text via `NSItemProvider` (passes `text`, JSON `items`, and `count`, pairs with `on-drag`)"

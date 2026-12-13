@@ -270,7 +270,11 @@ modifiers:
     fileDialogDefaultDirectory: styled file-dialog-directory
     fileDialogImportsUnresolvedAliases: styled file-dialog-imports-unresolved-aliases
     fileDialogMessage: styled file-dialog-message
+    fileDialogURLEnabled: styled file-dialog-url-enabled
+    fileExporter: styled file-exporter
     fileExporterFilenameLabel: styled file-exporter-filename-label
+    fileImporter: styled file-importer
+    fileMover: styled file-mover
     findDisabled: styled find-disabled
     findNavigator: styled find-navigator
     fixedSize: styled fixed
@@ -445,6 +449,7 @@ modifiers:
     searchFocused: styled search-focused
     searchPresentationToolbarBehavior: styled search-presentation-toolbar-behavior
     searchScopes: styled search-scopes
+    searchSelection: styled search-selection
     searchSuggestions: styled search-suggestions
     searchToolbarBehavior: styled search-toolbar-behavior
     sectionActions: section_actions
@@ -539,10 +544,6 @@ modifiers:
     dragContainerSelection:
     dropConfiguration:
     environment: "`styled scheme` sets the colour scheme, and nothing else can be set from Ruby"
-    fileDialogURLEnabled:
-    fileExporter:
-    fileImporter:
-    fileMover:
     layerEffect:
     onDragSessionUpdated:
     onDropSessionUpdated:
@@ -550,7 +551,6 @@ modifiers:
     reorderContainer:
     sceneAccessory:
     scrollInputBehavior: "every ScrollInputKind is watchOS- or visionOS-only"
-    searchSelection:
     tabViewCustomization:
     textRenderer:
   internal:

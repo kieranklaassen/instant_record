@@ -6,8 +6,8 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 69 | 357 | 15 | from Ruby or a page now |
-| view | 9 | 26 | 31 | write it in SwiftUI and register the view |
+| covered | 69 | 362 | 15 | from Ruby or a page now |
+| view | 9 | 21 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
@@ -219,7 +219,11 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `fileDialogDefaultDirectory` | `styled file-dialog-directory` |
 | `fileDialogImportsUnresolvedAliases` | `styled file-dialog-imports-unresolved-aliases` |
 | `fileDialogMessage` | `styled file-dialog-message` |
+| `fileDialogURLEnabled` | `styled file-dialog-url-enabled` |
+| `fileExporter` | `styled file-exporter` |
 | `fileExporterFilenameLabel` | `styled file-exporter-filename-label` |
+| `fileImporter` | `styled file-importer` |
+| `fileMover` | `styled file-mover` |
 | `findDisabled` | `styled find-disabled` |
 | `findNavigator` | `styled find-navigator` |
 | `fixedSize` | `styled fixed` |
@@ -394,6 +398,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `searchFocused` | `styled search-focused` |
 | `searchPresentationToolbarBehavior` | `styled search-presentation-toolbar-behavior` |
 | `searchScopes` | `styled search-scopes` |
+| `searchSelection` | `styled search-selection` |
 | `searchSuggestions` | `styled search-suggestions` |
 | `searchToolbarBehavior` | `styled search-toolbar-behavior` |
 | `sectionActions` | `section_actions` |
@@ -483,7 +488,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `environment` | `styled scheme` sets the colour scheme, and nothing else can be set from Ruby |
 | `scrollInputBehavior` | every ScrollInputKind is watchOS- or visionOS-only |
 
-`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityRepresentation`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `layerEffect`, `onDragSessionUpdated`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `searchSelection`, `tabViewCustomization`, `textRenderer`
+`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityRepresentation`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `layerEffect`, `onDragSessionUpdated`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `tabViewCustomization`, `textRenderer`
 
 ### Modifiers: internal
 

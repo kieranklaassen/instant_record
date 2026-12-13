@@ -1372,6 +1372,14 @@ private struct RareStyleStep: ViewModifier {
             } else {
                 view
             }
+        case "search-selection":
+            if let host, let route,
+               let plan = ScrollAndSearchModifiers.SearchSelectionStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(SearchSelectionStep(spec: plan.spec, node: node, route: route, host: host))
+            } else {
+                view
+            }
         case "find-navigator":
             if let host, let route,
                let plan = ScrollAndSearchModifiers.FindNavigatorStylePlan.resolve(from: fullList),
@@ -1509,6 +1517,37 @@ private struct RareStyleStep: ViewModifier {
             #else
             view
             #endif
+        case "file-dialog-url-enabled":
+            if let plan = FileDialogModifiers.FileDialogURLEnabledStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(FileDialogURLEnabledStep(spec: plan.spec))
+            } else {
+                view
+            }
+        case "file-importer":
+            if let host, let route,
+               let plan = FileDialogModifiers.FileImporterStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(FileImporterStep(spec: plan.spec, route: route, host: host, args: node?.args ?? [:]))
+            } else {
+                view
+            }
+        case "file-exporter":
+            if let host, let route,
+               let plan = FileDialogModifiers.FileExporterStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(FileExporterStep(spec: plan.spec, route: route, host: host, args: node?.args ?? [:]))
+            } else {
+                view
+            }
+        case "file-mover":
+            if let host, let route,
+               let plan = FileDialogModifiers.FileMoverStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(FileMoverStep(spec: plan.spec, route: route, host: host, args: node?.args ?? [:]))
+            } else {
+                view
+            }
         case "draggable": view.draggable(value)
         case "on-drag":
             if let payload = AccessibilityAndLayoutModifiers.onDragPayload(value) {
