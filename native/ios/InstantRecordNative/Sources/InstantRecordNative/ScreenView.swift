@@ -642,6 +642,9 @@ private struct MoreNodeView: View {
             }
             .accessibilityIdentifier("more")
             .onAppear { host.loadMore(node.id, query: node.prop("query")) }
+            // A page that added nothing to this screen leaves it in view, so it
+            // asks for the next one as a new view would.
+            .id(node.prop("query"))
         }
     }
 }

@@ -406,8 +406,15 @@ final class Sound {
     }
 }
 
+/// Small secrets by name, such as a session an app keeps between launches.
+/// They stay on this device. An app that allows the `keychain` group lets its
+/// pages read them too.
 @MainActor
-enum Keychain {
+public enum Keychain {
+    public static func set(_ name: String, _ value: String) throws { try set(name, value, store: .system) }
+    public static func get(_ name: String) throws -> String? { try get(name, store: .system) }
+    public static func delete(_ name: String) throws { try delete(name, store: .system) }
+
     struct Store {
         let add: ([CFString: Any]) -> OSStatus
         let update: ([CFString: Any], [CFString: Any]) -> OSStatus
@@ -433,7 +440,7 @@ enum Keychain {
         [kSecClass: kSecClassGenericPassword, kSecAttrService: "instant-record-capabilities", kSecAttrAccount: name]
     }
 
-    static func set(_ name: String, _ value: String, store: Store = .system) throws {
+    static func set(_ name: String, _ value: String, store: Store) throws {
         let match = query(name)
         let attributes: [CFString: Any] = [
             kSecValueData: Data(value.utf8),
@@ -457,7 +464,7 @@ enum Keychain {
         throw Capabilities.Failure("The keychain answered \(addStatus)")
     }
 
-    static func get(_ name: String, store: Store = .system) throws -> String? {
+    static func get(_ name: String, store: Store) throws -> String? {
         var item = query(name)
         item[kSecReturnData] = true
         item[kSecMatchLimit] = kSecMatchLimitOne
@@ -469,7 +476,7 @@ enum Keychain {
         return data.map { String(decoding: $0, as: UTF8.self) }
     }
 
-    static func delete(_ name: String, store: Store = .system) throws {
+    static func delete(_ name: String, store: Store) throws {
         let status = store.delete(query(name))
         guard [errSecSuccess, errSecItemNotFound].contains(status) else {
             throw Capabilities.Failure("The keychain answered \(status)")

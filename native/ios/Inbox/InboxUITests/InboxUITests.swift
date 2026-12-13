@@ -1,61 +1,19 @@
 import XCTest
 
-/// The Inbox's flows, tapped through in the simulator. Run them with
-/// native/ios/ui-test.sh, which seeds the server they expect
-/// (demo/db/seeds/native_ui.rb) and does what a test cannot do from inside
-/// the simulator: stop the server, start it, delete a message behind the
-/// app's back. A test asks for that by writing a line to the SIGNAL file and
-/// waiting for the file to go.
+/// The Inbox's flows, tapped through in the simulator. See SimulatorTests.
 ///
-/// Every test starts the app on an empty local database and uses messages of
-/// its own, and none asserts a count another test could have changed, so the
-/// order they run in does not matter.
-final class InboxUITests: XCTestCase {
-    private let app = XCUIApplication()
-    private let environment = ProcessInfo.processInfo.environment
-    private var server: String { environment["SERVER"] ?? "http://localhost:3000" }
-
-    override func setUp() {
-        continueAfterFailure = false
-    }
-
-    override func tearDown() {
-        // A test that took the server down and then failed must not leave it down for the next.
-        ask("server-up")
-        ask("shot " + name.split(separator: " ").last!.dropLast())
-    }
-
+/// Every test uses messages of its own, and none asserts a count another test
+/// could have changed, so the order they run in does not matter.
+final class InboxUITests: SimulatorTests {
     private func launch(_ extra: [String] = []) {
-        app.launchArguments = ["-server", server, "-token", environment["TOKEN"] ?? "", "-reset", "YES"] + extra
-        app.launch()
+        open(["-screen", "mailbox"] + extra)
         // The summary is drawn before the first sync. It names mail once the mailbox has filled.
         eventually("the mailbox did not fill from the server", within: 20) { self.summary.exists && self.unread > 0 }
-    }
-
-    /// A row of a list, by the id of the record it shows.
-    private func row(_ id: String) -> XCUIElement {
-        app.descendants(matching: .any).matching(identifier: id).firstMatch
     }
 
     private var summary: XCUIElement { app.descendants(matching: .any).matching(identifier: "summary").firstMatch }
     /// How many unread messages the summary at the head of the list counts.
     private var unread: Int { Int(summary.label.prefix { $0.isNumber }) ?? -1 }
-    private var status: XCUIElement { app.descendants(matching: .any).matching(identifier: "sync-status").firstMatch }
-
-    /// Have the script outside the simulator do something, and wait until it has.
-    private func ask(_ request: String) {
-        guard let signal = environment["SIGNAL"] else { return }
-        FileManager.default.createFile(atPath: signal, contents: Data(request.utf8))
-        let limit = Date().addingTimeInterval(60)
-        while FileManager.default.fileExists(atPath: signal), Date() < limit { usleep(100_000) }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: signal), "the script outside the simulator did not do: \(request)")
-    }
-
-    private func eventually(_ message: String, within seconds: TimeInterval = 15, _ holds: @escaping () -> Bool) {
-        let limit = Date().addingTimeInterval(seconds)
-        while !holds(), Date() < limit { usleep(200_000) }
-        XCTAssertTrue(holds(), message)
-    }
 
     private func archive(_ id: String) {
         row(id).swipeLeft()
@@ -184,10 +142,11 @@ final class InboxUITests: XCTestCase {
         launch()
         let before = unread
 
-        // As from the home screen: no arguments at all.
+        // As from the home screen: no arguments at all, which opens on the demos.
         app.terminate()
         app.launchArguments = []
         app.launch()
+        openInbox("Maya, Support")
         eventually("the mailbox was not there when opened again") { self.summary.exists && self.unread == before }
         deliver()
 
