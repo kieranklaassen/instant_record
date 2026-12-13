@@ -31,13 +31,40 @@ final class DatabaseLender: @unchecked Sendable {
     typealias Reply = @Sendable (Answer) -> Void
     enum Ask { case read(first: Int, count: Int), commit([UInt32], Data, count: Int), end }
 
-    private let run: (@escaping () -> Void) -> Void
-    private let path: () -> String?
-    private let open: (String) -> EnginePages?
+    /// Carries a client's identity and weak reference across threads without
+    /// retaining or deallocating `@MainActor` objects (such as `WKWebView`)
+    /// off their owning thread.
+    final class ClientHandle: @unchecked Sendable {
+        let id: ObjectIdentifier
+        private weak var object: AnyObject?
+
+        init(_ client: AnyObject) {
+            self.id = ObjectIdentifier(client)
+            self.object = client
+        }
+
+        /// Dereferences the client weakly. Must only be called on the client's
+        /// owning thread (e.g. the main thread for `WKWebView`).
+        func resolve() -> AnyObject? { object }
+    }
+
+    /// Transfers ownership of engine-thread-only `EnginePages` back to the
+    /// engine thread during `deinit`.
+    private struct PagesBox: @unchecked Sendable {
+        let pages: EnginePages
+    }
+
+    private let run: (@escaping @Sendable () -> Void) -> Void
+    private let path: @Sendable () -> String?
+    private let open: @Sendable (String) -> EnginePages?
     private let idle: TimeInterval
     private let most: TimeInterval
+    private var wroteCallback: (@Sendable (ClientHandle?) -> Void)?
     /// Told on the engine's thread, with who asked for the lease.
-    var wrote: ((AnyObject?) -> Void)?
+    var wrote: (@Sendable (ClientHandle?) -> Void)? {
+        get { lock.withLock { wroteCallback } }
+        set { lock.withLock { wroteCallback = newValue } }
+    }
 
     // On the engine's thread.
     private var pages: EnginePages?
@@ -48,12 +75,12 @@ final class DatabaseLender: @unchecked Sendable {
     private let lock = NSCondition()
     private var id: String?
     private var token: String?
-    private weak var holder: AnyObject?
+    private var holder: ObjectIdentifier?
     private var asked: [(ask: Ask, reply: Reply)] = []
 
     /// - run: runs a block on the engine's thread.
     /// - path: the database open now, on that thread.
-    init(run: @escaping (@escaping () -> Void) -> Void, path: @escaping () -> String?, open: @escaping (String) -> EnginePages?, idle: TimeInterval = 3, most: TimeInterval = 15) {
+    init(run: @escaping (@escaping @Sendable () -> Void) -> Void, path: @escaping @Sendable () -> String?, open: @escaping @Sendable (String) -> EnginePages?, idle: TimeInterval = 3, most: TimeInterval = 15) {
         self.run = run
         self.path = path
         self.open = open
@@ -73,7 +100,8 @@ final class DatabaseLender: @unchecked Sendable {
             pages = nil
             opened = nil
             let run = self.run
-            run { openPages.close() }
+            let box = PagesBox(pages: openPages)
+            run { box.pages.close() }
         }
         left.forEach { $0.reply(.refused) }
     }
@@ -93,13 +121,13 @@ final class DatabaseLender: @unchecked Sendable {
     func able() -> Bool { ensure() }
 
     /// `wanted` says whether whoever asked is still there when its turn comes.
-    func lease(_ database: String, for client: AnyObject? = nil, wanted: @escaping () -> Bool = { true }, _ reply: @escaping Reply) {
-        run { [weak client] in
+    func lease(_ database: String, for client: ClientHandle? = nil, wanted: @escaping @Sendable () -> Bool = { true }, _ reply: @escaping Reply) {
+        run {
             guard wanted() else { return }
             guard self.ensure(), self.database == database else { return reply(.gone) }
             guard let pages = self.pages, let state = pages.begin() else { return reply(.busy) }
             let token = UUID().uuidString
-            self.lock.withLock { (self.token, self.holder) = (token, client) }
+            self.lock.withLock { (self.token, self.holder) = (token, client?.id) }
             var lent = Answer.json(["token": token, "size": state.size, "count": state.count, "version": "\(state.version).\(self.generation)"])
             lent.token = token
             reply(lent)
@@ -120,8 +148,16 @@ final class DatabaseLender: @unchecked Sendable {
 
     /// Whoever has the lease is gone. Another's is left alone.
     func revoke(from client: AnyObject) {
+        revoke(clientID: ObjectIdentifier(client))
+    }
+
+    func revoke(from client: ClientHandle) {
+        revoke(clientID: client.id)
+    }
+
+    private func revoke(clientID: ObjectIdentifier) {
         lock.withLock {
-            guard holder === client else { return }
+            guard holder == clientID else { return }
             token = nil
             holder = nil
             lock.signal()
@@ -295,7 +331,7 @@ extension DatabaseLender {
     }
 
     /// False when it is nothing of the lender's.
-    func answer(_ url: URL, body: Data, from client: AnyObject?, wanted: @escaping () -> Bool, _ reply: @escaping Reply) -> Bool {
+    func answer(_ url: URL, body: Data, from client: ClientHandle?, wanted: @escaping @Sendable () -> Bool, _ reply: @escaping Reply) -> Bool {
         guard let route = Self.route(for: url) else { return false }
         if route == "open" {
             open(reply)

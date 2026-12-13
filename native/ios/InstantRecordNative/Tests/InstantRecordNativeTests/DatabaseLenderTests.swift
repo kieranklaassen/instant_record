@@ -1,9 +1,10 @@
 @testable import InstantRecordNative
+import os
 import WebKit
 import XCTest
 
 /// Pages in memory, which say when they are used out of turn.
-private final class MemoryPages: EnginePages {
+private final class MemoryPages: EnginePages, @unchecked Sendable {
     var pages = [Data(repeating: 1, count: 16), Data(repeating: 2, count: 16)]
     var open = false, begun = 0, rolled = 0, closed = false, version = 1, refuses = false
     func begin() -> (size: Int, count: Int, version: Int)? {
@@ -31,17 +32,41 @@ private final class MemoryPages: EnginePages {
 }
 
 final class DatabaseLenderTests: XCTestCase {
+    private final class FixtureState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storedPath = ""
+        private var storedMade: [MemoryPages] = []
+
+        var path: String {
+            get { lock.withLock { storedPath } }
+            set { lock.withLock { storedPath = newValue } }
+        }
+
+        var made: [MemoryPages] {
+            lock.withLock { storedMade }
+        }
+
+        func openPages() -> MemoryPages {
+            let pages = MemoryPages()
+            lock.withLock { storedMade.append(pages) }
+            return pages
+        }
+    }
+
     private let thread = EngineThread()
-    private var made: [MemoryPages] = []
-    private var path = ""
+    private var state = FixtureState()
+    private var made: [MemoryPages] { state.made }
+    private var path: String {
+        get { state.path }
+        set { state.path = newValue }
+    }
     private var lender: DatabaseLender!
 
     override func setUp() {
+        state = FixtureState()
         path = file()
-        lender = DatabaseLender(run: thread.run, path: { [unowned self] in self.path }, open: { [unowned self] _ in
-            self.made.append(MemoryPages())
-            return self.made.last
-        }, idle: 0.3, most: 0.9)
+        let fixture = state
+        lender = DatabaseLender(run: thread.run, path: { fixture.path }, open: { _ in fixture.openPages() }, idle: 0.3, most: 0.9)
     }
 
     private func file() -> String {
@@ -75,20 +100,21 @@ final class DatabaseLenderTests: XCTestCase {
         }
         let first = version()
         XCTAssertEqual(first, version())
-        thread.run { self.lender.letGo() }
+        let target = self.lender!
+        thread.run { target.letGo() }
         XCTAssertNotEqual(first, version(), "a page may not keep what it read before")
         XCTAssertEqual(id, opened())
     }
 
     func testWhatIsCommittedIsThereAndTheLeaseIsOver() {
-        var wrote = 0
-        lender.wrote = { _ in wrote += 1 }
+        let wrote = OSAllocatedUnfairLock(initialState: 0)
+        lender.wrote = { _ in wrote.withLock { $0 += 1 } }
         let id = opened(), token = lease(id)
         XCTAssertEqual(wait { lender.ask(token, .read(first: 2, count: 1), $0) }.body, Data(repeating: 2, count: 16))
         XCTAssertEqual(wait { lender.ask(token, .commit([1], Data(repeating: 9, count: 16), count: 2), $0) }.status, 200)
         XCTAssertEqual(wait { lender.ask(token, .read(first: 1, count: 1), $0) }.status, 409)
         thread.wait()
-        XCTAssertEqual(wrote, 1)
+        XCTAssertEqual(wrote.withLock { $0 }, 1)
         XCTAssertEqual(made[0].pages[0], Data(repeating: 9, count: 16))
     }
 
@@ -121,7 +147,8 @@ final class DatabaseLenderTests: XCTestCase {
 
     func testADeadPagesLeaseIsTakenBackAtOnce() {
         let page = NSObject(), other = NSObject(), id = opened()
-        let token = fields(wait { lender.lease(id, for: page, $0) })["token"] as? String
+        let pageHandle = DatabaseLender.ClientHandle(page)
+        let token = fields(wait { lender.lease(id, for: pageHandle, $0) })["token"] as? String
         let began = Date()
         lender.revoke(from: other)
         lender.revoke("another")
@@ -143,7 +170,8 @@ final class DatabaseLenderTests: XCTestCase {
 
     func testAPageOfAnotherDatabaseIsNotAnswered() {
         let id = opened(), old = lease(id)
-        thread.run { self.lender.letGo() }
+        let target = self.lender!
+        thread.run { target.letGo() }
         _ = wait { lender.ask(old, .end, $0) }
         thread.wait()
         XCTAssertNil(lender.database)
@@ -156,7 +184,8 @@ final class DatabaseLenderTests: XCTestCase {
 
     func testAFileLetGoOfAndTakenUpAgainIsTheSameDatabase() {
         let id = opened()
-        thread.run { self.lender.letGo() }
+        let target = self.lender!
+        thread.run { target.letGo() }
         XCTAssertFalse(lease(id).isEmpty)
         XCTAssertEqual(made.count, 2)
     }
@@ -211,7 +240,7 @@ final class DatabaseLenderTests: XCTestCase {
     }
 
     func testCommitRefusesNonPositiveSizeAndOverflowWithoutTrapping() {
-        final class CustomSizePages: EnginePages {
+        final class CustomSizePages: EnginePages, @unchecked Sendable {
             let size: Int
             var open = false, rolled = 0
             init(_ size: Int) { self.size = size }
@@ -223,6 +252,7 @@ final class DatabaseLenderTests: XCTestCase {
             func close() {}
         }
 
+        let fixture = state
         for (size, numbers, data, count) in [
             (0, [UInt32(1)], Data(), 2),
             (-16, [UInt32(1)], Data(), 2),
@@ -232,7 +262,7 @@ final class DatabaseLenderTests: XCTestCase {
             (16, [UInt32(1)], Data(repeating: 9, count: 16), -1),
         ] {
             let pages = CustomSizePages(size)
-            let custom = DatabaseLender(run: thread.run, path: { [unowned self] in self.path }, open: { _ in pages }, idle: 0.3, most: 0.9)
+            let custom = DatabaseLender(run: thread.run, path: { fixture.path }, open: { _ in pages }, idle: 0.3, most: 0.9)
             let id = fields(wait { custom.open($0) })["database"] as? String ?? ""
             let token = fields(wait { custom.lease(id, $0) })["token"] as? String ?? ""
             XCTAssertEqual(wait { custom.ask(token, .commit(numbers, data, count: count), $0) }.status, 409, "size \(size) count \(count)")
@@ -243,9 +273,10 @@ final class DatabaseLenderTests: XCTestCase {
     }
 
     func testSanitizedTimeoutsHandleInvalidValues() {
+        let fixture = state
         for (idle, most) in [(-1.0, 0.2), (.nan, 0.2), (.infinity, 0.2), (10.0, 0.2), (0.0, 0.2)] {
             let pages = MemoryPages()
-            let custom = DatabaseLender(run: thread.run, path: { [unowned self] in self.path }, open: { _ in pages }, idle: idle, most: most)
+            let custom = DatabaseLender(run: thread.run, path: { fixture.path }, open: { _ in pages }, idle: idle, most: most)
             let id = fields(wait { custom.open($0) })["database"] as? String ?? ""
             let began = Date()
             let token = fields(wait { custom.lease(id, $0) })["token"] as? String ?? ""
@@ -257,7 +288,7 @@ final class DatabaseLenderTests: XCTestCase {
 
         for badMost in [-1.0, 0.0, .nan, .infinity] {
             let pages = MemoryPages()
-            let custom = DatabaseLender(run: thread.run, path: { [unowned self] in self.path }, open: { _ in pages }, idle: 0.15, most: badMost)
+            let custom = DatabaseLender(run: thread.run, path: { fixture.path }, open: { _ in pages }, idle: 0.15, most: badMost)
             let id = fields(wait { custom.open($0) })["database"] as? String ?? ""
             let began = Date()
             let token = fields(wait { custom.lease(id, $0) })["token"] as? String ?? ""
@@ -270,12 +301,13 @@ final class DatabaseLenderTests: XCTestCase {
 
     func testFinishedAndRevokedLeasesLeaveNoStaleHolder() {
         let first = NSObject(), second = NSObject(), id = opened()
-        let firstToken = fields(wait { lender.lease(id, for: first, $0) })["token"] as? String ?? ""
+        let firstHandle = DatabaseLender.ClientHandle(first), secondHandle = DatabaseLender.ClientHandle(second)
+        let firstToken = fields(wait { lender.lease(id, for: firstHandle, $0) })["token"] as? String ?? ""
         XCTAssertEqual(wait { lender.ask(firstToken, .end, $0) }.status, 200)
         thread.wait()
 
         // Revoking the old holder after its lease finished must not disturb a later lease.
-        let secondToken = fields(wait { lender.lease(id, for: second, $0) })["token"] as? String ?? ""
+        let secondToken = fields(wait { lender.lease(id, for: secondHandle, $0) })["token"] as? String ?? ""
         lender.revoke(from: first)
         XCTAssertEqual(wait { lender.ask(secondToken, .read(first: 1, count: 1), $0) }.status, 200)
         lender.revoke(secondToken)
@@ -345,7 +377,7 @@ final class DatabaseLenderTests: XCTestCase {
     }
 
     func testCommitDirectlyRejectsDuplicateAndExcessPages() {
-        final class RejectingCommitPages: EnginePages {
+        final class RejectingCommitPages: EnginePages, @unchecked Sendable {
             var open = false, rolled = 0
             func begin() -> (size: Int, count: Int, version: Int)? { open = true; return (16, 2, 1) }
             func read(first: Int, count: Int) -> Data? { nil }
@@ -411,7 +443,7 @@ final class DatabaseLenderTests: XCTestCase {
     }
 
     func testServeRollbackDoesNotHoldLockAndRefusesQueuedReplies() {
-        final class ReentrantRollbackPages: EnginePages {
+        final class ReentrantRollbackPages: EnginePages, @unchecked Sendable {
             weak var lender: DatabaseLender?
             var open = false, rolled = 0, readDatabaseDuringRollback = false
             var rollbackEntered: DispatchSemaphore?
@@ -523,6 +555,52 @@ final class DatabaseLenderTests: XCTestCase {
         XCTAssertEqual(wait { XCTAssertTrue(lender.answer(wrongSizeURL, body: wrongSizeCommit, from: nil, wanted: { true }, $0)) }.status, 409)
         thread.wait()
         XCTAssertFalse(made[0].open)
+    }
+
+    func testWroteCallbackDoesNotRetainOrDeallocateClientOffMain() {
+        final class DeinitProbe {
+            private let onDeinit: @Sendable (Bool) -> Void
+            init(_ onDeinit: @escaping @Sendable (Bool) -> Void) { self.onDeinit = onDeinit }
+            deinit { onDeinit(Thread.isMainThread) }
+        }
+
+        let deinitOnMain = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let deallocated = DispatchSemaphore(value: 0)
+        let enteredWrote = DispatchSemaphore(value: 0)
+        let clientReleased = DispatchSemaphore(value: 0)
+        let wroteRanOffMain = OSAllocatedUnfairLock(initialState: false)
+        let receivedMatchesID = OSAllocatedUnfairLock(initialState: false)
+
+        var client: DeinitProbe? = DeinitProbe { onMain in
+            deinitOnMain.withLock { $0 = onMain }
+            deallocated.signal()
+        }
+        let expectedID = ObjectIdentifier(client!)
+        let handle = DatabaseLender.ClientHandle(client!)
+
+        lender.wrote = { received in
+            wroteRanOffMain.withLock { $0 = !Thread.isMainThread }
+            receivedMatchesID.withLock { $0 = (received?.id == expectedID) }
+            enteredWrote.signal()
+            _ = clientReleased.wait(timeout: .now() + 2)
+        }
+
+        let id = opened()
+        let token = fields(wait { lender.lease(id, for: handle, $0) })["token"] as? String ?? ""
+        XCTAssertEqual(wait { lender.ask(token, .commit([1], Data(repeating: 9, count: 16), count: 2), $0) }.status, 200)
+        XCTAssertEqual(enteredWrote.wait(timeout: .now() + 2), .success)
+
+        // Drop the only strong reference on the main thread while `wrote` is still active on EngineThread.
+        client = nil
+        XCTAssertEqual(deallocated.wait(timeout: .now() + 2), .success, "client must deallocate immediately on main without being retained by EngineThread")
+        XCTAssertEqual(deinitOnMain.withLock { $0 }, true, "client deinit must run on the main thread")
+
+        clientReleased.signal()
+        thread.wait()
+
+        XCTAssertTrue(wroteRanOffMain.withLock { $0 })
+        XCTAssertTrue(receivedMatchesID.withLock { $0 })
+        XCTAssertNil(handle.resolve(), "weak client handle must resolve to nil once client deallocated on main")
     }
 }
 

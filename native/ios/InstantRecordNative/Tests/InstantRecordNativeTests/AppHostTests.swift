@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import InstantRecordNative
 
@@ -89,12 +90,8 @@ final class AppHostTests: XCTestCase {
         clock.fire()
         fetching.wait()
         host.perform("archive", args: ["id": "m2"], on: mailbox)
-        let drawn = expectation(description: "the row left while the network was still out")
-        DispatchQueue.global().async {
-            while self.engine.calls.filter({ $0 == self.renderMailbox }).isEmpty { usleep(1000) }
-            drawn.fulfill()
-        }
-        wait(for: [drawn], timeout: 5)
+        until(timeout: 5) { engine.calls.contains(renderMailbox) }
+        XCTAssertTrue(engine.calls.contains(renderMailbox), "the row left while the network was still out")
         XCTAssertFalse(engine.calls.contains("sync " + support), "the tap waited for the network")
         hold.on = false
         release.signal()
@@ -259,8 +256,8 @@ final class AppHostTests: XCTestCase {
     }
 
     /// Let the main queue run until `holds`, for at most a few seconds.
-    private func until(_ holds: () -> Bool) {
-        let limit = Date().addingTimeInterval(3)
+    private func until(timeout: TimeInterval = 3, _ holds: () -> Bool) {
+        let limit = Date().addingTimeInterval(timeout)
         while !holds(), Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
     }
 
@@ -395,14 +392,15 @@ final class AppHostTests: XCTestCase {
         XCTAssertEqual("sync http://example.test/maya-billing", engine.calls.filter { $0.hasPrefix("sync ") }.last, "the schedule is still waiting for a pass that never ran")
     }
 
+    @MainActor
     func testAPullSyncsAndReturnsOnceThePassHasEndedAndTheScreensAreDrawn() async {
-        let host = await MainActor.run { self.host() }
+        let host = self.host()
         engine.calls = []
 
         let pull = Task { await host.refresh() }
         // The pull plans a pass. Wait until it has, then let the time pass.
-        for _ in 0..<400 where await !MainActor.run(body: { self.clock.waiting }) { try? await Task.sleep(nanoseconds: 5_000_000) }
-        await MainActor.run { self.clock.fire() }
+        for _ in 0..<400 where !clock.waiting { try? await Task.sleep(nanoseconds: 5_000_000) }
+        clock.fire()
         let returned = await withTaskGroup(of: Bool.self) { group in
             group.addTask { await pull.value; return true }
             group.addTask { try? await Task.sleep(nanoseconds: 5_000_000_000); return false }
@@ -632,8 +630,9 @@ final class AppHostTests: XCTestCase {
         XCTAssertTrue(engine.calls.contains { $0.hasPrefix("history") })
     }
 
+    @MainActor
     func testAnEventFromTheServerIsHandedToTheAppAndDrawnWhenItChangedSomething() async {
-        let host = host()
+        let host = self.host()
         engine.calls = []
         engine.rows = ["m3", "m2", "m1"]
         engine.noticeAfter = ["stream": "records_changed\nMailEntry:m3"]
@@ -645,13 +644,11 @@ final class AppHostTests: XCTestCase {
         XCTAssertEqual(["m3", "m2", "m1"], host.screens[mailbox]?.children.map(\.id))
     }
 
+    @MainActor
     func testAnEventReadForADatabaseThatWasLeftIsNotGivenToTheOneNowOpen() async {
-        let host = await MainActor.run { () -> AppHost in
-            let host = self.host()
-            host.replace(with: self.billing)
-            self.pass(host)
-            return host
-        }
+        let host = self.host()
+        host.replace(with: billing)
+        pass(host)
         engine.calls = []
 
         await host.feed("id: 8\nevent: change\ndata: {}\n\n", from: AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: support))
@@ -1201,5 +1198,328 @@ final class AppHostTests: XCTestCase {
 
         XCTAssertTrue(host.status.offline, "control characters in sync identity must fail closed as offline")
         XCTAssertEqual([], lock.withLock { identityExchangeCalls }, "exchange must never run for malformed sync identity")
+    }
+
+    func testReachabilityCallbackFromBackgroundThreadMarshalsSyncToMainThread() {
+        final class ThreadCheckingClock: Timekeeper {
+            private let lock = NSLock()
+            private let base = ManualClock()
+            private var onMain: [Bool] = []
+
+            var planned: [TimeInterval] { lock.withLock { base.planned } }
+            var waiting: Bool { lock.withLock { base.waiting } }
+            var scheduledOnMain: [Bool] { lock.withLock { onMain } }
+
+            func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> () -> Void {
+                lock.withLock {
+                    onMain.append(Thread.isMainThread)
+                    return base.after(seconds, block)
+                }
+            }
+
+            func fire() { base.fire() }
+        }
+
+        final class BackgroundReachability: Reachability, @unchecked Sendable {
+            private let lock = NSLock()
+            private var callback: (() -> Void)?
+
+            func watch(_ reachable: @escaping () -> Void) {
+                lock.withLock { callback = reachable }
+            }
+
+            func fireOffMain() {
+                let notified = DispatchSemaphore(value: 0)
+                DispatchQueue.global().async {
+                    let cb = self.lock.withLock { self.callback }
+                    cb?()
+                    notified.signal()
+                }
+                notified.wait()
+            }
+        }
+
+        let checkingClock = ThreadCheckingClock()
+        let bgReachability = BackgroundReachability()
+        let online = Flag()
+        let host = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support) },
+            exchange: { _ in online.on ? "200\n" : Transport.offline },
+            clock: checkingClock,
+            reachability: bgReachability
+        )
+        host.start()
+        host.settle()
+        checkingClock.fire()
+        host.settle()
+        XCTAssertTrue(host.status.offline)
+
+        engine.calls = []
+        online.on = true
+        bgReachability.fireOffMain()
+        until { checkingClock.planned.last == 0 && checkingClock.waiting }
+
+        XCTAssertTrue(checkingClock.scheduledOnMain.allSatisfy { $0 }, "SyncSchedule must only be touched on the main thread")
+        XCTAssertEqual(0, checkingClock.planned.last)
+
+        checkingClock.fire()
+        host.settle()
+        XCTAssertTrue(engine.calls.contains("sync " + support))
+        XCTAssertFalse(host.status.offline)
+    }
+
+    func testReplaceSwitchesOnlyOnceWhenOutgoingPassAndTimeoutRace() {
+        let release = DispatchSemaphore(value: 0)
+        let hold = Flag()
+        let host = host(leaveWithin: 0.05, answer: { _ in
+            if hold.on { release.wait() }
+            return "200\n"
+        })
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+        engine.calls = []
+        hold.on = true
+
+        host.replace(with: billing)
+        until { host.root == self.billing && host.screens[self.billing] != nil }
+        hold.on = false
+        release.signal()
+        release.signal()
+        host.settle()
+
+        XCTAssertEqual(1, engine.calls.filter { $0 == "open /tmp/maya-billing.sqlite3" }.count, "database switch must execute at most once")
+        XCTAssertEqual(billing, host.root)
+    }
+
+    func testMainThreadBoxAlwaysDeallocatesCapturedObjectOnMainThread() {
+        final class MainDeinitTracker {
+            private let onDeinit: @Sendable (Bool) -> Void
+            init(_ onDeinit: @escaping @Sendable (Bool) -> Void) { self.onDeinit = onDeinit }
+            deinit { onDeinit(Thread.isMainThread) }
+        }
+
+        // Case 1: Box is dropped on a background queue without ever running takeOnMain().
+        let droppedOnMain = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let droppedDone = expectation(description: "unconsumed MainThreadBox deallocated value on main")
+        let mainReleased = DispatchSemaphore(value: 0)
+        do {
+            let tracker = MainDeinitTracker { isMain in
+                droppedOnMain.withLock { $0 = isMain }
+                droppedDone.fulfill()
+            }
+            var box: AppHost.MainThreadBox<() -> Void>? = AppHost.MainThreadBox { _ = tracker }
+            let moved = box!
+            box = nil
+            DispatchQueue.global(qos: .userInitiated).async {
+                withExtendedLifetime(moved) {
+                    XCTAssertEqual(mainReleased.wait(timeout: .now() + 2), .success)
+                }
+            }
+        }
+        mainReleased.signal()
+        wait(for: [droppedDone], timeout: 2)
+        XCTAssertEqual(droppedOnMain.withLock { $0 }, true, "unconsumed MainThreadBox must bounce value release to main thread")
+
+        // Case 2: Main finishes takeOnMain() while a background thread still holds the box strongly.
+        let consumedOnMain = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let mainFinished = DispatchSemaphore(value: 0)
+        let deinitFired = DispatchSemaphore(value: 0)
+        let bgFinished = expectation(description: "background thread released box after main consumed it")
+        do {
+            let tracker = MainDeinitTracker { isMain in
+                consumedOnMain.withLock { $0 = isMain }
+                deinitFired.signal()
+            }
+            let box = AppHost.MainThreadBox { _ = tracker }
+            DispatchQueue.global(qos: .userInitiated).async {
+                DispatchQueue.main.async {
+                    box.takeOnMain()?()
+                    mainFinished.signal()
+                }
+                _ = mainFinished.wait(timeout: .now() + 2)
+                // Value must already have been deallocated on main before this background thread drops `box`.
+                XCTAssertEqual(deinitFired.wait(timeout: .now() + 1), .success)
+                _ = box
+                bgFinished.fulfill()
+            }
+        }
+        wait(for: [bgFinished], timeout: 3)
+        XCTAssertEqual(consumedOnMain.withLock { $0 }, true, "consumed MainThreadBox callback capture must deallocate on main even if EngineThread outlives main")
+
+        // Case 3: End-to-end through afterwards(_:) and changeWrite(...).
+        let host = host()
+        let endToEndOnMain = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        let afterwardsDone = expectation(description: "afterwards tracker deallocated")
+        let changeWriteDone = expectation(description: "changeWrite tracker deallocated")
+        do {
+            let t1 = MainDeinitTracker { isMain in
+                endToEndOnMain.withLock { $0.append(isMain) }
+                afterwardsDone.fulfill()
+            }
+            host.afterwards { _ = t1 }
+        }
+        do {
+            let t2 = MainDeinitTracker { isMain in
+                endToEndOnMain.withLock { $0.append(isMain) }
+                changeWriteDone.fulfill()
+            }
+            host.changeWrite(.amend, type: "Message", id: "m1") { _ in _ = t2 }
+        }
+        host.settle()
+        wait(for: [afterwardsDone, changeWriteDone], timeout: 2)
+        XCTAssertEqual(endToEndOnMain.withLock { $0 }, [true, true])
+    }
+
+    func testLentToNeverRetainsOrDeallocatesClientOnEngineThread() throws {
+        final class DeinitProbe {
+            private let onDeinit: @Sendable (Bool) -> Void
+            init(_ onDeinit: @escaping @Sendable (Bool) -> Void) { self.onDeinit = onDeinit }
+            deinit { onDeinit(Thread.isMainThread) }
+        }
+
+        final class SimplePages: EnginePages, @unchecked Sendable {
+            var open = false
+            func begin() -> (size: Int, count: Int, version: Int)? { open = true; return (16, 2, 1) }
+            func read(first: Int, count: Int) -> Data? { Data(repeating: 1, count: 16) }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { open = false; return true }
+            func rollback() { open = false }
+            func copy(to path: String) -> Bool { false }
+            func close() {}
+        }
+
+        final class PausingRenderEngine: Engine, @unchecked Sendable {
+            private let base = FakeEngine()
+            private let lock = NSLock()
+            private var pauseNextRender = false
+            let enteredRender = DispatchSemaphore(value: 0)
+            let releaseRender = DispatchSemaphore(value: 0)
+            let pages = SimplePages()
+
+            func armRenderPause() { lock.withLock { pauseNextRender = true } }
+            func boot(database: String) -> Bool { base.boot(database: database) }
+            func open(database: String) -> Bool { base.open(database: database) }
+            func notice() -> String { base.notice() }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+            func pages(of database: String) -> EnginePages? { pages }
+            func call(_ entry: String, _ input: String) -> String? {
+                if entry == "render" {
+                    let shouldPause = lock.withLock { () -> Bool in
+                        guard pauseNextRender else { return false }
+                        pauseNextRender = false
+                        return true
+                    }
+                    if shouldPause {
+                        enteredRender.signal()
+                        _ = releaseRender.wait(timeout: .now() + 2)
+                    }
+                }
+                return base.call(entry, input)
+            }
+        }
+
+        let dbURL = FileManager.default.temporaryDirectory.appending(path: "lent-\(UUID().uuidString).sqlite3")
+        try Data("x".utf8).write(to: dbURL)
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let pausingEngine = PausingRenderEngine()
+        let host = AppHost(
+            engine: pausingEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: dbURL.path, endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        host.start()
+        host.settle()
+
+        let sharedOnMain = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let sharedWasNil = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let sharedCalled = expectation(description: "host.shared called on main")
+        host.shared = { writer in
+            let isNil = (writer == nil)
+            sharedOnMain.withLock { $0 = Thread.isMainThread }
+            sharedWasNil.withLock { $0 = isNil }
+            sharedCalled.fulfill()
+        }
+
+        let openDone = DispatchSemaphore(value: 0)
+        let dbID = OSAllocatedUnfairLock(initialState: "")
+        host.lender.open { answer in
+            let fields = (try? JSONSerialization.jsonObject(with: answer.body)) as? [String: Any]
+            let database = fields?["database"] as? String ?? ""
+            dbID.withLock { $0 = database }
+            openDone.signal()
+        }
+        XCTAssertEqual(openDone.wait(timeout: .now() + 2), .success)
+
+        let deinitOnMain = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let deallocated = DispatchSemaphore(value: 0)
+        var client: DeinitProbe? = DeinitProbe { isMain in
+            deinitOnMain.withLock { $0 = isMain }
+            deallocated.signal()
+        }
+        let handle = DatabaseLender.ClientHandle(client!)
+
+        let leaseDone = DispatchSemaphore(value: 0)
+        let token = OSAllocatedUnfairLock(initialState: "")
+        host.lender.lease(dbID.withLock { $0 }, for: handle) { answer in
+            token.withLock { $0 = answer.token ?? "" }
+            leaseDone.signal()
+        }
+        XCTAssertEqual(leaseDone.wait(timeout: .now() + 2), .success)
+
+        pausingEngine.armRenderPause()
+        let commitDone = DispatchSemaphore(value: 0)
+        host.lender.ask(token.withLock { $0 }, .commit([1], Data(repeating: 7, count: 16), count: 2)) { _ in
+            commitDone.signal()
+        }
+        XCTAssertEqual(commitDone.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(pausingEngine.enteredRender.wait(timeout: .now() + 2), .success)
+
+        // Drop client on main while AppHost.lent(to:) is in the middle of draw() on EngineThread.
+        client = nil
+        XCTAssertEqual(deallocated.wait(timeout: .now() + 2), .success, "client must deallocate immediately on main during AppHost.lent(to:) draw()")
+        XCTAssertEqual(deinitOnMain.withLock { $0 }, true)
+
+        pausingEngine.releaseRender.signal()
+        wait(for: [sharedCalled], timeout: 2)
+        XCTAssertEqual(sharedOnMain.withLock { $0 }, true)
+        XCTAssertEqual(sharedWasNil.withLock { $0 }, true)
+    }
+
+    func testOffMainPublicEntryPointsMarshalCleanlyWithoutDeadlocking() {
+        let host = host()
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+        host.replace(with: mailbox)
+        host.settle()
+
+        // Trigger a visible error first, then invoke public methods off-main while main waits on a semaphore.
+        engine.raises = ["action"]
+        host.perform("archive", args: ["id": "m1"], on: mailbox)
+        host.settle()
+        XCTAssertFalse(host.status.error.isEmpty)
+        engine.raises = []
+
+        let bgDone = DispatchSemaphore(value: 0)
+        let targetBilling = billing
+        DispatchQueue.global(qos: .userInitiated).async {
+            host.dismissError()
+            host.sync()
+            host.front(true)
+            host.loadMore("older", query: "cursor=1")
+            host.replace(with: targetBilling)
+            bgDone.signal()
+        }
+        XCTAssertEqual(bgDone.wait(timeout: .now() + 2), .success, "off-main AppHost entry points must marshal without deadlocking main")
+
+        until { host.root == self.billing && host.status.error.isEmpty }
+        host.settle()
+        XCTAssertEqual(host.root, billing)
+        XCTAssertEqual(host.status.error, "")
     }
 }

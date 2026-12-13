@@ -4,19 +4,80 @@ import SwiftUI
 /// The values a Ruby screen keeps in its view, by name: what a tap, a control
 /// or a carousel writes and other elements read, with no call into Ruby.
 /// Each has a box of its own, so that only what reads it is drawn again.
-final class LocalState {
-    @Observable final class Box {
-        var value: String
-        init(_ value: String) { self.value = value }
+///
+/// Thread-safe (`@unchecked Sendable`): `lock` serializes dictionary and value
+/// mutations, while SwiftUI `@Observable` notifications for off-main writes are
+/// marshaled onto `DispatchQueue.main.async` without blocking the caller.
+final class LocalState: @unchecked Sendable {
+    @Observable final class Box: @unchecked Sendable {
+        @ObservationIgnored private let lock = NSLock()
+        @ObservationIgnored private var storage: String
+
+        var value: String {
+            get {
+                access(keyPath: \.value)
+                return lock.withLock { storage }
+            }
+            set {
+                if Thread.isMainThread {
+                    withMutation(keyPath: \.value) {
+                        lock.withLock { storage = newValue }
+                    }
+                } else {
+                    let changed = lock.withLock { () -> Bool in
+                        guard storage != newValue else { return false }
+                        storage = newValue
+                        return true
+                    }
+                    if changed {
+                        DispatchQueue.main.async { [self] in
+                            self.withMutation(keyPath: \.value) {}
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Reads the latest value without registering SwiftUI observation tracking.
+        var current: String { lock.withLock { storage } }
+
+        /// Writes storage directly without firing observation notifications; returns whether storage changed.
+        @discardableResult
+        func store(_ newValue: String) -> Bool {
+            lock.withLock {
+                guard storage != newValue else { return false }
+                storage = newValue
+                return true
+            }
+        }
+
+        func mutateOnMain<T>(_ body: () -> T) -> T {
+            withMutation(keyPath: \.value, body)
+        }
+
+        func notifyMutationOnMain() {
+            withMutation(keyPath: \.value) {}
+        }
+
+        init(_ value: String) {
+            self.storage = value
+        }
     }
 
+    private let lock = NSLock()
     private var boxes: [String: Box] = [:]
     private var declared: [String: String] = [:]
     private var written: Set<String> = []
 
-    func declares(_ name: String) -> Bool { declared[name] != nil }
+    func declares(_ name: String) -> Bool {
+        lock.withLock { declared[name] != nil }
+    }
 
     func box(_ name: String) -> Box {
+        lock.withLock { boxLocked(name) }
+    }
+
+    private func boxLocked(_ name: String) -> Box {
         if let box = boxes[name] { return box }
         let box = Box(declared[name] ?? "")
         boxes[name] = box
@@ -27,42 +88,96 @@ final class LocalState {
     /// is another than it was last time is Ruby's word, and wins.
     func declare(_ text: String) {
         let now = Dictionary(Modified.parse(text).map { ($0.name, $0.value) }) { $1 }
-        for (name, value) in now where declared[name] != value { box(name).value = value }
-        declared = now
+        let updates: [(Box, String)] = lock.withLock {
+            var pending: [(Box, String)] = []
+            for (name, value) in now where declared[name] != value {
+                pending.append((boxLocked(name), value))
+            }
+            declared = now
+            return pending
+        }
+        for (box, value) in updates {
+            box.value = value
+        }
     }
 
     func write(_ value: String, to name: String) {
-        written.insert(name)
-        box(name).value = value
+        let target = lock.withLock { () -> Box in
+            written.insert(name)
+            return boxLocked(name)
+        }
+        target.value = value
+    }
+
+    func currentValue(_ name: String) -> String {
+        let result: (box: Box?, fallback: String) = lock.withLock {
+            (boxes[name], declared[name] ?? "")
+        }
+        return result.box?.current ?? result.fallback
+    }
+
+    func store(_ value: String, to name: String) -> (box: Box, changed: Bool) {
+        let target = lock.withLock { () -> Box in
+            written.insert(name)
+            return boxLocked(name)
+        }
+        let changed = target.store(value)
+        return (target, changed)
     }
 
     /// What `perform` is told of them.
-    var values: [String: String] { written.union(declared.keys).reduce(into: [:]) { $0[$1] = box($1).value } }
+    var values: [String: String] {
+        let targets: [(String, Box)] = lock.withLock {
+            written.union(declared.keys).map { ($0, boxLocked($0)) }
+        }
+        return targets.reduce(into: [:]) { $0[$1.0] = $1.1.current }
+    }
 }
 
 /// Every screen's, for as long as it is on show.
-final class Locals {
+final class Locals: @unchecked Sendable {
+    private let lock = NSLock()
     private var states: [Route: LocalState] = [:]
 
     func of(_ route: Route) -> LocalState {
-        if let state = states[route] { return state }
-        let state = LocalState()
-        states[route] = state
-        return state
+        lock.withLock {
+            if let state = states[route] { return state }
+            let state = LocalState()
+            states[route] = state
+            return state
+        }
     }
 
     /// Most screens have none, and are given nothing.
     func declare(_ node: Node, on route: Route) {
         let text = node.prop("local")
-        if !text.isEmpty { of(route).declare(text) } else { states[route]?.declare("") }
+        let target: LocalState? = lock.withLock {
+            if !text.isEmpty {
+                if let state = states[route] { return state }
+                let state = LocalState()
+                states[route] = state
+                return state
+            }
+            return states[route]
+        }
+        target?.declare(text)
     }
 
-    func values(_ route: Route) -> [String: String] { states[route]?.values ?? [:] }
-    func declares(_ name: String, on route: Route) -> Bool { states[route]?.declares(name) ?? false }
-    func forget(_ route: Route) { states[route] = nil }
+    func values(_ route: Route) -> [String: String] {
+        lock.withLock { states[route] }?.values ?? [:]
+    }
+
+    func declares(_ name: String, on route: Route) -> Bool {
+        lock.withLock { states[route] }?.declares(name) ?? false
+    }
+
+    func forget(_ route: Route) {
+        lock.withLock { states[route] = nil }
+    }
+
     func forget(except routes: [Route]) {
         let keep = Set(routes)
-        states = states.filter { keep.contains($0.key) }
+        lock.withLock { states = states.filter { keep.contains($0.key) } }
     }
 }
 
@@ -105,15 +220,22 @@ enum LocalWrite: Equatable, Sendable {
 extension AppHost {
     /// What is typed under a name, or else the local by that name.
     func local(_ name: String, on route: Route) -> String {
-        typed[route]?[name] ?? locals.of(route).box(name).value
+        if Thread.isMainThread {
+            return typed[route]?[name] ?? locals.of(route).box(name).value
+        }
+        return typedValue(name, on: route) ?? locals.of(route).box(name).current
     }
 
     /// What a control shows. One with an action is Ruby's, and shows what
     /// Ruby says once it has been performed.
     func held(_ node: Node, on route: Route, usual: String) -> String {
         let name = node.prop("name")
-        if let typed = typed[route]?[name] { return typed }
-        return node.action.isEmpty && locals.declares(name, on: route) ? locals.of(route).box(name).value : usual
+        if let typed = Thread.isMainThread ? typed[route]?[name] : typedValue(name, on: route) {
+            return typed
+        }
+        guard node.action.isEmpty && locals.declares(name, on: route) else { return usual }
+        let box = locals.of(route).box(name)
+        return Thread.isMainThread ? box.value : box.current
     }
 
     /// What a control was set to: a local when it is one, and otherwise kept
@@ -122,19 +244,30 @@ extension AppHost {
         let name = node.prop("name")
         if node.action.isEmpty, locals.declares(name, on: route) {
             write(value, to: name, on: route)
-        } else {
+        } else if Thread.isMainThread {
             typed[route, default: [:]][name] = value
+        } else {
+            holdTypedOffMain(value, for: name, on: route)
         }
     }
 
     /// Writes a local, under the curve of what reads it.
     func write(_ value: String, to name: String, on route: Route, moving: Bool = true) {
-        guard local(name, on: route) != value else { return }
-        let animate = moving && Thread.isMainThread && !MainActor.assumeIsolated { Motion.reduced }
-        withAnimation(animate ? .default : nil) {
-            // What is typed in a field of its name is written over too.
-            if typed[route]?[name] != nil { typed[route]?[name] = value }
-            locals.of(route).write(value, to: name)
+        if Thread.isMainThread {
+            let localState = locals.of(route)
+            guard shouldWriteLocalOnMain(value, to: name, on: route, localState: localState) else { return }
+            let animate = moving && !MainActor.assumeIsolated { Motion.reduced }
+            withAnimation(animate ? .default : nil) {
+                let box = localState.box(name)
+                let token = box.mutateOnMain {
+                    storeLocalAndTyped(value, to: name, on: route, localState: localState)
+                }
+                if let token {
+                    flushTypedToMain(value, for: name, on: route, epoch: token.epoch, sequence: token.seq)
+                }
+            }
+        } else {
+            writeLocalOffMain(value, to: name, on: route)
         }
     }
 

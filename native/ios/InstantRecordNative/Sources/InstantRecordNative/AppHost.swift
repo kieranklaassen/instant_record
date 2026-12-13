@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 
 /// Runs a compiled InstantRecord app behind its screens: boots it, keeps the
 /// screens on show drawn from its local database, sends it taps and keeps it
@@ -9,7 +10,77 @@ import Foundation
 /// the network. A sync pass asks the app what it needs, fetches that on
 /// another queue, and only then hands the answers over, so a tap made
 /// meanwhile is performed and drawn first.
-public final class AppHost: ObservableObject {
+///
+/// Concurrency invariants (`@unchecked Sendable`):
+/// - Immutable / thread-safe (`let` or set once in `init`): `home`, `views`,
+///   `engine` (mutating/FFI calls serialized on `thread`; `syncs` read-only;
+///   debug engine locked properties thread-safe), `store` (called on
+///   main thread), `transport`, `exchange` and `download` (called on `network`),
+///   `shellFingerprint`, `follows`, `syncsWithServer`, `leaveWithin`,
+///   `reachability`, `thread` (`EngineThread`), `lender` (`DatabaseLender`),
+///   `network` (`DispatchQueue`), `lock` (`NSLock`), `stream` (`StreamClient`),
+///   `locals` (`Locals`, lock-synchronized; off-main writes marshal SwiftUI
+///   `@Observable` notifications to main).
+/// - Protected by `lock` (`NSLock`): `visible`, `keptWidgets`, `typedState`
+///   (versioned mirror of main-thread `@Published typed` with snapshot, epoch,
+///   and per-key sequence numbers for lock-synchronized off-main reads/writes
+///   in `perform`, `local`, `held`, `hold`, and `write`). Lock ordering is
+///   strictly `AppHost.lock` -> `LocalState.lock` / `LocalState.Box.lock`,
+///   never inverted.
+/// - Engine-thread-only (`thread`, plus `deinit` for `retainedStagedShell`):
+///   `databaseState`, `retainedStagedShell`, `prepared`, `unanswered`,
+///   `widgetsDue`, `widgetsRetryNeeded`, `pagesUnsettled`.
+/// - Main-thread-only (UI / `@MainActor` / `DispatchQueue.main`): all `@Published`
+///   properties (`screens`, `status`, `notices`, `fetchingFirst`, `paging`,
+///   `typed`, `root`, `path`, `sheet`, and DEBUG `screenTrouble`/`pageTrouble`),
+///   `guests`, `site`, `schedule`, `refreshing`, `inFront`, `undrawn`,
+///   `changed`, `switched`, `replaced`, `shared`, `linked`, `capabilities`, and
+///   DEBUG `redrawn`/`heardOffline`. Public imperative entry points that touch
+///   main-thread-only state (`start`, `sync`, `front`, `replace(with:)`,
+///   `loadMore`, `dismissError`) run synchronously on main and marshal off-main
+///   calls onto `DispatchQueue.main.async` without blocking.
+public final class AppHost: ObservableObject, @unchecked Sendable {
+    /// Carries a main-thread-only value across `EngineThread` back to the main
+    /// queue, ensuring it is consumed and released only on the main thread.
+    final class MainThreadBox<Value>: @unchecked Sendable {
+        private final class Holder: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        private let lock = NSLock()
+        private var holder: Holder?
+
+        init(_ value: Value) {
+            self.holder = Holder(value)
+        }
+
+        func takeOnMain() -> Value? {
+            precondition(Thread.isMainThread, "MainThreadBox must only be consumed on the main thread")
+            let taken = lock.withLock { () -> Holder? in
+                let current = holder
+                holder = nil
+                return current
+            }
+            let value = taken?.value
+            taken?.value = nil
+            return value
+        }
+
+        deinit {
+            let remaining = lock.withLock { () -> Holder? in
+                let current = holder
+                holder = nil
+                return current
+            }
+            if let remaining, !Thread.isMainThread {
+                DispatchQueue.main.async {
+                    remaining.value = nil
+                }
+            }
+        }
+    }
+
     /// Where a first screen keeps its data: the SQLite file, the sync endpoint,
     /// and any per-store headers (e.g. X-Instant-Record-Partition).
     public struct Store: Equatable, Sendable {
@@ -70,7 +141,11 @@ public final class AppHost: ObservableObject {
     var developing: Bool { (engine as? DevelopmentEngine)?.developing ?? false }
     #endif
     /// What has been typed into each screen's fields and not yet sent.
-    @Published public var typed: [Route: [String: String]] = [:]
+    @Published public var typed: [Route: [String: String]] = [:] {
+        didSet {
+            syncTypedDidSet(oldValue: oldValue)
+        }
+    }
     /// What each screen keeps to itself (LocalState.swift).
     let locals = Locals()
     /// The first screen.
@@ -135,8 +210,18 @@ public final class AppHost: ObservableObject {
     /// Lends the database to a release's pages.
     private(set) var lender: DatabaseLender!
     private let network = DispatchQueue(label: "instant-record-network", attributes: .concurrent)
+    private struct TypedState {
+        var snapshot: [Route: [String: String]] = [:]
+        var epoch: UInt64 = 0
+        var sequence: UInt64 = 0
+        var versions: [Route: [String: UInt64]] = [:]
+    }
+
     private let lock = NSLock()
     private var visible: [Route]
+    private var typedState = TypedState()
+    // Main-thread-only flag set while flushing a versioned off-main delta to `typed`.
+    private var flushingTypedToMain = false
     private var schedule: SyncSchedule!
     private var stream: StreamClient!
     private var refreshing: [() -> Void] = []
@@ -204,16 +289,27 @@ public final class AppHost: ObservableObject {
         self.shellFingerprint = shellFingerprint
         self.reachability = reachability
         visible = [root]
-        lender = DatabaseLender(run: thread.run, path: { [weak self] in self?.databaseState.store?.database }, open: engine.pages)
+        lender = DatabaseLender(run: thread.run, path: { [weak self] in self?.databaseState.store?.database }, open: { [weak self] path in self?.engine.pages(of: path) })
         lender.wrote = { [weak self] client in self?.lent(to: client) }
         schedule = SyncSchedule(pace: pace, clock: clock) { [weak self] in self?.pass() }
         stream = StreamClient(transport: transport, address: { [weak self] in await self?.streamAddress() }, feed: { [weak self] in await self?.feed($0, from: $1) })
-        self.reachability.watch { [weak self] in self?.schedule.reachable() }
+        self.reachability.watch { [weak self] in
+            guard let self else { return }
+            if Thread.isMainThread {
+                self.schedule.reachable()
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.schedule.reachable() }
+            }
+        }
     }
 
     /// Open the database, draw from it, then sync. The first screen does not
     /// wait for the network.
     public func start() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.start() }
+            return
+        }
         let store = store(root)
         #if DEBUG
         (engine as? DevelopmentEngine)?.heard = { [weak self] in self?.heard($0) }
@@ -245,12 +341,20 @@ public final class AppHost: ObservableObject {
 
     /// Sync soon. Requests made close together run as one pass.
     public func sync() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.sync() }
+            return
+        }
         schedule.request()
     }
 
     /// The app came to the front, or left it. In front it syncs at once and
     /// follows the server's events, which is how changes from elsewhere arrive.
     public func front(_ on: Bool) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.front(on) }
+            return
+        }
         guard on != inFront else { return }
         schedule.front(on)
         inFront = on
@@ -286,7 +390,7 @@ public final class AppHost: ObservableObject {
         guard route.isScreen else { return }
         if action.hasPrefix("native:") { return performNative(action, args: args, on: route) }
         if performLocal(action, on: route) { return }
-        let fieldValues = typed[route] ?? [:]
+        let fieldValues = typedValues(on: route)
         let mergedValues = locals.values(route).merging(fieldValues) { _, typed in typed }.merging(values) { _, explicit in explicit }
         thread.run {
             if case .unavailable(let message) = self.databaseState {
@@ -307,12 +411,140 @@ public final class AppHost: ObservableObject {
 
     // What `work` answers, run on the engine's thread. Not for a caller on the
     // main actor: it would leave the main thread before it joins the line.
-    private func onThread<T>(_ work: @escaping () -> T) async -> T {
+    private func onThread<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         await withCheckedContinuation { done in thread.run { done.resume(returning: work()) } }
     }
 
+    func typedValues(on route: Route) -> [String: String] {
+        if Thread.isMainThread { return typed[route] ?? [:] }
+        return lock.withLock { typedState.snapshot[route] ?? [:] }
+    }
+
+    func typedValue(_ name: String, on route: Route) -> String? {
+        lock.withLock { typedState.snapshot[route]?[name] }
+    }
+
+    func holdTypedOffMain(_ value: String, for name: String, on route: Route) {
+        let token = lock.withLock { () -> (epoch: UInt64, seq: UInt64) in
+            typedState.sequence &+= 1
+            let seq = typedState.sequence
+            typedState.snapshot[route, default: [:]][name] = value
+            typedState.versions[route, default: [:]][name] = seq
+            return (typedState.epoch, seq)
+        }
+        DispatchQueue.main.async {
+            self.flushTypedToMain(value, for: name, on: route, epoch: token.epoch, sequence: token.seq)
+        }
+    }
+
+    func shouldWriteLocalOnMain(_ value: String, to name: String, on route: Route, localState: LocalState) -> Bool {
+        let mainTyped = typed[route]?[name]
+        return lock.withLock {
+            let snapshotTyped = typedState.snapshot[route]?[name]
+            let current = snapshotTyped ?? localState.currentValue(name)
+            return current != value || (snapshotTyped != nil && mainTyped != value)
+        }
+    }
+
+    func storeLocalAndTyped(_ value: String, to name: String, on route: Route, localState: LocalState) -> (epoch: UInt64, seq: UInt64)? {
+        lock.withLock {
+            _ = localState.store(value, to: name)
+            guard typedState.snapshot[route]?[name] != nil else { return nil }
+            typedState.sequence &+= 1
+            let seq = typedState.sequence
+            typedState.snapshot[route]?[name] = value
+            typedState.versions[route, default: [:]][name] = seq
+            return (typedState.epoch, seq)
+        }
+    }
+
+    func writeLocalOffMain(_ value: String, to name: String, on route: Route) {
+        let localState = locals.of(route)
+        let pending: (box: LocalState.Box, boxChanged: Bool, typedToken: (epoch: UInt64, seq: UInt64)?)? = lock.withLock {
+            let current = typedState.snapshot[route]?[name] ?? localState.currentValue(name)
+            guard current != value else { return nil }
+            let (box, boxChanged) = localState.store(value, to: name)
+            var typedToken: (epoch: UInt64, seq: UInt64)?
+            if typedState.snapshot[route]?[name] != nil {
+                typedState.sequence &+= 1
+                let seq = typedState.sequence
+                typedState.snapshot[route]?[name] = value
+                typedState.versions[route, default: [:]][name] = seq
+                typedToken = (typedState.epoch, seq)
+            }
+            return (box, boxChanged, typedToken)
+        }
+        guard let pending else { return }
+        if pending.boxChanged || pending.typedToken != nil {
+            DispatchQueue.main.async {
+                if pending.boxChanged {
+                    pending.box.notifyMutationOnMain()
+                }
+                if let token = pending.typedToken {
+                    self.flushTypedToMain(value, for: name, on: route, epoch: token.epoch, sequence: token.seq)
+                }
+            }
+        }
+    }
+
+    func flushTypedToMain(_ value: String, for name: String, on route: Route, epoch: UInt64, sequence: UInt64) {
+        let shouldApply = lock.withLock {
+            typedState.epoch == epoch && typedState.versions[route]?[name] == sequence
+        }
+        guard shouldApply else { return }
+        flushingTypedToMain = true
+        defer { flushingTypedToMain = false }
+        typed[route, default: [:]][name] = value
+    }
+
+    private func syncTypedDidSet(oldValue: [Route: [String: String]]) {
+        guard !flushingTypedToMain else { return }
+        let current = typed
+        lock.withLock {
+            if current.isEmpty {
+                typedState.epoch &+= 1
+                typedState.snapshot = current
+                typedState.versions = [:]
+                return
+            }
+
+            if current == oldValue {
+                return
+            }
+
+            for (route, oldFields) in oldValue {
+                guard let newFields = current[route] else {
+                    typedState.snapshot[route] = nil
+                    typedState.versions[route] = nil
+                    continue
+                }
+                for name in oldFields.keys where newFields[name] == nil {
+                    typedState.snapshot[route]?[name] = nil
+                    typedState.versions[route]?[name] = nil
+                }
+            }
+
+            for (route, newFields) in current {
+                let oldFields = oldValue[route] ?? [:]
+                if oldValue[route] == nil && newFields.isEmpty {
+                    typedState.snapshot[route] = typedState.snapshot[route] ?? [:]
+                    continue
+                }
+                guard newFields != oldFields else { continue }
+                for (name, value) in newFields where oldFields[name] != value {
+                    typedState.sequence &+= 1
+                    typedState.snapshot[route, default: [:]][name] = value
+                    typedState.versions[route, default: [:]][name] = typedState.sequence
+                }
+            }
+        }
+    }
+
     /// On the main thread, once Ruby has done and drawn what was asked so far.
-    func afterwards(_ then: @escaping () -> Void) { thread.run { DispatchQueue.main.async(execute: then) } }
+    func afterwards(_ then: @escaping () -> Void) {
+        let callback = MainThreadBox(then)
+        thread.run { DispatchQueue.main.async { callback.takeOnMain()?() } }
+    }
 
     /// Told on the main thread when the app's data may have changed, so that
     /// a page drawn from it can be drawn again.
@@ -327,11 +559,11 @@ public final class AppHost: ObservableObject {
     var shared: ((AnyObject?) -> Void)?
 
     // On the engine's thread.
-    private func lent(to client: AnyObject?) {
+    private func lent(to client: DatabaseLender.ClientHandle?) {
         draw()
         widgetsChanged()
         DispatchQueue.main.async {
-            self.shared?(client)
+            self.shared?(client?.resolve())
             self.schedule.request()
         }
     }
@@ -366,11 +598,11 @@ public final class AppHost: ObservableObject {
             try? FileManager.default.removeItem(at: folder)
             return nil
         }
-        var over = false
-        let trial = DatabaseLender(run: thread.run, path: { over ? nil : copy }, open: engine.pages)
+        let over = OSAllocatedUnfairLock(initialState: false)
+        let trial = DatabaseLender(run: thread.run, path: { over.withLock { $0 } ? nil : copy }, open: { [weak self] path in self?.engine.pages(of: path) })
         return (trial, { [thread] in
             thread.run {
-                over = true
+                over.withLock { $0 = true }
                 trial.letGo()
                 try? FileManager.default.removeItem(at: folder)
             }
@@ -547,6 +779,10 @@ public final class AppHost: ObservableObject {
     /// happens, and what did not go out stays in that file until it is
     /// opened again.
     public func replace(with route: Route) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.replace(with: route) }
+            return
+        }
         let next = store(route)
         thread.run {
             let leaving = self.databaseState.store
@@ -557,10 +793,13 @@ public final class AppHost: ObservableObject {
                 self.clearRetainedStagedShell()
                 return self.arrive(at: route, another: another, recovered: recovered)
             }
-            var changed = false
-            let change = {
-                guard !changed else { return }
-                changed = true
+            let switched = OSAllocatedUnfairLock(initialState: false)
+            let change: @Sendable () -> Void = {
+                guard switched.withLock({ done -> Bool in
+                    guard !done else { return false }
+                    done = true
+                    return true
+                }) else { return }
                 self.lender.letGo()
                 if self.engine.open(database: next.database) {
                     let recovered = self.databaseState.unavailableMessage != nil
@@ -584,6 +823,10 @@ public final class AppHost: ObservableObject {
     /// Fetch the page a `more` element stands for and hand it to the app,
     /// which keeps it and says whether more lies below.
     public func loadMore(_ key: String, query: String) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.loadMore(key, query: query) }
+            return
+        }
         guard syncsWithServer, paging[key] != .loading else { return }
         paging[key] = .loading
         thread.run {
@@ -614,6 +857,10 @@ public final class AppHost: ObservableObject {
 
     /// The error on show has been read.
     public func dismissError() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.dismissError() }
+            return
+        }
         status.error = ""
         status.syncError = ""
         undrawn = false
@@ -638,12 +885,13 @@ public final class AppHost: ObservableObject {
     /// (InstantRecord::WriteStatus).
     /// `done` is told on the main thread what was wrong, or nil.
     public func changeWrite(_ action: WriteAction, type: String, id: String, mutation: String = "", overrides: [String: String] = [:], done: ((String?) -> Void)? = nil) {
+        let onDone = done.map(MainThreadBox.init)
         thread.run {
             let available = self.databaseState.unavailableMessage == nil
             let problem = self.change(action, type: type, id: id, mutation: mutation, overrides: overrides)
             DispatchQueue.main.async {
                 if available && action.sends { self.schedule.request() }
-                done?(problem)
+                onDone?.takeOnMain()?(problem)
             }
         }
     }
@@ -806,9 +1054,22 @@ public final class AppHost: ObservableObject {
 
     private func show() {
         let showing = showing
-        lock.withLock { visible = showing }
-        screens = screens.filter { showing.contains($0.key) }
-        typed = typed.filter { showing.contains($0.key) }
+        let showingSet = Set(showing)
+        lock.withLock {
+            visible = showing
+            let pruned = typedState.snapshot.keys.filter { !showingSet.contains($0) }
+            for route in pruned {
+                typedState.snapshot[route] = nil
+                typedState.versions[route] = nil
+            }
+        }
+        screens = screens.filter { showingSet.contains($0.key) }
+        let filteredTyped = typed.filter { showingSet.contains($0.key) }
+        if filteredTyped != typed {
+            flushingTypedToMain = true
+            defer { flushingTypedToMain = false }
+            typed = filteredTyped
+        }
         // A screen on its way out is still seen.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self.map { $0.locals.forget(except: $0.showing) } }
         thread.run { self.draw() }
@@ -864,7 +1125,7 @@ public final class AppHost: ObservableObject {
         return open.database != database
     }
 
-    private struct Outcome {
+    private struct Outcome: Sendable {
         var ok = false
         var pending = 0
         var offline = false
@@ -881,7 +1142,7 @@ public final class AppHost: ObservableObject {
     /// fingerprint, try hydrating from a prebuilt SQLite shell via `ir_open`
     /// first, falling back seamlessly to `/bootstrap` on any miss or error.
     /// `then` runs on this thread when the pass has ended.
-    private func run(_ store: Store, allowShell: Bool = true, then: @escaping (Outcome) -> Void) {
+    private func run(_ store: Store, allowShell: Bool = true, then: @escaping @Sendable (Outcome) -> Void) {
         guard let plan = engine.call("sync_plan", "").flatMap(Self.object) else {
             return then(Outcome(pending: pending(), error: engine.error(), nextRelease: nextRelease()))
         }
@@ -910,10 +1171,11 @@ public final class AppHost: ObservableObject {
             let address = "\(store.endpoint)/events?after=\(position["cursor"] ?? "0")&window=0\(Self.who(position))"
             wanted.append((address, "GET \(address)\n"))
         }
+        let requests = wanted
         network.async {
             var replies: [String: String] = [:]
             var outcome = Outcome()
-            for (address, request) in wanted {
+            for (address, request) in requests {
                 let answer = HTTPHeader.isAddress(address)
                     ? (Self.withHeaders(request, store.headers).map(self.exchange) ?? Transport.offline)
                     : Transport.offline
@@ -927,11 +1189,14 @@ public final class AppHost: ObservableObject {
                     outcome.error = "Could not sync: \(request.prefix { $0 != "\n" }.replacingOccurrences(of: store.endpoint, with: "")) answered \(reply.status)"
                 }
             }
+            let fetchedReplies = replies
+            let fetchedOutcome = outcome
             self.thread.run {
+                var outcome = fetchedOutcome
                 // The database may have been changed for another while the
                 // answers were fetched. They are not this one's.
                 guard self.databaseState == .open(store) else { return then(outcome) }
-                self.prepared = replies
+                self.prepared = fetchedReplies
                 self.unanswered = false
                 let synced = self.engine.call("sync", store.endpoint)
                 self.prepared = nil
@@ -947,11 +1212,11 @@ public final class AppHost: ObservableObject {
         }
     }
 
-    private func hydrateFromShell(_ store: Store, fingerprint: String, then: @escaping (Outcome) -> Void) {
+    private func hydrateFromShell(_ store: Store, fingerprint: String, then: @escaping @Sendable (Outcome) -> Void) {
         let grantAddress = "\(store.endpoint)/shell?fingerprint=\(fingerprint)"
         let grantRequest = "GET \(grantAddress)\n"
         // On the engine's thread: no shell, so the rows are asked for.
-        let bootstrap = {
+        let bootstrap: @Sendable () -> Void = {
             guard self.databaseState == .open(store) else { return then(Outcome()) }
             self.run(store, allowShell: false, then: then)
         }
@@ -1122,7 +1387,7 @@ public final class AppHost: ObservableObject {
         }
     }
 
-    private func enterUnavailable(_ message: String, retainingStagedShell staged: String, then: @escaping (Outcome) -> Void) {
+    private func enterUnavailable(_ message: String, retainingStagedShell staged: String, then: @escaping @Sendable (Outcome) -> Void) {
         lender.letGo()
         if let previous = retainedStagedShell, previous != staged {
             Self.removeSQLiteFiles(atPath: previous)
@@ -1186,6 +1451,7 @@ public final class AppHost: ObservableObject {
             // What another account's widgets showed goes at once.
             widgetsDue = false
             widgetsRetryNeeded = false
+            let widgets = self.widgets
             if widgets?.forget() == true {
                 widgets?.snapshots.give(to: databaseState.store?.database ?? "")
             }
@@ -1290,20 +1556,22 @@ public final class AppHost: ObservableObject {
             }
             if let node = try? Node(json: json) { drawn[route] = node } else { problem = "The screen \(route.screen) could not be read." }
         }
+        let rendered = drawn
+        let renderProblem = problem
         DispatchQueue.main.async {
             let showing = self.showing
-            for (route, node) in drawn where showing.contains(route) && self.screens[route] != node {
+            for (route, node) in rendered where showing.contains(route) && self.screens[route] != node {
                 self.locals.declare(node, on: route)
                 self.screens[route] = node
             }
             #if DEBUG
             if self.developing {
-                if self.screenTrouble != problem { self.screenTrouble = problem }
+                if self.screenTrouble != renderProblem { self.screenTrouble = renderProblem }
                 return
             }
             #endif
-            if let problem {
-                self.status.error = problem
+            if let renderProblem {
+                self.status.error = renderProblem
                 self.undrawn = true
             } else if self.undrawn {
                 self.status.error = ""

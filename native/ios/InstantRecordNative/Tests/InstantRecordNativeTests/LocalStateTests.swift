@@ -1,3 +1,5 @@
+import Combine
+import os
 import SwiftUI
 import XCTest
 @testable import InstantRecordNative
@@ -155,7 +157,7 @@ final class LocalStateTests: XCTestCase {
     func testWriteFromBackgroundThreadDoesNotDeadlockMainThread() {
         declare("page 1")
         let done = DispatchSemaphore(value: 0)
-        nonisolated(unsafe) let backgroundHost = host
+        let backgroundHost = host
         let targetRoute = route
         DispatchQueue.global(qos: .userInitiated).async {
             backgroundHost.write("2", to: "page", on: targetRoute)
@@ -229,5 +231,299 @@ final class LocalStateTests: XCTestCase {
         let stepLarge = try XCTUnwrap(LocalWrite("local:step big 1 0 1e16"))
         XCTAssertEqual(stepLarge.after("1e15"), "1000000000000001.0")
         XCTAssertEqual(stepLarge.after("1e15"), ElementView.written(1e15 + 1))
+    }
+
+    func testOffMainWriteUpdatesTypedAndNotifiesObservationOnMainThread() {
+        declare("note initial")
+        host.typed[route] = ["note": "draft"]
+        let box = host.locals.of(route).box("note")
+
+        let observedOnMain = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let observed = expectation(description: "box observation fires on main")
+        withObservationTracking {
+            _ = box.value
+        } onChange: {
+            observedOnMain.withLock { $0 = Thread.isMainThread }
+            observed.fulfill()
+        }
+
+        let bgDone = DispatchSemaphore(value: 0)
+        let bgHost = host
+        let targetRoute = route
+        DispatchQueue.global(qos: .userInitiated).async {
+            bgHost.write("updated", to: "note", on: targetRoute)
+            bgDone.signal()
+        }
+        XCTAssertEqual(bgDone.wait(timeout: .now() + 2), .success, "background write with typed value must not deadlock main")
+
+        wait(for: [observed], timeout: 2)
+        XCTAssertEqual(observedOnMain.withLock { $0 }, true, "@Observable notification from off-main write must marshal to main")
+
+        let drained = expectation(description: "main typed update drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+
+        XCTAssertEqual(host.typed[route]?["note"], "updated")
+        XCTAssertEqual(host.local("note", on: route), "updated")
+    }
+
+    func testConcurrentBackgroundWritesAndMainReadsAndDeclarationsAreRaceFree() {
+        declare("counter 0\nmode idle")
+        let targetRoute = route
+        let concurrentHost = host
+        let group = DispatchGroup()
+
+        for worker in 0..<4 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                for step in 0..<100 {
+                    concurrentHost.write("\(worker)-\(step)", to: "counter", on: targetRoute)
+                    concurrentHost.perform("local:set mode w\(worker)_\(step)", on: targetRoute)
+                    _ = concurrentHost.local("counter", on: targetRoute)
+                    _ = concurrentHost.locals.values(targetRoute)
+                }
+                group.leave()
+            }
+        }
+
+        for round in 0..<100 {
+            declare("counter 0\nround \(round)")
+            _ = host.local("counter", on: targetRoute)
+            _ = host.local("mode", on: targetRoute)
+            _ = host.locals.values(targetRoute)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.0005))
+        }
+
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+        let drained = expectation(description: "main notifications drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+
+        XCTAssertFalse(host.local("counter", on: targetRoute).isEmpty)
+        XCTAssertFalse(host.local("mode", on: targetRoute).isEmpty)
+    }
+
+    func testSequentialOffMainUpdatesDoNotClobberEachOtherBeforeMainDrains() {
+        declare("note initial")
+        host.typed[route] = ["note": "draft"]
+        let firstControl = node("toggle", action: "first", ["name": "first", "value": "false"])
+        let secondControl = node("toggle", action: "second", ["name": "second", "value": "false"])
+
+        let bgDone = DispatchSemaphore(value: 0)
+        let bgHost = host
+        let targetRoute = route
+        let snapshotChecks = OSAllocatedUnfairLock<[(String?, String?, String?)]>(initialState: [])
+        let bgObserved = OSAllocatedUnfairLock<(String?, String?, String?)>(initialState: (nil, nil, nil))
+
+        let cancellable = host.$typed.dropFirst().sink { _ in
+            snapshotChecks.withLock {
+                $0.append((
+                    bgHost.typedValue("first", on: targetRoute),
+                    bgHost.typedValue("second", on: targetRoute),
+                    bgHost.typedValue("note", on: targetRoute)
+                ))
+            }
+        }
+        defer { cancellable.cancel() }
+
+        // Main is blocked on bgDone, so none of the queued main-thread flushes can drain yet.
+        DispatchQueue.global(qos: .userInitiated).async {
+            bgHost.hold("one", firstControl, on: targetRoute)
+            bgHost.hold("two", secondControl, on: targetRoute)
+            bgHost.write("written", to: "note", on: targetRoute)
+            bgObserved.withLock {
+                $0 = (
+                    bgHost.typedValue("first", on: targetRoute),
+                    bgHost.typedValue("second", on: targetRoute),
+                    bgHost.typedValue("note", on: targetRoute)
+                )
+            }
+            bgDone.signal()
+        }
+        XCTAssertEqual(bgDone.wait(timeout: .now() + 2), .success)
+
+        let immediate = bgObserved.withLock { $0 }
+        XCTAssertEqual(immediate.0, "one")
+        XCTAssertEqual(immediate.1, "two")
+        XCTAssertEqual(immediate.2, "written")
+
+        let drained = expectation(description: "all sequential off-main typed updates drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+
+        let duringDrain = snapshotChecks.withLock { $0 }
+        XCTAssertFalse(duringDrain.isEmpty, "expected typed to publish updates during drain")
+        for (first, second, note) in duringDrain {
+            XCTAssertEqual(first, "one", "earlier main flush must not clobber pending off-main snapshot")
+            XCTAssertEqual(second, "two", "earlier main flush must not clobber pending off-main snapshot")
+            XCTAssertEqual(note, "written", "earlier main flush must not clobber pending off-main snapshot")
+        }
+
+        XCTAssertEqual(host.typed[route], ["note": "written", "first": "one", "second": "two"])
+        XCTAssertEqual(host.typedValue("first", on: route), "one")
+        XCTAssertEqual(host.typedValue("second", on: route), "two")
+        XCTAssertEqual(host.typedValue("note", on: route), "written")
+        XCTAssertEqual(host.local("note", on: route), "written")
+    }
+
+    func testOffMainWriteAndHoldLoseToNewerMainThreadEditWithoutDesync() {
+        declare("note initial\ntitle start\nshared 0")
+        host.typed[route] = ["note": "draft", "title": "start", "shared": "0"]
+        let control = node("toggle", action: "seen", ["name": "seen", "value": "false"])
+
+        let bgDone = DispatchSemaphore(value: 0)
+        let bgHost = host
+        let targetRoute = route
+
+        // Enqueue off-main write + hold while main is blocked so their async flushes sit pending.
+        DispatchQueue.global(qos: .userInitiated).async {
+            bgHost.write("from-bg", to: "note", on: targetRoute)
+            bgHost.hold("bg-seen", control, on: targetRoute)
+            bgHost.write("bg-title", to: "title", on: targetRoute)
+            bgDone.signal()
+        }
+        XCTAssertEqual(bgDone.wait(timeout: .now() + 2), .success)
+
+        // Newer main-thread edits arrive before the pending off-main async blocks drain.
+        host.typed[route, default: [:]]["note"] = "from-main"
+        host.typed[route, default: [:]]["seen"] = "main-seen"
+        host.write("main-title", to: "title", on: route)
+
+        let drained = expectation(description: "stale off-main flushes drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+
+        XCTAssertEqual(host.typed[route]?["note"], "from-main")
+        XCTAssertEqual(host.typedValue("note", on: route), "from-main")
+        XCTAssertEqual(host.local("note", on: route), "from-main")
+        XCTAssertEqual(host.typed[route]?["seen"], "main-seen")
+        XCTAssertEqual(host.typedValue("seen", on: route), "main-seen")
+        XCTAssertEqual(host.typed[route]?["title"], "main-title")
+        XCTAssertEqual(host.typedValue("title", on: route), "main-title")
+        XCTAssertEqual(host.local("title", on: route), "main-title")
+        XCTAssertEqual(host.locals.values(route)["title"], "main-title", "typed and locals must stay in sync")
+
+        // Concurrent off-main writes to the same key must converge to the exact same value in locals, snapshot, and typed.
+        let group = DispatchGroup()
+        for worker in 0..<4 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                for step in 0..<50 {
+                    bgHost.write("w\(worker)-\(step)", to: "shared", on: targetRoute)
+                }
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+
+        let concurrentDrained = expectation(description: "concurrent off-main writes drained")
+        DispatchQueue.main.async { concurrentDrained.fulfill() }
+        wait(for: [concurrentDrained], timeout: 2)
+
+        let finalTyped = host.typed[route]?["shared"]
+        let finalSnapshot = host.typedValue("shared", on: route)
+        let finalLocal = host.locals.values(route)["shared"]
+        XCTAssertNotNil(finalTyped)
+        XCTAssertEqual(finalTyped, finalSnapshot)
+        XCTAssertEqual(finalTyped, finalLocal, "concurrent off-main writes must never desync typed and locals")
+    }
+
+    func testOffMainHoldDoesNotResurrectClearedOrResetTypedState() {
+        let control = node("toggle", action: "seen", ["name": "seen", "value": "false"])
+        let bgHost = host
+        let targetRoute = route
+
+        // Case 1: Empty-to-empty full reset (`typed = [:]`, as in account switches) invalidates pending off-main hold.
+        host.typed = [:]
+        let resetDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            bgHost.hold("true", control, on: targetRoute)
+            resetDone.signal()
+        }
+        XCTAssertEqual(resetDone.wait(timeout: .now() + 2), .success)
+        host.typed = [:]
+
+        let drainedReset = expectation(description: "reset hold drained")
+        DispatchQueue.main.async { drainedReset.fulfill() }
+        wait(for: [drainedReset], timeout: 2)
+
+        XCTAssertTrue(host.typed.isEmpty, "delayed off-main hold must not resurrect reset typed dictionary")
+        XCTAssertNil(host.typedValue("seen", on: route))
+        XCTAssertEqual(host.held(control, on: route, usual: "false"), "false")
+
+        // Case 2: Route-level clear (`typed[route] = nil`) invalidates pending off-main hold on that route.
+        host.typed[route] = ["other": "draft"]
+        let clearDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            bgHost.hold("true", control, on: targetRoute)
+            clearDone.signal()
+        }
+        XCTAssertEqual(clearDone.wait(timeout: .now() + 2), .success)
+        host.typed[route] = nil
+
+        let drainedClear = expectation(description: "clear hold drained")
+        DispatchQueue.main.async { drainedClear.fulfill() }
+        wait(for: [drainedClear], timeout: 2)
+
+        XCTAssertNil(host.typed[route], "delayed off-main hold must not resurrect cleared route")
+        XCTAssertNil(host.typedValue("seen", on: route))
+
+        // Case 3: Route dismissal via `path` / `show()` prunes pending off-main hold for the dismissed route.
+        let detail = Route("detail")
+        host.path = [detail]
+        host.settle()
+        let dismissDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            bgHost.hold("true", control, on: detail)
+            dismissDone.signal()
+        }
+        XCTAssertEqual(dismissDone.wait(timeout: .now() + 2), .success)
+        host.path = []
+
+        let drainedDismiss = expectation(description: "dismissed route hold drained")
+        DispatchQueue.main.async { drainedDismiss.fulfill() }
+        wait(for: [drainedDismiss], timeout: 2)
+
+        XCTAssertNil(host.typed[detail], "delayed off-main hold must not resurrect dismissed route")
+        XCTAssertNil(host.typedValue("seen", on: detail))
+    }
+
+    func testUnrelatedMainRemovalsAndNoOpWritesPreservePendingOffMainUpdates() {
+        let routeA = Route("routeA")
+        let routeB = Route("routeB")
+        host.locals.declare(Node(kind: "page", id: "", text: "", action: "", params: [:], args: [:], props: ["locals": "note initial"], children: []), on: routeB)
+        host.typed[routeA] = ["a": "1", "drop": "2"]
+        host.typed[routeB] = ["note": "initial"]
+        let control = node("toggle", action: "seen", ["name": "seen", "value": "false"])
+
+        let bgHost = host
+        let bgDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            bgHost.write("from-bg", to: "note", on: routeB)
+            bgHost.hold("true", control, on: routeB)
+            bgDone.signal()
+        }
+        XCTAssertEqual(bgDone.wait(timeout: .now() + 2), .success)
+
+        // Perform a non-empty no-op write, an unrelated key removal, and an unrelated route clear on main
+        // before routeB's pending off-main flushes drain.
+        host.typed[routeA]?["a"] = "1"
+        host.typed[routeA]?["drop"] = nil
+        host.typed[routeA] = nil
+
+        // Snapshot for routeB must stay intact even before main drains.
+        XCTAssertEqual(host.typedValue("note", on: routeB), "from-bg")
+        XCTAssertEqual(host.typedValue("seen", on: routeB), "true")
+
+        let drained = expectation(description: "routeB off-main flushes drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+
+        XCTAssertNil(host.typed[routeA])
+        XCTAssertEqual(host.typed[routeB]?["note"], "from-bg", "unrelated route clear must not desync LocalState and typed on routeB")
+        XCTAssertEqual(host.typed[routeB]?["seen"], "true", "unrelated route clear must not drop pending off-main hold on routeB")
+        XCTAssertEqual(host.local("note", on: routeB), "from-bg")
+        XCTAssertEqual(host.locals.values(routeB)["note"], "from-bg")
+        XCTAssertEqual(host.held(control, on: routeB, usual: "false"), "true")
     }
 }
