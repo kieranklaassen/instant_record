@@ -90,11 +90,116 @@ private enum NodeDecodeError: Error {
 
 private struct NodeParser {
     private static let maxDepth = 512
+    private static let cacheMask = 63
+
+    private struct CacheEntry {
+        var offset: Int = -1
+        var length: Int = 0
+        var value: String = ""
+    }
+
+    private struct DictCacheEntry {
+        var offset: Int = -1
+        var length: Int = 0
+        var value: [String: String] = [:]
+    }
 
     let base: UnsafePointer<UInt8>
     let count: Int
     var index: Int = 0
     var depth: Int = 0
+    private var escapeBuf: [UInt8] = []
+    private var stringCache: [CacheEntry] = []
+    private var propsCache: [DictCacheEntry] = []
+
+    @inline(__always)
+    private static func sliceHash(base: UnsafePointer<UInt8>, start: Int, length: Int) -> Int {
+        var h = UInt64(bitPattern: Int64(length)) &* 0x9E3779B97F4A7C15
+        if length > 0 {
+            h ^= UInt64(base[start]) &* 0xBF58476D1CE4E5B9
+            h ^= UInt64(base[start + length - 1]) &* 0x94D049BB133111EB
+            if length >= 4 {
+                h ^= UInt64(base[start + 1]) << 8
+                h ^= UInt64(base[start + (length >> 1)]) << 16
+                h ^= UInt64(base[start + length - 2]) << 24
+                h ^= UInt64(base[start + length - 3]) << 32
+            }
+        }
+        h ^= h >> 30
+        h &*= 0xBF58476D1CE4E5B9
+        h ^= h >> 27
+        return Int(truncatingIfNeeded: h)
+    }
+
+    @inline(__always)
+    private func lookupCached(start: Int, length: Int) -> (slot: Int, hit: String?) {
+        let slot = Self.sliceHash(base: base, start: start, length: length) & Self.cacheMask
+        if !stringCache.isEmpty {
+            let entry = stringCache[slot]
+            if entry.offset >= 0 && entry.length == length && memcmp(base.advanced(by: start), base.advanced(by: entry.offset), length) == 0 {
+                return (slot, entry.value)
+            }
+        }
+        return (slot, nil)
+    }
+
+    @inline(__always)
+    private mutating func storeCached(slot: Int, start: Int, length: Int, value: String) {
+        if stringCache.isEmpty {
+            stringCache = Array(repeating: CacheEntry(), count: Self.cacheMask + 1)
+        }
+        stringCache[slot] = CacheEntry(offset: start, length: length, value: value)
+    }
+
+    /// Fast path for single-key `{"with":"..."}` props dictionaries emitted on styled nodes.
+    /// Entries are cached only after strict `parseStringRaw(intern: true)` validation succeeds,
+    /// so invalid escapes, control bytes, or invalid UTF-8 never match a cached dictionary.
+    private mutating func parseCachedPropsDict() throws -> [String: String] {
+        // Check exact 9-byte prefix `{"with":"`
+        if count >= 256,
+           index + 10 < count,
+           base[index] == 0x7B, base[index + 1] == 0x22,
+           base[index + 2] == 0x77, base[index + 3] == 0x69, base[index + 4] == 0x74, base[index + 5] == 0x68,
+           base[index + 6] == 0x22, base[index + 7] == 0x3A, base[index + 8] == 0x22 {
+            let dictStart = index
+            let valStart = index + 9
+            var scan = valStart
+            while scan < count {
+                let c = base[scan]
+                if c == 0x22 { break }
+                if c == 0x5C {
+                    scan += 2
+                    continue
+                }
+                scan += 1
+            }
+            if scan + 1 < count && base[scan + 1] == 0x7D {
+                let valLen = scan - valStart
+                let slot = Self.sliceHash(base: base, start: valStart, length: valLen) & Self.cacheMask
+                if !propsCache.isEmpty {
+                    let entry = propsCache[slot]
+                    if entry.offset >= 0 && entry.length == valLen
+                        && memcmp(base.advanced(by: valStart), base.advanced(by: entry.offset), valLen) == 0 {
+                        index = scan + 2
+                        return entry.value
+                    }
+                }
+                index = valStart - 1 // opening '"' of value
+                let value = try parseStringRaw(intern: true)
+                if index < count && base[index] == 0x7D {
+                    index += 1
+                    let dict = ["with": value]
+                    if propsCache.isEmpty {
+                        propsCache = Array(repeating: DictCacheEntry(), count: Self.cacheMask + 1)
+                    }
+                    propsCache[slot] = DictCacheEntry(offset: valStart, length: valLen, value: dict)
+                    return dict
+                }
+                index = dictStart
+            }
+        }
+        return try parseStringDict(intern: true)
+    }
 
     @inline(__always)
     private mutating func skipWhitespace() {
@@ -191,10 +296,10 @@ private struct NodeParser {
                 params = try parseStringDict()
                 seen |= 1 << 4
             case .args:
-                args = try parseStringDict()
+                args = try parseStringDict(internKeys: true)
                 seen |= 1 << 5
             case .props:
-                props = try parseStringDict(intern: true)
+                props = try parseCachedPropsDict()
                 seen |= 1 << 6
             case .children:
                 children = try parseNodeArray()
@@ -328,6 +433,8 @@ private struct NodeParser {
         if index + 1 < count, base[index] == 0x7B, base[index + 1] == 0x7D {
             index += 2
             props = [:]
+        } else if count >= 256 && index + 10 < count && base[index] == 0x7B && base[index + 1] == 0x22 && base[index + 2] == 0x77 {
+            props = try parseCachedPropsDict()
         } else {
             props = try parseStringDict(intern: true)
         }
@@ -451,12 +558,44 @@ private struct NodeParser {
             if b == 0x22 {
                 let len = index - start
                 index += 1
-                if intern, let known = Self.internToken(base: base, start: start, length: len) {
-                    return known
+                if intern {
+                    if let known = Self.internToken(base: base, start: start, length: len) {
+                        return known
+                    }
+                    if len > 15 && count >= 256 {
+                        let (slot, hit) = lookupCached(start: start, length: len)
+                        if let hit { return hit }
+                        let value = String(decoding: UnsafeBufferPointer(start: base.advanced(by: start), count: len), as: UTF8.self)
+                        storeCached(slot: slot, start: start, length: len, value: value)
+                        return value
+                    }
                 }
                 return String(decoding: UnsafeBufferPointer(start: base.advanced(by: start), count: len), as: UTF8.self)
             }
             if b == 0x5C {
+                if intern && count >= 256 {
+                    var scan = index
+                    while scan < count {
+                        let c = base[scan]
+                        if c == 0x22 { break }
+                        if c == 0x5C {
+                            scan += 2
+                            continue
+                        }
+                        scan += 1
+                    }
+                    if scan < count {
+                        let rawLen = scan - start
+                        let (slot, hit) = lookupCached(start: start, length: rawLen)
+                        if let hit {
+                            index = scan + 1
+                            return hit
+                        }
+                        let value = try parseEscapedString(from: start)
+                        storeCached(slot: slot, start: start, length: rawLen, value: value)
+                        return value
+                    }
+                }
                 return try parseEscapedString(from: start)
             }
             if b < 0x20 { throw NodeDecodeError.invalidJSON }
@@ -580,17 +719,20 @@ private struct NodeParser {
     }
 
     private mutating func parseEscapedString(from start: Int) throws -> String {
-        var out: [UInt8] = []
-        let prefixLen = index - start
-        if prefixLen > 0 {
-            out.reserveCapacity(prefixLen + 16)
-            for i in start..<index { out.append(base[i]) }
-        }
+        escapeBuf.removeAll(keepingCapacity: true)
+        var spanStart = start
         while index < count {
             let b = base[index]
+            if b >= 0x20 && b < 0x80 && b != 0x22 && b != 0x5C {
+                index += 1
+                continue
+            }
+            if index > spanStart {
+                escapeBuf.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: spanStart), count: index - spanStart))
+            }
             if b == 0x22 {
                 index += 1
-                return String(decoding: out, as: UTF8.self)
+                return String(decoding: escapeBuf, as: UTF8.self)
             }
             if b == 0x5C {
                 index += 1
@@ -598,14 +740,14 @@ private struct NodeParser {
                 let esc = base[index]
                 index += 1
                 switch esc {
-                case 0x22: out.append(0x22) // "
-                case 0x5C: out.append(0x5C) // \
-                case 0x2F: out.append(0x2F) // /
-                case 0x62: out.append(0x08) // \b
-                case 0x66: out.append(0x0C) // \f
-                case 0x6E: out.append(0x0A) // \n
-                case 0x72: out.append(0x0D) // \r
-                case 0x74: out.append(0x09) // \t
+                case 0x6E: escapeBuf.append(0x0A) // \n
+                case 0x22: escapeBuf.append(0x22) // "
+                case 0x5C: escapeBuf.append(0x5C) // \
+                case 0x74: escapeBuf.append(0x09) // \t
+                case 0x72: escapeBuf.append(0x0D) // \r
+                case 0x2F: escapeBuf.append(0x2F) // /
+                case 0x62: escapeBuf.append(0x08) // \b
+                case 0x66: escapeBuf.append(0x0C) // \f
                 case 0x75: // \uXXXX
                     let u1 = try parseHex4()
                     let scalarValue: UInt32
@@ -623,19 +765,18 @@ private struct NodeParser {
                         scalarValue = u1
                     }
                     guard let scalar = UnicodeScalar(scalarValue) else { throw NodeDecodeError.invalidJSON }
-                    for byte in scalar.utf8 { out.append(byte) }
+                    for byte in scalar.utf8 { escapeBuf.append(byte) }
                 default:
                     throw NodeDecodeError.invalidJSON
                 }
+                spanStart = index
             } else if b < 0x20 {
                 throw NodeDecodeError.invalidJSON
-            } else if b >= 0x80 {
+            } else {
                 let seqStart = index
                 try advanceUTF8Sequence()
-                for i in seqStart..<index { out.append(base[i]) }
-            } else {
-                out.append(b)
-                index += 1
+                escapeBuf.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: seqStart), count: index - seqStart))
+                spanStart = index
             }
         }
         throw NodeDecodeError.invalidJSON
@@ -705,7 +846,8 @@ private struct NodeParser {
         return value
     }
 
-    private mutating func parseStringDict(intern: Bool = false) throws -> [String: String] {
+    private mutating func parseStringDict(intern: Bool = false, internKeys: Bool = false) throws -> [String: String] {
+        let shouldInternKey = intern || internKeys
         if index < count, base[index] <= 0x20 { skipWhitespace() }
         guard index < count, base[index] == 0x7B else { throw NodeDecodeError.invalidJSON } // '{'
         index += 1
@@ -715,7 +857,7 @@ private struct NodeParser {
             return [:]
         }
         guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
-        let firstKey = try parseStringRaw(intern: intern)
+        let firstKey = try parseStringRaw(intern: shouldInternKey)
         if index < count, base[index] <= 0x20 { skipWhitespace() }
         guard index < count, base[index] == 0x3A else { throw NodeDecodeError.invalidJSON } // ':'
         index += 1
@@ -737,7 +879,7 @@ private struct NodeParser {
         while true {
             if index < count, base[index] <= 0x20 { skipWhitespace() }
             guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
-            let key = try parseStringRaw(intern: intern)
+            let key = try parseStringRaw(intern: shouldInternKey)
             if index < count, base[index] <= 0x20 { skipWhitespace() }
             guard index < count, base[index] == 0x3A else { throw NodeDecodeError.invalidJSON } // ':'
             index += 1
