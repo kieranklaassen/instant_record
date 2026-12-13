@@ -42,12 +42,11 @@ class ChannelScreen < InstantRecord::Native::Screen
   def conversation(channel)
     shown = held(Message.top_level.where(channel_id: channel.id))
     replies = reply_counts(channel)
-    names = people
+    names = ChatUser.names_by_id
     title = channel.dm? ? names.fetch(channel.dm_user_id.to_s, channel.name) : "##{channel.name}"
     navigation title: title do
       conversation_scroll(shown) do
-        older = oldest_held(channel)
-        more "older:#{channel.id}", query: below(older) if older && older?(channel)
+        older_messages(channel) if older?(channel)
         text "No messages yet.", tone: "secondary" if shown.empty?
         shown.each do |message|
           id = message.id.to_s
@@ -64,7 +63,7 @@ class ChannelScreen < InstantRecord::Native::Screen
 
   def thread(channel, parent)
     replies = Message.where(channel_id: channel.id, parent_message_id: parent.id).order(:created_at, :id).to_a
-    names = people
+    names = ChatUser.names_by_id
     navigation title: "Thread" do
       conversation_scroll(replies) do
         stack { said parent, names }
@@ -102,18 +101,11 @@ class ChannelScreen < InstantRecord::Native::Screen
     end
   end
 
-  def people
-    names = {}
-    ChatUser.all.each { |user| names[user.id.to_s] = user.name }
-    names
-  end
-
   # A thread hangs off a message of this channel that is no reply itself.
   def parent_in(channel)
     Message.top_level.find_by(id: param("thread"), channel_id: channel.id)
   end
 
-  # How many replies each message of the channel has, by its id.
   def reply_counts(channel)
     Message.where(channel_id: channel.id).where.not(parent_message_id: nil).group(:parent_message_id).count
   end
@@ -122,6 +114,11 @@ class ChannelScreen < InstantRecord::Native::Screen
   # the next page starts below the oldest one held, reply or not.
   def oldest_held(channel)
     Message.where(channel_id: channel.id).order(:created_at, :id).first
+  end
+
+  def older_messages(channel)
+    oldest = oldest_held(channel)
+    more "older:#{channel.id}", query: below(oldest) if oldest
   end
 
   def below(message)

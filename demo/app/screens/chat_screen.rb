@@ -24,8 +24,7 @@ class ChatScreen < InstantRecord::Native::Screen
   private
 
   def direct_messages(dms)
-    names = {}
-    ChatUser.all.each { |user| names[user.id.to_s] = user.name }
+    names = ChatUser.names_by_id
     section "Direct messages" do
       dms.each do |dm|
         name = names.fetch(dm.dm_user_id.to_s, dm.name)

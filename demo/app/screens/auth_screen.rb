@@ -49,19 +49,23 @@ class AuthScreen < InstantRecord::Native::Screen
   private
 
   def session(person)
+    on_server = kept("notes_on_server")
+    for_you = kept("notes_for_you")
+    since = kept("since")
+    problem = kept("error")
     text(person.empty? ? "Signed out." : "Signed in as #{AuthPerson.name_for(person)}.", style: "headline")
     labeled_value "Role", kept("role") unless person.empty?
-    labeled_value "Notes on the server", kept("notes_on_server") unless kept("notes_on_server").empty?
-    labeled_value "Notes this session may be sent", kept("notes_for_you") unless kept("notes_for_you").empty?
-    unless kept("since").empty?
+    labeled_value "Notes on the server", on_server unless on_server.empty?
+    labeled_value "Notes this session may be sent", for_you unless for_you.empty?
+    unless since.empty?
       stack "horizontal" do
         text "Signed in"
         spacer
-        date kept("since"), tone: "secondary"
+        date since, tone: "secondary"
       end
     end
     button "Sign out", action: "native:session.sign_out" unless person.empty?
-    text(kept("error")).styled("color", "red") unless kept("error").empty?
+    text(problem).styled("color", "red") unless problem.empty?
   end
 
   def people(person)
@@ -107,9 +111,10 @@ class AuthScreen < InstantRecord::Native::Screen
   # The owner is a convenience and not a rule: the server takes it from its
   # own session, and refuses a note written in someone else's name.
   def write_note(values)
+    person = kept("person")
     title = values.fetch("title", "").strip
-    return if kept("person").empty? || title.empty?
-    AuthNote.create!(owner_id: kept("person"), audience: values.fetch("audience", "owner"), title: title, body: values.fetch("body", "").strip)
+    return if person.empty? || title.empty?
+    AuthNote.create!(owner_id: person, audience: values.fetch("audience", "owner"), title: title, body: values.fetch("body", "").strip)
   end
 
   def heard(values)

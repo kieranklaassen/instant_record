@@ -15,10 +15,8 @@ class AssistantAccess
     AssistantTurn.create!(assistant_chat_id: chat_id, prompt: prompt, engine: "server", visitor_id: own)
   end
 
-  # Newest first.
   def recent_chats = chats.order(created_at: :desc, id: :desc).limit(60).to_a
 
-  # Oldest first.
   def turns_of(chat_id) = turns.where(assistant_chat_id: chat_id).order(:created_at, :id).to_a
 
   # A phone holds only what Rails chose to send it, and Rails stamps what it
