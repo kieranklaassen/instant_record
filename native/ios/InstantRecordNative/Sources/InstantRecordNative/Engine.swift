@@ -31,9 +31,12 @@ public extension Engine {
 /// One thread that runs every call into the engine, in order. A thread and
 /// not a dispatch queue: the compiled Ruby keeps to the thread it booted on,
 /// and it gets a deeper stack than a queue's worker has.
-final class EngineThread: Thread {
+///
+/// Thread-safe: `pending` serializes all access to `work`, so `run` and `wait`
+/// may be called from any thread.
+final class EngineThread: Thread, @unchecked Sendable {
     private let pending = NSCondition()
-    private var work: [() -> Void] = []
+    private var work: [@Sendable () -> Void] = []
 
     override init() {
         super.init()
@@ -42,7 +45,7 @@ final class EngineThread: Thread {
         start()
     }
 
-    func run(_ block: @escaping () -> Void) {
+    func run(_ block: @escaping @Sendable () -> Void) {
         pending.lock()
         work.append(block)
         pending.signal()

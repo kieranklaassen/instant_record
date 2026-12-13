@@ -16,7 +16,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     nonisolated static let scheme = "instant-record"
     nonisolated static let root = URL(string: "instant-record://app/")!
 
-    private nonisolated(unsafe) let app: AppHost?
+    private let app: AppHost?
     private let mount: String
     private let prepare: (inout URLRequest) -> Void
     /// A release taken over the air, whose pages are drawn in the library's place.
@@ -145,7 +145,8 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
             }
             return
         }
-        if !lender.answer(url, body: task.request.body, from: webView, wanted: { borrower.there }, reply) { reply(.init(status: 404)) }
+        let client = DatabaseLender.ClientHandle(webView)
+        if !lender.answer(url, body: task.request.body, from: client, wanted: { borrower.there }, reply) { reply(.init(status: 404)) }
     }
 
     /// Strips response headers that must not cross the proxy boundary

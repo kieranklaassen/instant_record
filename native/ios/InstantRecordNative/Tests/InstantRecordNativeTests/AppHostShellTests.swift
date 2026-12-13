@@ -391,7 +391,7 @@ final class AppHostShellTests: XCTestCase {
         // Verify all subsequent operations while unavailable avoid the engine,
         // suppress sync scheduling, and surface the exact unavailable message.
         engine.resetCalls()
-        host.dismissError()
+        await MainActor.run { host.dismissError() }
         XCTAssertNil(host.status.message)
 
         let postReply = await host.page("POST /items HTTP/1.1\r\n\r\ntitle=Test")
@@ -401,7 +401,7 @@ final class AppHostShellTests: XCTestCase {
         XCTAssertEqual(host.status.error, expected)
         XCTAssertEqual(engine.calls, [])
 
-        host.dismissError()
+        await MainActor.run { host.dismissError() }
         let getReply = await host.page("GET /items HTTP/1.1\r\n\r\n")
         host.settle()
         XCTAssertNil(getReply)
@@ -409,7 +409,7 @@ final class AppHostShellTests: XCTestCase {
         XCTAssertEqual(host.status.error, expected)
         XCTAssertEqual(engine.calls, [])
 
-        host.dismissError()
+        await MainActor.run { host.dismissError() }
         let form = try XCTUnwrap(WriteForm(
             path: "/ir/sync_notices/writes/retry",
             mount: "/ir",
@@ -422,7 +422,7 @@ final class AppHostShellTests: XCTestCase {
         XCTAssertFalse(clock.waiting, "take() must suppress sync when database is unavailable")
         XCTAssertEqual(engine.calls, [])
 
-        host.dismissError()
+        await MainActor.run { host.dismissError() }
         let changeDone = LockedBox<String?>(nil)
         host.changeWrite(.retry, type: "Note", id: "n-1") { changeDone.value = $0 }
         host.settle()
@@ -431,7 +431,7 @@ final class AppHostShellTests: XCTestCase {
         XCTAssertFalse(clock.waiting)
         XCTAssertEqual(engine.calls, [])
 
-        host.dismissError()
+        await MainActor.run { host.dismissError() }
         host.perform("archive", args: ["id": "m1"], on: mailbox)
         host.settle()
         XCTAssertEqual(host.status.error, expected)

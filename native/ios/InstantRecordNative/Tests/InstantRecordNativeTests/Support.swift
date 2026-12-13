@@ -28,7 +28,7 @@ final class ManualClock: Timekeeper {
 }
 
 /// A yes or no that one thread sets and another reads.
-final class Flag {
+final class Flag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
     var on: Bool {

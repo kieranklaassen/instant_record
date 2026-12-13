@@ -25,6 +25,7 @@ final class SyncNoticeTests: XCTestCase {
         XCTAssertEqual([SyncNotice.FieldDiff(field: "subject", localValue: "My draft", serverValue: "Teammate edit")], notice.fieldDiffs)
     }
 
+    @MainActor
     func testAppHostSurfacesSyncNoticesFromSyncAndStream() async {
         let engine = FakeEngine()
         let clock = ManualClock()
@@ -35,9 +36,9 @@ final class SyncNoticeTests: XCTestCase {
 
         engine.noticeAfter["sync"] = "records_changed\nsync_notice:\(sampleNoticeJSON)"
         host.start()
-        host.settle()
+        await settle(host)
         clock.fire()
-        host.settle()
+        await settle(host)
 
         XCTAssertEqual(1, host.notices.count)
         XCTAssertEqual("n-1", host.notices.first?.id)
@@ -47,7 +48,7 @@ final class SyncNoticeTests: XCTestCase {
         """
         engine.noticeAfter["stream"] = "records_changed\nsync_notice:\(rejectedJSON)"
         await host.feed("id: 9\ndata: {}\n\n", from: AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: support))
-        host.settle()
+        await settle(host)
 
         XCTAssertEqual(["n-2", "n-1"], host.notices.map(\.id))
     }
@@ -120,6 +121,7 @@ final class SyncNoticeTests: XCTestCase {
         XCTAssertFalse(clock.waiting, "dismiss does not need to schedule a sync pass")
     }
 
+    @MainActor
     func testDrawParsesAndMergesSyncNoticesFromActionAndPageWrites() async {
         let engine = FakeEngine()
         let clock = ManualClock()
@@ -132,14 +134,14 @@ final class SyncNoticeTests: XCTestCase {
         host.changed = { changedCount += 1 }
 
         host.start()
-        host.settle()
+        await settle(host)
         clock.fire()
-        host.settle()
+        await settle(host)
         changedCount = 0
 
         engine.noticeAfter["action"] = "records_changed\nsync_notice:\(sampleNoticeJSON)"
         host.perform("archive", args: ["id": "m2"], on: mailbox)
-        host.settle()
+        await settle(host)
 
         XCTAssertEqual(["n-1"], host.notices.map(\.id))
         XCTAssertEqual(1, changedCount)
@@ -150,12 +152,21 @@ final class SyncNoticeTests: XCTestCase {
         engine.pageBody = "ok"
         engine.noticeAfter["request"] = "records_changed\nsync_notice:\(pageNoticeJSON)"
         _ = await host.page("POST /orders HTTP/1.1\r\n\r\n")
-        host.settle()
+        await settle(host)
 
         XCTAssertEqual(["n-page", "n-1"], host.notices.map(\.id))
         XCTAssertEqual(2, changedCount)
     }
 
+    @MainActor
+    private func settle(_ host: AppHost) async {
+        host.settle()
+        await withCheckedContinuation { done in
+            DispatchQueue.main.async { done.resume() }
+        }
+    }
+
+    @MainActor
     func testSyncAndStreamConsumeNoticeOnceWithoutDroppingCallbacksOrDuplicatingReads() async {
         let engine = NoticeTrackingEngine(consumeOnRead: true)
         let clock = ManualClock()
@@ -168,16 +179,16 @@ final class SyncNoticeTests: XCTestCase {
         host.changed = { changedCount += 1 }
 
         host.start()
-        host.settle()
+        await settle(host)
         clock.fire()
-        host.settle()
+        await settle(host)
         changedCount = 0
         engine.resetNoticeReads()
 
         engine.noticeAfter["sync"] = "records_changed\nsync_notice:\(sampleNoticeJSON)"
         host.sync()
         clock.fire()
-        host.settle()
+        await settle(host)
 
         XCTAssertEqual(["n-1"], host.notices.map(\.id))
         XCTAssertEqual(1, changedCount, "sync with consume-on-read notice() must still fire changed callback")
@@ -189,13 +200,14 @@ final class SyncNoticeTests: XCTestCase {
         engine.resetNoticeReads()
         engine.noticeAfter["stream"] = "records_changed\nsync_notice:\(streamNoticeJSON)"
         await host.feed("id: 10\ndata: {}\n\n", from: store)
-        host.settle()
+        await settle(host)
 
         XCTAssertEqual(["n-stream", "n-1"], host.notices.map(\.id))
         XCTAssertEqual(2, changedCount, "stream with consume-on-read notice() must still fire changed callback")
         XCTAssertEqual(["stream"], engine.noticeReadEntries, "stream must consume engine.notice() exactly once")
     }
 
+    @MainActor
     func testSyncAndStreamWithRetainingNoticeEngineReadNoticeOncePerUpdate() async {
         let engine = NoticeTrackingEngine(consumeOnRead: false)
         let clock = ManualClock()
@@ -208,16 +220,16 @@ final class SyncNoticeTests: XCTestCase {
         host.changed = { changedCount += 1 }
 
         host.start()
-        host.settle()
+        await settle(host)
         clock.fire()
-        host.settle()
+        await settle(host)
         changedCount = 0
         engine.resetNoticeReads()
 
         engine.noticeAfter["sync"] = "records_changed\nsync_notice:\(sampleNoticeJSON)"
         host.sync()
         clock.fire()
-        host.settle()
+        await settle(host)
 
         XCTAssertEqual(["n-1"], host.notices.map(\.id))
         XCTAssertEqual(1, changedCount)
@@ -229,7 +241,7 @@ final class SyncNoticeTests: XCTestCase {
         engine.resetNoticeReads()
         engine.noticeAfter["stream"] = "records_changed\nsync_notice:\(streamNoticeJSON)"
         await host.feed("id: 11\ndata: {}\n\n", from: store)
-        host.settle()
+        await settle(host)
 
         XCTAssertEqual(["n-stream", "n-1"], host.notices.map(\.id))
         XCTAssertEqual(2, changedCount)
