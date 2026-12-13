@@ -51,7 +51,8 @@ struct MoreElementView: View {
         case "empty":
             ContentUnavailableView { Label(node.text, systemImage: Icons.symbol(node.prop("image"))) } description: { Text(node.prop("note")) } actions: { children }
         case "group": GroupBox(node.text) { VStack(alignment: .leading, spacing: 8) { children }.frame(maxWidth: .infinity, alignment: .leading) }
-        case "labeled": LabeledContent(node.text) { if node.children.isEmpty { Text(node.prop("value")) } else { children } }
+        // In the theme's ink and muted ink, as the words of every other row.
+        case "labeled": LabeledContent { if node.children.isEmpty { Text(node.prop("value")).foregroundStyle(theme.muted) } else { children } } label: { Text(node.text).foregroundStyle(theme.ink) }
         case "web-link": if let url = URL.web(node.prop("url")) { Link(node.text, destination: url) }
         case "layers": ZStack(alignment: Modified.alignment(node.prop("align"))) { children }
         case "shape": shape.frame(width: side("width"), height: side("height"))
@@ -254,10 +255,14 @@ struct MoreElementView: View {
         let size = side("width") ?? 40
         let initials = Self.initials(node.text)
         return AsyncImage(url: URL.web(node.prop("url"), relativeTo: host.site?.server)) { $0.resizable().scaledToFill() } placeholder: {
-            Text(initials).font(.system(size: size * 0.4, weight: .semibold)).frame(maxWidth: .infinity, maxHeight: .infinity).background(theme.tint.opacity(0.18))
+            // In the tint, as on its fill: not black here and blue in a link.
+            Text(initials).font(.system(size: size * 0.4, weight: .semibold)).foregroundStyle(theme.tint).frame(maxWidth: .infinity, maxHeight: .infinity).background(theme.tint.opacity(0.18))
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
+        // A list starts a row's separator under its first words, here the
+        // initials, whose width differs from row to row.
+        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
         .accessibilityLabel(node.text)
     }
 

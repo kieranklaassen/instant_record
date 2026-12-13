@@ -38,7 +38,8 @@ struct ElementView: View {
         case "gauge":
             Gauge(value: min(max(amount("value"), 0), total), in: 0...total) { Text(node.text) } currentValueLabel: { Text(node.prop("value")) }
                 .gaugeStyle(.accessoryCircularCapacity)
-        case "divider": Divider()
+        // The theme's hairline, as its lists' separators and its bars have.
+        case "divider": Divider().overlay { theme.hairline }
         case "scroll": scroll
         case "grid":
             let item = GridItem(.adaptive(minimum: max(40, amount("width"))), spacing: 12)
@@ -91,7 +92,8 @@ struct ElementView: View {
                 if horizontal {
                     LazyHStack(spacing: 12) { scrollChildren }.scrollTargetLayout()
                 } else {
-                    LazyVStack(alignment: .leading, spacing: 12) { scrollChildren }.scrollTargetLayout().padding(.horizontal)
+                    // A margin at the ends too, so the last row is not flush against a bar.
+                    LazyVStack(alignment: .leading, spacing: 12) { scrollChildren }.scrollTargetLayout().padding()
                 }
             }
             // Rows that come in above the first, a page of older messages say,
