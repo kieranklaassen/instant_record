@@ -168,7 +168,7 @@ enum FocusScopeAndClipboardModifiers {
 
     // MARK: - Parsers
 
-    private nonisolated static func containsNewline(_ text: String) -> Bool {
+    nonisolated static func containsNewline(_ text: String) -> Bool {
         text.unicodeScalars.contains { scalar in
             switch scalar.value {
             case 0x0A, 0x0B, 0x0C, 0x0D, 0x85, 0x2028, 0x2029: true
@@ -179,7 +179,7 @@ enum FocusScopeAndClipboardModifiers {
 
     /// Matches Ruby `Vocabulary.finite_number?` (`\A-?(\d+(\.\d*)?|\.\d+)(e[-+]?\d+)?\z`
     /// plus IEEE-754 double finiteness).
-    private nonisolated static func strictFiniteNumber(_ token: Substring) -> CGFloat? {
+    nonisolated static func strictFiniteNumber(_ token: Substring) -> CGFloat? {
         let bytes = Array(token.utf8)
         guard !bytes.isEmpty else { return nil }
         var i = 0

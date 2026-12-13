@@ -6,7 +6,7 @@ enum Motion {
     /// The styles this file draws. Modifiers.swift draws the others.
     static let names: Set<String> = [
         "enter", "leave", "appear", "stagger", "content", "matched", "opens", "scroll-effect", "parallax", "phases", "keyframes", "keyframes-loop",
-        "symbol-change", "haptic", "trigger", "shown", "when", "glass-id", "glass-union", "touches", "gesture",
+        "symbol-change", "haptic", "trigger", "shown", "when", "glass-id", "glass-union", "accessibility-linked-group", "accessibility-rotor-entry", "accessibility-rotor", "touches", "gesture",
     ]
 
     /// Reduce Motion, outside a view.
@@ -46,12 +46,7 @@ enum Motion {
 
     /// Non-empty identifier for `glass-union` with no leading/trailing whitespace or newlines.
     nonisolated static func glassUnionID(_ raw: String) -> String? {
-        guard !raw.isEmpty,
-              raw.trimmingCharacters(in: .whitespacesAndNewlines) == raw,
-              !raw.contains(where: \.isNewline) else {
-            return nil
-        }
-        return raw
+        AccessibilityAndLayoutModifiers.namespaceID(raw)
     }
 
     /// "fade bottom" as a transition. With Reduce Motion, all of them fade.
@@ -282,6 +277,9 @@ struct Moving: ViewModifier {
             case "opens": view = AnyView(opens(view))
             case "glass-id": view = AnyView(glass(view, value))
             case "glass-union": view = AnyView(glassUnion(view, value))
+            case "accessibility-linked-group": view = AnyView(accessibilityLinkedGroup(view, value))
+            case "accessibility-rotor-entry": view = AnyView(accessibilityRotorEntry(view, value))
+            case "accessibility-rotor": view = AnyView(accessibilityRotor(view, value))
             case "touches": view = AnyView(view.allowsHitTesting(value != "false"))
             case "haptic": if let feedback = feedback(value) { view = AnyView(view.sensoryFeedback(feedback, trigger: trigger)) }
             case "phases": if !reduced { view = phases(view, Motion.phases(value)) }
@@ -371,6 +369,34 @@ struct Moving: ViewModifier {
         #else
         view
         #endif
+    }
+
+    @ViewBuilder private func accessibilityLinkedGroup(_ view: AnyView, _ raw: String) -> some View {
+        if let space, let id = AccessibilityAndLayoutModifiers.namespaceID(raw) {
+            view.accessibilityLinkedGroup(id: id, in: space)
+        } else {
+            view
+        }
+    }
+
+    @ViewBuilder private func accessibilityRotorEntry(_ view: AnyView, _ raw: String) -> some View {
+        if let space, let id = AccessibilityAndLayoutModifiers.namespaceID(raw) {
+            view.accessibilityRotorEntry(id: id, in: space)
+        } else {
+            view
+        }
+    }
+
+    @ViewBuilder private func accessibilityRotor(_ view: AnyView, _ raw: String) -> some View {
+        if let space, let spec = AccessibilityAndLayoutModifiers.accessibilityRotorSpec(raw) {
+            view.accessibilityRotor(Text(spec.label)) {
+                ForEach(spec.entries) { entry in
+                    AccessibilityRotorEntry(Text(entry.label), id: entry.id, in: space)
+                }
+            }
+        } else {
+            view
+        }
     }
 
     private func feedback(_ value: String) -> SensoryFeedback? {

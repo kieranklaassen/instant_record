@@ -93,6 +93,7 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `anchor` | where what scrolls starts: `top`, `bottom`, `leading`, `trailing` |
 | `dismiss-keyboard` | `interactively`, `immediately`, `never` |
 | `draggable` | the text a drag carries |
+| `on-drag` | non-empty plain-text payload for an `NSItemProvider`-backed drag |
 | `drop-destination` | an action performed when dragged text is dropped onto the view (passes `text`, JSON `items`, `count`, `x`, `y` in `values`) |
 | `cuttable` | text to cut to the clipboard, optionally followed by `;` and an action (passes `text` in `values`, from iOS 27 / macOS 13) |
 | `paste-destination` | an action performed when text is pasted onto the view (passes `text`, JSON `items`, `count` in `values`, from iOS 27 / macOS 13) |
@@ -104,6 +105,7 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `on-scroll-phase` | `<action>` (passes `old` and `phase` = `idle`, `tracking`, `interacting`, `decelerating`, `animating`) or `$local` to track scroll phase, from iOS 18 |
 | `on-scroll-geometry` | an action performed when quantized scroll geometry changes (passes `x`, `y`, `width`, `height`, `content_width`, `content_height`, from iOS 18) |
 | `on-geometry` | an action performed when the view's quantized size changes (passes `width`, `height`, and `old_width`/`old_height` on resize) |
+| `on-interactive-resize` | `<action>` (passes `resizing` = `"true"`/`"false"`), `<start>; <end>`, or `$local` to track interactive resizing (from iOS 26 / macOS 26) |
 | `on-pencil-double-tap` | an action performed on Apple Pencil double-tap (passes `x`, `y` when hovering, from iOS 17.5 / macOS 14.5) |
 | `on-pencil-squeeze` | an action performed on Apple Pencil squeeze (`phase` = `active`, `ended`, or `failed`, plus `x`, `y` when hovering, from iOS 17.5 / macOS 14.5) |
 | `on-hover` | an action on pointer enter, two separated by `;` for enter and leave, or `$local` to track hover state in a local |
@@ -116,10 +118,14 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `search-scopes` | `<local>; <scope1>, <scope2>, ...` (each `<label>` or `<value>=<label>`) to show search bar scope buttons synced with local state |
 | `find-navigator` | `<local>` (`"true"`/`"false"`) for two-way find navigator presentation (from iOS 16, macOS 26) |
 | `coordinate-space` | a non-empty name to attach a named coordinate space to the view |
+| `alignment-guide` | `<guide> <offset>` (`leading`, `center`, `trailing`, `top`, `center-y`, `bottom`, `first-text-baseline`, or `last-text-baseline` plus a finite offset) |
 | `on-key-press` | a key (`return`, `escape`, `space`, `tab`, `delete`, `up`, `down`, `left`, `right`, or one character) and an action (pair with `styled("focusable", "true automatic")` on non-interactive views) |
 | `input-labels` | comma-separated spoken names for Voice Control |
 | `custom-content` | `Label: Value` detail VoiceOver reads on demand |
 | `accessibility-scroll-action` | an action performed on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`) |
+| `accessibility-linked-group` | a non-empty identifier linking related accessibility elements within the screen's shared namespace |
+| `accessibility-rotor-entry` | a non-empty identifier marking an accessibility rotor target in the screen's shared namespace |
+| `accessibility-rotor` | `<label>; <entry1>, <entry2>, ...` (each `<id>` or `<id>: <entryLabel>`) adding a custom accessibility rotor targeting `accessibility-rotor-entry` views |
 | `glass-union` | an identifier joining glass views into one shape inside a `glass_group`, from iOS 26 |
 | `transform` | six numbers (`a b c d tx ty`) for a 2D affine transform |
 | `projection` | six numbers (`a b c d tx ty`) for a 2D affine projection or sixteen numbers (`m11`..`m44`) for a 3D projection matrix |

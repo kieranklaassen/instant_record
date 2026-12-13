@@ -224,7 +224,8 @@ final class MotionTests: XCTestCase {
         host.locals.of(host.root).declare("open true")
         let good = ["enter": "fade top", "leave": "fade", "appear": "bottom", "stagger": "2 0.05", "content": "number", "matched": "hero", "opens": "zoom", "scroll-effect": "fade scale",
                     "parallax": "20", "phases": "scale 1; scale 2", "keyframes": "0.1 scale 2; 0.1 scale 1", "keyframes-loop": "0.1 scale 2", "symbol-change": "bounce", "haptic": "success",
-                    "trigger": "$open", "shown": "open", "when": "open true zoom 1.1", "glass-id": "one", "glass-union": "toolbar-glass", "touches": "false", "gesture": #"{"kind":"hold","id":"","text":"","action":"a","params":{},"args":{},"props":{},"children":[]}"#]
+                    "trigger": "$open", "shown": "open", "when": "open true zoom 1.1", "glass-id": "one", "glass-union": "toolbar-glass", "accessibility-linked-group": "card-group",
+                    "accessibility-rotor-entry": "item-1", "accessibility-rotor": "Items; item-1: First", "touches": "false", "gesture": #"{"kind":"hold","id":"","text":"","action":"a","params":{},"args":{},"props":{},"children":[]}"#]
         XCTAssertEqual(Motion.names, Set(good.keys))
         for (name, value) in good {
             for given in [value, "nonsense", ""] where !(name == "shown" && given == "nonsense") && name != "appear" {

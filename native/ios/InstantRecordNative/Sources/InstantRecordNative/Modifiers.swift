@@ -1410,6 +1410,12 @@ private struct RareStyleStep: ViewModifier {
             } else {
                 view
             }
+        case "on-interactive-resize":
+            if let spec = AccessibilityAndLayoutModifiers.interactiveResizeSpec(value), let host, let route {
+                view.modifier(OnInteractiveResizeStep(spec: spec, route: route, host: host, args: node?.args ?? [:]))
+            } else {
+                view
+            }
         case "on-pencil-double-tap":
             if let spec = PencilAndEventModifiers.pencilDoubleTapSpec(value) {
                 view.modifier(OnPencilDoubleTapStep(spec: spec, perform: perform))
@@ -1425,6 +1431,12 @@ private struct RareStyleStep: ViewModifier {
         case "coordinate-space":
             if let space = ScrollAndSearchModifiers.coordinateSpaceName(value) {
                 view.coordinateSpace(.named(space))
+            } else {
+                view
+            }
+        case "alignment-guide":
+            if let spec = AccessibilityAndLayoutModifiers.alignmentGuideSpec(value) {
+                view.modifier(AlignmentGuideStep(spec: spec))
             } else {
                 view
             }
@@ -1480,6 +1492,12 @@ private struct RareStyleStep: ViewModifier {
             view
             #endif
         case "draggable": view.draggable(value)
+        case "on-drag":
+            if let payload = AccessibilityAndLayoutModifiers.onDragPayload(value) {
+                view.modifier(OnDragStep(payload: payload))
+            } else {
+                view
+            }
         case "drop-destination":
             if let spec = InteractiveModifiers.dropDestinationSpec(value) {
                 view.modifier(DropDestinationStep(spec: spec, perform: perform))

@@ -6,8 +6,8 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 69 | 339 | 15 | from Ruby or a page now |
-| view | 9 | 44 | 31 | write it in SwiftUI and register the view |
+| covered | 69 | 345 | 15 | from Ruby or a page now |
+| view | 9 | 38 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
@@ -137,8 +137,11 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `accessibilityIgnoresInvertColors` | `styled accessibility-ignores-invert-colors` |
 | `accessibilityInputLabels` | `styled input-labels` |
 | `accessibilityLabel` | `styled label` |
+| `accessibilityLinkedGroup` | `styled accessibility-linked-group` |
 | `accessibilityRemoveTraits` | `styled accessibility-remove-traits` |
 | `accessibilityRespondsToUserInteraction` | `styled accessibility-responds-to-user-interaction` |
+| `accessibilityRotor` | `styled accessibility-rotor` |
+| `accessibilityRotorEntry` | `styled accessibility-rotor-entry` |
 | `accessibilityScrollAction` | `styled accessibility-scroll-action` |
 | `accessibilityScrollStatus` | `styled accessibility-scroll-status` |
 | `accessibilityShowsLargeContentViewer` | `styled accessibility-shows-large-content-viewer` |
@@ -147,6 +150,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `accessibilityValue` | `styled value` |
 | `accessibilityZoomAction` | `gesture on_pinch` |
 | `alert` | `alert` |
+| `alignmentGuide` | `styled alignment-guide` |
 | `allowedDynamicRange` | `styled allowed-dynamic-range` |
 | `allowsHitTesting` | `styled touches` |
 | `allowsTightening` | `styled allows-tightening` |
@@ -313,8 +317,10 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `onContinueUserActivity` | `styled on-continue-user-activity` |
 | `onContinuousHover` | `styled on-continuous-hover` |
 | `onDisappear` | `styled on-disappear` |
+| `onDrag` | `styled on-drag` |
 | `onGeometryChange` | `styled on-geometry` |
 | `onHover` | `styled on-hover` |
+| `onInteractiveResizeChange` | `styled on-interactive-resize` |
 | `onKeyPress` | `styled on-key-press` |
 | `onLongPressGesture` | `styled long-press`, `gesture on_hold` |
 | `onOpenURL` | `styled on-open-url` |
@@ -465,7 +471,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `environment` | `styled scheme` sets the colour scheme, and nothing else can be set from Ruby |
 | `scrollInputBehavior` | every ScrollInputKind is watchOS- or visionOS-only |
 
-`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityLinkedGroup`, `accessibilityRepresentation`, `accessibilityRotor`, `accessibilityRotorEntry`, `alignmentGuide`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `contentToolbar`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `highPriorityGesture`, `layerEffect`, `onDrag`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onHingeChange`, `onInteractiveResizeChange`, `reorderContainer`, `safeAreaBar`, `sceneAccessory`, `searchSelection`, `sectionActions`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `textRenderer`, `toolbarOverflowMenu`
+`accessibilityChartDescriptor`, `accessibilityChildren`, `accessibilityRepresentation`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `contentToolbar`, `dismissalConfirmationDialog`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `fileDialogDefaultDirectory`, `fileDialogURLEnabled`, `fileExporter`, `fileImporter`, `fileMover`, `highPriorityGesture`, `layerEffect`, `onDragSessionUpdated`, `onDrop`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `safeAreaBar`, `sceneAccessory`, `searchSelection`, `sectionActions`, `tabViewBottomAccessory`, `tabViewCustomization`, `tabViewSidebarBottomBar`, `tabViewSidebarFooter`, `tabViewSidebarHeader`, `textRenderer`, `toolbarOverflowMenu`
 
 ### Modifiers: internal
 

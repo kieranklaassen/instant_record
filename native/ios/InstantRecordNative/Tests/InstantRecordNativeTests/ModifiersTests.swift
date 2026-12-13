@@ -995,6 +995,10 @@ final class ModifiersTests: XCTestCase {
         on-scroll-geometry
         on-geometry measured
         on-geometry
+        on-interactive-resize resize_changed
+        on-interactive-resize resize_start; resize_end
+        on-interactive-resize $resizing
+        on-interactive-resize $bad name
         on-pencil-double-tap pencil_tapped
         on-pencil-double-tap
         on-pencil-squeeze pencil_squeezed
@@ -1010,6 +1014,11 @@ final class ModifiersTests: XCTestCase {
         search-focused invalid=
         coordinate-space letters-scroll
         coordinate-space
+        alignment-guide leading 8
+        alignment-guide first-text-baseline -2
+        alignment-guide leading nan
+        on-drag Sample payload
+        on-drag   
         input-labels Save, Keep
         input-labels ,
         custom-content Author: Ada

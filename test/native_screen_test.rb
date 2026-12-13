@@ -1022,6 +1022,39 @@ class NativeScreenTest < ActiveSupport::TestCase
     InstantRecord::Native::Vocabulary.unwatch
   end
 
+  test "accessibility linked group, rotor, alignment-guide, on-interactive-resize and on-drag build their nodes cleanly" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        navigation title: "Board" do
+          stack do
+            text("Item A")
+              .styled("accessibility-linked-group", "card-a")
+              .styled("accessibility-rotor-entry", "item-a")
+              .styled("alignment-guide", "leading 12")
+              .styled("on-interactive-resize", "resize_changed")
+              .styled("on-drag", "Item A")
+            text("Item B")
+              .styled("accessibility-rotor-entry", "item-b")
+              .styled("on-interactive-resize", "$resizing")
+          end.styled("accessibility-rotor", "Items; item-a: First, item-b: Second")
+        end
+      end
+    end
+
+    nav = screen.new.render.children.sole
+    stack_node = nav.children.sole
+    item_a, item_b = stack_node.children
+
+    assert_empty told
+    assert_equal "accessibility-rotor Items; item-a: First, item-b: Second", stack_node.props["with"]
+    assert_equal "accessibility-linked-group card-a\naccessibility-rotor-entry item-a\nalignment-guide leading 12\non-interactive-resize resize_changed\non-drag Item A", item_a.props["with"]
+    assert_equal "accessibility-rotor-entry item-b\non-interactive-resize $resizing", item_b.props["with"]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
+
   test "Node#json and Node.quote handle empty, plain, escaped, C0 control and multi-byte UTF-8 strings" do
     c0_all = (0..0x1f).map(&:chr).join
     plain = "Plain ASCII 123 / <> & 'ok'"

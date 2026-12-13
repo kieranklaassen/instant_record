@@ -16,7 +16,7 @@ struct WidgetNodeView: View {
     /// and motion mean nothing here, and glass is not drawn.
     static let modifiers: Set<String> = [
         "font", "weight", "design", "bold", "italic", "underline", "strike", "lines", "align", "tracking", "case", "monospaced", "line-height", "scale", "truncate",
-        "padding", "padding-x", "padding-y", "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-width", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z",
+        "padding", "padding-x", "padding-y", "padding-top", "padding-bottom", "width", "height", "max-width", "fill", "fill-width", "fill-height", "fixed", "ratio", "offset-x", "offset-y", "priority", "z", "alignment-guide",
         "color", "background", "tint", "corner", "border", "shadow", "opacity", "clip", "container-shape", "saturation", "contrast", "brightness", "grayscale", "hue", "invert", "blend", "gradient",
         "rotate", "zoom", "transform", "projection", "hidden", "label", "value", "input-labels", "custom-content", "heading", "decorative", "redacted", "private", "rendering", "number", "scheme",
     ]
