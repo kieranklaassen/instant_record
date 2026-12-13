@@ -831,12 +831,30 @@ final class FileDialogModifiersTests: XCTestCase {
         XCTAssertFalse(try pred3.evaluate(URL(fileURLWithPath: "/tmp/note-2026-draft.txt", isDirectory: false)))
         XCTAssertFalse(try pred3.evaluate(URL(fileURLWithPath: "/tmp/note-draft.md", isDirectory: true)))
 
+        let prefixOnly = try XCTUnwrap(FileDialogModifiers.fileDialogURLEnabledSpec("prefix: note-"))
+        let pred4 = prefixOnly.predicate()
+        XCTAssertTrue(try pred4.evaluate(URL(fileURLWithPath: "/tmp/note-summary.any", isDirectory: false)))
+        XCTAssertFalse(try pred4.evaluate(URL(fileURLWithPath: "/tmp/other-summary.any", isDirectory: false)))
+        XCTAssertFalse(try pred4.evaluate(URL(fileURLWithPath: "/tmp/note-folder", isDirectory: true)))
+
         // Verify the predicates BOTH encode AND decode cleanly with Foundation's
         // standard XPC configuration (required by out-of-process file pickers).
+        // Independently specify the expected URL key paths so the test catches
+        // any unexpected key path additions.
+        #if hasFeature(InferSendableFromCaptures)
+        let hasDirectoryPathKeyPath: any KeyPath<URL, Bool> & Sendable = \URL.hasDirectoryPath
+        let pathExtensionKeyPath: any KeyPath<URL, String> & Sendable = \URL.pathExtension
+        let lastPathComponentKeyPath: any KeyPath<URL, String> & Sendable = \URL.lastPathComponent
+        #else
+        let hasDirectoryPathKeyPath = unsafeBitCast(\URL.hasDirectoryPath, to: (any KeyPath<URL, Bool> & Sendable).self)
+        let pathExtensionKeyPath = unsafeBitCast(\URL.pathExtension, to: (any KeyPath<URL, String> & Sendable).self)
+        let lastPathComponentKeyPath = unsafeBitCast(\URL.lastPathComponent, to: (any KeyPath<URL, String> & Sendable).self)
+        #endif
+
         var config = PredicateCodableConfiguration.standardConfiguration
-        config.allowKeyPath(\URL.hasDirectoryPath, identifier: "URL.hasDirectoryPath")
-        config.allowKeyPath(\URL.pathExtension, identifier: "URL.pathExtension")
-        config.allowKeyPath(\URL.lastPathComponent, identifier: "URL.lastPathComponent")
+        config.allowKeyPath(hasDirectoryPathKeyPath, identifier: "URL.hasDirectoryPath")
+        config.allowKeyPath(pathExtensionKeyPath, identifier: "URL.pathExtension")
+        config.allowKeyPath(lastPathComponentKeyPath, identifier: "URL.lastPathComponent")
 
         let encoded1 = try JSONEncoder().encode(pred1, configuration: config)
         XCTAssertFalse(encoded1.isEmpty)
@@ -851,6 +869,12 @@ final class FileDialogModifiersTests: XCTestCase {
         let decoded3 = try JSONDecoder().decode(Predicate<URL>.self, from: encoded3, configuration: config)
         XCTAssertTrue(try decoded3.evaluate(URL(fileURLWithPath: "/tmp/note-2026-DRAFT.MD", isDirectory: false)))
         XCTAssertFalse(try decoded3.evaluate(URL(fileURLWithPath: "/tmp/note-2026-draft.txt", isDirectory: false)))
+
+        let encoded4 = try JSONEncoder().encode(pred4, configuration: config)
+        XCTAssertFalse(encoded4.isEmpty)
+        let decoded4 = try JSONDecoder().decode(Predicate<URL>.self, from: encoded4, configuration: config)
+        XCTAssertTrue(try decoded4.evaluate(URL(fileURLWithPath: "/tmp/note-summary.any", isDirectory: false)))
+        XCTAssertFalse(try decoded4.evaluate(URL(fileURLWithPath: "/tmp/other-summary.any", isDirectory: false)))
     }
 
     // MARK: - search-selection Parser Parity, Plan & TextSelection Codec
