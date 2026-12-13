@@ -1971,5 +1971,287 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertNotEqual(plainSnap, styledSnap)
         XCTAssertEqual(motionSnap, styledSnap, "motion-styled date must apply font and color overrides instead of stamping default body/ink")
     }
+
+    @MainActor
+    func testFastListPartitionCoversMixedMailboxSectionsWriteStandingAndTrailingStateful() {
+        let summary = Self.makeNode("swift", text: "InboxSummary", props: ["unread": "3"])
+        let more = Self.makeNode("more", id: "older:support", props: ["query": "before_id=m1"])
+        let inboxRow = { (id: String) in
+            Self.makeNode("row", id: id, params: ["thread": id], props: ["link": "thread"], children: [
+                Self.makeNode("stack", props: ["axis": "horizontal"], children: [
+                    Self.makeNode("text", text: "Person", props: ["style": "headline", "lines": "1"]),
+                    Self.makeNode("spacer"),
+                    Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["style": "caption", "tone": "secondary"]),
+                ]),
+                Self.makeNode("text", text: "Subject", props: ["lines": "1"]),
+                Self.makeNode("text", text: "Preview", props: ["style": "subheadline", "tone": "secondary", "lines": "2"]),
+                Self.makeNode("swipe", text: "Archive", action: "archive", props: ["role": "destructive", "image": "archive"]),
+            ])
+        }
+        let noteRow = { (id: String) in
+            Self.makeNode("row", id: id, children: [
+                Self.makeNode("text", text: "Feedback note"),
+                Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["style": "caption", "tone": "secondary"]),
+            ])
+        }
+        let writeRow = Self.makeNode("row", id: "m0", params: ["thread": "m0"], props: ["link": "thread"], children: [
+            Self.makeNode("text", text: "Subject"),
+            Self.makeNode("write", args: ["state": "waiting", "label": "Waiting", "id": "m0", "type": "MailEntry", "mutation": "u1"]),
+            Self.makeNode("swipe", text: "Archive", action: "archive", props: ["role": "destructive", "image": "archive"]),
+        ])
+
+        // 1. MailboxScreen shape: [swift, row, row, more] -> leading=0..<1, run=1..<3, trailing=3..<4.
+        let mailbox = [summary, inboxRow("m0"), inboxRow("m1"), more]
+        let pMailbox = FastListNode.partition(mailbox, theme: .system)
+        XCTAssertFalse(pMailbox.isHomogeneous)
+        XCTAssertEqual(pMailbox.runKind, .linkedHeaderTwoBodySwipeRows)
+        XCTAssertEqual(pMailbox.runStart, 1)
+        XCTAssertEqual(pMailbox.runEnd, 3)
+
+        // 2. Homogeneous section of inbox rows -> isHomogeneous = true.
+        let homogeneous = [inboxRow("m0"), inboxRow("m1")]
+        let pHomogeneous = FastListNode.partition(homogeneous, theme: .system)
+        XCTAssertTrue(pHomogeneous.isHomogeneous)
+        XCTAssertEqual(pHomogeneous.runKind, .linkedHeaderTwoBodySwipeRows)
+        XCTAssertEqual(pHomogeneous.runStart, 0)
+        XCTAssertEqual(pHomogeneous.runEnd, 2)
+
+        // 3. FeedbackScreen note rows (unlinked text + date) -> unrolledTextRows.
+        let notes = [noteRow("n0"), noteRow("n1")]
+        let pNotes = FastListNode.partition(notes, theme: .system)
+        XCTAssertTrue(pNotes.isHomogeneous)
+        XCTAssertEqual(pNotes.runKind, .unrolledTextRows)
+
+        // 4. Write-standing row in leading position keeps stateful row in leading, remaining rows in fastRun.
+        let withWrite = [summary, writeRow, inboxRow("m1"), inboxRow("m2"), more]
+        let pWrite = FastListNode.partition(withWrite, theme: .system)
+        XCTAssertFalse(pWrite.isHomogeneous)
+        XCTAssertEqual(pWrite.runKind, .linkedHeaderTwoBodySwipeRows)
+        XCTAssertEqual(pWrite.runStart, 2)
+        XCTAssertEqual(pWrite.runEnd, 4)
+
+        // 5. Trailing stateful swift footer must NOT be placed in trailing slot (stays in leading).
+        let footer = Self.makeNode("swift", id: "footer", text: "FooterView")
+        let withTrailingSwift = [inboxRow("m0"), inboxRow("m1"), footer]
+        let pFooter = FastListNode.partition(withTrailingSwift, theme: .system)
+        XCTAssertFalse(pFooter.isHomogeneous)
+        XCTAssertEqual(pFooter.runKind, .general)
+        XCTAssertEqual(pFooter.runStart, 3)
+        XCTAssertEqual(pFooter.runEnd, 3)
+
+        // 6. Sections list stays in leading without splitting.
+        let sections = [
+            Self.makeNode("section", id: "s0", text: "Unread", children: [inboxRow("m0")]),
+            Self.makeNode("section", id: "s1", text: "Earlier", children: [inboxRow("m1")]),
+        ]
+        let pSections = FastListNode.partition(sections, theme: .system)
+        XCTAssertFalse(pSections.isHomogeneous)
+        XCTAssertEqual(pSections.runKind, .general)
+        XCTAssertEqual(pSections.runStart, 2)
+        XCTAssertEqual(pSections.runEnd, 2)
+    }
+
+    @MainActor
+    func testListAndMixedStackPreserveSwiftAndRowStateAcrossRowTransitions() {
+        final class TokenLog { var tokens: [String: [UUID]] = [:] }
+        struct StatefulProbe: View {
+            let key: String
+            let label: String
+            let log: TokenLog
+            @State private var token = UUID()
+            var body: some View {
+                let _ = log.tokens[key, default: []].append(token)
+                Text("\(key):\(label)")
+            }
+        }
+
+        let log = TokenLog()
+        var views = Screens()
+        views.register("StatefulProbe") { props, _ in
+            StatefulProbe(key: props["key"], label: props["label"], log: log)
+        }
+        let host = makeHost(views: views)
+
+        func inboxRow(_ id: String, subject: String) -> Node {
+            Self.makeNode("row", id: id, params: ["thread": id], props: ["link": "thread"], children: [
+                Self.makeNode("stack", props: ["axis": "horizontal"], children: [
+                    Self.makeNode("text", text: "Person", props: ["style": "headline", "lines": "1"]),
+                    Self.makeNode("spacer"),
+                    Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["style": "caption", "tone": "secondary"]),
+                ]),
+                Self.makeNode("text", text: subject, props: ["lines": "1"]),
+                Self.makeNode("text", text: "Preview", props: ["style": "subheadline", "tone": "secondary", "lines": "2"]),
+                Self.makeNode("swipe", text: "Archive", action: "archive", props: ["role": "destructive", "image": "archive"]),
+            ])
+        }
+
+        func swiftProbe(id: String = "", key: String, label: String) -> Node {
+            Self.makeNode("swift", id: id, text: "StatefulProbe", children: [
+                Self.makeNode("prop", text: key, props: ["name": "key", "type": "string"]),
+                Self.makeNode("prop", text: label, props: ["name": "label", "type": "string"]),
+            ])
+        }
+
+        // Check both `list` and `stack` containers for leading swift + trailing swift transitions.
+        for containerKind in ["list", "stack"] {
+            log.tokens.removeAll()
+            let leading1 = swiftProbe(key: "lead", label: "v1")
+            let leading2 = swiftProbe(key: "lead", label: "v2")
+            let leading3 = swiftProbe(key: "lead", label: "v3")
+            let leading4 = swiftProbe(key: "lead", label: "v4")
+            let more = Self.makeNode("more", id: "older:support", props: ["query": "before_id=m1"])
+
+            let tree1 = Self.makeNode(containerKind, children: [leading1, inboxRow("m0", subject: "A"), inboxRow("m1", subject: "B"), more])
+            let tree2 = Self.makeNode(containerKind, children: [leading2, inboxRow("m0", subject: "A2"), inboxRow("m1", subject: "B"), more])
+            // All rows removed (empty state, fast run shrinks to empty).
+            let tree3 = Self.makeNode(containerKind, children: [leading3, Self.makeNode("text", text: "You're all caught up")])
+            // Rows return again.
+            let tree4 = Self.makeNode(containerKind, children: [leading4, inboxRow("m0", subject: "A3"), more])
+
+            let (window, hosting) = InstantRecordNativeTests.hostInWindow(NodeView(node: tree1, route: host.root, host: host), width: 390, height: 400, fixedHeight: containerKind == "list")
+            defer { window.orderOut(nil) }
+
+            func apply(_ node: Node) {
+                hosting.rootView = AnyView(
+                    containerKind == "list"
+                        ? AnyView(NodeView(node: node, route: host.root, host: host).frame(width: 390, height: 400))
+                        : AnyView(NodeView(node: node, route: host.root, host: host).frame(width: 390))
+                )
+                hosting.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+                hosting.layoutSubtreeIfNeeded()
+            }
+
+            apply(tree2)
+            apply(tree3)
+            apply(tree4)
+
+            let leadTokens = log.tokens["lead"] ?? []
+            XCTAssertGreaterThanOrEqual(leadTokens.count, 4, "\(containerKind): leading swift view should re-render across all transitions")
+            XCTAssertTrue(leadTokens.allSatisfy { $0 == leadTokens[0] }, "\(containerKind): leading swift @State must survive row edits and empty transitions")
+
+            // Trailing keyed swift footer must also keep @State when preceding rows vanish.
+            log.tokens.removeAll()
+            let footer1 = swiftProbe(id: "foot", key: "foot", label: "f1")
+            let footer2 = swiftProbe(id: "foot", key: "foot", label: "f2")
+            let footTree1 = Self.makeNode(containerKind, children: [inboxRow("m0", subject: "A"), footer1])
+            let footTree2 = Self.makeNode(containerKind, children: [footer2])
+            apply(footTree1)
+            let beforeEmpty = log.tokens["foot"] ?? []
+            XCTAssertFalse(beforeEmpty.isEmpty, "\(containerKind): trailing swift should render")
+            apply(footTree2)
+            let afterEmpty = log.tokens["foot"] ?? []
+            XCTAssertGreaterThan(afterEmpty.count, beforeEmpty.count)
+            XCTAssertTrue(afterEmpty.allSatisfy { $0 == beforeEmpty[0] }, "\(containerKind): trailing swift @State must survive all preceding rows disappearing")
+
+            // A row holding a stateful swift child keeps @State when sibling fast rows update.
+            log.tokens.removeAll()
+            let statefulRow1 = Self.makeNode("row", id: "sr0", children: [
+                Self.makeNode("text", text: "Header 1"),
+                swiftProbe(id: "inrow", key: "inrow", label: "r1"),
+            ])
+            let statefulRow2 = Self.makeNode("row", id: "sr0", children: [
+                Self.makeNode("text", text: "Header 2"),
+                swiftProbe(id: "inrow", key: "inrow", label: "r2"),
+            ])
+            apply(Self.makeNode(containerKind, children: [statefulRow1, inboxRow("m0", subject: "A"), inboxRow("m1", subject: "B")]))
+            let beforeRowEdit = log.tokens["inrow"] ?? []
+            XCTAssertFalse(beforeRowEdit.isEmpty, "\(containerKind): stateful child inside row should render")
+            apply(Self.makeNode(containerKind, children: [statefulRow2, inboxRow("m0", subject: "A2"), inboxRow("m1", subject: "B")]))
+            let afterRowEdit = log.tokens["inrow"] ?? []
+            XCTAssertGreaterThan(afterRowEdit.count, beforeRowEdit.count)
+            XCTAssertTrue(afterRowEdit.allSatisfy { $0 == beforeRowEdit[0] }, "\(containerKind): stateful child inside row must preserve @State across sibling updates")
+        }
+    }
+
+    @MainActor
+    func testListAndSectionVisualParityAndInPlaceSingleRowRedraw() throws {
+        var views = Screens()
+        views.register("InboxSummary") { props, _ in
+            HStack {
+                Text("Unread \(props["unread"])").font(.headline)
+                Spacer()
+            }
+        }
+        let host = makeHost(views: views)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        utc.locale = Locale(identifier: "en_US")
+        let epoch = Moment.dayEpoch(now: try XCTUnwrap(Moment.date("2026-11-20T12:00:00Z")), calendar: utc)
+
+        func makeRow(_ id: String, subject: String, keyedChild: Bool) -> Node {
+            Self.makeNode("row", id: id, params: ["thread": id], props: ["link": "thread"], children: [
+                Self.makeNode("stack", id: keyedChild ? "k0" : "", props: ["axis": "horizontal"], children: [
+                    Self.makeNode("image", text: "unread", props: ["tone": "accent"]),
+                    Self.makeNode("text", text: "Sam Ortiz", props: ["style": "headline", "lines": "1"]),
+                    Self.makeNode("spacer"),
+                    Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["style": "caption", "tone": "secondary"]),
+                ]),
+                Self.makeNode("text", text: subject, props: ["lines": "1"]),
+                Self.makeNode("text", text: "Preview text for parity check", props: ["style": "subheadline", "tone": "secondary", "lines": "2"]),
+                Self.makeNode("swipe", text: "Archive", action: "archive", args: ["id": id], props: ["role": "destructive", "image": "archive"]),
+            ])
+        }
+
+        let summary = Self.makeNode("swift", text: "InboxSummary", children: [
+            Self.makeNode("prop", text: "2", props: ["name": "unread", "type": "int"]),
+        ])
+        let more = Self.makeNode("more", id: "older:support", props: ["query": "before_id=m1"])
+
+        let fastList = Self.makeNode("list", children: [summary, makeRow("m0", subject: "Alpha", keyedChild: false), makeRow("m1", subject: "Beta", keyedChild: false), more])
+        let genericList = Self.makeNode("list", children: [summary, makeRow("m0", subject: "Alpha", keyedChild: true), makeRow("m1", subject: "Beta", keyedChild: true), more])
+        XCTAssertEqual(FastListNode.partition(fastList.children, theme: .system).runKind, .linkedHeaderTwoBodySwipeRows)
+        XCTAssertEqual(FastListNode.partition(genericList.children, theme: .system).runKind, .general)
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 390, height: 320), styleMask: [.titled], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        let hosting = NSHostingView(rootView: AnyView(EmptyView()))
+        hosting.frame = NSRect(x: 0, y: 0, width: 390, height: 320)
+        window.contentView = hosting
+
+        func hostedPixels(_ node: Node, theme: Theme) -> Data? {
+            hosting.rootView = AnyView(
+                NodeView(node: node, route: host.root, host: host, dateEpoch: epoch)
+                    .environment(\.colorScheme, .light)
+                    .environment(\.theme, theme)
+                    .frame(width: 390, height: 320)
+                    .background(Color.white)
+            )
+            return snapshotBitmap(hosting)
+        }
+
+        for (label, theme) in [("system", Theme.system), ("cora", Theme.cora)] {
+            XCTAssertEqual(
+                try XCTUnwrap(hostedPixels(fastList, theme: theme)),
+                try XCTUnwrap(hostedPixels(genericList, theme: theme)),
+                "Mixed List fast run must match generic NodeBodyView pixel-for-pixel under \(label) theme"
+            )
+
+            // Sectioned list with FastTextRowView (FeedbackScreen note rows).
+            let fastNote = Self.makeNode("row", id: "n0", children: [
+                Self.makeNode("text", text: "Note body"),
+                Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["style": "caption", "tone": "secondary"]),
+            ])
+            let genericNote = Self.makeNode("row", id: "n0", children: [
+                Self.makeNode("text", id: "k0", text: "Note body"),
+                Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["style": "caption", "tone": "secondary"]),
+            ])
+            let fastSectionList = Self.makeNode("list", children: [Self.makeNode("section", id: "s0", text: "Notes", children: [fastNote])])
+            let genericSectionList = Self.makeNode("list", children: [Self.makeNode("section", id: "s0", text: "Notes", children: [genericNote])])
+            XCTAssertEqual(FastListNode.partition(fastSectionList.children[0].children, theme: theme).runKind, .unrolledTextRows)
+            XCTAssertEqual(FastListNode.partition(genericSectionList.children[0].children, theme: theme).runKind, .general)
+            XCTAssertEqual(
+                try XCTUnwrap(hostedPixels(fastSectionList, theme: theme)),
+                try XCTUnwrap(hostedPixels(genericSectionList, theme: theme)),
+                "Sectioned List FastTextRowView must match generic NodeBodyView pixel-for-pixel under \(label) theme"
+            )
+        }
+
+        // In-place 1-row redraw inside a hosted List must update rendered pixels.
+        let beforeUpdate = try XCTUnwrap(hostedPixels(fastList, theme: .system))
+        let updatedList = Self.makeNode("list", children: [summary, makeRow("m0", subject: "Updated Subject Line", keyedChild: false), makeRow("m1", subject: "Beta", keyedChild: false), more])
+        let afterUpdate = try XCTUnwrap(hostedPixels(updatedList, theme: .system))
+        XCTAssertNotEqual(beforeUpdate, afterUpdate, "In-place single-row edit in List must redraw visibly")
+    }
     #endif
 }
