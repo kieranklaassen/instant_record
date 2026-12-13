@@ -60,6 +60,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `offset-y` | a number |
 | `priority` | a number |
 | `z` | a number |
+| `coordinate-space` | a coordinate space name |
 
 ### Look
 
@@ -103,11 +104,16 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `on-rename` | an action's name |
 | `on-task` | an action's name, or an id and an action with `;` between |
 | `on-change` | a local's name and an action's name, with a space or `;` between |
+| `on-scroll-visibility` | from iOS 18 (macOS 15): an action's name, or a visibility threshold from `0` to `1` and an action's name |
+| `on-scroll-phase` | from iOS 18 (macOS 15): an action's name, or `$` and a local's name |
+| `on-geometry` | reports quantized view size (`width`, `height`, and previous `old_width`, `old_height` on resize): an action's name |
 | `on-hover` | an action's name, two with `;` between for enter and leave, or `$` and a local's name |
 | `on-continuous-hover` | tracks pointer movement and exit over the view: an action's name |
 | `on-key-press` | a key (one character or `return`, `escape`, `space`, `tab`, `delete`, `delete-forward`, `up`, `down`, `left`, `right`, `home`, `end`, `page-up`, `page-down`) and an action's name |
 | `focused` | a local's name, or a local's name and value with `=` between |
 | `default-focus` | `true`, `false`, a local's name, or a local's name and value with `=` between, or nothing |
+| `search-focused` | syncs search bar focus, from iOS 18 (macOS 15): a local's name, or a local's name and value with `=` between |
+| `find-navigator` | presents the find navigator when true, from iOS 16 (macOS 26): a local's name |
 | `button` | `glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before): `prominent`, `bordered`, `plain`, `glass`, `glass-prominent`, `borderless` |
 | `size` | `mini`, `small`, `large`, `extraLarge`, `regular` |
 | `disabled` | nothing, `true` or `false` |

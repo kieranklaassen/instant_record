@@ -32,6 +32,10 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     key_press: ["return send", "escape cancel", "space local:toggle playing", "up move_up", "j next_item", "/ focus_search"],
     task: ["load", "local:set loaded true", "v1; refresh", "item-2; local:toggle ready"],
     on_change: ["filter filter_changed", "filter local:set dirty true", "page; page_changed", "page; local:toggle dirty"],
+    scroll_visibility: ["mark_seen", "local:set seen true", "0 mark_seen", "0.5 mark_seen", "1 local:set seen true"],
+    scroll_phase: ["scroll_phase_changed", "local:set scrolling true", "$scroll_phase"],
+    local: ["finding", "show_find"],
+    coordinate_space: ["letters-scroll", "main scroll"],
     focus: ["email_focus", "active=email", "active=first name", "active = email"],
     default_focus: ["", "true", "false", "email_focus", "active=email", "active=first name"],
     none: [""]
@@ -57,6 +61,10 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     key_press: ["", "   ", "return", "return   ", "enter send", "ab send", " return send", "return send ", "\x01 send"],
     task: ["", "   ", "; load", "v1;", "v1;   ", "a; b; c", " load", "load "],
     on_change: ["", "   ", "filter", "filter   ", "; act", "filter;", "filter;   ", "two words; act", "a; b; c", " filter act", "filter act "],
+    scroll_visibility: ["", "   ", "0.5", "0.5   ", "-0.1 mark_seen", "1.5 mark_seen", "nan mark_seen", "inf mark_seen", "1e309 mark_seen", "+0.5 mark_seen", "0.5pt mark_seen", " mark_seen", "mark_seen "],
+    scroll_phase: ["", "   ", "$", "$two words", "$a;b", " scroll_phase", "scroll_phase "],
+    local: ["", "   ", "two words", " finding", "finding "],
+    coordinate_space: ["", "   ", " letters-scroll", "letters-scroll "],
     focus: ["", "   ", "two words", "=email", "active=", "active=   ", "two words=email", " email", "email "],
     default_focus: ["   ", "two words", "=email", "active=", "active=   ", "two words=email", " true", "true "],
     none: ["x"]
@@ -330,6 +338,96 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_includes table, "| `default-focus` | `true`, `false`, a local's name, or a local's name and value with `=` between, or nothing |"
     assert_includes table, "| `drop-destination` | accepts dropped text (pairs with `draggable`): an action's name |"
     assert_includes table, "| `on-continuous-hover` | tracks pointer movement and exit over the view: an action's name |"
+  end
+
+  test "on-scroll-visibility, on-scroll-phase, on-geometry, find-navigator, search-focused and coordinate-space are checked by the vocabulary" do
+    assert_nil Vocabulary.problem("on-scroll-visibility", "mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "local:set seen true")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "+")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "-")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "+mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "-mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "+ mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "- mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "infinity_scroll")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "nanometer")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "0 mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "-0 mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", ".5 mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "0.5 mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "5e-1 mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "1 mark_seen")
+    assert_nil Vocabulary.problem("on-scroll-visibility", "1. mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "")
+    assert Vocabulary.problem("on-scroll-visibility", "   ")
+    assert Vocabulary.problem("on-scroll-visibility", "0.5")
+    assert Vocabulary.problem("on-scroll-visibility", "+0.5 mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "0.5pt mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "0x0.8p0 mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "-0.1 mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "1.5 mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "nan")
+    assert Vocabulary.problem("on-scroll-visibility", "nan mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "NaN mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "-nan mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "snan")
+    assert Vocabulary.problem("on-scroll-visibility", "snan mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "sNaN mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "+snan mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "-sNaN mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "nan(123)")
+    assert Vocabulary.problem("on-scroll-visibility", "nan(123) mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "-nan(123) mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "nan() mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "snan(123) mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "sNaN(abc) mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "inf")
+    assert Vocabulary.problem("on-scroll-visibility", "inf mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "-inf mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "+inf mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "infinity mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "-infinity mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "+Infinity mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "1e309 mark_seen")
+    assert Vocabulary.problem("on-scroll-visibility", "1E-1 mark_seen")
+
+    assert_nil Vocabulary.problem("on-scroll-phase", "scroll_phase_changed")
+    assert_nil Vocabulary.problem("on-scroll-phase", "local:set scrolling true")
+    assert_nil Vocabulary.problem("on-scroll-phase", "$scroll_phase")
+    assert Vocabulary.problem("on-scroll-phase", "")
+    assert Vocabulary.problem("on-scroll-phase", "$")
+    assert Vocabulary.problem("on-scroll-phase", "$two words")
+    assert Vocabulary.problem("on-scroll-phase", "$a;b")
+
+    assert_nil Vocabulary.problem("on-geometry", "measured")
+    assert_nil Vocabulary.problem("on-geometry", "local:set measured true")
+    assert Vocabulary.problem("on-geometry", "")
+    assert Vocabulary.problem("on-geometry", "   ")
+
+    assert_nil Vocabulary.problem("find-navigator", "finding")
+    assert Vocabulary.problem("find-navigator", "")
+    assert Vocabulary.problem("find-navigator", "two words")
+    assert Vocabulary.problem("find-navigator", " finding")
+
+    assert_nil Vocabulary.problem("search-focused", "search_active")
+    assert_nil Vocabulary.problem("search-focused", "active=search")
+    assert Vocabulary.problem("search-focused", "")
+    assert Vocabulary.problem("search-focused", "active=")
+    assert Vocabulary.problem("search-focused", "two words")
+
+    assert_nil Vocabulary.problem("coordinate-space", "letters-scroll")
+    assert_nil Vocabulary.problem("coordinate-space", "main scroll")
+    assert Vocabulary.problem("coordinate-space", "")
+    assert Vocabulary.problem("coordinate-space", "   ")
+    assert Vocabulary.problem("coordinate-space", " letters-scroll")
+
+    table = Vocabulary.table
+    assert_includes table, "| `on-scroll-visibility` | from iOS 18 (macOS 15): an action's name, or a visibility threshold from `0` to `1` and an action's name |"
+    assert_includes table, "| `on-scroll-phase` | from iOS 18 (macOS 15): an action's name, or `$` and a local's name |"
+    assert_includes table, "| `on-geometry` | reports quantized view size (`width`, `height`, and previous `old_width`, `old_height` on resize): an action's name |"
+    assert_includes table, "| `find-navigator` | presents the find navigator when true, from iOS 16 (macOS 26): a local's name |"
+    assert_includes table, "| `search-focused` | syncs search bar focus, from iOS 18 (macOS 15): a local's name, or a local's name and value with `=` between |"
+    assert_includes table, "| `coordinate-space` | a coordinate space name |"
   end
 
   test "the table and the Swift hold the same names" do

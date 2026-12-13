@@ -922,6 +922,42 @@ class NativeScreenTest < ActiveSupport::TestCase
     InstantRecord::Native::Vocabulary.unwatch
   end
 
+  test "on-scroll-visibility, on-scroll-phase, on-geometry, find-navigator, search-focused and coordinate-space build valid nodes" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        local_value "finding", "false"
+        local_value "search_active", ""
+        navigation title: "Search" do
+          scroll("vertical") do
+            text("Item")
+              .styled("on-scroll-visibility", "0.5 mark_seen")
+              .styled("on-geometry", "measured")
+          end
+            .styled("coordinate-space", "results-scroll")
+            .styled("on-scroll-phase", "phase_changed")
+            .styled("on-scroll-phase", "$scroll_phase")
+          search_bar "q", label: "Search", action: "find"
+        end
+          .styled("search-focused", "search_active")
+          .styled("find-navigator", "finding")
+      end
+    end
+
+    nav = screen.new.render.children.sole
+    scroll_node = nav.children.first
+    item_node = scroll_node.children.first
+
+    assert_empty told
+    assert_equal "search-focused search_active\nfind-navigator finding", nav.props["with"]
+    assert_equal "coordinate-space results-scroll\non-scroll-phase phase_changed\non-scroll-phase $scroll_phase", scroll_node.props["with"]
+    assert_equal "on-scroll-visibility 0.5 mark_seen\non-geometry measured", item_node.props["with"]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
+
   test "Node#json and Node.quote handle empty, plain, escaped, C0 control and multi-byte UTF-8 strings" do
     c0_all = (0..0x1f).map(&:chr).join
     plain = "Plain ASCII 123 / <> & 'ok'"

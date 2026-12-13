@@ -1341,6 +1341,46 @@ private struct RareStyleStep: ViewModifier {
             } else {
                 view
             }
+        case "search-focused":
+            if let host, let route,
+               let plan = ScrollAndSearchModifiers.SearchFocusStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(SearchFocusedStep(spec: plan.focusSpec, route: route, host: host))
+            } else {
+                view
+            }
+        case "find-navigator":
+            if let host, let route,
+               let plan = ScrollAndSearchModifiers.FindNavigatorStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(FindNavigatorStep(spec: plan.spec, route: route, host: host))
+            } else {
+                view
+            }
+        case "on-scroll-visibility":
+            if let spec = ScrollAndSearchModifiers.scrollVisibilitySpec(value) {
+                view.modifier(OnScrollVisibilityStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
+        case "on-scroll-phase":
+            if let spec = ScrollAndSearchModifiers.scrollPhaseSpec(value) {
+                view.modifier(OnScrollPhaseStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
+        case "on-geometry":
+            if let spec = ScrollAndSearchModifiers.geometrySpec(value) {
+                view.modifier(OnGeometryStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
+        case "coordinate-space":
+            if let space = ScrollAndSearchModifiers.coordinateSpaceName(value) {
+                view.coordinateSpace(.named(space))
+            } else {
+                view
+            }
         case "on-key-press":
             if let spec = Modified.keyPress(value) {
                 view.onKeyPress(keys: [spec.key]) { press in

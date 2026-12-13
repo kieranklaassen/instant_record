@@ -70,6 +70,10 @@ module InstantRecord
         key_press: "a key (one character or `#{KEY_PRESS_KEYS.join("`, `")}`) and an action's name",
         task: "an action's name, or an id and an action with `;` between",
         on_change: "a local's name and an action's name, with a space or `;` between",
+        scroll_visibility: "an action's name, or a visibility threshold from `0` to `1` and an action's name",
+        scroll_phase: "an action's name, or `$` and a local's name",
+        local: "a local's name",
+        coordinate_space: "a coordinate space name",
         focus: "a local's name, or a local's name and value with `=` between",
         default_focus: "`true`, `false`, a local's name, or a local's name and value with `=` between",
         gesture: "written by the `on_` methods",
@@ -146,6 +150,10 @@ module InstantRecord
         when :key_press then key_press?(value)
         when :task then task?(value)
         when :on_change then on_change?(value)
+        when :scroll_visibility then scroll_visibility?(value)
+        when :scroll_phase then scroll_phase?(value)
+        when :local then local_name?(value)
+        when :coordinate_space then coordinate_space?(value)
         when :focus then focus?(value)
         when :default_focus then default_focus?(value)
         when :given then given?(style.values, value)
@@ -320,6 +328,38 @@ module InstantRecord
         !local.empty? && !local.match?(/\s/) && !action.empty?
       end
 
+      def scroll_visibility?(value)
+        return false if value.empty? || value.strip != value
+
+        first, rest = value.split(" ", 2)
+        numeric_like = first.match?(/\A[+-]?[0-9.]/) || first.match?(/\A[+-]?(?:s?nan(?:\([^)]*\))?|inf(?:inity)?)\z/i)
+        if numeric_like
+          return false unless finite_number?(first)
+
+          threshold = first.to_f
+          threshold >= 0.0 && threshold <= 1.0 && !rest.nil? && !rest.strip.empty?
+        else
+          true
+        end
+      end
+
+      def scroll_phase?(value)
+        return false if value.empty? || value.strip != value
+        return value.match?(/\A\$[^\s;]+\z/) if value.start_with?("$")
+
+        true
+      end
+
+      def local_name?(value)
+        return false if value.empty? || value.strip != value
+
+        !value.match?(/\s/)
+      end
+
+      def coordinate_space?(value)
+        !value.empty? && value.strip == value
+      end
+
       def focus?(value)
         return false if value.empty? || value.strip != value
 
@@ -451,6 +491,7 @@ module InstantRecord
         add.call "Room", :words, "fill fill-width fill-height", words: PLACES.join(" "), usual: "center", optional: true
         add.call "Room", :none, "fixed"
         add.call "Room", :number, "ratio offset-x offset-y priority z"
+        add.call "Room", :coordinate_space, "coordinate-space"
 
         add.call "Look", :color, "color background"
         add.call "Look", :color, "tint", optional: true
@@ -476,11 +517,16 @@ module InstantRecord
         add.call "Behaviour", :action, "tap long-press on-appear on-disappear on-rename"
         add.call "Behaviour", :task, "on-task"
         add.call "Behaviour", :on_change, "on-change"
+        add.call "Behaviour", :scroll_visibility, "on-scroll-visibility", says: "from iOS 18 (macOS 15)"
+        add.call "Behaviour", :scroll_phase, "on-scroll-phase", says: "from iOS 18 (macOS 15)"
+        add.call "Behaviour", :action, "on-geometry", says: "reports quantized view size (`width`, `height`, and previous `old_width`, `old_height` on resize)"
         add.call "Behaviour", :hover, "on-hover"
         add.call "Behaviour", :action, "on-continuous-hover", says: "tracks pointer movement and exit over the view"
         add.call "Behaviour", :key_press, "on-key-press"
         add.call "Behaviour", :focus, "focused"
         add.call "Behaviour", :default_focus, "default-focus", optional: true
+        add.call "Behaviour", :focus, "search-focused", says: "syncs search bar focus, from iOS 18 (macOS 15)"
+        add.call "Behaviour", :local, "find-navigator", says: "presents the find navigator when true, from iOS 16 (macOS 26)"
         add.call "Behaviour", :words, "button", words: "prominent bordered plain glass glass-prominent", usual: "borderless", says: "`glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before)"
         add.call "Behaviour", :words, "size", words: "mini small large extraLarge", usual: "regular"
         add.call "Behaviour", :flag, "disabled hidden"
