@@ -440,6 +440,8 @@ final class MoreElementsTests: XCTestCase {
             node("outline-branch", text: "Standalone Leaf"),
             node("outline-branch", text: "Standalone Icon Leaf", props: ["image": "folder"]),
             node("section-actions", children: [node("button", text: "Clear", action: "clear")]),
+            node("content-toolbar", children: [node("button", text: "Filter", action: "filter")]),
+            node("toolbar-overflow-menu", children: [node("button", text: "Export", action: "export")]),
             node("safe-area-bar", props: ["edge": "bottom", "alignment": "center", "spacing": "8"], children: [
                 node("text", text: "Summary"),
                 node("button", text: "Go", action: "go"),

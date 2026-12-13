@@ -1194,4 +1194,59 @@ class NativeScreenTest < ActiveSupport::TestCase
     assert_equal ["Now Playing"], accessory.children.map(&:text)
     assert_empty empty_header.children
   end
+
+  test "high priority gestures, content_toolbar, toolbar_overflow_menu, on-drop, file-dialog-directory and dismissal-confirmation build cleanly" do
+    told = []
+    InstantRecord::Native::Vocabulary.watch { |said, _| told << said }
+
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        navigation title: "Editor" do
+          local_value "dirty", "false"
+          local_value "drop_over", "false"
+          card { text "Surface" }
+            .on_taps("like", count: "2", priority: "high")
+            .on_drag("move", axis: "horizontal", priority: "high")
+            .on_swipe_away("archive", edge: "leading", priority: "high")
+            .on_hold("menu", seconds: "0.4", priority: "high")
+            .on_pinch("zoom", priority: "high")
+            .on_turn("rotate", priority: "high")
+          text("Normal").on_taps("tap_once", count: "1")
+          text("Target")
+            .styled("on-drop", "$drop_over; dropped_text")
+            .styled("file-dialog-directory", "documents")
+            .styled("dismissal-confirmation", "Discard draft?; $dirty; Discard; discard_draft")
+          content_toolbar do
+            button "Filter", action: "filter", image: "filter"
+          end
+          content_toolbar
+          toolbar_overflow_menu do
+            button "Export", action: "export"
+          end
+          toolbar_overflow_menu
+        end
+      end
+    end
+
+    nav = screen.new.render.children.sole
+    surface, normal, target, ctb, empty_ctb, overflow, empty_overflow = nav.children
+
+    assert_empty told
+
+    gestures = surface.props.fetch("with").split("\n").map { |line| JSON.parse(line.delete_prefix("gesture ")) }
+    assert_equal %w[taps drag swipe hold pinch turn], gestures.map { |g| g["kind"] }
+    assert gestures.all? { |g| g.dig("props", "priority") == "high" }
+
+    normal_gesture = JSON.parse(normal.props.fetch("with").delete_prefix("gesture "))
+    refute normal_gesture["props"].key?("priority")
+
+    assert_equal "on-drop $drop_over; dropped_text\nfile-dialog-directory documents\ndismissal-confirmation Discard draft?; $dirty; Discard; discard_draft", target.props["with"]
+
+    assert_equal ["content-toolbar", ["Filter"]], [ctb.kind, ctb.children.map(&:text)]
+    assert_equal ["content-toolbar", []], [empty_ctb.kind, empty_ctb.children]
+    assert_equal ["toolbar-overflow-menu", ["Export"]], [overflow.kind, overflow.children.map(&:text)]
+    assert_equal ["toolbar-overflow-menu", []], [empty_overflow.kind, empty_overflow.children]
+  ensure
+    InstantRecord::Native::Vocabulary.unwatch
+  end
 end

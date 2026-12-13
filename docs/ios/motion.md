@@ -66,7 +66,7 @@ card { text person.name }
 | `on_pull(action)` | a `scroll` or a `list` is pulled, in place of `refreshable`. The app syncs after it | |
 | `drag_order(action:, axis:) { }` | outside a list, a child held and moved is let go | `order` in `args`, as for `reorderable` |
 
-All take `args:` and all but `drag_order` a `label:`. A card that Ruby keeps comes back after a moment. Give each card `keyed`. A pinch and a turn go back to rest: what lasts is what Ruby draws next.
+All take `args:` and all but `drag_order` a `label:`. All except `on_pull` and `drag_order` also accept `priority: "high"` to attach via SwiftUI's `highPriorityGesture`. A card that Ruby keeps comes back after a moment. Give each card `keyed`. A pinch and a turn go back to rest: what lasts is what Ruby draws next.
 
 A drag begins only along its axis, so what scrolls around it still scrolls. On rows of a `list` use `swipe`, `refreshable` and `reorderable`: these gestures would fight the list's own. A `pages` or `carousel` takes sideways drags for itself.
 

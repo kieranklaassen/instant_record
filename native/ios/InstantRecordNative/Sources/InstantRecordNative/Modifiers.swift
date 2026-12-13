@@ -1491,10 +1491,36 @@ private struct RareStyleStep: ViewModifier {
             #else
             view
             #endif
+        case "dismissal-confirmation":
+            if let host, let route,
+               let plan = DropAndDialogModifiers.DismissalConfirmationStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(DismissalConfirmationStep(spec: plan.spec, route: route, host: host, args: node?.args ?? [:]))
+            } else {
+                view
+            }
+        case "file-dialog-directory":
+            #if os(iOS) || os(macOS)
+            if let directory = DropAndDialogModifiers.fileDialogDirectory(value) {
+                view.fileDialogDefaultDirectory(directory.url)
+            } else {
+                view
+            }
+            #else
+            view
+            #endif
         case "draggable": view.draggable(value)
         case "on-drag":
             if let payload = AccessibilityAndLayoutModifiers.onDragPayload(value) {
                 view.modifier(OnDragStep(payload: payload))
+            } else {
+                view
+            }
+        case "on-drop":
+            if let host, let route,
+               let plan = DropAndDialogModifiers.OnDropStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(OnDropStep(spec: plan.spec, route: route, host: host, args: node?.args ?? [:]))
             } else {
                 view
             }

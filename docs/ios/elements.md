@@ -209,8 +209,11 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `cuttable` | from iOS 27 (macOS 13): text to cut, optionally followed by `;` and an action's name |
 | `paste-destination` | accepts pasted text (passes `text`, JSON `items`, and `count`), from iOS 27 (macOS 13): an action's name |
 | `dialog-icon` | on `alert` or `confirm`, an icon name or SF Symbol: words, or nothing |
+| `dismissal-confirmation` | confirms before dismissing when its local is `true`, from iOS 27 (macOS 15): a title, `$` and a boolean local's name, a confirm button label, and an action's name, separated by `;` |
+| `file-dialog-directory` | default directory for file dialogs: `documents`, `caches`, `temporary` |
 | `draggable` | words |
 | `on-drag` | starts a drag carrying plain text: a non-empty plain-text payload |
+| `on-drop` | accepts dropped plain text via `NSItemProvider` (passes `text`, JSON `items`, and `count`, pairs with `on-drag`): an action's name, or `$` and a local's name followed by `;` and an action's name |
 | `drop-destination` | accepts dropped text (pairs with `draggable`): an action's name |
 | `navigation-document` | on `navigation`, the document URL for sharing and drag-and-drop: an `http` or `https` URL |
 | `user-activity` | advertises an `NSUserActivity` for Handoff while on show: a reverse-DNS activity type (such as `com.example.view`), with an optional title after a space |

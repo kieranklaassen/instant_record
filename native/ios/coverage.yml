@@ -238,6 +238,7 @@ modifiers:
     containerShape: styled container-shape
     contentMargins: carousel
     contentShape: styled tap
+    contentToolbar: content_toolbar
     contentTransition: styled number, styled content
     contextMenu: context_menu
     contrast: styled contrast
@@ -258,6 +259,7 @@ modifiers:
     dialogSuppressionToggle: alert, confirm
     disabled: styled disabled
     disclosureGroupStyle: styled disclosure-group-style
+    dismissalConfirmationDialog: styled dismissal-confirmation
     draggable: styled draggable
     drawingGroup: styled drawing-group
     dropDestination: styled drop-destination
@@ -265,6 +267,7 @@ modifiers:
     fileDialogBrowserOptions: styled file-dialog-browser-options
     fileDialogConfirmationLabel: styled file-dialog-confirmation-label
     fileDialogCustomizationID: styled file-dialog-customization-id
+    fileDialogDefaultDirectory: styled file-dialog-directory
     fileDialogImportsUnresolvedAliases: styled file-dialog-imports-unresolved-aliases
     fileDialogMessage: styled file-dialog-message
     fileExporterFilenameLabel: styled file-exporter-filename-label
@@ -300,6 +303,7 @@ modifiers:
     headerProminence: styled header-prominence
     help: styled help
     hidden: styled hidden
+    highPriorityGesture: gesture on_taps, gesture on_drag, gesture on_hold, gesture on_swipe_away, gesture on_pinch, gesture on_turn
     hoverEffect: styled hover-effect
     hoverEffectDisabled: styled hover-effect-disabled
     hueRotation: styled hue
@@ -369,6 +373,7 @@ modifiers:
     onContinuousHover: styled on-continuous-hover
     onDisappear: styled on-disappear
     onDrag: styled on-drag
+    onDrop: styled on-drop
     onGeometryChange: styled on-geometry
     onHover: styled on-hover
     onInteractiveResizeChange: styled on-interactive-resize
@@ -498,6 +503,7 @@ modifiers:
     toolbarMinimizationBehavior: styled toolbar-minimization-behavior
     toolbarMinimizationRestoration: styled toolbar-minimization-restoration
     toolbarMinimizationSafeAreaAdjustment: styled toolbar-minimization-safe-area-adjustment
+    toolbarOverflowMenu: toolbar_overflow_menu
     toolbarRole: styled toolbar-role
     toolbarTitleAlignment: styled toolbar-title-alignment
     toolbarTitleDisplayMode: styled toolbar-title-display-mode
@@ -527,23 +533,18 @@ modifiers:
     asyncImageURLSession:
     attributedTextFormattingDefinition:
     colorEffect:
-    contentToolbar:
-    dismissalConfirmationDialog:
     distortionEffect:
     dragConfiguration:
     dragContainer:
     dragContainerSelection:
     dropConfiguration:
     environment: "`styled scheme` sets the colour scheme, and nothing else can be set from Ruby"
-    fileDialogDefaultDirectory:
     fileDialogURLEnabled:
     fileExporter:
     fileImporter:
     fileMover:
-    highPriorityGesture:
     layerEffect:
     onDragSessionUpdated:
-    onDrop:
     onDropSessionUpdated:
     onHingeChange:
     reorderContainer:
@@ -552,7 +553,6 @@ modifiers:
     searchSelection:
     tabViewCustomization:
     textRenderer:
-    toolbarOverflowMenu:
   internal:
     - accessibilityLabeledPair
     - anchorPreference

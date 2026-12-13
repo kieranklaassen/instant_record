@@ -1019,6 +1019,15 @@ final class ModifiersTests: XCTestCase {
         alignment-guide leading nan
         on-drag Sample payload
         on-drag   
+        on-drop dropped_text
+        on-drop $drop_over; dropped_text
+        on-drop $bad;
+        file-dialog-directory documents
+        file-dialog-directory caches
+        file-dialog-directory temporary
+        file-dialog-directory /tmp
+        dismissal-confirmation Discard draft?; $dirty; Discard; discard_draft
+        dismissal-confirmation invalid
         input-labels Save, Keep
         input-labels ,
         custom-content Author: Ada

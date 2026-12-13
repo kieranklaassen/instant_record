@@ -110,46 +110,52 @@ module InstantRecord
       # It follows the finger along `axis` ("horizontal", "vertical" or
       # "any"), and springs back. Beyond `threshold` points the action is
       # performed, with "x", "y" and "edge" in `values`.
-      def on_drag(action, args: Node.strings, axis: "any", threshold: "60", label: "")
+      def on_drag(action, args: Node.strings, axis: "any", threshold: "60", label: "", priority: "")
         gesture = gesture_node("drag", action, args, label)
         gesture.set("axis", axis)
         gesture.set("threshold", threshold)
+        gesture.set("priority", priority)
         add_gesture(gesture)
       end
 
       # A card that leaves by `edge` ("leading", "trailing", "top" or
       # "bottom"), and then performs. One call for each edge.
-      def on_swipe_away(action, edge:, args: Node.strings, threshold: "110", label: "")
+      def on_swipe_away(action, edge:, args: Node.strings, threshold: "110", label: "", priority: "")
         gesture = gesture_node("swipe", action, args, label)
         gesture.set("edge", edge)
         gesture.set("threshold", threshold)
+        gesture.set("priority", priority)
         add_gesture(gesture)
       end
 
-      def on_hold(action, args: Node.strings, seconds: "0.5", label: "")
+      def on_hold(action, args: Node.strings, seconds: "0.5", label: "", priority: "")
         gesture = gesture_node("hold", action, args, label)
         gesture.set("seconds", seconds)
+        gesture.set("priority", priority)
         add_gesture(gesture)
       end
 
       # "scale" in `values`, between `least` and `most`.
-      def on_pinch(action, args: Node.strings, least: "0.5", most: "4", label: "")
+      def on_pinch(action, args: Node.strings, least: "0.5", most: "4", label: "", priority: "")
         gesture = gesture_node("pinch", action, args, label)
         gesture.set("least", least)
         gesture.set("most", most)
+        gesture.set("priority", priority)
         add_gesture(gesture)
       end
 
       # "degrees" in `values`. `step` is how far the accessible action turns.
-      def on_turn(action, args: Node.strings, step: "90", label: "")
+      def on_turn(action, args: Node.strings, step: "90", label: "", priority: "")
         gesture = gesture_node("turn", action, args, label)
         gesture.set("step", step)
+        gesture.set("priority", priority)
         add_gesture(gesture)
       end
 
-      def on_taps(action, count: "2", args: Node.strings, label: "")
+      def on_taps(action, count: "2", args: Node.strings, label: "", priority: "")
         gesture = gesture_node("taps", action, args, label)
         gesture.set("count", count)
+        gesture.set("priority", priority)
         add_gesture(gesture)
       end
 

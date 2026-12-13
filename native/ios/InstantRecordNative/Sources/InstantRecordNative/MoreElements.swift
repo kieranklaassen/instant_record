@@ -7,7 +7,7 @@ struct MoreElementView: View {
     static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "alert", "popover", "full-screen", "inspector", "inspector-content", "empty", "group", "labeled", "web-link", "layers",
                                      "shape", "gradient", "mesh", "canvas", "path", "clock", "table", "days", "paste", "reorder", "split", "split-navigation", "split-sidebar", "split-content", "split-detail", "fit", "controls", "form",
                                      "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit", "rename", "outline", "outline-branch",
-                                     "section-actions", "safe-area-bar", "tab-sidebar-header", "tab-sidebar-footer", "tab-sidebar-bottom-bar", "tab-bottom-accessory"]
+                                     "section-actions", "content-toolbar", "toolbar-overflow-menu", "safe-area-bar", "tab-sidebar-header", "tab-sidebar-footer", "tab-sidebar-bottom-bar", "tab-bottom-accessory"]
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
@@ -123,7 +123,7 @@ struct MoreElementView: View {
             } else {
                 Label(node.text, systemImage: Icons.symbol(node.prop("image")))
             }
-        case "section-actions": children
+        case "section-actions", "content-toolbar", "toolbar-overflow-menu": children
         case "safe-area-bar": safeAreaBarContent
         case "tab-sidebar-header", "tab-sidebar-footer": verticalChromeContent
         case "tab-sidebar-bottom-bar", "tab-bottom-accessory": horizontalChromeContent
@@ -583,12 +583,12 @@ struct SplitNavigation: View {
 
     nonisolated static func isRoot(_ screen: Node?) -> Bool {
         guard let screen else { return false }
-        let content = screen.children.filter { $0.kind != "toolbar" && $0.kind != "bottom" && $0.kind != "search-bar" && $0.kind != "safe-area-bar" }
+        let content = screen.children.filter { !PageNodeView.chromeKinds.contains($0.kind) }
         guard content.count == 1 else { return false }
         let first = content[0]
         if first.kind == "split-navigation" { return true }
         if first.kind == "navigation" {
-            let inner = first.children.filter { $0.kind != "toolbar" && $0.kind != "bottom" && $0.kind != "search-bar" && $0.kind != "safe-area-bar" }
+            let inner = first.children.filter { !PageNodeView.chromeKinds.contains($0.kind) }
             return inner.count == 1 && inner[0].kind == "split-navigation"
         }
         return false

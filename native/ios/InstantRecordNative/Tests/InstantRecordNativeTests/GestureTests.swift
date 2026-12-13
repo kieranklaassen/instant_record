@@ -255,4 +255,135 @@ final class GestureTests: XCTestCase {
         XCTAssertFalse(Touch.begins(speed: CGPoint(x: Double.infinity, y: 0), across: true, down: true))
         XCTAssertFalse(Touch.begins(speed: .zero, translation: CGPoint(x: 0, y: Double.nan), across: true, down: true))
     }
+
+    @MainActor
+    func testHighPriorityGesturesRecognizeFlagAndRenderCleanly() {
+        XCTAssertTrue(Touch.isHighPriority(touch("taps", ["count": "2", "priority": "high"])))
+        XCTAssertFalse(Touch.isHighPriority(touch("taps", ["count": "2"])))
+        XCTAssertFalse(Touch.isHighPriority(touch("taps", ["count": "2", "priority": ""])))
+        XCTAssertFalse(Touch.isHighPriority(touch("taps", ["count": "2", "priority": "HIGH"])))
+        XCTAssertFalse(Touch.isHighPriority(touch("taps", ["count": "2", "priority": "normal"])))
+
+        let host = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "", endpoint: "") },
+                           exchange: { _ in "200\n" }, clock: ManualClock(), reachability: ManualReachability())
+        let highTouches = [
+            touch("taps", ["count": "2", "priority": "high"]),
+            touch("drag", ["axis": "horizontal", "priority": "high"]),
+            touch("swipe", ["edge": "leading", "priority": "high"]),
+            touch("hold", ["seconds": "0.4", "priority": "high"]),
+            touch("pinch", ["priority": "high"]),
+            touch("turn", ["priority": "high"]),
+        ]
+        XCTAssertNotNil(ImageRenderer(content: Text("Priority Card")
+            .modifier(Gestures(touches: highTouches, route: host.root, host: host, node: touch("card")))
+            .modifier(CountedTaps(touches: highTouches, route: host.root, host: host))).cgImage)
+    }
+
+    @MainActor
+    func testSimultaneousHighPriorityPinchAndTurnRenderCleanly() {
+        let host = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "", endpoint: "") },
+                           exchange: { _ in "200\n" }, clock: ManualClock(), reachability: ManualReachability())
+
+        let combinations: [[Node]] = [
+            [touch("pinch", ["priority": "high"]), touch("turn", ["priority": "high"])],
+            [touch("pinch", ["priority": "high"]), touch("turn")],
+            [touch("pinch"), touch("turn", ["priority": "high"])],
+            [touch("pinch"), touch("turn")],
+        ]
+
+        for touches in combinations {
+            XCTAssertNotNil(
+                ImageRenderer(
+                    content: Text("Canvas")
+                        .modifier(Gestures(touches: touches, route: host.root, host: host, node: touch("card")))
+                        .frame(width: 120, height: 80)
+                ).cgImage
+            )
+        }
+    }
+
+    #if os(macOS)
+    private final class GestureStateProbeBox {
+        var tokens: [UUID] = []
+        var appearCount = 0
+    }
+
+    private struct GestureStatefulProbeView: View {
+        @State private var token = UUID()
+        let box: GestureStateProbeBox
+
+        var body: some View {
+            let _ = record()
+            Text("Probe \(token.uuidString.prefix(4))")
+                .onAppear { box.appearCount += 1 }
+        }
+
+        private func record() {
+            if box.tokens.last != token {
+                box.tokens.append(token)
+            }
+        }
+    }
+
+    private struct PriorityToggleHostView: View {
+        let priority: String
+        let host: AppHost
+        let box: GestureStateProbeBox
+
+        var body: some View {
+            let props = priority.isEmpty ? [:] : ["priority": priority]
+            let touches = [
+                Node(kind: "taps", id: "", text: "", action: "double_tap", params: [:], args: [:], props: props.merging(["count": "2"]) { current, _ in current }, children: []),
+                Node(kind: "hold", id: "", text: "", action: "hold_item", params: [:], args: [:], props: props.merging(["seconds": "0.4"]) { current, _ in current }, children: []),
+                Node(kind: "pinch", id: "", text: "", action: "zoom", params: [:], args: [:], props: props, children: []),
+                Node(kind: "turn", id: "", text: "", action: "rotate", params: [:], args: [:], props: props, children: []),
+            ]
+            let card = Node(kind: "card", id: "probe-card", text: "", action: "", params: [:], args: [:], props: [:], children: [])
+            GestureStatefulProbeView(box: box)
+                .modifier(Gestures(touches: touches, route: host.root, host: host, node: card))
+                .modifier(CountedTaps(touches: touches, route: host.root, host: host))
+                .frame(width: 160, height: 80)
+        }
+    }
+
+    @MainActor
+    func testTogglingGesturePriorityPreservesChildStateForTapsHoldAndPinchTurn() throws {
+        let box = GestureStateProbeBox()
+        let host = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "", endpoint: "") },
+                           exchange: { _ in "200\n" }, clock: ManualClock(), reachability: ManualReachability())
+
+        let hosting = NSHostingView(rootView: PriorityToggleHostView(priority: "", host: host, box: box))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 160, height: 80),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        window.orderFront(nil)
+        defer { window.orderOut(nil) }
+
+        func pump() {
+            for _ in 0..<3 {
+                hosting.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                hosting.layoutSubtreeIfNeeded()
+            }
+        }
+
+        pump()
+        let initialToken = try XCTUnwrap(box.tokens.first, "gesture state probe should mount")
+        XCTAssertEqual(box.appearCount, 1)
+
+        hosting.rootView = PriorityToggleHostView(priority: "high", host: host, box: box)
+        pump()
+        XCTAssertEqual(box.tokens, [initialToken], "enabling high priority must preserve child @State")
+        XCTAssertEqual(box.appearCount, 1)
+
+        hosting.rootView = PriorityToggleHostView(priority: "", host: host, box: box)
+        pump()
+        XCTAssertEqual(box.tokens, [initialToken], "disabling high priority must preserve child @State")
+        XCTAssertEqual(box.appearCount, 1)
+    }
+    #endif
 }

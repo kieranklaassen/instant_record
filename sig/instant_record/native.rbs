@@ -18,12 +18,12 @@ module InstantRecord
       def self.strings: () -> Hash[String, String]
       def styled: (String name, ?String value) -> InstantRecord::Native::Node
       def keyed: (String id) -> InstantRecord::Native::Node
-      def on_drag: (String action, ?args: Hash[String, String], ?axis: String, ?threshold: String, ?label: String) -> InstantRecord::Native::Node
-      def on_swipe_away: (String action, edge: String, ?args: Hash[String, String], ?threshold: String, ?label: String) -> InstantRecord::Native::Node
-      def on_hold: (String action, ?args: Hash[String, String], ?seconds: String, ?label: String) -> InstantRecord::Native::Node
-      def on_pinch: (String action, ?args: Hash[String, String], ?least: String, ?most: String, ?label: String) -> InstantRecord::Native::Node
-      def on_turn: (String action, ?args: Hash[String, String], ?step: String, ?label: String) -> InstantRecord::Native::Node
-      def on_taps: (String action, ?count: String, ?args: Hash[String, String], ?label: String) -> InstantRecord::Native::Node
+      def on_drag: (String action, ?args: Hash[String, String], ?axis: String, ?threshold: String, ?label: String, ?priority: String) -> InstantRecord::Native::Node
+      def on_swipe_away: (String action, edge: String, ?args: Hash[String, String], ?threshold: String, ?label: String, ?priority: String) -> InstantRecord::Native::Node
+      def on_hold: (String action, ?args: Hash[String, String], ?seconds: String, ?label: String, ?priority: String) -> InstantRecord::Native::Node
+      def on_pinch: (String action, ?args: Hash[String, String], ?least: String, ?most: String, ?label: String, ?priority: String) -> InstantRecord::Native::Node
+      def on_turn: (String action, ?args: Hash[String, String], ?step: String, ?label: String, ?priority: String) -> InstantRecord::Native::Node
+      def on_taps: (String action, ?count: String, ?args: Hash[String, String], ?label: String, ?priority: String) -> InstantRecord::Native::Node
       def on_pull: (String action, ?args: Hash[String, String], ?label: String) -> InstantRecord::Native::Node
       def gesture_node: (String kind, String action, Hash[String, String] args, String label) -> InstantRecord::Native::Node
       def add_gesture: (InstantRecord::Native::Node gesture) -> InstantRecord::Native::Node
@@ -41,6 +41,8 @@ module InstantRecord
       def self.strings: (untyped parsed) -> Hash[String, String]
       def param: (String name) -> String
       def section_actions: () -> InstantRecord::Native::Node
+      def content_toolbar: () -> InstantRecord::Native::Node
+      def toolbar_overflow_menu: () -> InstantRecord::Native::Node
       def safe_area_bar: (?edge: String, ?alignment: String, ?spacing: String) -> InstantRecord::Native::Node
       def tab_sidebar_header: () -> InstantRecord::Native::Node
       def tab_sidebar_footer: () -> InstantRecord::Native::Node

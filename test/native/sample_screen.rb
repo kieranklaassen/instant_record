@@ -135,7 +135,7 @@ class LettersScreen < InstantRecord::Native::Screen
         signature_pad "sign"
         settings_form { secure_field "pin" }
         copy_button "Copy", "text"
-        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("on-drag", "Set").styled("drop-destination", "dropped").styled("cuttable", "Set; cut_set").styled("paste-destination", "pasted_set").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("accessibility-linked-group", "set-group").styled("accessibility-rotor-entry", "set-entry").styled("transform", "1 0 0 1 4 0").styled("projection", "1 0 0 1 4 0").styled("alignment-guide", "leading 8").styled("on-appear", "appeared").styled("on-disappear", "disappeared").styled("on-task", "load_once").styled("on-task", "v1; refresh_item").styled("on-change", "open open_changed").styled("on-change", "page; page_changed").styled("on-geometry", "measured").styled("on-interactive-resize", "resize_changed").styled("on-pencil-double-tap", "pencil_tapped").styled("on-pencil-squeeze", "pencil_squeezed").styled("on-hover", "hover_in; hover_out").styled("on-continuous-hover", "pointer_moved").styled("on-key-press", "return activate")
+        text("Set").styled("line-spacing", "4").styled("font-width", "condensed").styled("type-size", "xxLarge").styled("draggable", "Set").styled("on-drag", "Set").styled("on-drop", "$drop_over; dropped_text").styled("drop-destination", "dropped").styled("file-dialog-directory", "documents").styled("dismissal-confirmation", "Discard draft?; $dirty; Discard; discard_draft").styled("cuttable", "Set; cut_set").styled("paste-destination", "pasted_set").styled("input-labels", "Set, Configure").styled("custom-content", "Status: Ready").styled("accessibility-linked-group", "set-group").styled("accessibility-rotor-entry", "set-entry").styled("transform", "1 0 0 1 4 0").styled("projection", "1 0 0 1 4 0").styled("alignment-guide", "leading 8").styled("on-appear", "appeared").styled("on-disappear", "disappeared").styled("on-task", "load_once").styled("on-task", "v1; refresh_item").styled("on-change", "open open_changed").styled("on-change", "page; page_changed").styled("on-geometry", "measured").styled("on-interactive-resize", "resize_changed").styled("on-pencil-double-tap", "pencil_tapped").styled("on-pencil-squeeze", "pencil_squeezed").styled("on-hover", "hover_in; hover_out").styled("on-continuous-hover", "pointer_moved").styled("on-key-press", "return activate")
         field("mail").styled("content-type", "email").styled("autocorrect", "false").styled("submit", "send").styled("dismiss-keyboard", "interactively").styled("focused", "focus_field=mail").styled("default-focus", "focus_field=mail").styled("accessibility-focused", "a11y_field=mail").styled("accessibility-default-focus", "a11y_field=mail")
         button("Save", action: "save").styled("shortcut", "s")
         scroll("vertical", to: "last") { text("Last").keyed("last").styled("on-scroll-visibility", "0.5 mark_seen") }.styled("anchor", "bottom").styled("subtitle", "3 letters").styled("coordinate-space", "letters-scroll").styled("on-scroll-phase", "scroll_phase_changed").styled("on-scroll-target-visibility", "0.5 targets_seen").styled("on-scroll-geometry", "scroll_moved").styled("accessibility-scroll-action", "scroll_page").styled("accessibility-rotor", "Items; set-entry: Set")
@@ -159,7 +159,7 @@ class LettersScreen < InstantRecord::Native::Screen
         end.styled("animate", "spring 0.4 0.2 delay 0.1")
         card { text "Card" }.on_swipe_away("skip", edge: "leading", args: { "id" => "a\"1" }, label: "Skip").on_swipe_away("keep", edge: "trailing")
         card { text "Drag" }.on_drag("moved", axis: "horizontal", threshold: "80", args: place)
-        picture("/b.png").on_pinch("sized", most: "3").on_turn("turned").on_taps("liked", count: "2").on_hold("held", seconds: "1", args: message_args)
+        picture("/b.png").on_pinch("sized", most: "3").on_turn("turned").on_taps("liked", count: "2", priority: "high").on_hold("held", seconds: "1", args: message_args)
         scroll { text "Pull" }.on_pull("pulled", args: message_args)
         text("Heart").styled("trigger", "$open").styled("haptic", "success").styled("keyframes", "0.1 scale 1.3; 0.2 scale 1").styled("when", "open true zoom 1.2")
         image("heart").styled("symbol-change", "bounce").styled("phases", "scale 1; scale 1.1 opacity 0.8").styled("scroll-effect", "fade").styled("matched", "hero follow")
@@ -222,6 +222,12 @@ class LettersScreen < InstantRecord::Native::Screen
       end
       safe_area_bar(edge: "bottom", alignment: "center", spacing: "8") do
         text "Ready"
+      end
+      content_toolbar do
+        button "Filter", action: "filter", image: "filter"
+      end
+      toolbar_overflow_menu do
+        button "Export", action: "export"
       end
       toolbar do
         button "New", action: "compose", image: "square.and.pencil"

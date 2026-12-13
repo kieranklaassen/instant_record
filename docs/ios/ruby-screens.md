@@ -38,7 +38,7 @@ end
 | `stack`, `spacer` | things side by side or one under another |
 | `text`, `date`, `image` | words, a moment, an icon |
 | `button`, `item`, `swipe` | a button, a menu's line, a row's swipe action |
-| `toolbar`, `bottom`, `safe_area_bar` (`edge:`, `alignment:`, `spacing:`), `field`, `search_bar` | bar buttons, a pinned bar, an edge safe-area bar (`.safeAreaBar` from iOS 26, `.safeAreaInset` before), a text box, a navigation search bar |
+| `toolbar`, `content_toolbar`, `toolbar_overflow_menu`, `bottom`, `safe_area_bar` (`edge:`, `alignment:`, `spacing:`), `field`, `search_bar` | bar buttons, content toolbar items (iOS 18.4+), navigation bar overflow menu items (iOS 27+), a pinned bar, an edge safe-area bar (`.safeAreaBar` from iOS 26, `.safeAreaInset` before), a text box, a navigation search bar |
 | `tab_view` with `tab`, `tab_sidebar_header`, `tab_sidebar_footer`, `tab_sidebar_bottom_bar`, `tab_bottom_accessory` | the system's tab bar under the whole app, each tab a navigation stack of its own, with optional sidebar chrome (iOS 18+) and bottom accessory (iOS 26+) |
 | `more` | the next page of a long list |
 | `toggle`, `slider`, `stepper`, `picker`, `date_picker`, `color_picker` | controls |
@@ -94,7 +94,10 @@ scroll { messages }.styled("anchor", "bottom").styled("dismiss-keyboard")
 | `dismiss-keyboard` | `interactively`, `immediately`, `never` |
 | `draggable` | the text a drag carries |
 | `on-drag` | non-empty plain-text payload for an `NSItemProvider`-backed drag |
+| `on-drop` | `<action>` or `$<local>; <action>` accepting dropped plain text via `NSItemProvider` (passes `text`, JSON `items`, and `count` in `values`; pairs with `on-drag`) |
 | `drop-destination` | an action performed when dragged text is dropped onto the view (passes `text`, JSON `items`, `count`, `x`, `y` in `values`) |
+| `file-dialog-directory` | `documents`, `caches`, or `temporary` for the default directory of file dialogs |
+| `dismissal-confirmation` | `<title>; $<presented>; <confirm-label>; <action>` to confirm before dismissing when the boolean local is `"true"` (from iOS 27 / macOS 15) |
 | `cuttable` | text to cut to the clipboard, optionally followed by `;` and an action (passes `text` in `values`, from iOS 27 / macOS 13) |
 | `paste-destination` | an action performed when text is pasted onto the view (passes `text`, JSON `items`, `count` in `values`, from iOS 27 / macOS 13) |
 | `on-appear`, `on-disappear`, `on-rename` | an action performed when the view appears, disappears, or a `rename_button` fires |
