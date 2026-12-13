@@ -239,6 +239,7 @@ modifiers:
     copyable: styled copyable
     datePickerStyle: styled date-picker-style
     defaultAdaptableTabBarPlacement: styled default-adaptable-tab-bar-placement
+    defaultFocus: styled default-focus
     defaultHoverEffect: styled default-hover-effect
     defaultScrollAnchor: styled anchor
     defaultTabBarPlacement: styled default-tab-bar-placement
@@ -250,6 +251,7 @@ modifiers:
     disclosureGroupStyle: styled disclosure-group-style
     draggable: styled draggable
     drawingGroup: styled drawing-group
+    dropDestination: styled drop-destination
     dynamicTypeSize: styled type-size
     fileDialogBrowserOptions: styled file-dialog-browser-options
     fileDialogConfirmationLabel: styled file-dialog-confirmation-label
@@ -261,6 +263,7 @@ modifiers:
     fixedSize: styled fixed
     flipsForRightToLeftLayoutDirection: styled flips-for-right-to-left-layout-direction
     focusable: styled focusable
+    focused: styled focused
     focusEffectDisabled: styled focus-effect-disabled
     font: styled font, styled face
     fontDesign: styled design
@@ -349,7 +352,9 @@ modifiers:
     navigationTransition: styled opens
     offset: styled offset-x, styled offset-y
     onAppear: styled on-appear
+    onChange: styled on-change
     onContinueUserActivity: styled on-continue-user-activity
+    onContinuousHover: styled on-continuous-hover
     onDisappear: styled on-disappear
     onHover: styled on-hover
     onKeyPress: styled on-key-press
@@ -501,14 +506,12 @@ modifiers:
     contentToolbar:
     coordinateSpace:
     cuttable:
-    defaultFocus:
     dismissalConfirmationDialog:
     distortionEffect:
     dragConfiguration:
     dragContainer:
     dragContainerSelection:
     dropConfiguration:
-    dropDestination: "`styled draggable` gives, and nothing in Ruby takes"
     environment: "`styled scheme` sets the colour scheme, and nothing else can be set from Ruby"
     fileDialogDefaultDirectory:
     fileDialogURLEnabled:
@@ -516,13 +519,10 @@ modifiers:
     fileImporter:
     fileMover:
     findNavigator:
-    focused:
     glassEffectUnion:
     handlesExternalEvents:
     highPriorityGesture:
     layerEffect:
-    onChange:
-    onContinuousHover:
     onDrag:
     onDragSessionUpdated:
     onDrop:

@@ -12,6 +12,8 @@ struct Modified: ViewModifier {
     let act: (String) -> Void
     /// The element, whose every change `animate` is for. A widget has none.
     var node: Node?
+    var route: Route? = nil
+    var host: AppHost? = nil
     @Environment(\.theme) private var theme
 
     /// What an animated element is drawn from.
@@ -65,7 +67,7 @@ struct Modified: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        content.modifier(StyleListModifier(list: list[...], fullList: list, act: act, node: node, theme: theme))
+        content.modifier(StyleListModifier(list: list[...], fullList: list, act: act, node: node, theme: theme, route: route, host: host))
     }
 
     /// Which of the theme's faces the element asks for, if it asks.
@@ -858,6 +860,8 @@ struct StyleListModifier: ViewModifier {
     let theme: Theme
     var resolvedFace: String? = nil
     var skipFastPaths: Bool = false
+    var route: Route? = nil
+    var host: AppHost? = nil
 
     @ViewBuilder func body(content: Content) -> some View {
         if list.isEmpty {
@@ -871,28 +875,28 @@ struct StyleListModifier: ViewModifier {
             let i0 = list.startIndex
             switch list.count {
             case 1:
-                content.modifier(step(list[i0], face: face))
+                content.modifier(step(list[i0], at: i0, face: face))
             case 2:
                 let i1 = list.index(after: i0)
                 content
-                    .modifier(step(list[i0], face: face))
-                    .modifier(step(list[i1], face: face))
+                    .modifier(step(list[i0], at: i0, face: face))
+                    .modifier(step(list[i1], at: i1, face: face))
             case 3:
                 let i1 = list.index(after: i0)
                 let i2 = list.index(after: i1)
                 content
-                    .modifier(step(list[i0], face: face))
-                    .modifier(step(list[i1], face: face))
-                    .modifier(step(list[i2], face: face))
+                    .modifier(step(list[i0], at: i0, face: face))
+                    .modifier(step(list[i1], at: i1, face: face))
+                    .modifier(step(list[i2], at: i2, face: face))
             case 4:
                 let i1 = list.index(after: i0)
                 let i2 = list.index(after: i1)
                 let i3 = list.index(after: i2)
                 content
-                    .modifier(step(list[i0], face: face))
-                    .modifier(step(list[i1], face: face))
-                    .modifier(step(list[i2], face: face))
-                    .modifier(step(list[i3], face: face))
+                    .modifier(step(list[i0], at: i0, face: face))
+                    .modifier(step(list[i1], at: i1, face: face))
+                    .modifier(step(list[i2], at: i2, face: face))
+                    .modifier(step(list[i3], at: i3, face: face))
             default:
                 StyleChain(
                     content: content,
@@ -902,14 +906,16 @@ struct StyleListModifier: ViewModifier {
                     act: act,
                     node: node,
                     theme: theme,
-                    face: face
+                    face: face,
+                    route: route,
+                    host: host
                 )
             }
         }
     }
 
-    private func step(_ one: (name: String, value: String), face: String?) -> StyleStep {
-        StyleStep(name: one.name, value: one.value, fullList: fullList, act: act, node: node, theme: theme, face: face)
+    private func step(_ one: (name: String, value: String), at index: Int, face: String?) -> StyleStep {
+        StyleStep(name: one.name, value: one.value, index: index, fullList: fullList, act: act, node: node, theme: theme, face: face, route: route, host: host)
     }
 }
 
@@ -1016,6 +1022,8 @@ private struct StyleChain<Content: View>: View {
     let node: Node?
     let theme: Theme
     let face: String?
+    let route: Route?
+    let host: AppHost?
 
     @ViewBuilder var body: some View {
         if endIndex <= list.startIndex {
@@ -1031,9 +1039,11 @@ private struct StyleChain<Content: View>: View {
                 act: act,
                 node: node,
                 theme: theme,
-                face: face
+                face: face,
+                route: route,
+                host: host
             )
-            .modifier(StyleStep(name: one.name, value: one.value, fullList: fullList, act: act, node: node, theme: theme, face: face))
+            .modifier(StyleStep(name: one.name, value: one.value, index: prev, fullList: fullList, act: act, node: node, theme: theme, face: face, route: route, host: host))
         }
     }
 }
@@ -1084,11 +1094,14 @@ private struct OnTaskStep: ViewModifier {
 private struct StyleStep: ViewModifier {
     let name: String
     let value: String
+    let index: Int
     let fullList: [(name: String, value: String)]
     let act: (String) -> Void
     let node: Node?
     let theme: Theme
     let face: String?
+    let route: Route?
+    let host: AppHost?
 
     private func number(_ text: String) -> CGFloat? { Modified.number(text) }
     private func color(_ text: String) -> Color? { Modified.color(text, theme: theme) }
@@ -1118,7 +1131,7 @@ private struct StyleStep: ViewModifier {
         case "badge": view.badge(value)
         case "fill-width": view.frame(maxWidth: .infinity, alignment: Modified.alignment(value))
         default:
-            view.modifier(RareStyleStep(name: name, value: value, fullList: fullList, act: act, node: node, theme: theme, face: face))
+            view.modifier(RareStyleStep(name: name, value: value, index: index, fullList: fullList, act: act, node: node, theme: theme, face: face, route: route, host: host))
         }
     }
 }
@@ -1126,14 +1139,24 @@ private struct StyleStep: ViewModifier {
 private struct RareStyleStep: ViewModifier {
     let name: String
     let value: String
+    let index: Int
     let fullList: [(name: String, value: String)]
     let act: (String) -> Void
     let node: Node?
     let theme: Theme
     let face: String?
+    let route: Route?
+    let host: AppHost?
 
     private func number(_ text: String) -> CGFloat? { Modified.number(text) }
     private func color(_ text: String) -> Color? { Modified.color(text, theme: theme) }
+    private func perform(_ action: String, values: [String: String]) {
+        if let host, let route {
+            host.perform(action, args: node?.args ?? [:], values: values, on: route)
+        } else {
+            act(action)
+        }
+    }
 
     func body(content: Content) -> some View {
         apply(name, value, to: content)
@@ -1290,11 +1313,31 @@ private struct RareStyleStep: ViewModifier {
             } else {
                 view
             }
+        case "on-change":
+            if let spec = InteractiveModifiers.onChangeSpec(value), let host, let route {
+                view.modifier(OnChangeStep(spec: spec, route: route, host: host, args: node?.args ?? [:]))
+            } else {
+                view
+            }
         case "on-hover":
             if let spec = Modified.hoverSpec(value) {
                 view.onHover { hovering in
                     spec.handle(hovering: hovering, perform: act)
                 }
+            } else {
+                view
+            }
+        case "on-continuous-hover":
+            if let spec = InteractiveModifiers.continuousHoverSpec(value) {
+                view.modifier(OnContinuousHoverStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
+        case "focused", "default-focus":
+            if let host, let route,
+               let plan = InteractiveModifiers.FocusStylePlan.resolve(from: fullList),
+               plan.anchorIndex == index {
+                view.modifier(FocusStep(plan: plan, route: route, host: host))
             } else {
                 view
             }
@@ -1338,6 +1381,12 @@ private struct RareStyleStep: ViewModifier {
             view
             #endif
         case "draggable": view.draggable(value)
+        case "drop-destination":
+            if let spec = InteractiveModifiers.dropDestinationSpec(value) {
+                view.modifier(DropDestinationStep(spec: spec, perform: perform))
+            } else {
+                view
+            }
         case "navigation-document": if let url = Modified.navigationDocumentURL(value) { view.navigationDocument(url) } else { view }
         case "user-activity":
             if let spec = Modified.userActivity(value) {

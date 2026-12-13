@@ -409,10 +409,15 @@ final class WidgetTests: XCTestCase {
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-hover"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-key-press"))
         XCTAssertFalse(WidgetNodeView.modifiers.contains("on-task"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-change"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("focused"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("default-focus"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("drop-destination"))
+        XCTAssertFalse(WidgetNodeView.modifiers.contains("on-continuous-hover"))
     }
 
     @MainActor func testInputLabelsDrawsAndInteractiveLifecycleModifiersAreIgnoredInWidget() throws {
-        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\non-appear load\non-disappear close\non-rename rename\non-task load_task\non-hover $hovered\non-key-press return open\non-continue-user-activity com.example.inbox open_handoff\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
+        let labeled = node("text", text: "Inbox", props: #"{"with":"input-labels Inbox, Mail\ncustom-content Status: Ready\ntransform 1 0 0 1 4 0\non-appear load\non-disappear close\non-rename rename\non-task load_task\non-change open changed\nfocused active=inbox\ndefault-focus active=inbox\ndrop-destination dropped\non-hover $hovered\non-continuous-hover pointer_moved\non-key-press return open\non-continue-user-activity com.example.inbox open_handoff\nnavigation-document https://example.com\nuser-activity com.example.inbox Inbox"}"#)
         let emptyLabels = node("text", text: "Draft", props: #"{"with":"input-labels  , , \ncustom-content invalid\ntransform 1 0 0 1 nan 0"}"#)
         let interactiveNodes = [
             node("split-navigation", children: [

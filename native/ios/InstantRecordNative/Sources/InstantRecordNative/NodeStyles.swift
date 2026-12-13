@@ -685,7 +685,9 @@ enum ModifiedLeafStyle {
             node: node,
             theme: context.theme,
             resolvedFace: parsed.resolvedFace,
-            skipFastPaths: skipFastPaths
+            skipFastPaths: skipFastPaths,
+            route: route,
+            host: host
         ))
     }
 

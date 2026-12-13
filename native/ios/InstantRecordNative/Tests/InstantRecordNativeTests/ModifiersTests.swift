@@ -967,6 +967,21 @@ final class ModifiersTests: XCTestCase {
         on-task v1; refresh_item
         on-task ; invalid
         on-task
+        on-change filter filter_changed
+        on-change page; page_changed
+        on-change invalid
+        focused email_focus
+        focused active=email
+        focused invalid=
+        default-focus
+        default-focus true
+        default-focus false
+        default-focus active=email
+        default-focus invalid=
+        drop-destination dropped
+        drop-destination
+        on-continuous-hover pointer_moved
+        on-continuous-hover
         input-labels Save, Keep
         input-labels ,
         custom-content Author: Ada

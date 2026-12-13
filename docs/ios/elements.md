@@ -102,8 +102,12 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `on-disappear` | an action's name |
 | `on-rename` | an action's name |
 | `on-task` | an action's name, or an id and an action with `;` between |
+| `on-change` | a local's name and an action's name, with a space or `;` between |
 | `on-hover` | an action's name, two with `;` between for enter and leave, or `$` and a local's name |
+| `on-continuous-hover` | tracks pointer movement and exit over the view: an action's name |
 | `on-key-press` | a key (one character or `return`, `escape`, `space`, `tab`, `delete`, `delete-forward`, `up`, `down`, `left`, `right`, `home`, `end`, `page-up`, `page-down`) and an action's name |
+| `focused` | a local's name, or a local's name and value with `=` between |
+| `default-focus` | `true`, `false`, a local's name, or a local's name and value with `=` between, or nothing |
 | `button` | `glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before): `prominent`, `bordered`, `plain`, `glass`, `glass-prominent`, `borderless` |
 | `size` | `mini`, `small`, `large`, `extraLarge`, `regular` |
 | `disabled` | nothing, `true` or `false` |
@@ -183,6 +187,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `copyable` | from iOS 27 (macOS 13): words |
 | `dialog-icon` | on `alert` or `confirm`, an icon name or SF Symbol: words, or nothing |
 | `draggable` | words |
+| `drop-destination` | accepts dropped text (pairs with `draggable`): an action's name |
 | `navigation-document` | on `navigation`, the document URL for sharing and drag-and-drop: an `http` or `https` URL |
 | `user-activity` | advertises an `NSUserActivity` for Handoff while on show: a reverse-DNS activity type (such as `com.example.view`), with an optional title after a space |
 | `on-continue-user-activity` | handles an incoming Handoff or Spotlight `NSUserActivity`: a reverse-DNS activity type (such as `com.example.view`) and an action's name |
