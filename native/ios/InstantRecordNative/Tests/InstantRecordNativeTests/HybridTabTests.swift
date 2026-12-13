@@ -1,4 +1,5 @@
 @testable import InstantRecordNative
+import SwiftUI
 import WebKit
 import XCTest
 
@@ -929,6 +930,327 @@ final class HybridTabTests: XCTestCase {
         await fulfillment(of: [deinitFired], timeout: 2)
         XCTAssertEqual(deinitFallbacks, 1)
     }
+
+    func testAccountChangedClearsUIStateFormsAndUnmountedGuestRoutes() async throws {
+        // Part 1: Healthy committed local-backed tab (failure == nil, after history.pushState)
+        // takes the web.reload() branch, clears UI state, path/sheet, and unmounted guest routes,
+        // clears committedURL, and updates asked to the pushed URL.
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        try await waitForLocalRoutes(harness.site)
+
+        let tab = HybridTab(site: harness.site, path: "/orders")
+        tab.load()
+        try await wait("local orders committed") {
+            tab.web.url?.path == "/orders" && tab.signals?.navbar?.title == "Orders" && !tab.web.isLoading
+        }
+
+        // Populate toast, sharing, canGoBack, path, sheet, and unmounted AppHost guest routes
+        // while keeping failure == nil so reloadLocal takes the primary web.reload() branch.
+        _ = try await js(tab, ##"history.pushState({}, '', '/second'); document.body.insertAdjacentHTML('beforeend', '<div data-native="{&quot;toast&quot;:{&quot;message&quot;:&quot;Account A&quot;}}"></div>')"##)
+        try await wait("toast and canGoBack set") {
+            tab.web.url?.path == "/second" && tab.toast?.message == "Account A" && tab.canGoBack
+        }
+        XCTAssertNil(tab.failure)
+        tab.sharing = URL(string: "http://localhost:3999/orders/1")
+        let guestThread = Route("thread", ["id": "1"])
+        let guestCompose = Route("compose")
+        tab.path = [guestThread]
+        tab.sheet = guestCompose
+        harness.app.visited([guestThread, guestCompose], in: ObjectIdentifier(tab))
+        try await wait("guest screens drawn") {
+            harness.app.screens[guestThread] != nil && harness.app.screens[guestCompose] != nil
+        }
+
+        // Hold the post-switch web.reload() of /second so we can observe cleared state
+        // and verify committedURL clearing and asked update before Account B commits.
+        let ordersCountBeforeSwitch = engine.requestedPaths.filter { $0 == "/orders" }.count
+        let reloadGate = DispatchSemaphore(value: 0)
+        defer { reloadGate.signal() }
+        engine.blockPath(
+            "/second",
+            on: reloadGate,
+            firstBody: "<title>Account B</title><div data-native='{\"navbar\":{\"title\":\"Account B\",\"pullToRefresh\":true,\"buttons\":[],\"segments\":[]}}'></div>",
+            subsequentBody: "<title>Account B Retry</title><div data-native='{\"navbar\":{\"title\":\"Account B Retry\",\"pullToRefresh\":true,\"buttons\":[],\"segments\":[]}}'></div>"
+        )
+
+        tab.accountChanged()
+        try await wait("web.reload() requested pushed URL") {
+            engine.requestedPaths.contains("/second")
+        }
+
+        XCTAssertEqual(tab.path, [])
+        XCTAssertNil(tab.sheet)
+        XCTAssertNil(tab.signals)
+        XCTAssertNil(tab.toast)
+        XCTAssertNil(tab.sharing)
+        XCTAssertNil(tab.failure)
+        XCTAssertFalse(tab.canGoBack)
+        XCTAssertEqual(engine.requestedPaths.filter { $0 == "/orders" }.count, ordersCountBeforeSwitch,
+                       "healthy committed tab must reload pushed URL via web.reload() instead of initial /orders")
+
+        try await wait("unmounted guest screens cleared") {
+            harness.app.screens[guestThread] == nil && harness.app.screens[guestCompose] == nil
+        }
+
+        // While the reload is uncommitted (committedURL == nil), retry() loads asked — verifying
+        // asked was updated to /second rather than still pointing at /orders.
+        tab.retry()
+        reloadGate.signal()
+        try await wait("retry loaded updated asked /second for account B") {
+            tab.web.url?.path == "/second" && tab.signals?.navbar?.title == "Account B Retry"
+        }
+        XCTAssertGreaterThanOrEqual(engine.requestedPaths.filter { $0 == "/second" }.count, 2)
+        XCTAssertEqual(engine.requestedPaths.filter { $0 == "/orders" }.count, ordersCountBeforeSwitch)
+
+        // Part 2: Local-backed tab with a failure overlay clears failure and reloads via web.load.
+        let failedEngine = LocalTestEngine()
+        let failedHarness = makeLocalHarness(engine: failedEngine)
+        defer { try? FileManager.default.removeItem(at: failedHarness.folder) }
+        try await waitForLocalRoutes(failedHarness.site)
+
+        let failedTab = HybridTab(site: failedHarness.site, path: "/orders")
+        failedTab.load()
+        try await wait("failed-case /orders committed") {
+            failedTab.web.url?.path == "/orders" && failedTab.signals?.navbar?.title == "Orders" && !failedTab.web.isLoading
+        }
+        failedTab.webView(failedTab.web, didFailProvisionalNavigation: nil, withError: URLError(.notConnectedToInternet))
+        XCTAssertNotNil(failedTab.failure)
+
+        let failedGate = DispatchSemaphore(value: 0)
+        defer { failedGate.signal() }
+        failedEngine.blockPath(
+            "/orders",
+            on: failedGate,
+            firstBody: "<title>Recovered B</title><div data-native='{\"navbar\":{\"title\":\"Recovered B\",\"pullToRefresh\":true,\"buttons\":[],\"segments\":[]}}'></div>"
+        )
+
+        failedTab.accountChanged()
+        XCTAssertNil(failedTab.failure)
+        XCTAssertNil(failedTab.signals)
+        failedGate.signal()
+        try await wait("failed local tab recovered for account B") {
+            failedTab.signals?.navbar?.title == "Recovered B" && failedTab.failure == nil
+        }
+
+        // Part 3: Remote page clears UI state, failure, and forms tracking while preserving committed state.
+        let remoteTab = page("<title>List</title><body><p>list</p>")
+        try await wait("remote list signals") { remoteTab.signals != nil }
+        _ = try await js(remoteTab, ##"history.pushState({}, '', '/new'); document.body.innerHTML = '<div data-native="{&quot;form&quot;:true}"></div><div data-native="{&quot;toast&quot;:{&quot;message&quot;:&quot;Draft&quot;}}"></div>'"##)
+        try await wait("remote form recorded") { remoteTab.signals?.form == true && remoteTab.toast?.message == "Draft" }
+        _ = try await js(remoteTab, "history.pushState({}, '', '/done'); document.body.innerHTML = '<p>done</p>'")
+        try await wait("remote done ready") { remoteTab.signals?.url.hasSuffix("/done") == true && remoteTab.canGoBack }
+        remoteTab.sharing = URL(string: "http://localhost:3999/done")
+        remoteTab.webView(remoteTab.web, didFailProvisionalNavigation: nil, withError: URLError(.notConnectedToInternet))
+        XCTAssertNotNil(remoteTab.failure)
+
+        remoteTab.accountChanged()
+
+        XCTAssertNil(remoteTab.signals)
+        XCTAssertNil(remoteTab.toast)
+        XCTAssertNil(remoteTab.sharing)
+        XCTAssertNil(remoteTab.failure)
+        XCTAssertFalse(remoteTab.canGoBack)
+
+        // Because forms was cleared, back() goes to /new instead of skipping over the previous account's form.
+        remoteTab.back()
+        try await wait("back landed on /new instead of skipping cleared form") { remoteTab.web.url?.path == "/new" }
+
+        // Remote tab stayed committed (not reloaded), so same-origin visit still uses JS visit.
+        _ = try await js(remoteTab, "window.recordedVisit = null; window.instantRecordHybrid.visit = (u, r) => { window.recordedVisit = [u, r] }")
+        remoteTab.visit("/orders/9", replace: true)
+        try await wait("remote JS visit still works after accountChanged") {
+            let visit = try await self.js(remoteTab, "return window.recordedVisit") as? [Any]
+            return visit?.first as? String == "http://localhost:3999/orders/9" && visit?.last as? Bool == true
+        }
+    }
+
+    func testAccountChangedFencesLateAccountAMessagesAndCallbacksBeforeAccountBCommits() async throws {
+        let engine = LocalTestEngine()
+        let app = AppHost(
+            engine: engine,
+            root: Route("orders", ["account": "1"]),
+            store: { route in
+                let account = route.params["account"] ?? "1"
+                return AppHost.Store(database: "db-\(account)", endpoint: "https://example.test/\(account)")
+            },
+            follows: false,
+            exchange: { _ in "0\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        app.start()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        app.settle()
+
+        let suite = "hybrid-tab-account-fence-\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let defaults = UserDefaults(suiteName: suite)!
+        let refusedServer = URL(string: "http://127.0.0.1:9")!
+        let configJSON = #"""
+        {
+          "tabs": [
+            {"title": "Orders", "path": "/orders", "icon": "bag", "key": "orders"}
+          ],
+          "routes": [
+            {"path": "/inbox/:thread", "screen": "thread"}
+          ]
+        }
+        """#
+        _ = HybridConfigStore(server: refusedServer, defaults: defaults, exchange: { _ in "200\n" + configJSON }).fetch()
+
+        let host = HybridHost(
+            site: HybridSite(server: refusedServer, data: .nonPersistent(), outside: { _ in }),
+            app: app,
+            screens: ["thread"],
+            views: Screens(),
+            defaults: defaults,
+            exchange: { _ in "0\n" }
+        )
+        let tab = try XCTUnwrap(host.shown.first?.page)
+        try await wait("initial local /orders committed") {
+            tab.web.url?.path == "/orders" && tab.signals?.navbar?.title == "Orders" && !tab.web.isLoading
+        }
+
+        #if os(macOS)
+        var observedLatest: PageSignals?
+        let (window, hosting) = hostInWindow(
+            HybridView(host: host)
+                .onPreferenceChange(HybridLatestSignalsKey.self) { observedLatest = $0 },
+            height: 600
+        )
+        defer { window.orderOut(nil) }
+        func pump() {
+            for _ in 0..<5 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                hosting.layoutSubtreeIfNeeded()
+            }
+        }
+        pump()
+        #endif
+
+        // Populate Account A state on a healthy committed local tab (failure == nil) after history.pushState.
+        _ = try await js(tab, ##"""
+        history.pushState({}, '', '/second')
+        document.body.insertAdjacentHTML('beforeend', '<div data-native="{&quot;tabs&quot;:true,&quot;badges&quot;:{&quot;orders&quot;:&quot;7&quot;}}"></div><div data-native="{&quot;toast&quot;:{&quot;message&quot;:&quot;Account A&quot;}}"></div>')
+        """##)
+        try await wait("Account A signals, toast, badge, and canGoBack set") {
+            tab.web.url?.path == "/second"
+                && tab.signals?.badges["orders"] == "7"
+                && tab.toast?.message == "Account A"
+                && tab.canGoBack
+        }
+        XCTAssertNil(tab.failure)
+        #if os(macOS)
+        pump()
+        XCTAssertEqual(observedLatest, tab.signals)
+        XCTAssertEqual(observedLatest?.badge(for: host.shown[0].tab), "7")
+        #endif
+
+        // Hold Account B's reload so Account A's document remains live at the same URL while uncommitted.
+        let reloadGate = DispatchSemaphore(value: 0)
+        defer { reloadGate.signal() }
+        engine.blockPath(
+            "/second",
+            on: reloadGate,
+            firstBody: #"<title>Account B</title><div data-native='{"tabs":true,"badges":{"orders":"1"},"navbar":{"title":"Account B","pullToRefresh":true,"buttons":[],"segments":[]}}'></div>"#
+        )
+
+        app.replace(with: Route("orders", ["account": "2"]))
+        try await wait("Account B reload started and blocked on gate") {
+            host.accountGeneration == 1 && engine.requestedPaths.contains("/second")
+        }
+        #if os(macOS)
+        pump()
+        #endif
+
+        XCTAssertNil(tab.signals)
+        XCTAssertNil(tab.toast)
+        XCTAssertNil(tab.sharing)
+        XCTAssertFalse(tab.canGoBack)
+        XCTAssertEqual(tab.path, [])
+        #if os(macOS)
+        XCTAssertNil(observedLatest)
+        #endif
+
+        // While Account B has not committed yet, fire late Account A JS messages and stale delegate callbacks.
+        _ = try await js(tab, ##"""
+        document.body.insertAdjacentHTML('beforeend', '<div data-native="{&quot;tabs&quot;:true,&quot;badges&quot;:{&quot;orders&quot;:&quot;99&quot;}}"></div><div data-native="{&quot;toast&quot;:{&quot;message&quot;:&quot;Late A&quot;}}"></div>')
+        window.instantRecordHybrid.gather()
+        window.InstantRecord.share('/secret')
+        window.InstantRecord.visit('/inbox/42')
+        window.InstantRecord.back()
+        """##)
+        tab.webView(tab.web, didFinish: nil)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #if os(macOS)
+        pump()
+        #endif
+
+        XCTAssertNil(tab.signals, "late Account A signals must not repopulate cleared state before Account B commits")
+        XCTAssertNil(tab.toast, "late Account A toast must not reappear before Account B commits")
+        XCTAssertNil(tab.sharing, "late Account A share must be ignored before Account B commits")
+        XCTAssertFalse(tab.canGoBack, "late callbacks must not restore canGoBack before Account B commits")
+        XCTAssertEqual(tab.path, [], "late Account A visit must be ignored before Account B commits")
+        #if os(macOS)
+        XCTAssertNil(observedLatest, "late Account A signals must not repopulate HybridView.latest before Account B commits")
+        #endif
+
+        // Releasing the gate commits Account B cleanly.
+        reloadGate.signal()
+        try await wait("Account B committed") {
+            tab.signals?.navbar?.title == "Account B" && tab.signals?.badges["orders"] == "1"
+        }
+        #if os(macOS)
+        pump()
+        XCTAssertEqual(observedLatest, tab.signals)
+        XCTAssertEqual(observedLatest?.badge(for: host.shown[0].tab), "1")
+        #endif
+        XCTAssertNil(tab.toast)
+        XCTAssertNil(tab.sharing)
+        XCTAssertEqual(tab.path, [])
+    }
+
+    func testVisitHonorsReplaceForNonSheetNativePlacesAndPreservesSheetAndAppendBehavior() async throws {
+        site.use([
+            HybridConfig.Place(path: "/inbox/:thread", screen: "thread", view: nil, sheet: false),
+            HybridConfig.Place(path: "/map", screen: nil, view: "Map", sheet: false),
+            HybridConfig.Place(path: "/compose", screen: "compose", view: nil, sheet: true),
+        ])
+        let tab = page("<body><p>home</p></body>")
+        try await wait("home signals") { tab.signals != nil }
+
+        // replace: true on an empty path appends the route.
+        tab.visit("/inbox/1", replace: true)
+        XCTAssertEqual(tab.path, [Route("thread", ["thread": "1"])])
+
+        // replace: false continues to append normally.
+        tab.visit("/inbox/2", replace: false)
+        XCTAssertEqual(tab.path, [Route("thread", ["thread": "1"]), Route("thread", ["thread": "2"])])
+
+        // replace: true on a non-empty path replaces only the top route.
+        tab.visit("/map?at=9", replace: true)
+        XCTAssertEqual(tab.path, [Route("thread", ["thread": "1"]), .view("Map", ["at": "9"])])
+
+        // Sheet places still present as sheet without altering path.
+        tab.visit("/compose", replace: true)
+        XCTAssertEqual(tab.sheet, Route("compose"))
+        XCTAssertEqual(tab.path, [Route("thread", ["thread": "1"]), .view("Map", ["at": "9"])])
+
+        // Bridge message and tap(item) with replace: true also replace top native place.
+        _ = try await js(tab, "window.InstantRecord.visit('/inbox/3', { replace: true })")
+        try await wait("bridge replace updated top route") {
+            tab.path == [Route("thread", ["thread": "1"]), Route("thread", ["thread": "3"])]
+        }
+
+        let segment = try JSONDecoder().decode(
+            PageSignals.Item.self,
+            from: Data(#"{"title":"Map","href":"/map?at=10","replace":true}"#.utf8)
+        )
+        tab.tap(segment)
+        XCTAssertEqual(tab.path, [Route("thread", ["thread": "1"]), .view("Map", ["at": "10"])])
+    }
 }
 
 @MainActor
@@ -1022,6 +1344,9 @@ private final class LocalTestEngine: Engine {
                 "GET /account-page",
                 "GET /selects",
             ].joined(separator: "\n")
+        }
+        if entry == "render" {
+            return #"{"kind":"screen","id":"","text":"screen","action":"","params":{},"args":{},"props":{},"children":[]}"#
         }
         guard entry == "request" else { return "" }
         let firstLine = input.components(separatedBy: "\r\n")[0]

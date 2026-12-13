@@ -41,12 +41,14 @@ final class HybridViewTests: XCTestCase {
         json: String,
         app: AppHost? = nil,
         screens: Set<String> = [],
-        views: Screens = Screens()
+        views: Screens = Screens(),
+        server: URL? = nil
     ) -> HybridHost {
+        let server = server ?? self.server
         let defaults = makeDefaults()
         _ = HybridConfigStore(server: server, defaults: defaults, exchange: { _ in "200\n" + json }).fetch()
         return HybridHost(
-            site: makeSite(),
+            site: HybridSite(server: server, data: .nonPersistent(), outside: { _ in }),
             app: app,
             screens: screens,
             views: views,
@@ -214,6 +216,114 @@ final class HybridViewTests: XCTestCase {
         XCTAssertEqual(observedLatest, inboxTab.signals)
         XCTAssertEqual(observedLatest?.badge(for: host.shown[0].tab), "3")
         XCTAssertTrue(tabBarShows(tabs: host.shown.count, screen: false, signals: observedLatest))
+    }
+
+    func testAccountSwitchClearsLatestSignalsWhilePreservingSameAccountTabSwitchAntiFlicker() async throws {
+        let engine = FakeEngine()
+        var views = Screens()
+        views.register("Map") { _, _ in Text("Map") }
+
+        let app = AppHost(
+            engine: engine,
+            root: Route("mailbox", ["account": "1"]),
+            views: views,
+            store: { route in
+                let account = route.params["account"] ?? "1"
+                return AppHost.Store(database: "db-\(account)", endpoint: "https://example.test/\(account)")
+            },
+            follows: false,
+            exchange: { _ in "0\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        app.start()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        app.settle()
+
+        let json = #"""
+        {
+          "tabs": [
+            {"title": "Inbox", "path": "/inbox", "icon": "tray", "key": "inbox"},
+            {"title": "Lazy", "path": "/lazy", "icon": "clock"},
+            {"title": "Map", "path": "/map", "icon": "map", "view": "Map"}
+          ]
+        }
+        """#
+        let refusedServer = URL(string: "http://127.0.0.1:9")!
+        let host = makeHost(json: json, app: app, screens: ["thread"], views: views, server: refusedServer)
+        let inboxTab = try XCTUnwrap(host.shown[0].page)
+        let lazyTab = try XCTUnwrap(host.shown[1].page)
+        let mapTab = try XCTUnwrap(host.shown[2].view)
+
+        var observedLatest: PageSignals?
+        let (window, hosting) = hostInWindow(
+            HybridView(host: host)
+                .onPreferenceChange(HybridLatestSignalsKey.self) { observedLatest = $0 },
+            height: 600
+        )
+        defer { window.orderOut(nil) }
+        // Let HybridHost's initial async local-route learn and inboxTab.load() settle before loading simulated HTML.
+        try await wait("initial inbox load settled") { !inboxTab.web.isLoading && inboxTab.failure != nil }
+        pump(hosting)
+
+        // Account A loads Inbox with badge "3".
+        try await loadHTML(
+            #"<div data-native='{"tabs":true,"badges":{"inbox":"3"}}' hidden></div>"#,
+            into: inboxTab,
+            at: "http://127.0.0.1:9/inbox"
+        )
+        pump(hosting)
+        XCTAssertEqual(observedLatest, inboxTab.signals)
+        XCTAssertEqual(observedLatest?.badge(for: host.shown[0].tab), "3")
+
+        // Same-account switch to unloaded Lazy tab preserves latest to prevent tab bar flicker.
+        XCTAssertNil(lazyTab.signals)
+        host.selected = host.shown[1].id
+        pump(hosting)
+        XCTAssertEqual(observedLatest, inboxTab.signals)
+        XCTAssertEqual(observedLatest?.badge(for: host.shown[0].tab), "3")
+
+        // Push state onto ViewTab before switching accounts.
+        mapTab.path = [Route("thread", ["id": "1"])]
+        mapTab.sheet = Route("thread", ["id": "2"])
+        pump(hosting)
+
+        // Switching to Account B clears latest (no Account A badges leaked) and resets ViewTab.
+        host.selected = host.shown[0].id
+        pump(hosting)
+        app.replace(with: Route("mailbox", ["account": "2"]))
+        try await wait("account B switched") { host.accountGeneration == 1 }
+        pump(hosting)
+
+        XCTAssertNil(inboxTab.signals)
+        XCTAssertNil(observedLatest, "account switch must clear HybridView latest signals and tab badges")
+        XCTAssertEqual(mapTab.path, [])
+        XCTAssertNil(mapTab.sheet)
+
+        // Account B loads Inbox with badge "1", and same-account tab switch anti-flicker still works.
+        try await loadHTML(
+            #"<div data-native='{"tabs":true,"badges":{"inbox":"1"}}' hidden></div>"#,
+            into: inboxTab,
+            at: "http://127.0.0.1:9/inbox"
+        )
+        pump(hosting)
+        XCTAssertEqual(observedLatest, inboxTab.signals)
+        XCTAssertEqual(observedLatest?.badge(for: host.shown[0].tab), "1")
+
+        host.selected = host.shown[1].id
+        pump(hosting)
+        XCTAssertEqual(observedLatest, inboxTab.signals)
+        XCTAssertEqual(observedLatest?.badge(for: host.shown[0].tab), "1")
+
+        // Switching to Account C while on a .view tab also clears latest to nil.
+        host.selected = host.shown[2].id
+        pump(hosting)
+        XCTAssertEqual(observedLatest, inboxTab.signals)
+
+        app.replace(with: Route("mailbox", ["account": "3"]))
+        try await wait("account C switched") { host.accountGeneration == 2 }
+        pump(hosting)
+        XCTAssertNil(observedLatest, "account switch while on a view tab must also clear latest signals")
     }
 
     // MARK: - ViewStack navigation, sheets, replace, visited, AppBanners

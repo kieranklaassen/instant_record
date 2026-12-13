@@ -123,7 +123,13 @@ public final class HybridTab: NSObject, ObservableObject {
     public func visit(_ href: String, replace: Bool = false) {
         guard let url = URL(string: href, relativeTo: web.url ?? server)?.absoluteURL else { return }
         if let place = site.place(at: url) {
-            if place.sheet { sheet = place.route } else { path.append(place.route) }
+            if place.sheet {
+                sheet = place.route
+            } else if replace, !path.isEmpty {
+                path[path.count - 1] = place.route
+            } else {
+                path.append(place.route)
+            }
             return
         }
         go(href, replace: replace)
@@ -242,14 +248,27 @@ public final class HybridTab: NSObject, ObservableObject {
     func accountChanged() {
         path = []
         sheet = nil
+        site.app?.visited([], in: ObjectIdentifier(self))
+        signals = nil
+        toast = nil
+        sharing = nil
+        canGoBack = false
+        forms.removeAllObjects()
         reloadLocal(fenceAll: true)
+        if failure != nil { failure = nil }
     }
 
     private func reloadLocal(fenceAll: Bool) {
         let hadPending = pendingNavigation != nil
         if hasCommittedScheme(LocalPages.scheme), failure == nil {
+            let current = web.url
             beginNavigation()
-            if web.reload() != nil { return }
+            if let navigation = web.reload() {
+                committedURL = nil
+                provisionalNavigation = navigation
+                if let current { asked = current }
+                return
+            }
         }
         let localTarget = asked?.scheme == LocalPages.scheme ? asked : (web.url?.scheme == LocalPages.scheme ? web.url : nil)
         let pendingStart = !isCommitted && started && site.local != nil && (hadPending || asked == nil)
@@ -260,8 +279,9 @@ public final class HybridTab: NSObject, ObservableObject {
         beginNavigation(stopLoading: true)
         failure = nil
         if let localTarget {
+            committedURL = nil
             asked = localTarget
-            web.load(URLRequest(url: localTarget))
+            provisionalNavigation = web.load(URLRequest(url: localTarget))
         } else {
             go(start)
         }
@@ -311,6 +331,7 @@ public final class HybridTab: NSObject, ObservableObject {
     }
 
     private func moved() {
+        guard committedURL != nil else { return }
         tellRoutes()
         canGoBack = target() != nil
         run("window.instantRecordHybrid?.back(can)", ["can": canGoBack])
@@ -338,7 +359,7 @@ public final class HybridTab: NSObject, ObservableObject {
     }
 
     fileprivate func hear(_ message: WKScriptMessage) {
-        guard trusts(message), let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+        guard committedURL != nil, trusts(message), let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
         switch type {
         case "signals": receive(body["signals"] as? String ?? "")
         case "back": back()
@@ -350,7 +371,7 @@ public final class HybridTab: NSObject, ObservableObject {
     }
 
     private func receive(_ json: String) {
-        guard let said = try? JSONDecoder().decode(PageSignals.self, from: Data(json.utf8)) else { return }
+        guard committedURL != nil, let said = try? JSONDecoder().decode(PageSignals.self, from: Data(json.utf8)) else { return }
         // A snapshot that arrives late is another page's.
         guard said.url == web.url?.absoluteString else { return }
         if said.drawn == true, web.url?.scheme == LocalPages.scheme { site.saw() }
