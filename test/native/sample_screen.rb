@@ -114,12 +114,32 @@ class LettersScreen < InstantRecord::Native::Screen
           split_content { text "Middle" }
           split_detail { text "Detail" }
         end
-        tab_view "tab" do
+        tab_view "tab", customization: "letters-tabs" do
           tab_sidebar_header { text "Mailboxes" }
           tab_sidebar_footer { text "Synced" }
           tab_sidebar_bottom_bar { button "Settings", action: "settings" }
           tab_bottom_accessory { text "Now Playing" }
           tab("Inbox", value: "inbox", image: "inbox") { text "Inbox" }
+        end
+        phase_animator phases: "idle; pulse", trigger: "open", duration: "0.4", animation: "spring" do
+          image "heart"
+        end
+        keyframe_animator keyframes: "0.15 spring scale=1.2; 0.25 linear scale=1", repeating: true do
+          text "Keyframed"
+        end
+        accessibility_children do
+          canvas(width: "80", height: "30") do
+            canvas_rect x: "2", y: "2", width: "30", height: "24", fill: "tint"
+          end
+          accessibility_content do
+            button "First bar", action: "select_first"
+          end
+        end
+        accessibility_representation do
+          shape_view "capsule", color: "tint", width: "80", height: "16"
+          accessibility_content do
+            progress "Letters", value: "0.5"
+          end
         end
         first_that_fits { text "Wide" }
         control_group { button "One", action: "one" }

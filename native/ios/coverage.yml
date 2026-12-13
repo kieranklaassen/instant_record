@@ -37,6 +37,7 @@ views:
     GroupBox: group_box
     HStack: stack
     Image: image
+    KeyframeAnimator: keyframe_animator
     Label: labeled
     LabeledContent: labeled_value
     LazyHGrid: grid
@@ -55,6 +56,7 @@ views:
     OutlineGroup: outline
     PasteButton: paste_button
     Path: path_shape
+    PhaseAnimator: phase_animator
     Picker: picker
     ProgressView: progress
     RadialGradient: gradient
@@ -82,8 +84,6 @@ views:
   view:
     GeometryReader:
     InsettableShape:
-    KeyframeAnimator:
-    PhaseAnimator:
     RoundedRectangularShape:
     Shape:
     Table: data_table draws a Grid, which does not sort or select
@@ -174,6 +174,7 @@ modifiers:
     accessibilityActivationPoint: styled accessibility-activation-point
     accessibilityAddTraits: styled heading, styled tap
     accessibilityAdjustableAction: star_rating
+    accessibilityChildren: accessibility_children
     accessibilityCustomContent: styled custom-content
     accessibilityDefaultFocus: styled accessibility-default-focus
     accessibilityDirectTouch: styled accessibility-direct-touch
@@ -190,6 +191,7 @@ modifiers:
     accessibilityLabel: styled label
     accessibilityLinkedGroup: styled accessibility-linked-group
     accessibilityRemoveTraits: styled accessibility-remove-traits
+    accessibilityRepresentation: accessibility_representation
     accessibilityRespondsToUserInteraction: styled accessibility-responds-to-user-interaction
     accessibilityRotor: styled accessibility-rotor
     accessibilityRotorEntry: styled accessibility-rotor-entry
@@ -483,6 +485,7 @@ modifiers:
     tableColumnHeaders: styled table-column-headers
     tableStyle: styled table-style
     tabViewBottomAccessory: tab_bottom_accessory
+    tabViewCustomization: tab_view
     tabViewSearchActivation: styled tab-view-search-activation
     tabViewSidebarBottomBar: tab_sidebar_bottom_bar
     tabViewSidebarFooter: tab_sidebar_footer
@@ -533,8 +536,6 @@ modifiers:
     zIndex: styled z
   view:
     accessibilityChartDescriptor:
-    accessibilityChildren:
-    accessibilityRepresentation:
     asyncImageURLSession:
     attributedTextFormattingDefinition:
     colorEffect:
@@ -551,7 +552,6 @@ modifiers:
     reorderContainer:
     sceneAccessory:
     scrollInputBehavior: "every ScrollInputKind is watchOS- or visionOS-only"
-    tabViewCustomization:
     textRenderer:
   internal:
     - accessibilityLabeledPair

@@ -455,6 +455,17 @@ final class MoreElementsTests: XCTestCase {
             node("tab-sidebar-footer", children: [node("text", text: "Status"), node("text", text: "Online")]),
             node("tab-sidebar-bottom-bar", children: [node("button", text: "Settings", action: "settings")]),
             node("tab-bottom-accessory", children: [node("text", text: "Playing"), node("button", text: "Pause", action: "pause")]),
+            node("phase-animator", props: ["phases": "idle; pulse", "duration": "0.4", "animation": "spring"], children: [node("text", text: "Pulse")]),
+            node("keyframe-animator", props: ["keyframes": "0.15 spring scale=1.2; 0.2 linear scale=1", "repeating": "true"], children: [node("text", text: "Keyframed")]),
+            node("accessibility-children", children: [
+                node("text", text: "Visual"),
+                node("accessibility-content", children: [node("button", text: "Action", action: "act")]),
+            ]),
+            node("accessibility-representation", children: [
+                node("text", text: "Meter"),
+                node("accessibility-content", children: [node("progress", text: "Load", props: ["value": "0.5", "total": "1"])]),
+            ]),
+            node("accessibility-content", children: [node("text", text: "Standalone A11y")]),
             node("unknown-more"),
         ]
 

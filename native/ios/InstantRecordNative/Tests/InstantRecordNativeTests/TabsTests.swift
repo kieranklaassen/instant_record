@@ -507,10 +507,20 @@ final class TabsTests: XCTestCase {
             makeNode("content-toolbar", children: [makeNode("button", text: "Filter")]),
             makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
         ])
+        let customizationOnly = makeNode("tabs", props: ["name": "tab", "customization": "workspace"], children: [
+            makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
+        ])
+        let invalidCustomization = makeNode("tabs", props: ["name": "tab", "customization": "bad key"], children: [
+            makeNode("tab", text: "Inbox", props: ["value": "inbox"]),
+        ])
         XCTAssertTrue(TabChrome.extract(from: headerOnly).hasSidebarChrome)
         XCTAssertTrue(TabChrome.extract(from: footerOnly).hasSidebarChrome)
         XCTAssertTrue(TabChrome.extract(from: bottomBarOnly).hasSidebarChrome)
         XCTAssertTrue(TabChrome.extract(from: contentToolbarOnly).hasSidebarChrome)
+        XCTAssertTrue(TabChrome.extract(from: customizationOnly).hasSidebarChrome)
+        XCTAssertEqual(TabChrome.extract(from: customizationOnly).customizationStorageKey, "instant_record.tab_customization.workspace")
+        XCTAssertFalse(TabChrome.extract(from: invalidCustomization).hasSidebarChrome)
+        XCTAssertNil(TabChrome.extract(from: invalidCustomization).customizationStorageKey)
 
         let firstHeader = makeNode("tab-sidebar-header", children: [makeNode("text", text: "Old")])
         let finalHeader = makeNode("tab-sidebar-header", children: [makeNode("text", text: "Workspace")])
@@ -859,6 +869,174 @@ final class TabsTests: XCTestCase {
 
         let secondNamespace = try XCTUnwrap(sentSpace, "second root tab must also provide EnvironmentValues.motionSpace")
         XCTAssertNotEqual(firstNamespace, secondNamespace, "each tab root should own its own MotionScreen namespace")
+    }
+
+    @MainActor
+    func testRootTabsWithCustomizationRendersAndPreservesIdentityWhenTogglingCustomizationWithinSidebarStyle() throws {
+        let keyA = "test-custom-\(UUID().uuidString)"
+        let keyB = "test-custom-\(UUID().uuidString)"
+        defer {
+            UserDefaults.standard.removeObject(forKey: TabCustomizationSpec.storagePrefix + keyA)
+            UserDefaults.standard.removeObject(forKey: TabCustomizationSpec.storagePrefix + keyB)
+        }
+
+        func screenJSON(customization: String?) -> String {
+            var props = ["name": "tab"]
+            if let customization { props["customization"] = customization }
+            return Self.jsonNode("screen", props: ["local": "tab inbox"], [
+                Self.jsonNode("tabs", props: props, [
+                    Self.jsonNode("tab-sidebar-header", [Self.jsonNode("text", text: "Mailboxes")]),
+                    Self.jsonNode("tab", text: "Inbox", props: ["value": "inbox", "image": "inbox"], [
+                        Self.jsonNode("navigation", props: ["title": "Inbox"], [Self.jsonNode("swift", text: "CustomInboxProbe")]),
+                    ]),
+                    Self.jsonNode("tab", text: "Sent", props: ["value": "sent", "image": "paperplane"], [
+                        Self.jsonNode("navigation", props: ["title": "Sent"], [Self.jsonNode("text", text: "Sent body")]),
+                    ]),
+                ]),
+            ])
+        }
+
+        let engine = TabsEngine()
+        engine.serve("home", json: screenJSON(customization: keyA))
+
+        let inboxBox = TabStateBox()
+        var views = Screens()
+        views.register("CustomInboxProbe") { _, _ in StatefulTabProbe(box: inboxBox) }
+
+        let host = makeHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+
+        let (window, hosting) = hostWindow(AppView(host: host), width: 900, height: 700)
+        defer { window.orderOut(nil) }
+        pump(host, rounds: 5)
+
+        XCTAssertGreaterThan(hosting.fittingSize.width, 0)
+        let initialTokens = inboxBox.tokens
+        XCTAssertFalse(initialTokens.isEmpty)
+
+        // Switching customization key or disabling it while sidebar chrome stays active must preserve TabStack identity.
+        engine.serve("home", json: screenJSON(customization: keyB))
+        host.perform("reload", on: host.root)
+        pump(host, rounds: 5)
+        XCTAssertEqual(inboxBox.tokens, initialTokens)
+
+        engine.serve("home", json: screenJSON(customization: nil))
+        host.perform("reload", on: host.root)
+        pump(host, rounds: 5)
+        XCTAssertEqual(inboxBox.tokens, initialTokens)
+
+        host.write("sent", to: "tab", on: host.root, moving: false)
+        pump(host, rounds: 2)
+        XCTAssertEqual("sent", host.local("tab", on: host.root))
+    }
+
+    @available(macOS 15.4, *)
+    private final class DynamicCustomizationModel: ObservableObject {
+        @Published var storageKey: String?
+        init(storageKey: String?) {
+            self.storageKey = storageKey
+        }
+    }
+
+    @available(macOS 15.4, *)
+    private struct DynamicCustomizationHarness: View {
+        @ObservedObject var model: DynamicCustomizationModel
+        let store: UserDefaults
+        let observe: @MainActor (Binding<TabViewCustomization>?) -> Void
+
+        var body: some View {
+            TabView {
+                Tab("Inbox", systemImage: "tray") {
+                    Text("Inbox")
+                }
+                .customizationID("inbox")
+
+                Tab("Sent", systemImage: "paperplane") {
+                    Text("Sent")
+                }
+                .customizationID("sent")
+            }
+            .tabViewStyle(.sidebarAdaptable)
+            .modifier(TabViewCustomizationModifier(storageKey: model.storageKey, store: store, observe: observe))
+        }
+    }
+
+    @MainActor
+    func testTabViewCustomizationModifierSwitchesStorageKeysDynamicallyInIsolatedStore() throws {
+        guard #available(macOS 15.4, *) else {
+            throw XCTSkip("Requires macOS 15.4+")
+        }
+
+        let suiteName = "instant_record.tests.tab_customization_switch.\(UUID().uuidString)"
+        let store = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { store.removePersistentDomain(forName: suiteName) }
+
+        let keyA = try XCTUnwrap(TabCustomizationSpec.storageKey("workspace-a"))
+        let keyB = try XCTUnwrap(TabCustomizationSpec.storageKey("workspace-b"))
+
+        var seedA = TabViewCustomization()
+        seedA[tab: "inbox"].sidebarVisibility = .hidden
+        var seedB = TabViewCustomization()
+        seedB[tab: "sent"].sidebarVisibility = .hidden
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        store.set(try encoder.encode(seedA), forKey: keyA)
+        store.set(try encoder.encode(seedB), forKey: keyB)
+
+        let model = DynamicCustomizationModel(storageKey: keyA)
+        var activeBinding: Binding<TabViewCustomization>?
+        let harness = DynamicCustomizationHarness(model: model, store: store) { binding in
+            activeBinding = binding
+        }
+
+        let (window, _) = hostWindow(harness, width: 640, height: 480)
+        defer { window.orderOut(nil) }
+        for _ in 0..<4 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+
+        // 1. Active keyA reads seedA and writes only to keyA.
+        let bindingA = try XCTUnwrap(activeBinding, "expected non-nil binding for keyA")
+        XCTAssertEqual(bindingA.wrappedValue, seedA, "active keyA must read seedA from isolated store")
+
+        var updatedA = seedA
+        updatedA[tab: "sent"].sidebarVisibility = .hidden
+        bindingA.wrappedValue = updatedA
+        for _ in 0..<3 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+
+        let storedA1 = try decoder.decode(TabViewCustomization.self, from: try XCTUnwrap(store.data(forKey: keyA)))
+        let storedB1 = try decoder.decode(TabViewCustomization.self, from: try XCTUnwrap(store.data(forKey: keyB)))
+        XCTAssertEqual(storedA1, updatedA, "write while keyA is active must persist to keyA")
+        XCTAssertEqual(storedB1, seedB, "write while keyA is active must not modify keyB")
+
+        // 2. Switching dynamically to keyB reads seedB and writes only to keyB.
+        model.storageKey = keyB
+        for _ in 0..<4 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+
+        let bindingB = try XCTUnwrap(activeBinding, "expected non-nil binding for keyB")
+        XCTAssertEqual(bindingB.wrappedValue, seedB, "switching to keyB must read seedB, not keyA's value")
+
+        var updatedB = TabViewCustomization()
+        updatedB[tab: "inbox"].sidebarVisibility = .visible
+        bindingB.wrappedValue = updatedB
+        for _ in 0..<3 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+
+        let storedA2 = try decoder.decode(TabViewCustomization.self, from: try XCTUnwrap(store.data(forKey: keyA)))
+        let storedB2 = try decoder.decode(TabViewCustomization.self, from: try XCTUnwrap(store.data(forKey: keyB)))
+        XCTAssertEqual(storedA2, updatedA, "write while keyB is active must not modify keyA")
+        XCTAssertEqual(storedB2, updatedB, "write while keyB is active must persist to keyB")
+
+        // 3. Disabling customization (nil) exposes nil binding and never touches sentinel or active keys.
+        model.storageKey = nil
+        for _ in 0..<4 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertNil(activeBinding, "disabled storageKey must pass nil binding")
+        XCTAssertNil(store.object(forKey: TabCustomizationSpec.disabledSentinelKey), "disabled sentinel key must remain unwritten")
+
+        // 4. Switching back to keyA reads updatedA.
+        model.storageKey = keyA
+        for _ in 0..<4 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        let bindingARevisited = try XCTUnwrap(activeBinding, "expected non-nil binding when switching back to keyA")
+        XCTAssertEqual(bindingARevisited.wrappedValue, updatedA, "switching back to keyA must read updatedA")
     }
     #endif
 }
