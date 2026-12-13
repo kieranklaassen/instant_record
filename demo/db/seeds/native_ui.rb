@@ -24,3 +24,13 @@ Slack::Seeds.apply
 AuthNote.seed_demo
 AssistantChat.create!(id: "ui-chat", title: "What syncs first?")
 AssistantTurn.create!(assistant_chat_id: "ui-chat", prompt: "What syncs first?", engine: "server", author: "Guide", reply: "The newest of everything.\n\n- fifty messages of a channel\n- every issue")
+
+# A channel whose second page is replies only, which add nothing to the
+# conversation: the page after it is asked for all the same. Its oldest
+# message is the one they answer.
+Channel.create!(id: "channel-history", name: "history", kind: "channel")
+history = Time.utc(2026, 11, 2, 9)
+rows = [{ id: "history-parent", body: "Which grid for the annual report?", parent_message_id: nil, created_at: history }]
+rows += (1..60).map { |n| { id: format("history-reply-%02d", n), body: "Twelve columns, reply #{n}.", parent_message_id: "history-parent", created_at: history + n.minutes } }
+rows += (1..50).map { |n| { id: format("history-%02d", n), body: "Back to the poster, #{n}.", parent_message_id: nil, created_at: history + 1.day + n.minutes } }
+Message.insert_all(rows.map { |row| row.merge(channel_id: "channel-history", chat_user_id: "bot-max", server_version: 1, sync_state: "synced", updated_at: row[:created_at]) })

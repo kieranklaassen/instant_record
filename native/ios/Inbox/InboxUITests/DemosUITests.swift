@@ -131,6 +131,21 @@ final class DemosUITests: SimulatorTests {
         eventually("it still looks for older ones") { !self.row("more").exists }
     }
 
+    /// The page above #history's newest fifty is all replies, which show in
+    /// no list: the spinner stays in view, and asks for the page after it.
+    func testAPageOfRepliesAloneIsFollowedByTheNextPage() {
+        launch("chat", titled: "Chat")
+        XCTAssertTrue(text("#history").waitForExistence(timeout: 20))
+        text("#history").tap()
+        XCTAssertTrue(text("Back to the poster, 50.").waitForExistence(timeout: 10))
+
+        let more = row("more")
+        for _ in 0..<20 where !(more.exists && more.isHittable) { app.swipeDown(velocity: .fast) }
+        XCTAssertTrue(row("history-parent").waitForExistence(timeout: 20), "the page after the replies was not asked for")
+        XCTAssertTrue(text("60 replies").waitForExistence(timeout: 5))
+        eventually("it still looks for older ones") { !self.row("more").exists }
+    }
+
     func testAMessageIsAnsweredAndItsThreadTakesAReply() {
         launch("chat", titled: "Chat")
         XCTAssertTrue(text("Max Baseline").waitForExistence(timeout: 20))
