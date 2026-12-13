@@ -91,6 +91,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `rotate-3d` | a number |
 | `zoom` | a number |
 | `transform` | six numbers (`a b c d tx ty`) for an affine transform |
+| `projection` | six numbers (`a b c d tx ty`) for an affine transform or sixteen numbers (`m11` through `m44`) for a 3D projection matrix |
 | `rendering` | `hierarchical`, `palette`, `multicolor`, `monochrome` |
 
 ### Behaviour
@@ -117,6 +118,7 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `focused` | a local's name, or a local's name and value with `=` between |
 | `default-focus` | `true`, `false`, a local's name, or a local's name and value with `=` between, or nothing |
 | `search-focused` | syncs search bar focus, from iOS 18 (macOS 15): a local's name, or a local's name and value with `=` between |
+| `search-scopes` | shows scope buttons in the search bar: a local's name, `;`, and one or more comma-separated scopes (`Label` or `value=Label`) |
 | `find-navigator` | presents the find navigator when true, from iOS 16 (macOS 26): a local's name |
 | `button` | `glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before): `prominent`, `bordered`, `plain`, `glass`, `glass-prominent`, `borderless` |
 | `size` | `mini`, `small`, `large`, `extraLarge`, `regular` |
@@ -178,6 +180,8 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 | `input-labels` | for Voice Control: one or more labels with commas between |
 | `custom-content` | extra detail VoiceOver reads on demand: a label and value with `:` between (such as `Author: Ada`) |
 | `accessibility-scroll-action` | runs on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`): an action's name |
+| `accessibility-focused` | syncs assistive focus with local state: a local's name, or a local's name and value with `=` between |
+| `accessibility-default-focus` | sets default assistive focus, from iOS 26 (macOS 26): `true`, `false`, a local's name, or a local's name and value with `=` between, or nothing |
 | `heading` | no value |
 | `decorative` | no value |
 
@@ -197,6 +201,8 @@ The renderer targets iOS 17 and macOS 14. Styles that need a newer OS list their
 |---|---|
 | `anchor` | `top`, `bottom`, `leading`, `trailing`, `center` |
 | `copyable` | from iOS 27 (macOS 13): words |
+| `cuttable` | from iOS 27 (macOS 13): text to cut, optionally followed by `;` and an action's name |
+| `paste-destination` | accepts pasted text (passes `text`, JSON `items`, and `count`), from iOS 27 (macOS 13): an action's name |
 | `dialog-icon` | on `alert` or `confirm`, an icon name or SF Symbol: words, or nothing |
 | `draggable` | words |
 | `drop-destination` | accepts dropped text (pairs with `draggable`): an action's name |

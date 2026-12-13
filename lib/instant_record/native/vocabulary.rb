@@ -57,6 +57,9 @@ module InstantRecord
         continue_user_activity: "a reverse-DNS activity type (such as `com.example.view`) and an action's name",
         external_events: "comma-separated event patterns for `preferring`, optionally followed by `;` and comma-separated patterns for `allowing` (defaults to `preferring`)",
         transform: "six numbers (`a b c d tx ty`) for an affine transform",
+        projection: "six numbers (`a b c d tx ty`) for an affine transform or sixteen numbers (`m11` through `m44`) for a 3D projection matrix",
+        cuttable: "text to cut, optionally followed by `;` and an action's name",
+        search_scopes: "a local's name, `;`, and one or more comma-separated scopes (`Label` or `value=Label`)",
         web_url: "an `http` or `https` URL",
         curve: "`default`, `#{CURVES.join("`, `")}`, then seconds, bounce and `delay` with seconds",
         effects: "one or more of `#{EFFECTS.join("`, `")}`, or `none`",
@@ -138,6 +141,9 @@ module InstantRecord
         when :continue_user_activity then continue_user_activity?(value)
         when :external_events then external_events?(value)
         when :transform then transform?(value)
+        when :projection then projection?(value)
+        when :cuttable then cuttable?(value)
+        when :search_scopes then search_scopes?(value)
         when :web_url then web_url?(value)
         when :words then (style.words + [style.usual].compact).include?(value)
         when :curve then curve?(value)
@@ -260,6 +266,12 @@ module InstantRecord
       end
 
       REVERSE_DNS = /\A[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)+\z/
+      UNICODE_NEWLINE = /[\r\n\v\f\u0085\u2028\u2029]/
+      UNICODE_EDGE_SPACE = /\A\p{Space}|\p{Space}\z/
+
+      def strip_unicode(text)
+        text.sub(/\A\p{Space}+/, "").sub(/\p{Space}+\z/, "")
+      end
 
       def input_labels?(value)
         parts = value.split(",", -1)
@@ -300,6 +312,56 @@ module InstantRecord
       def transform?(value)
         parts = value.split
         parts.size == 6 && parts.all? { |one| finite_number?(one) }
+      end
+
+      def projection?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        parts = value.split(/[ \t]+/)
+        (parts.size == 6 || parts.size == 16) && parts.all? { |one| finite_number?(one) }
+      end
+
+      def cuttable?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        segments = value.split(";", -1)
+        return false if segments.size > 2
+        return true if segments.size == 1
+
+        text = strip_unicode(segments[0])
+        action = strip_unicode(segments[1])
+        !text.empty? && !action.empty?
+      end
+
+      def search_scopes?(value)
+        return false if value.empty? || value.match?(UNICODE_NEWLINE) || value.match?(UNICODE_EDGE_SPACE)
+
+        segments = value.split(";", -1)
+        return false unless segments.size == 2
+
+        local = strip_unicode(segments[0])
+        return false if local.empty? || local.match?(/\p{Space}/)
+
+        items = segments[1].split(",", -1)
+        return false if items.empty?
+
+        seen = {}
+        items.all? do |item|
+          trimmed = strip_unicode(item)
+          next false if trimmed.empty?
+
+          if trimmed.include?("=")
+            scope_value, label = trimmed.split("=", 2)
+            scope_value = strip_unicode(scope_value)
+            label = strip_unicode(label)
+            next false if scope_value.empty? || label.empty?
+          else
+            scope_value = trimmed
+          end
+          next false if seen.key?(scope_value)
+
+          seen[scope_value] = true
+        end
       end
 
       def hover?(value)
@@ -532,6 +594,7 @@ module InstantRecord
         add.call "Look", :colors, "gradient"
         add.call "Look", :number, "rotate rotate-3d zoom"
         add.call "Look", :transform, "transform"
+        add.call "Look", :projection, "projection"
         add.call "Look", :words, "rendering", words: "hierarchical palette multicolor", usual: "monochrome"
 
         add.call "Behaviour", :action, "tap long-press on-appear on-disappear on-rename"
@@ -550,6 +613,7 @@ module InstantRecord
         add.call "Behaviour", :focus, "focused"
         add.call "Behaviour", :default_focus, "default-focus", optional: true
         add.call "Behaviour", :focus, "search-focused", says: "syncs search bar focus, from iOS 18 (macOS 15)"
+        add.call "Behaviour", :search_scopes, "search-scopes", says: "shows scope buttons in the search bar"
         add.call "Behaviour", :local, "find-navigator", says: "presents the find navigator when true, from iOS 16 (macOS 26)"
         add.call "Behaviour", :words, "button", words: "prominent bordered plain glass glass-prominent", usual: "borderless", says: "`glass` and `glass-prominent` from iOS 26 (fall back to `bordered` and `prominent` before)"
         add.call "Behaviour", :words, "size", words: "mini small large extraLarge", usual: "regular"
@@ -594,6 +658,8 @@ module InstantRecord
         add.call "Spoken", :input_labels, "input-labels", says: "for Voice Control"
         add.call "Spoken", :custom_content, "custom-content", says: "extra detail VoiceOver reads on demand"
         add.call "Spoken", :action, "accessibility-scroll-action", says: "runs on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`)"
+        add.call "Spoken", :focus, "accessibility-focused", says: "syncs assistive focus with local state"
+        add.call "Spoken", :default_focus, "accessibility-default-focus", optional: true, says: "sets default assistive focus, from iOS 26 (macOS 26)"
         add.call "Spoken", :none, "heading decorative"
 
         add.call "Typing", :words, "content-type", words: "name username password new-password code email phone url organization address city postcode country"
@@ -604,6 +670,8 @@ module InstantRecord
 
         add.call "Other", :words, "anchor", words: "top bottom leading trailing", usual: "center"
         add.call "Other", :text, "copyable", says: "from iOS 27 (macOS 13)"
+        add.call "Other", :cuttable, "cuttable", says: "from iOS 27 (macOS 13)"
+        add.call "Other", :action, "paste-destination", says: "accepts pasted text (passes `text`, JSON `items`, and `count`), from iOS 27 (macOS 13)"
         add.call "Other", :text, "dialog-icon", optional: true, says: "on `alert` or `confirm`, an icon name or SF Symbol"
         add.call "Other", :text, "draggable"
         add.call "Other", :action, "drop-destination", says: "accepts dropped text (pairs with `draggable`)"

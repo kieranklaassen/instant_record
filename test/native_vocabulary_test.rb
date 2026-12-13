@@ -25,6 +25,9 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     continue_user_activity: ["com.example.view open_handoff", "com.example.app.view-letter local:toggle opened"],
     external_events: ["inbox", "inbox, draft", "inbox; *", "inbox, draft; *, archive"],
     transform: ["1 0 0 1 0 0", "1 0.2 0 1 12 -6.5", "-1 0 0 1 .5 1e2"],
+    projection: ["1 0 0 1 0 0", "1 0.2 0 1 12 -6.5", "1 0 0 0.002 0 1 0 0 0 0 1 0 10 20 0 1"],
+    cuttable: ["Snippet", "Two words", "Snippet; remove_item", "Snippet ; local:set cut true"],
+    search_scopes: ["scope; All, Unread", "scope; all=All, unread=Unread", "scope ; all = All Mail , eq = a=b"],
     web_url: ["https://example.com", "http://example.com/notes/1?a=1"],
     curve: ["spring", "spring 0.4 0.2 delay 0.1", "ease-in 1", "default", "delay 1"], effects: ["fade", "fade bottom", "none"], stagger: ["3", "3 0.08"], matched: ["hero", "hero follow"],
     phases: ["scale 1; scale 1.1 opacity 0.8"], frames: ["0.1 scale 1.3; 0.2 scale 1"], shown: ["open", "tab 2", "tab !2"],
@@ -56,6 +59,9 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     continue_user_activity: ["", "   ", "com.example.view", "com.example.view   ", "view open", "com..example open", " com.example.view open", "com.example.view open "],
     external_events: ["", "   ", ",", ", ,", "inbox, ", ", inbox", "inbox,,draft", ";", "; inbox", "inbox;", "inbox;   ", "inbox; *, ", "inbox; , *", "a; b; c", " inbox", "inbox "],
     transform: ["", "1 0 0 1", "1 0 0 1 0 0 0", "1 0 0 1 nan 0", "1 0 0 1 inf 0", "1 0 0 1 1e309 0", "1 0 0 1 a b"],
+    projection: ["", "1 0 0 1", "1 0 0 1 0 0 0", "1 0 0 1 1E2 0", "1 0 0 1 +4 0", "1 0 0 1 nan 0", "1 0 0 1 1e309 0", " 1 0 0 1 0 0", "1 0 0 1 0\n0"],
+    cuttable: ["", "   ", " Snippet", "Snippet ", "\u00A0Snippet", "Snippet\n", ";", "; remove", "Snippet;", "Snippet;   ", "a; b; c"],
+    search_scopes: ["", "   ", "scope", "scope;", "; All", "two words; All", " scope; All", "scope; All ", "scope; All, ", "scope; =All", "scope; all=", "scope; all=All, all=Everything", "scope; All\n, Unread"],
     web_url: ["", "   ", "/relative", "https://", "http:", "file:///etc/passwd", "javascript:alert(1)", "ftp://example.com/a", " https://example.com ", "not a url"],
     curve: ["wobble", "spring fast", "spring 1 2 3", "spring delay", "spring delay -1"], effects: ["spin", "fade none"], stagger: ["x", "-1", "1 2 3"], matched: ["", "hero leads"],
     phases: ["scale 1", "scale; scale 1", "size 1; size 2"], frames: ["scale 1", "0.1", "-1 scale 2"], shown: [""],
@@ -495,6 +501,154 @@ class NativeVocabularyTest < ActiveSupport::TestCase
     assert_includes table, "| `glass-union` | joins glass views into one shape in a `glass_group`, from iOS 26: a union identifier |"
     assert_includes table, "| `external-events` | routes incoming URLs or Handoff activities to this view's scene: comma-separated event patterns for `preferring`, optionally followed by `;` and comma-separated patterns for `allowing` (defaults to `preferring`) |"
     assert_includes table, "| `accessibility-scroll-action` | runs on assistive scroll gestures (passes `edge` = `top`, `bottom`, `leading`, or `trailing`): an action's name |"
+  end
+
+  test "accessibility-focused, accessibility-default-focus, search-scopes, paste-destination, cuttable and projection are checked by the vocabulary" do
+    assert_nil Vocabulary.problem("accessibility-focused", "a11y_active")
+    assert_nil Vocabulary.problem("accessibility-focused", "a11y_field=mail")
+    assert_nil Vocabulary.problem("accessibility-focused", "a11y_field=a=b")
+    assert Vocabulary.problem("accessibility-focused", "")
+    assert Vocabulary.problem("accessibility-focused", "   ")
+    assert Vocabulary.problem("accessibility-focused", "two words")
+    assert Vocabulary.problem("accessibility-focused", "=mail")
+    assert Vocabulary.problem("accessibility-focused", "a11y_field=")
+    assert Vocabulary.problem("accessibility-focused", " a11y_active")
+
+    assert_nil Vocabulary.problem("accessibility-default-focus", "")
+    assert_nil Vocabulary.problem("accessibility-default-focus", "true")
+    assert_nil Vocabulary.problem("accessibility-default-focus", "false")
+    assert_nil Vocabulary.problem("accessibility-default-focus", "a11y_active")
+    assert_nil Vocabulary.problem("accessibility-default-focus", "a11y_field=mail")
+    assert Vocabulary.problem("accessibility-default-focus", "   ")
+    assert Vocabulary.problem("accessibility-default-focus", "two words")
+    assert Vocabulary.problem("accessibility-default-focus", "a11y_field=")
+
+    assert_nil Vocabulary.problem("search-scopes", "scope; All, Unread")
+    assert_nil Vocabulary.problem("search-scopes", "scope; all=All, unread=Unread")
+    assert_nil Vocabulary.problem("search-scopes", "scope ; all = All Mail , Unread , eq = a=b")
+    assert_nil Vocabulary.problem("search-scopes", "scope; only")
+    [
+      "",
+      "   ",
+      "scope",
+      "scope;",
+      "scope;   ",
+      "; All",
+      "   ; All",
+      "two words; All",
+      "scope\u00A0name; All",
+      " scope; All",
+      "scope; All ",
+      "\u00A0scope; All",
+      "scope; All\u00A0",
+      "scope; All\u2003",
+      "scope; All\n",
+      "scope\n; All",
+      "scope; All\r, Unread",
+      "scope; All\v, Unread",
+      "scope; All\f, Unread",
+      "scope; All\u0085, Unread",
+      "scope; All\u2028, Unread",
+      "scope; All\u2029, Unread",
+      "scope; All; Extra",
+      "scope; , All",
+      "scope; All, ",
+      "scope; All, , Unread",
+      "scope; =All",
+      "scope; all=",
+      "scope;  = ",
+      "scope; \u00A0=All",
+      "scope; all=\u00A0",
+      "scope; all=All, all=Everything",
+      "scope; All, All",
+      "scope; All, All=Everything"
+    ].each do |invalid|
+      assert Vocabulary.problem("search-scopes", invalid), "expected search-scopes to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("paste-destination", "pasted")
+    assert_nil Vocabulary.problem("paste-destination", "local:set pasted true")
+    assert Vocabulary.problem("paste-destination", "")
+    assert Vocabulary.problem("paste-destination", "   ")
+
+    assert_nil Vocabulary.problem("cuttable", "Snippet")
+    assert_nil Vocabulary.problem("cuttable", "Two words")
+    assert_nil Vocabulary.problem("cuttable", "Snippet; remove_item")
+    assert_nil Vocabulary.problem("cuttable", "Snippet ; local:set cut true")
+    [
+      "",
+      "   ",
+      " Snippet",
+      "Snippet ",
+      "\u00A0Snippet",
+      "Snippet\u00A0",
+      "Snippet\u2003",
+      "Snippet\n",
+      "Line1\nLine2",
+      "Line1\rLine2",
+      "Line1\vLine2",
+      "Line1\fLine2",
+      "Line1\u0085Line2",
+      "Line1\u2028Line2",
+      "Line1\u2029Line2",
+      ";",
+      "; remove_item",
+      "   ; remove_item",
+      "\u00A0; remove_item",
+      "Snippet;",
+      "Snippet;   ",
+      "Snippet; \u00A0",
+      "a; b; c"
+    ].each do |invalid|
+      assert Vocabulary.problem("cuttable", invalid), "expected cuttable to reject #{invalid.inspect}"
+    end
+
+    assert_nil Vocabulary.problem("projection", "1 0 0 1 0 0")
+    assert_nil Vocabulary.problem("projection", "1. .5 -0.25 1e0 1.7976931348623157e308 0e9999")
+    assert_nil Vocabulary.problem("projection", "1\t0\t0\t1\t8\t-2")
+    assert_nil Vocabulary.problem("projection", "1 0 0 0.002 0 1 0 -0.001 0 0 1 0 10 20 0 1")
+    [
+      "",
+      "   ",
+      "1 0 0 1",
+      "1 0 0 1 0",
+      "1 0 0 1 0 0 0",
+      "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0",
+      "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0",
+      " 1 0 0 1 0 0",
+      "1 0 0 1 0 0 ",
+      "\u00A01 0 0 1 0 0",
+      "1 0 0 1 0 0\u00A0",
+      "1\u00A00 0 1 0 0",
+      "1 0 0 1 0\n0",
+      "1 0 0 1 0\r0",
+      "1 0 0 1 0\u20280",
+      "1 0 0 1 +4 0",
+      "1 0 0 1 1E2 0",
+      "1 0 0 1 0x1p2 0",
+      "1 0 0 1 1_000 0",
+      "1 0 0 1 1e 0",
+      "1 0 0 1 - 0",
+      "1 0 0 1 . 0",
+      "1 0 0 1 nan 0",
+      "1 0 0 1 inf 0",
+      "1 0 0 1 -inf 0",
+      "1 0 0 1 1e309 0",
+      "1 0 0 1 -1e309 0",
+      "1 0 0 1 1.7976931348623159e308 0",
+      "1 0 0 0 0 1 0 0 0 0 1 0 0 0 nan 1",
+      "1 0 0 0 0 1 0 0 0 0 1 0 0 0 1E2 1"
+    ].each do |invalid|
+      assert Vocabulary.problem("projection", invalid), "expected projection to reject #{invalid.inspect}"
+    end
+
+    table = Vocabulary.table
+    assert_includes table, "| `accessibility-focused` | syncs assistive focus with local state: a local's name, or a local's name and value with `=` between |"
+    assert_includes table, "| `accessibility-default-focus` | sets default assistive focus, from iOS 26 (macOS 26): `true`, `false`, a local's name, or a local's name and value with `=` between, or nothing |"
+    assert_includes table, "| `search-scopes` | shows scope buttons in the search bar: a local's name, `;`, and one or more comma-separated scopes (`Label` or `value=Label`) |"
+    assert_includes table, "| `paste-destination` | accepts pasted text (passes `text`, JSON `items`, and `count`), from iOS 27 (macOS 13): an action's name |"
+    assert_includes table, "| `cuttable` | from iOS 27 (macOS 13): text to cut, optionally followed by `;` and an action's name |"
+    assert_includes table, "| `projection` | six numbers (`a b c d tx ty`) for an affine transform or sixteen numbers (`m11` through `m44`) for a 3D projection matrix |"
   end
 
   test "the table and the Swift hold the same names" do
