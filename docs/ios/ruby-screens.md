@@ -38,8 +38,8 @@ end
 | `stack`, `spacer` | things side by side or one under another |
 | `text`, `date`, `image` | words, a moment, an icon |
 | `button`, `item`, `swipe` | a button, a menu's line, a row's swipe action |
-| `toolbar`, `content_toolbar`, `toolbar_overflow_menu`, `bottom`, `safe_area_bar` (`edge:`, `alignment:`, `spacing:`), `field`, `search_bar` | bar buttons, content toolbar items (iOS 18.4+), navigation bar overflow menu items (iOS 27+), a pinned bar, an edge safe-area bar (`.safeAreaBar` from iOS 26, `.safeAreaInset` before), a text box, a navigation search bar |
-| `tab_view` with `tab`, `tab_sidebar_header`, `tab_sidebar_footer`, `tab_sidebar_bottom_bar`, `tab_bottom_accessory` | the system's tab bar under the whole app, each tab a navigation stack of its own, with optional sidebar chrome (iOS 18+) and bottom accessory (iOS 26+) |
+| `toolbar`, `content_toolbar`, `toolbar_overflow_menu`, `bottom`, `safe_area_bar` (`edge:`, `alignment:`, `spacing:`), `field`, `search_bar` | bar buttons, `tab_view` sidebar content toolbar items (iOS 18.4+; no-op on macOS and non-sidebar contexts), navigation bar overflow menu items (iOS 27+), a pinned bar, an edge safe-area bar (`.safeAreaBar` from iOS 26, `.safeAreaInset` before), a text box, a navigation search bar |
+| `tab_view` with `tab`, `tab_sidebar_header`, `tab_sidebar_footer`, `tab_sidebar_bottom_bar`, `tab_bottom_accessory`, `content_toolbar` | the system's tab bar under the whole app, each tab a navigation stack of its own, with optional sidebar chrome (iOS 18+, adapting to a sidebar when configured), sidebar content toolbar (iOS 18.4+; no-op on macOS and non-sidebar contexts), and bottom accessory (iOS 26+) |
 | `more` | the next page of a long list |
 | `toggle`, `slider`, `stepper`, `picker`, `date_picker`, `color_picker` | controls |
 | `progress`, `gauge`, `labeled`, `divider` | how far, how full, words with an icon, a line |

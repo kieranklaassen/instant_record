@@ -431,8 +431,28 @@ final class SplitTokens: ObservableObject {
         var id: ObjectIdentifier { ObjectIdentifier(self) }
 
         func record(_ routes: [Route], on host: AppHost, opening: Bool = true) {
+            let previous = self.routes
             self.routes = routes
-            host.visited(routes, in: id, opening: opening)
+            guard opening else {
+                host.visited(routes, in: id, opening: false)
+                return
+            }
+            if routes.count == previous.count + 1, Array(routes.dropLast()) == previous, let pushed = routes.last {
+                host.visited(routes, in: id, openingRoute: pushed.isScreen ? pushed : nil)
+            } else if !routes.isEmpty,
+                      routes.count == previous.count,
+                      Array(routes.dropLast()) == Array(previous.dropLast()),
+                      let replaced = routes.last,
+                      replaced != previous.last {
+                host.visited(routes, in: id, openingRoute: replaced.isScreen ? replaced : nil)
+            } else {
+                host.visited(routes, in: id, opening: false)
+            }
+        }
+
+        func record(_ routes: [Route], on host: AppHost, openingRoute: Route?) {
+            self.routes = routes
+            host.visited(routes, in: id, openingRoute: openingRoute)
         }
 
         func clear(from host: AppHost) {
@@ -605,8 +625,19 @@ struct SplitNavigation: View {
                 detailPath.append(target)
             },
             sheet: outerOpens.sheet ?? { host.sheet = $0 },
-            replace: outerOpens.replace,
-            canReplace: outerOpens.canReplace
+            replace: { target in
+                if !detailPath.isEmpty {
+                    guard detailPath[detailPath.count - 1] != target else { return }
+                    compactColumn = .detail
+                    detailPath[detailPath.count - 1] = target
+                    tokens.detail.record(detailPath, on: host, openingRoute: target.isScreen ? target : nil)
+                } else if let replace = outerOpens.replace, outerOpens.canReplace?() ?? true {
+                    replace(target)
+                }
+            },
+            canReplace: {
+                !detailPath.isEmpty || (outerOpens.replace != nil && (outerOpens.canReplace?() ?? true))
+            }
         )
     }
 

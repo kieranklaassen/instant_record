@@ -78,8 +78,17 @@ public final class AppHost: ObservableObject {
     /// The screens pushed over the first one.
     @Published public var path: [Route] = [] {
         didSet {
-            // A screen pushed over the others is told it opened, before it is drawn.
-            if path.count == oldValue.count + 1, Array(path.dropLast()) == oldValue, let opened = path.last { tellOpened(opened) }
+            // A screen pushed over the others, or put in the top screen's place,
+            // is told it opened before it is drawn.
+            if path.count == oldValue.count + 1, Array(path.dropLast()) == oldValue, let opened = path.last {
+                tellOpened(opened)
+            } else if !path.isEmpty,
+                      path.count == oldValue.count,
+                      Array(path.dropLast()) == Array(oldValue.dropLast()),
+                      let replaced = path.last,
+                      replaced != oldValue.last {
+                tellOpened(replaced)
+            }
             show()
         }
     }

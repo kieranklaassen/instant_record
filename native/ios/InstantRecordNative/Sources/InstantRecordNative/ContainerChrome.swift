@@ -72,6 +72,16 @@ struct SafeAreaBarSpec: Equatable, Sendable {
     let placement: Placement
     let spacing: CGFloat?
 
+    nonisolated var horizontalAlignment: HorizontalAlignment {
+        guard case let .vertical(_, alignment) = placement else { return .center }
+        return alignment
+    }
+
+    nonisolated var verticalAlignment: VerticalAlignment {
+        guard case let .horizontal(_, alignment) = placement else { return .center }
+        return alignment
+    }
+
     nonisolated static func isHorizontalEdge(_ rawEdge: String) -> Bool {
         switch rawEdge.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "leading", "trailing": true
@@ -137,6 +147,7 @@ struct SafeAreaBarBuckets: Equatable, Sendable {
     var trailing: [Entry] = []
 
     nonisolated static func partition(_ bars: [Node]) -> SafeAreaBarBuckets {
+        guard !bars.isEmpty else { return SafeAreaBarBuckets() }
         var buckets = SafeAreaBarBuckets()
         for bar in bars where !bar.children.isEmpty {
             let spec = SafeAreaBarSpec.parse(
@@ -162,10 +173,47 @@ struct SafeAreaBarBuckets: Equatable, Sendable {
 
 /// Attaches `safe-area-bar` children across four fixed edge buckets using
 /// `.safeAreaBar` on iOS 26+ / macOS 26+ and `.safeAreaInset` on earlier
-/// releases, preserving page structural identity across bar changes.
+/// releases, preserving page structural identity across bar changes while
+/// honoring each bar's own alignment and spacing when multiple bars share an edge.
 struct SafeAreaBarsModifier: ViewModifier {
+    nonisolated static let defaultStackedSpacing: CGFloat = 8
+
     let bars: [Node]
     let context: RenderContext
+
+    nonisolated static func edgeSpacing(for entries: [SafeAreaBarBuckets.Entry], edge: VerticalEdge) -> CGFloat? {
+        guard !entries.isEmpty else { return 0 }
+        return edge == .top ? entries.last?.spec.spacing : entries.first?.spec.spacing
+    }
+
+    nonisolated static func edgeSpacing(for entries: [SafeAreaBarBuckets.Entry], edge: HorizontalEdge) -> CGFloat? {
+        guard !entries.isEmpty else { return 0 }
+        return edge == .leading ? entries.last?.spec.spacing : entries.first?.spec.spacing
+    }
+
+    nonisolated static func interBarPadding(at index: Int, in entries: [SafeAreaBarBuckets.Entry], edge: VerticalEdge) -> (edge: Edge.Set, amount: CGFloat) {
+        guard entries.count > 1, entries.indices.contains(index) else { return ([], 0) }
+        switch edge {
+        case .bottom:
+            guard index > 0 else { return ([], 0) }
+            return (.top, entries[index].spec.spacing ?? defaultStackedSpacing)
+        case .top:
+            guard index < entries.count - 1 else { return ([], 0) }
+            return (.bottom, entries[index].spec.spacing ?? defaultStackedSpacing)
+        }
+    }
+
+    nonisolated static func interBarPadding(at index: Int, in entries: [SafeAreaBarBuckets.Entry], edge: HorizontalEdge) -> (edge: Edge.Set, amount: CGFloat) {
+        guard entries.count > 1, entries.indices.contains(index) else { return ([], 0) }
+        switch edge {
+        case .trailing:
+            guard index > 0 else { return ([], 0) }
+            return (.leading, entries[index].spec.spacing ?? defaultStackedSpacing)
+        case .leading:
+            guard index < entries.count - 1 else { return ([], 0) }
+            return (.trailing, entries[index].spec.spacing ?? defaultStackedSpacing)
+        }
+    }
 
     func body(content: Content) -> some View {
         let buckets = SafeAreaBarBuckets.partition(bars)
@@ -177,27 +225,42 @@ struct SafeAreaBarsModifier: ViewModifier {
     }
 }
 
+private struct IndexedSafeAreaBar: Identifiable {
+    let id: String
+    let index: Int
+    let entry: SafeAreaBarBuckets.Entry
+
+    static func list(_ entries: [SafeAreaBarBuckets.Entry]) -> [IndexedSafeAreaBar] {
+        let keyed = Node.keyed(entries.map(\.node))
+        return entries.indices.map { index in
+            IndexedSafeAreaBar(id: keyed[index].id, index: index, entry: entries[index])
+        }
+    }
+}
+
 private struct VerticalSafeAreaBarEdgeModifier: ViewModifier {
     let edge: VerticalEdge
     let entries: [SafeAreaBarBuckets.Entry]
     let context: RenderContext
 
     private var alignment: HorizontalAlignment {
-        guard case let .vertical(_, alignment)? = entries.first?.spec.placement else { return .center }
-        return alignment
+        entries.count == 1 ? (entries.first?.spec.horizontalAlignment ?? .center) : .center
     }
 
     private var spacing: CGFloat? {
-        entries.isEmpty ? 0 : entries[0].spec.spacing
+        SafeAreaBarsModifier.edgeSpacing(for: entries, edge: edge)
     }
 
     @ViewBuilder private var barContent: some View {
         if entries.count == 1, let only = entries.first {
             NodeBodyView(node: only.node, context: context)
         } else if !entries.isEmpty {
-            VStack(alignment: alignment, spacing: spacing) {
-                ForEach(Node.keyed(entries.map(\.node))) { keyed in
-                    NodeBodyView(node: keyed.node, context: context)
+            VStack(alignment: .center, spacing: 0) {
+                ForEach(IndexedSafeAreaBar.list(entries)) { item in
+                    let padding = SafeAreaBarsModifier.interBarPadding(at: item.index, in: entries, edge: edge)
+                    NodeBodyView(node: item.entry.node, context: context)
+                        .frame(maxWidth: .infinity, alignment: Alignment(horizontal: item.entry.spec.horizontalAlignment, vertical: .center))
+                        .padding(padding.edge, padding.amount)
                 }
             }
         }
@@ -222,21 +285,23 @@ private struct HorizontalSafeAreaBarEdgeModifier: ViewModifier {
     let context: RenderContext
 
     private var alignment: VerticalAlignment {
-        guard case let .horizontal(_, alignment)? = entries.first?.spec.placement else { return .center }
-        return alignment
+        entries.count == 1 ? (entries.first?.spec.verticalAlignment ?? .center) : .center
     }
 
     private var spacing: CGFloat? {
-        entries.isEmpty ? 0 : entries[0].spec.spacing
+        SafeAreaBarsModifier.edgeSpacing(for: entries, edge: edge)
     }
 
     @ViewBuilder private var barContent: some View {
         if entries.count == 1, let only = entries.first {
             NodeBodyView(node: only.node, context: context)
         } else if !entries.isEmpty {
-            HStack(alignment: alignment, spacing: spacing) {
-                ForEach(Node.keyed(entries.map(\.node))) { keyed in
-                    NodeBodyView(node: keyed.node, context: context)
+            HStack(alignment: .center, spacing: 0) {
+                ForEach(IndexedSafeAreaBar.list(entries)) { item in
+                    let padding = SafeAreaBarsModifier.interBarPadding(at: item.index, in: entries, edge: edge)
+                    NodeBodyView(node: item.entry.node, context: context)
+                        .frame(maxHeight: .infinity, alignment: Alignment(horizontal: .center, vertical: item.entry.spec.verticalAlignment))
+                        .padding(padding.edge, padding.amount)
                 }
             }
         }
