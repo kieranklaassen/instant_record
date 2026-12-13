@@ -6,7 +6,26 @@ import Foundation
 /// what it has and closes is asked again a second later. One that holds the
 /// connection delivers as it goes. Only a failed request waits longer: five
 /// seconds, then twice that, up to a minute.
-final class StreamClient {
+///
+/// Concurrency invariant: all stored properties except `task` are immutable and
+/// `Sendable`; `task` is read and mutated exclusively under `lock`.
+final class StreamClient: @unchecked Sendable {
+    /// Maximum normalized byte length of a single SSE frame (including its
+    /// terminating `\n\n`). Each sync event carries one JSON record change or
+    /// reset payload (binary files sync out-of-band), so 4 MiB leaves ample
+    /// headroom for large text records while preventing malformed, stalled, or
+    /// oversized frames from exhausting device memory.
+    static let defaultMaxFrameBytes = 4 * 1024 * 1024
+
+    /// Maximum backing allocation retained by `FrameDecoder` across frames.
+    /// After emitting a frame whose buffer grew beyond this limit, the buffer
+    /// releases its storage so occasional large events do not pin memory.
+    static let retainedBufferCapacityLimit = 16 * 1024
+
+    enum StreamError: Error, Equatable, Sendable {
+        case frameTooLarge(limit: Int)
+    }
+
     // Mirrors TransportFileHTTPClient: Transport.prepare may run on background
     // queues, so we pass Transport across tasks without holding a lock across
     // the caller-supplied prepare closure.
@@ -26,6 +45,7 @@ final class StreamClient {
     private let address: @Sendable () async -> (address: String, store: AppHost.Store)?
     private let feed: @Sendable (String, AppHost.Store) async -> Void
     private let session: URLSession
+    private let maxFrameBytes: Int
     private let sleep: @Sendable (UInt64) async throws -> Void
     private let lock = NSLock()
     private var task: Task<Void, Never>?
@@ -35,17 +55,20 @@ final class StreamClient {
     /// follow. `feed` takes one event's text and that same database, so an
     /// event that arrives after the app has moved to another is not given to it.
     /// When a custom `session` is supplied (for tests), `StreamClient` owns it
-    /// and invalidates it on `deinit`.
+    /// and invalidates it on `deinit`. Non-positive `maxFrameBytes` values fall
+    /// back to `defaultMaxFrameBytes`.
     init(
         transport: Transport,
         address: @escaping @Sendable () async -> (address: String, store: AppHost.Store)?,
         feed: @escaping @Sendable (String, AppHost.Store) async -> Void,
         session: URLSession? = nil,
+        maxFrameBytes: Int = StreamClient.defaultMaxFrameBytes,
         sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
     ) {
         self.requests = RequestBuilder(transport)
         self.address = address
         self.feed = feed
+        self.maxFrameBytes = maxFrameBytes > 0 ? maxFrameBytes : Self.defaultMaxFrameBytes
         self.sleep = sleep
         if let session {
             self.session = session
@@ -65,12 +88,13 @@ final class StreamClient {
     func start() {
         lock.withLock {
             guard task == nil else { return }
-            task = Task { [requests, address, feed, session, sleep] in
+            task = Task { [requests, address, feed, session, maxFrameBytes, sleep] in
                 await Self.follow(
                     requests: requests,
                     address: address,
                     feed: feed,
                     session: session,
+                    maxFrameBytes: maxFrameBytes,
                     sleep: sleep
                 )
             }
@@ -98,6 +122,7 @@ final class StreamClient {
         address: @Sendable () async -> (address: String, store: AppHost.Store)?,
         feed: @Sendable (String, AppHost.Store) async -> Void,
         session: URLSession,
+        maxFrameBytes: Int,
         sleep: @Sendable (UInt64) async throws -> Void
     ) async {
         var wait: UInt64 = 5
@@ -118,16 +143,17 @@ final class StreamClient {
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                     throw URLError(.badServerResponse)
                 }
-                wait = 5
-                var decoder = FrameDecoder()
+                var decoder = FrameDecoder(maxFrameBytes: maxFrameBytes)
                 for try await byte in bytes {
                     if Task.isCancelled { return }
-                    if let event = decoder.append(byte) {
+                    if let event = try decoder.append(byte) {
+                        wait = 5
                         await feed(event, store)
                         if Task.isCancelled { return }
                     }
                 }
                 if Task.isCancelled { return }
+                wait = 5
                 try await sleep(1_000_000_000)
             } catch is CancellationError {
                 return
@@ -143,37 +169,109 @@ final class StreamClient {
         }
     }
 
-    /// Normalizes SSE line endings (`\r\n`, `\r`, `\n`) to `\n` and emits each
-    /// non-empty event once its blank-line delimiter arrives. Trailing bytes
-    /// without a closing blank line are dropped when the stream ends.
-    private struct FrameDecoder {
+    /// Normalizes SSE line endings (`\r\n`, `\r`, `\n`), strips at most one
+    /// leading UTF-8 BOM at the start of the stream per the EventSource spec,
+    /// and emits each non-empty event once its blank-line delimiter arrives.
+    ///
+    /// Enforces `maxFrameBytes` on the normalized frame buffer so malformed,
+    /// stalled, or oversized frames throw `StreamError.frameTooLarge` instead
+    /// of growing unboundedly, and releases excess backing storage after frames
+    /// whose buffer exceeded `retainedCapacityLimit`. Trailing bytes without a
+    /// closing blank line are dropped when the stream ends.
+    struct FrameDecoder: Sendable {
+        private enum BOMState: Sendable {
+            case start
+            case matchedEF
+            case matchedEFBB
+            case done
+        }
+
+        let maxFrameBytes: Int
+        let retainedCapacityLimit: Int
         private var buffer: [UInt8] = []
         private var sawCR = false
+        private var bomState: BOMState = .start
 
-        mutating func append(_ byte: UInt8) -> String? {
+        init(
+            maxFrameBytes: Int = StreamClient.defaultMaxFrameBytes,
+            retainedCapacityLimit: Int = StreamClient.retainedBufferCapacityLimit
+        ) {
+            self.maxFrameBytes = maxFrameBytes > 0 ? maxFrameBytes : StreamClient.defaultMaxFrameBytes
+            self.retainedCapacityLimit = max(0, retainedCapacityLimit)
+        }
+
+        var bufferCapacity: Int {
+            buffer.capacity
+        }
+
+        mutating func append(_ byte: UInt8) throws -> String? {
+            switch bomState {
+            case .done:
+                return try appendByte(byte)
+            case .start:
+                if byte == 0xEF {
+                    bomState = .matchedEF
+                    return nil
+                }
+                bomState = .done
+                return try appendByte(byte)
+            case .matchedEF:
+                if byte == 0xBB {
+                    bomState = .matchedEFBB
+                    return nil
+                }
+                bomState = .done
+                _ = try appendByte(0xEF)
+                return try appendByte(byte)
+            case .matchedEFBB:
+                bomState = .done
+                if byte == 0xBF {
+                    return nil
+                }
+                _ = try appendByte(0xEF)
+                _ = try appendByte(0xBB)
+                return try appendByte(byte)
+            }
+        }
+
+        private mutating func appendByte(_ byte: UInt8) throws -> String? {
             if byte == 10 {
                 if sawCR {
                     sawCR = false
                     return nil
                 }
-                return appendNewline()
+                return try appendNewline()
             }
             if byte == 13 {
                 sawCR = true
-                return appendNewline()
+                return try appendNewline()
             }
             sawCR = false
-            buffer.append(byte)
+            try appendBounded(byte)
             return nil
         }
 
-        private mutating func appendNewline() -> String? {
+        private mutating func appendNewline() throws -> String? {
             guard !buffer.isEmpty else { return nil }
-            buffer.append(10)
+            try appendBounded(10)
             guard buffer.count >= 2, buffer[buffer.count - 2] == 10 else { return nil }
             let frame = String(decoding: buffer, as: UTF8.self)
-            buffer.removeAll(keepingCapacity: true)
+            let keepCapacity = buffer.capacity <= retainedCapacityLimit
+            buffer.removeAll(keepingCapacity: keepCapacity)
             return frame
+        }
+
+        private mutating func appendBounded(_ byte: UInt8) throws {
+            guard buffer.count < maxFrameBytes else {
+                resetReleasingStorage()
+                throw StreamError.frameTooLarge(limit: maxFrameBytes)
+            }
+            buffer.append(byte)
+        }
+
+        private mutating func resetReleasingStorage() {
+            buffer.removeAll(keepingCapacity: false)
+            sawCR = false
         }
     }
 }

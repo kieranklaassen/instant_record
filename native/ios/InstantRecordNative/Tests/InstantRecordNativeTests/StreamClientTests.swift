@@ -729,10 +729,6 @@ final class StreamClientTests: XCTestCase {
     }
 
     func testConcurrentStartAndStopCallsAreThreadSafe() async {
-        final class Box: @unchecked Sendable {
-            let client: StreamClient
-            init(_ client: StreamClient) { self.client = client }
-        }
         let client = StreamClient(
             transport: Transport(),
             address: { nil },
@@ -740,16 +736,15 @@ final class StreamClientTests: XCTestCase {
             session: makeSession(),
             sleep: { _ in try await Self.waitForCancellation() }
         )
-        let box = Box(client)
         defer { client.stop() }
 
         await withTaskGroup(of: Void.self) { group in
             for i in 0..<40 {
                 group.addTask {
                     if i.isMultiple(of: 2) {
-                        box.client.start()
+                        client.start()
                     } else {
-                        box.client.stop()
+                        client.stop()
                     }
                 }
             }
@@ -757,7 +752,404 @@ final class StreamClientTests: XCTestCase {
         client.stop()
     }
 
+    func testStripsSingleLeadingUTF8BOMOnLiveStream() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/bom-live.sqlite3", endpoint: "http://\(host)/instant_record")
+        let delivered = Locked<[String]>([])
+        let done = expectation(description: "BOM-prefixed stream delivered")
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            stub.sendResponse(statusCode: 200)
+            stub.send("\u{FEFF}id: 1\ndata: {\"ok\":true}\n\n\u{FEFF}id: 2\ndata: {\"keep\":true}\n\n")
+            stub.finish()
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+            },
+            session: makeSession(),
+            sleep: { _ in
+                done.fulfill()
+                try await Self.waitForCancellation()
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [done], timeout: 5)
+        client.stop()
+
+        XCTAssertEqual(
+            [
+                "id: 1\ndata: {\"ok\":true}\n\n",
+                "\u{FEFF}id: 2\ndata: {\"keep\":true}\n\n",
+            ],
+            delivered.current
+        )
+    }
+
+    func testFrameDecoderEnforcesMaxFrameBytesAndReleasesStorageOnOverflow() throws {
+        // Exact limit: "data: 01234567\n\n" is 16 normalized bytes.
+        var exactDecoder = StreamClient.FrameDecoder(maxFrameBytes: 16)
+        let exactLF = Array("data: 01234567\n\n".utf8)
+        XCTAssertEqual(16, exactLF.count)
+        XCTAssertEqual(["data: 01234567\n\n"], try decodeAll(exactLF, with: &exactDecoder))
+
+        // CRLF normalizes to 16 bytes even though wire length is 18 bytes.
+        let exactCRLF = Array("data: 01234567\r\n\r\n".utf8)
+        XCTAssertEqual(["data: 01234567\n\n"], try decodeAll(exactCRLF, with: &exactDecoder))
+
+        // Leading/inter-frame empty lines do not consume budget or grow capacity.
+        var blankDecoder = StreamClient.FrameDecoder(maxFrameBytes: 16)
+        let leadingBlanks = Array(repeating: UInt8(10), count: 64) + Array("\r\n\r\n\r\r".utf8)
+        XCTAssertEqual([], try decodeAll(leadingBlanks, with: &blankDecoder))
+        XCTAssertEqual(0, blankDecoder.bufferCapacity)
+        XCTAssertEqual(["data: 01234567\n\n"], try decodeAll(exactLF, with: &blankDecoder))
+
+        // One byte over on the closing newline fails cleanly and releases storage.
+        var newlineOverflow = StreamClient.FrameDecoder(maxFrameBytes: 16)
+        let overByNewline = Array("data: 012345678\n\n".utf8)
+        XCTAssertThrowsError(try decodeAll(overByNewline, with: &newlineOverflow)) { error in
+            XCTAssertEqual(error as? StreamClient.StreamError, .frameTooLarge(limit: 16))
+        }
+        XCTAssertEqual(0, newlineOverflow.bufferCapacity)
+
+        // One byte over on a payload byte (stalled/unterminated frame) fails immediately.
+        var payloadOverflow = StreamClient.FrameDecoder(maxFrameBytes: 16)
+        let stalled = Array(repeating: UInt8(ascii: "x"), count: 17)
+        XCTAssertThrowsError(try decodeAll(stalled, with: &payloadOverflow)) { error in
+            XCTAssertEqual(error as? StreamClient.StreamError, .frameTooLarge(limit: 16))
+        }
+        XCTAssertEqual(0, payloadOverflow.bufferCapacity)
+
+        // Non-positive limits fall back safely to defaultMaxFrameBytes.
+        XCTAssertEqual(StreamClient.defaultMaxFrameBytes, StreamClient.FrameDecoder(maxFrameBytes: 0).maxFrameBytes)
+        XCTAssertEqual(StreamClient.defaultMaxFrameBytes, StreamClient.FrameDecoder(maxFrameBytes: -128).maxFrameBytes)
+        XCTAssertEqual(0, StreamClient.FrameDecoder(retainedCapacityLimit: -1).retainedCapacityLimit)
+    }
+
+    func testFrameDecoderShrinksBackingCapacityAfterOversizedNormalFrame() throws {
+        var decoder = StreamClient.FrameDecoder(
+            maxFrameBytes: 64 * 1024,
+            retainedCapacityLimit: StreamClient.retainedBufferCapacityLimit
+        )
+
+        // A small frame retains its modest backing capacity for reuse.
+        let small = Array("id: 1\ndata: {\"ok\":true}\n\n".utf8)
+        XCTAssertEqual(["id: 1\ndata: {\"ok\":true}\n\n"], try decodeAll(small, with: &decoder))
+        let smallCapacity = decoder.bufferCapacity
+        XCTAssertGreaterThan(smallCapacity, 0)
+        XCTAssertLessThanOrEqual(smallCapacity, StreamClient.retainedBufferCapacityLimit)
+
+        // A large valid frame (> 16 KiB) emits cleanly and releases its excess allocation.
+        let largePayload = String(repeating: "a", count: 32 * 1024)
+        let largeFrame = "id: 2\ndata: \(largePayload)\n\n"
+        XCTAssertEqual([largeFrame], try decodeAll(Array(largeFrame.utf8), with: &decoder))
+        XCTAssertEqual(0, decoder.bufferCapacity, "backing storage exceeding retainedBufferCapacityLimit must be released")
+
+        // A subsequent small frame re-allocates only a modest buffer.
+        XCTAssertEqual(["id: 1\ndata: {\"ok\":true}\n\n"], try decodeAll(small, with: &decoder))
+        XCTAssertLessThanOrEqual(decoder.bufferCapacity, StreamClient.retainedBufferCapacityLimit)
+    }
+
+    func testFrameDecoderStripsSingleLeadingUTF8BOMAndPreservesNonBOMSequences() throws {
+        let bom: [UInt8] = [0xEF, 0xBB, 0xBF]
+
+        // Leading BOM is stripped and does not count against maxFrameBytes.
+        let body = "id: 1\ndata: {}\n\n"
+        var bomDecoder = StreamClient.FrameDecoder(maxFrameBytes: body.utf8.count)
+        XCTAssertEqual([body], try decodeAll(bom + Array(body.utf8), with: &bomDecoder))
+
+        // Only one leading BOM is stripped; a second BOM and a BOM on frame 2 are preserved.
+        var doubleBOMDecoder = StreamClient.FrameDecoder()
+        let secondFrame = "\u{FEFF}id: 2\ndata: {}\n\n"
+        let doubleBOMStream = bom + bom + Array(body.utf8) + Array(secondFrame.utf8)
+        XCTAssertEqual(
+            ["\u{FEFF}" + body, secondFrame],
+            try decodeAll(doubleBOMStream, with: &doubleBOMDecoder)
+        )
+
+        // A BOM after a leading blank line is not at byte 0 and must be preserved.
+        var afterBlankDecoder = StreamClient.FrameDecoder()
+        XCTAssertEqual(
+            ["\u{FEFF}" + body],
+            try decodeAll(Array("\n".utf8) + bom + Array(body.utf8), with: &afterBlankDecoder)
+        )
+
+        // Non-BOM UTF-8 starting with 0xEF (U+FFFD = EF BF BD) and 0xEF 0xBB (U+FEFE = EF BB BE) stay intact.
+        var nonBOM1 = StreamClient.FrameDecoder()
+        let replacementCharFrame = "\u{FFFD}\n\n"
+        XCTAssertEqual([replacementCharFrame], try decodeAll(Array(replacementCharFrame.utf8), with: &nonBOM1))
+
+        var nonBOM2 = StreamClient.FrameDecoder()
+        let fefeFrame = "\u{FEFE}\r\n\r\n"
+        XCTAssertEqual(["\u{FEFE}\n\n"], try decodeAll(Array(fefeFrame.utf8), with: &nonBOM2))
+
+        // Partial BOM prefix followed immediately by CRLF preserves prefix and normalizes CRLF.
+        var partialCRLF = StreamClient.FrameDecoder()
+        let partialBytes: [UInt8] = [0xEF, 0xBB, 0x0D, 0x0A, 0x0D, 0x0A]
+        let expectedPartial = String(decoding: [0xEF, 0xBB, 0x0A, 0x0A], as: UTF8.self)
+        XCTAssertEqual([expectedPartial], try decodeAll(partialBytes, with: &partialCRLF))
+
+        // Non-BOM prefix still respects maxFrameBytes when flushed.
+        var tinyDecoder = StreamClient.FrameDecoder(maxFrameBytes: 2)
+        XCTAssertThrowsError(try decodeAll([0xEF, 0xBB, 0xBE], with: &tinyDecoder)) { error in
+            XCTAssertEqual(error as? StreamClient.StreamError, .frameTooLarge(limit: 2))
+        }
+        XCTAssertEqual(0, tinyDecoder.bufferCapacity)
+    }
+
+    func testOversizedFrameCancelsStreamBacksOffExponentiallyAndRecoversOnReconnect() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/oversized.sqlite3", endpoint: "http://\(host)/instant_record")
+        let attempts = Locked(0)
+        let sleeps = Locked<[UInt64]>([])
+        let delivered = Locked<[String]>([])
+        let firstCancelled = expectation(description: "first oversized stream cancelled")
+        let secondCancelled = expectation(description: "second oversized stream cancelled")
+        let recovered = expectation(description: "recovered after reconnect with valid event")
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            let attempt = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            stub.sendResponse(statusCode: 200)
+            switch attempt {
+            case 1:
+                stub.whenStopped { firstCancelled.fulfill() }
+                // Exceeds maxFrameBytes (64) without closing the stream.
+                stub.send("id: 1\ndata: \(String(repeating: "x", count: 80))\n\n")
+            case 2:
+                stub.whenStopped { secondCancelled.fulfill() }
+                // Stalled frame missing blank-line delimiter also trips the bound.
+                stub.send("id: 2\ndata: \(String(repeating: "y", count: 80))")
+            default:
+                // Valid BOM-prefixed event after reconnect must deliver cleanly.
+                stub.send("\u{FEFF}id: 3\ndata: {\"ok\":true}\n\n")
+                stub.finish()
+            }
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+            },
+            session: makeSession(),
+            maxFrameBytes: 64,
+            sleep: { nanoseconds in
+                let count = sleeps.withLock { list -> Int in
+                    list.append(nanoseconds)
+                    return list.count
+                }
+                if count >= 3 {
+                    recovered.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [firstCancelled, secondCancelled, recovered], timeout: 5)
+        client.stop()
+
+        XCTAssertEqual(["id: 3\ndata: {\"ok\":true}\n\n"], delivered.current)
+        XCTAssertEqual(
+            [5 * Self.second, 10 * Self.second, 1 * Self.second],
+            sleeps.current,
+            "repeated oversized frames must back off exponentially, then return to 1s after clean recovery"
+        )
+    }
+
+    func testValidEventFollowedByOversizedFrameDeliversOnlyValidEventAndReconnects() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/partial-oversized.sqlite3", endpoint: "http://\(host)/instant_record")
+        let attempts = Locked(0)
+        let sleeps = Locked<[UInt64]>([])
+        let delivered = Locked<[String]>([])
+        let done = expectation(description: "reconnected after mid-stream oversized frame")
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            let attempt = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            stub.sendResponse(statusCode: 200)
+            if attempt == 1 {
+                stub.send("id: 1\ndata: {\"n\":1}\n\nid: 2\ndata: \(String(repeating: "z", count: 80))\n\n")
+            } else {
+                stub.send("id: 3\ndata: {\"n\":3}\n\n")
+                stub.finish()
+            }
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+            },
+            session: makeSession(),
+            maxFrameBytes: 64,
+            sleep: { nanoseconds in
+                let count = sleeps.withLock { list -> Int in
+                    list.append(nanoseconds)
+                    return list.count
+                }
+                if count >= 2 {
+                    done.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [done], timeout: 5)
+        client.stop()
+
+        XCTAssertEqual(
+            [
+                "id: 1\ndata: {\"n\":1}\n\n",
+                "id: 3\ndata: {\"n\":3}\n\n",
+            ],
+            delivered.current
+        )
+        XCTAssertEqual([5 * Self.second, 1 * Self.second], sleeps.current)
+    }
+
+    func testCleanEmptyEOFResetsBackoffForSubsequentFailure() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/clean-eof-reset.sqlite3", endpoint: "http://\(host)/instant_record")
+        let attempts = Locked(0)
+        let sleeps = Locked<[UInt64]>([])
+        let done = expectation(description: "clean empty EOF reset backoff")
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            let attempt = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            switch attempt {
+            case 1, 2:
+                stub.fail(URLError(.cannotConnectToHost))
+            case 3:
+                // Clean 200 EOF with zero frames resets backoff and sleeps 1s.
+                stub.sendResponse(statusCode: 200)
+                stub.finish()
+            default:
+                stub.fail(URLError(.cannotConnectToHost))
+            }
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { _, _ in XCTFail("no frames should be fed") },
+            session: makeSession(),
+            sleep: { nanoseconds in
+                let count = sleeps.withLock { list -> Int in
+                    list.append(nanoseconds)
+                    return list.count
+                }
+                if count >= 4 {
+                    done.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [done], timeout: 5)
+        client.stop()
+
+        XCTAssertEqual(
+            [5 * Self.second, 10 * Self.second, 1 * Self.second, 5 * Self.second],
+            sleeps.current
+        )
+    }
+
+    func testRestartImmediatelyAfterStopCancelsFirstStreamAndDeliversSecondStream() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/restart.sqlite3", endpoint: "http://\(host)/instant_record")
+        let attempts = Locked(0)
+        let firstStub = Locked<StreamStubHandle?>(nil)
+        let delivered = Locked<[String]>([])
+        let firstEvent = expectation(description: "first stream delivered")
+        let firstCancelled = expectation(description: "first stream cancelled")
+        let secondEvent = expectation(description: "second stream delivered")
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            let attempt = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            stub.sendResponse(statusCode: 200)
+            if attempt == 1 {
+                firstStub.withLock { $0 = stub }
+                stub.whenStopped { firstCancelled.fulfill() }
+                stub.send("id: 1\ndata: {\"stream\":1}\n\n")
+            } else {
+                stub.send("id: 2\ndata: {\"stream\":2}\n\n")
+                stub.finish()
+            }
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+                if event.contains("\"stream\":1") { firstEvent.fulfill() }
+                if event.contains("\"stream\":2") { secondEvent.fulfill() }
+            },
+            session: makeSession(),
+            sleep: { _ in try await Self.waitForCancellation() }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [firstEvent], timeout: 5)
+
+        client.stop()
+        client.start()
+
+        await fulfillment(of: [firstCancelled, secondEvent], timeout: 5)
+        firstStub.current?.send("id: 99\ndata: {\"stale\":true}\n\n")
+        firstStub.current?.finish()
+        client.stop()
+
+        XCTAssertEqual(
+            [
+                "id: 1\ndata: {\"stream\":1}\n\n",
+                "id: 2\ndata: {\"stream\":2}\n\n",
+            ],
+            delivered.current
+        )
+    }
+
     // MARK: - Helpers
+
+    private func decodeAll(_ bytes: [UInt8], with decoder: inout StreamClient.FrameDecoder) throws -> [String] {
+        try bytes.compactMap { try decoder.append($0) }
+    }
 
     private func uniqueHost() -> String {
         "stream-\(UUID().uuidString.lowercased()).example"
