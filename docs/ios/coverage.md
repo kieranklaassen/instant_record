@@ -6,8 +6,8 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 71 | 364 | 15 | from Ruby or a page now |
-| view | 7 | 18 | 31 | write it in SwiftUI and register the view |
+| covered | 72 | 365 | 15 | from Ruby or a page now |
+| view | 6 | 17 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
@@ -84,6 +84,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `Slider` | `slider` |
 | `Spacer` | `spacer` |
 | `Stepper` | `stepper` |
+| `Table` | `data_table`, `table_column`, `table_line` |
 | `TabView` | `pages`, `tab_view` |
 | `Text` | `text` |
 | `TextEditor` | `text_editor` |
@@ -96,10 +97,6 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `ZStack` | `layers` |
 
 ### Views: view
-
-| | Why |
-|---|---|
-| `Table` | data_table draws a Grid, which does not sort or select |
 
 `GeometryReader`, `InsettableShape`, `RoundedRectangularShape`, `Shape`, `UIViewControllerRepresentable`, `UIViewRepresentable`
 
@@ -125,6 +122,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `accessibilityActivationPoint` | `styled accessibility-activation-point` |
 | `accessibilityAddTraits` | `styled heading`, `styled tap` |
 | `accessibilityAdjustableAction` | `star_rating` |
+| `accessibilityChartDescriptor` | `chart` |
 | `accessibilityChildren` | `accessibility_children` |
 | `accessibilityCustomContent` | `styled custom-content` |
 | `accessibilityDefaultFocus` | `styled accessibility-default-focus` |
@@ -492,7 +490,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `environment` | `styled scheme` sets the colour scheme, and nothing else can be set from Ruby |
 | `scrollInputBehavior` | every ScrollInputKind is watchOS- or visionOS-only |
 
-`accessibilityChartDescriptor`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `layerEffect`, `onDragSessionUpdated`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `textRenderer`
+`asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `layerEffect`, `onDragSessionUpdated`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `textRenderer`
 
 ### Modifiers: internal
 

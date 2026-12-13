@@ -79,7 +79,9 @@ module InstantRecord
       def canvas_path: (String commands, ?fill: String, ?stroke: String, ?line_width: String) -> InstantRecord::Native::Node
       def path_shape: (String commands, ?fill: String, ?stroke: String, ?line_width: String, ?width: String, ?height: String) -> InstantRecord::Native::Node
       def countdown: (String to) -> InstantRecord::Native::Node
-      def data_table: (?head: bool) -> InstantRecord::Native::Node
+      def data_table: (?head: bool, ?selection: String, ?multiple: bool, ?sort: String, ?sort_order: String, ?sortable: bool, ?action: String, ?sort_action: String, ?args: Hash[String, String], ?height: String) -> InstantRecord::Native::Node
+      def table_column: (String title, ?key: String, ?sortable: bool, ?sort_type: String, ?width: String, ?min_width: String, ?max_width: String) -> InstantRecord::Native::Node
+      def table_line: (?id: String, ?sort_values: Hash[String, String]) -> InstantRecord::Native::Node
       def days_picker: (String name, ?label: String, ?value: String, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def paste_button: (String name, ?action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
       def reorderable: (action: String, ?args: Hash[String, String]) -> InstantRecord::Native::Node
@@ -119,7 +121,7 @@ module InstantRecord
       def share_link: (String text, url: String) -> InstantRecord::Native::Node
       def video: (String url, ?height: String) -> InstantRecord::Native::Node
       def model_3d: (String url, ?label: String, ?height: String) -> InstantRecord::Native::Node
-      def chart: (?style: String, ?height: String) -> InstantRecord::Native::Node
+      def chart: (?style: String, ?height: String, ?title: String, ?summary: String, ?x_label: String, ?y_label: String) -> InstantRecord::Native::Node
       def point: (String label, String value, ?series: String) -> InstantRecord::Native::Node
       def map_view: (?height: String) -> InstantRecord::Native::Node
       def pin: (String label, latitude: String, longitude: String) -> InstantRecord::Native::Node

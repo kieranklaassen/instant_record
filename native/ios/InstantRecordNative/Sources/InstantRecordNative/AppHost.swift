@@ -460,7 +460,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         return lock.withLock {
             let snapshotTyped = typedState.snapshot[route]?[name]
             let current = snapshotTyped ?? localState.currentValue(name)
-            return current != value || (snapshotTyped != nil && mainTyped != value)
+            return current != value || !localState.hasValue(name) || (snapshotTyped != nil && mainTyped != value)
         }
     }
 
@@ -478,9 +478,10 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
 
     func writeLocalOffMain(_ value: String, to name: String, on route: Route) {
         let localState = locals.of(route)
-        let pending: (box: LocalState.Box, boxChanged: Bool, typedToken: (epoch: UInt64, seq: UInt64)?)? = lock.withLock {
+        let pending: (box: LocalState.Box, shouldNotify: Bool, typedToken: (epoch: UInt64, seq: UInt64)?)? = lock.withLock {
+            let wasPresent = localState.hasValue(name)
             let current = typedState.snapshot[route]?[name] ?? localState.currentValue(name)
-            guard current != value else { return nil }
+            guard current != value || !wasPresent else { return nil }
             let (box, boxChanged) = localState.store(value, to: name)
             var typedToken: (epoch: UInt64, seq: UInt64)?
             if typedState.snapshot[route]?[name] != nil {
@@ -490,12 +491,12 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
                 typedState.versions[route, default: [:]][name] = seq
                 typedToken = (typedState.epoch, seq)
             }
-            return (box, boxChanged, typedToken)
+            return (box, boxChanged || !wasPresent, typedToken)
         }
         guard let pending else { return }
-        if pending.boxChanged || pending.typedToken != nil {
+        if pending.shouldNotify || pending.typedToken != nil {
             DispatchQueue.main.async {
-                if pending.boxChanged {
+                if pending.shouldNotify {
                     pending.box.notifyMutationOnMain()
                 }
                 if let token = pending.typedToken {
