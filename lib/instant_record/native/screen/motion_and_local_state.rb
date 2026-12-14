@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module InstantRecord
   module Native
     class Screen
@@ -38,7 +40,7 @@ module InstantRecord
 
       # Its first value, and again when that is another than last time.
       def local_value(name, value = "")
-        root = @open.first
+        root = @root
         line = name + " " + value.gsub("\n", " ")
         had = root.props.fetch("local", "")
         root.set("local", had.length > 0 ? had + "\n" + line : line)
@@ -94,7 +96,7 @@ module InstantRecord
       # Outside a list: its children take another order under a finger held
       # on one. `args` then hold "order", the ids with commas between, as for
       # `reorderable`. Give each child an id, with `keyed` or `row id:`.
-      def drag_order(action:, args: Node.strings, axis: "vertical")
+      def drag_order(action:, args: Node.empty_strings, axis: "vertical")
         node = add("drag-order")
         node.action = action
         node.args = args

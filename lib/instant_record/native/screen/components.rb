@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module InstantRecord
   module Native
     class Screen
@@ -76,8 +78,11 @@ module InstantRecord
 
       def typed(name, type, value)
         node = add("prop", value)
-        node.set("name", name)
-        node.set("type", type)
+        if name.empty?
+          node.set_p1("type", type, 6)
+        else
+          node.set_p2("name", name, "type", type, 26)
+        end
         node
       end
     end

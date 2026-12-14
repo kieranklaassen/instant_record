@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module InstantRecord
   module Native
     class Screen
@@ -69,7 +71,7 @@ module InstantRecord
       # A button that asks first. With `suppress:` naming a local, the dialog
       # shows a "Do not ask again" toggle (labelled `suppress_label:` when
       # given) and skips asking while that local is "true".
-      def confirm(label, title:, yes:, action:, args: Node.strings, note: "", role: "", suppress: "", suppress_label: "")
+      def confirm(label, title:, yes:, action:, args: Node.empty_strings, note: "", role: "", suppress: "", suppress_label: "")
         node = add("confirm")
         act(node, label, action, args, role)
         node.set("title", title)
@@ -83,7 +85,7 @@ module InstantRecord
       # A button that asks first, in an alert. With `suppress:` naming a local,
       # the alert shows a "Do not ask again" toggle (labelled `suppress_label:`
       # when given) and skips asking while that local is "true".
-      def alert(label, title:, yes:, action:, args: Node.strings, note: "", role: "", cancel: "", suppress: "", suppress_label: "")
+      def alert(label, title:, yes:, action:, args: Node.empty_strings, note: "", role: "", cancel: "", suppress: "", suppress_label: "")
         node = add("alert")
         act(node, label, action, args, role)
         node.set("title", title)
@@ -106,7 +108,7 @@ module InstantRecord
       # give a block for inline content. With `presented:` naming a local value
       # ("true" when open), the screen controls presentation; otherwise a button
       # labelled `label` (with optional `image:`) opens it.
-      def full_screen(label = "", link: "", params: Node.strings, presented: "", image: "", close: "Done")
+      def full_screen(label = "", link: "", params: Node.empty_strings, presented: "", image: "", close: "Done")
         node = add("full-screen", label)
         node.link_params = params
         node.set("link", link)

@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module InstantRecord
   module Native
     # A screen of a native app, written in Ruby.
@@ -60,13 +62,20 @@ module InstantRecord
     # file through an ahead-of-time compiler with no `method_missing`, no
     # `instance_eval` and no `send` to a computed name.
     class Screen
+      LINES = ["", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"].freeze
+      private_constant :LINES
+
+      # @rbs @root: InstantRecord::Native::Node
+
       # `params` are what the screen was opened with, strings by name. Every
       # hash a screen gives to `params:` or `args:` holds strings too: write
       # `entry.id.to_s` for a value that comes from a record, since the
       # phone's compiler types a hash by what it holds and refuses another.
-      def initialize(params = Node.strings)
+      def initialize(params = Node.empty_strings)
         open_with(params)
-        @open = []
+        @root = nil
+        @current_children = nil
+        nil
       end
 
       # Keeps the params. A method of its own because the phone's compilers
@@ -98,8 +107,9 @@ module InstantRecord
       end
 
       def render
-        root = Node.new("screen")
-        @open = [root]
+        root = Node.new("screen", "", 1)
+        @root = root
+        @current_children = root.children
         body
         root
       end
@@ -111,20 +121,34 @@ module InstantRecord
       # A navigation bar with a title over whatever the block holds.
       def navigation(title: "")
         node = add("navigation")
-        node.set("title", title)
-        inside(node) { yield }
+        node.set_p1("title", title) unless title.empty?
+        parent = @current_children
+        @current_children = node.children
+        yield
+        @current_children = parent
+        node
       end
 
       # `refreshable: true` lets a pull on the list sync and draw it again.
       def list(refreshable: false)
         node = add("list")
-        node.set("refresh", "true") if refreshable
-        inside(node) { yield } if block_given?
+        node.set_p1("refresh", "true", 6) if refreshable
+        if block_given?
+          parent = @current_children
+          @current_children = node.children
+          yield
+          @current_children = parent
+        end
         node
       end
 
       def section(title = "")
-        inside(add("section", title)) { yield }
+        node = add("section", title)
+        parent = @current_children
+        @current_children = node.children
+        yield
+        @current_children = parent
+        node
       end
 
       # Actions shown beside a section's header on iOS 18+ / macOS 15+.
@@ -139,19 +163,27 @@ module InstantRecord
       # opens over this one ("thread"), or a SwiftUI view ("swift:MapView") or
       # a page Rails serves ("page:/orders/1") in its place, and `params` are handed to that screen, which
       # hears of it as `perform("open", ...)`.
-      def row(id: "", link: "", params: Node.strings)
+      def row(id: "", link: "", params: Node.empty_strings)
         node = add("row")
-        node.id = id
+        node.id = id unless id.empty?
         node.link_params = params
-        node.set("link", link)
-        inside(node) { yield }
+        node.set_p1("link", link) unless link.empty?
+        parent = @current_children
+        @current_children = node.children
+        yield
+        @current_children = parent
+        node
       end
 
       # Elements side by side ("horizontal") or one under another ("vertical").
       def stack(axis = "vertical")
         node = add("stack")
-        node.set("axis", axis)
-        inside(node) { yield }
+        node.set_p1("axis", axis) unless axis.empty?
+        parent = @current_children
+        @current_children = node.children
+        yield
+        @current_children = parent
+        node
       end
 
       # Empty room in a stack: what follows it sits at the far edge.
@@ -165,9 +197,28 @@ module InstantRecord
       # needs.
       def text(value, style: "", tone: "", lines: 0)
         node = add("text", value)
-        node.set("style", style)
-        node.set("tone", tone)
-        node.set("lines", lines.to_s) if lines > 0
+        if lines > 0
+          ls = lines <= 10 ? LINES[lines] : lines.to_s
+          if style.empty?
+            if tone.empty?
+              node.set_p1("lines", ls, 6)
+            else
+              node.set_p2("tone", tone, "lines", ls, 26)
+            end
+          elsif tone.empty?
+            node.set_p2("style", style, "lines", ls, 26)
+          else
+            node.set_p3("style", style, "tone", tone, "lines", ls, 106)
+          end
+        elsif !style.empty?
+          if tone.empty?
+            node.set_p1("style", style)
+          else
+            node.set_p2("style", style, "tone", tone)
+          end
+        elsif !tone.empty?
+          node.set_p1("tone", tone)
+        end
         node
       end
 
@@ -175,8 +226,15 @@ module InstantRecord
       # time zone. `style` and `tone` are as for text.
       def date(iso8601, style: "", tone: "")
         node = add("date", iso8601)
-        node.set("style", style)
-        node.set("tone", tone)
+        if !style.empty?
+          if tone.empty?
+            node.set_p1("style", style)
+          else
+            node.set_p2("style", style, "tone", tone)
+          end
+        elsif !tone.empty?
+          node.set_p1("tone", tone)
+        end
         node
       end
 
@@ -186,7 +244,7 @@ module InstantRecord
       # used as the platform's own, such as "envelope.badge".
       def image(name, tone: "")
         node = add("image", name)
-        node.set("tone", tone)
+        node.set_p1("tone", tone) unless tone.empty?
         node
       end
 
@@ -194,12 +252,14 @@ module InstantRecord
       # block is a menu, and the block holds its items. One given a `link`,
       # `replace` or `sheet` opens that screen with `params`, as a menu's item
       # does.
-      def button(label, action: "", args: Node.strings, link: "", replace: "", sheet: "", params: Node.strings, role: "", image: "", position: "")
-        node = add("button")
-        act(node, label, action, args, role)
+      def button(label, action: "", args: Node.empty_strings, link: "", replace: "", sheet: "", params: Node.empty_strings, role: "", image: "", position: "")
+        node = add("button", label)
+        node.action = action unless action.empty?
+        node.args = args
+        node.set_prop("role", role) unless role.empty?
         leads(node, link, replace, sheet, params)
-        node.set("image", image)
-        node.set("position", position)
+        node.set_prop("image", image) unless image.empty?
+        node.set_prop("position", position) unless position.empty?
         inside(node) { yield } if block_given?
         node
       end
@@ -210,21 +270,29 @@ module InstantRecord
       # first screen, as choosing another account does. With `sheet` the screen
       # it names comes up over this one and is dismissed, not gone back from.
       # `selected` gives it a tick.
-      def item(title, action: "", args: Node.strings, link: "", replace: "", sheet: "", params: Node.strings, image: "", role: "", selected: false)
-        node = add("item")
-        act(node, title, action, args, role)
+      def item(title, action: "", args: Node.empty_strings, link: "", replace: "", sheet: "", params: Node.empty_strings, image: "", role: "", selected: false)
+        node = add("item", title)
+        node.action = action unless action.empty?
+        node.args = args
+        node.set_prop("role", role) unless role.empty?
         leads(node, link, replace, sheet, params)
-        node.set("image", image)
-        node.set("selected", "true") if selected
+        node.set_prop("image", image) unless image.empty?
+        node.set_prop_safe("selected", "true") if selected
         node
       end
 
       # A swipe on the row that holds it. `edge` is "trailing" or "leading".
-      def swipe(label, action:, args: Node.strings, role: "", edge: "", image: "")
-        node = add("swipe")
-        act(node, label, action, args, role)
-        node.set("edge", edge)
-        node.set("image", image)
+      def swipe(label, action:, args: Node.empty_strings, role: "", edge: "", image: "")
+        node = add("swipe", label)
+        node.action = action unless action.empty?
+        node.args = args
+        if !role.empty? && !edge.empty? && !image.empty?
+          node.set_p3("role", role, "edge", edge, "image", image)
+        else
+          node.set_prop("role", role) unless role.empty?
+          node.set_prop("edge", edge) unless edge.empty?
+          node.set_prop("image", image) unless image.empty?
+        end
         node
       end
 
@@ -237,23 +305,23 @@ module InstantRecord
       def more(key, query:)
         node = add("more")
         node.id = key
-        node.set("query", query)
+        node.set_p1("query", query) unless query.empty?
         node
       end
 
       private
 
       def add(kind, text = "")
-        node = Node.new(kind)
-        node.text = text
-        @open.last.children << node
+        node = Node.new(kind, text, 1)
+        @current_children << node
         node
       end
 
       def inside(node)
-        @open << node
+        parent = @current_children
+        @current_children = node.children
         yield
-        @open.pop
+        @current_children = parent
         node
       end
 
@@ -261,7 +329,7 @@ module InstantRecord
         node.text = label
         node.action = action
         node.args = args
-        node.set("role", role)
+        node.set_prop("role", role) unless role.empty?
       end
 
       # The screen a button or a menu's item opens, and how.
@@ -272,9 +340,9 @@ module InstantRecord
         places += 1 if sheet.length > 0
         raise ArgumentError, "Give a button or a menu's item one of link:, replace: or sheet:" if places > 1
         node.link_params = params
-        node.set("link", link)
-        node.set("replace", replace)
-        node.set("sheet", sheet)
+        node.set_prop("link", link) unless link.empty?
+        node.set_prop("replace", replace) unless replace.empty?
+        node.set_prop("sheet", sheet) unless sheet.empty?
       end
     end
   end
