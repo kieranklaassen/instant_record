@@ -37,14 +37,16 @@ module Auth
 
     def session_payload
       person = AuthPerson.known(session[:auth_person_id])
+      note_ids = InstantRecord::SyncScope.visible(AuthNote, InstantRecord::SyncScope.identity(request)).ids
       {
         signed_in: !person.nil?,
         person: person && { id: person, name: AuthPerson.name_for(person), role: AuthPerson.role_for(person) },
         signed_in_at: person && session[:auth_signed_in_at],
-        # Counts, never contents: how many notes exist, and how many of them
-        # this session may be sent.
+        # Never contents: how many notes exist, and which of them this session
+        # may be sent. The page waits for those after a change of person.
         notes_on_server: AuthNote.count,
-        notes_for_you: InstantRecord::SyncScope.visible(AuthNote, InstantRecord::SyncScope.identity(request)).count
+        notes_for_you: note_ids.size,
+        note_ids: note_ids
       }
     end
   end

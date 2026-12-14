@@ -8,7 +8,8 @@ module Auth
       get auth_session_url
 
       assert_equal "no-store", response.headers["Cache-Control"]
-      assert_equal({ "signed_in" => false, "person" => nil, "signed_in_at" => nil, "notes_on_server" => 6, "notes_for_you" => 1 },
+      assert_equal({ "signed_in" => false, "person" => nil, "signed_in_at" => nil, "notes_on_server" => 6, "notes_for_you" => 1,
+                     "note_ids" => ["auth-welcome"] },
         response.parsed_body)
     end
 
@@ -27,13 +28,19 @@ module Auth
       assert_equal 1, response.parsed_body["notes_for_you"]
     end
 
-    test "each person is sent a different number of notes" do
-      counts = %w[ada ben cleo].to_h do |id|
+    test "each person is sent different notes, which the session names and does not show" do
+      said = %w[ada ben cleo].to_h do |id|
         post auth_session_url, params: { person: id }, as: :json
-        [id, response.parsed_body["notes_for_you"]]
+        assert_equal response.parsed_body["note_ids"].size, response.parsed_body["notes_for_you"]
+        refute_includes response.body, "gift list"
+        [id, response.parsed_body["note_ids"].sort]
       end
 
-      assert_equal({ "ada" => 4, "ben" => 3, "cleo" => 3 }, counts)
+      assert_equal({
+        "ada" => %w[auth-ada auth-lunch auth-payroll auth-welcome],
+        "ben" => %w[auth-ben auth-lunch auth-welcome],
+        "cleo" => %w[auth-cleo auth-lunch auth-welcome]
+      }, said)
     end
 
     test "someone the demo does not know is not signed in" do

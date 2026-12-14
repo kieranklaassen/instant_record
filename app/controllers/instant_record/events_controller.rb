@@ -4,6 +4,11 @@ module InstantRecord
   class EventsController < ActionController::Base
     include SyncEndpoint
 
+    # A browser asks before it reads the stream from another origin. It cannot
+    # send a forgery token with that question, or a cookie, and the answer is
+    # headers alone. Nothing else here is let off: the one other action is a GET.
+    skip_forgery_protection only: :preflight
+
     # SSE change stream as a lazily-enumerated response body — not
     # ActionController::Live (which burns a thread per stream and bypasses the
     # fiber scheduler). An #each body is the portable Rack streaming

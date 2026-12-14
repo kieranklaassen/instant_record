@@ -203,7 +203,7 @@ module InstantRecord
 
         attr_reader :constants, :associations, :renders, :layouts, :helper_decls,
                     :bare_calls, :includes, :superclass, :table_name, :abstract_class,
-                    :syncable, :sync_window, :sync_scope_column, :sync_scope_policy,
+                    :syncable, :sync_window, :unread_sync_window, :sync_scope_column, :sync_scope_policy,
                     :sync_file, :dynamic_warnings
 
         # +helper_method_names+ are the bare calls worth noting; without it none are.
@@ -229,6 +229,9 @@ module InstantRecord
           @abstract_class = false
           @syncable = false
           @sync_window = nil
+          @unread_sync_window = nil
+          @constant_values = {}
+          @in_method = false
           @sync_scope_column = nil
           @sync_scope_policy = false
           @sync_file = false
@@ -250,6 +253,17 @@ module InstantRecord
           outer = enter_namespace(node.constant_path)
           node.body&.accept(self)
           @namespace = outer
+        end
+
+        def visit_def_node(node)
+          outer, @in_method = @in_method, true
+          super
+          @in_method = outer
+        end
+
+        def visit_constant_write_node(node)
+          record_constant_value(node) if @collect_model_info
+          super
         end
 
         def visit_constant_path_node(node)
@@ -298,7 +312,7 @@ module InstantRecord
         # Returns the namespace to go back to.
         def enter_namespace(constant_path)
           outer = @namespace
-          if @collect_edges && (names = constant_segments(constant_path))
+          if (@collect_edges || @collect_model_info) && (names = constant_segments(constant_path))
             @namespace = outer + names
           end
           outer
@@ -367,13 +381,41 @@ module InstantRecord
           end
         end
 
+        # A limit or a column that is no literal, and no constant this file sets to
+        # one, is only known to the loaded app. The call is kept as it is written,
+        # for whoever builds without asking that app (AppStage.stage).
         def extract_sync_window(node)
-          opts = extract_keyword_hash(node)
-          limit = opts[:limit]
-          return unless limit.is_a?(Integer) && limit.positive?
+          return if @in_method || node.arguments.nil?
 
-          partition_by = opts[:partition_by].to_s
-          @sync_window = { "limit" => limit, "partition_by" => (partition_by unless partition_by.empty?) }
+          opts = extract_keyword_hash(node) { |value| constant_value(value) }
+          limit, partition_by = opts.values_at(:limit, :partition_by)
+          if limit.is_a?(Integer) && limit.positive? && partition_by != DYNAMIC
+            column = partition_by.to_s if partition_by
+            @sync_window = { "limit" => limit, "partition_by" => (column unless column.to_s.empty?) }
+            @unread_sync_window = nil
+          else
+            @sync_window = nil
+            @unread_sync_window = { "file" => @rel_path, "line" => node.location.start_line, "source" => node.slice.split.join(" ") }
+          end
+        end
+
+        # A constant set twice in one file may be either.
+        def record_constant_value(node)
+          name = [*@namespace, node.name].join("::")
+          @constant_values[name] = @constant_values.key?(name) ? DYNAMIC : constant_value(node.value)
+        end
+
+        # A literal, or the literal that this file sets the constant written there to.
+        def constant_value(node)
+          return literal(node) unless (segments = constant_segments(node))
+
+          root = node
+          root = root.parent while root.is_a?(Prism::ConstantPathNode)
+          (root ? @namespace.length : 0).downto(0) do |depth|
+            name = [*@namespace.first(depth), *segments].join("::")
+            return @constant_values[name] if @constant_values.key?(name)
+          end
+          DYNAMIC
         end
 
         def extract_association(node)
@@ -481,8 +523,7 @@ module InstantRecord
               key = literal(assoc.key)
               next unless key.is_a?(Symbol) || key.is_a?(String)
 
-              value = literal(assoc.value)
-              opts[key.to_sym] = value
+              opts[key.to_sym] = block_given? ? yield(assoc.value) : literal(assoc.value)
             end
           end
           opts
@@ -528,6 +569,7 @@ module InstantRecord
         @model_metadata = {}
         @controller_superclasses = {}
         @concern_syncable = Set.new
+        @concern_windows = {}
         @diagnostics = []
         @errors = []
         @safe_source_files = {}
@@ -789,7 +831,7 @@ module InstantRecord
         unless parsed
           source = read_source(full)
           if !@island_mode && !is_model && ascii_compatible_source?(source) &&
-              !worth_inspecting?(source) && !(is_concern && source.include?("Syncable"))
+              !worth_inspecting?(source) && !(is_concern && (source.include?("Syncable") || source.include?("sync_window")))
             return if Prism.parse_success?(source)
           end
           parsed = Prism.parse(source)
@@ -799,9 +841,11 @@ module InstantRecord
         visitor = inspect_file(rel, parsed, collect_model_info: is_model || is_concern)
         if is_model
           record_model_metadata(rel, visitor)
-        elsif is_concern && visitor.syncable
-          @concern_syncable << const_from_rel(rel, "app/models/concerns/")
-          @concern_syncable << const_from_rel(rel, "app/models/")
+        elsif is_concern
+          names = [const_from_rel(rel, "app/models/concerns/"), const_from_rel(rel, "app/models/")]
+          @concern_syncable.merge(names) if visitor.syncable
+          window = { "sync_window" => visitor.sync_window, "unread_sync_window" => visitor.unread_sync_window }
+          names.each { |name| @concern_windows[name] = window } if window.values.any?
         elsif rel.start_with?("app/controllers/") && !rel.start_with?("app/controllers/concerns/")
           @controller_superclasses[rel] = visitor.superclass
         end
@@ -959,6 +1003,7 @@ module InstantRecord
           "active_record" => false,
           "syncable" => visitor.syncable,
           "sync_window" => visitor.sync_window,
+          "unread_sync_window" => visitor.unread_sync_window,
           "sync_scope" => sync_scope,
           "sync_file" => visitor.sync_file
         }
@@ -976,6 +1021,11 @@ module InstantRecord
           # Propagate Syncable from included concerns or concrete/abstract ancestors.
           meta["syncable"] ||= meta["includes"].any? { |inc| @concern_syncable.include?(inc) } ||
             chain.any? { |sup| @model_metadata.dig(sup, "syncable") }
+
+          # A window is the model's that includes the concern, and no heir's.
+          unless meta["sync_window"] || meta["unread_sync_window"]
+            meta["includes"].each { |inc| meta.merge!(@concern_windows[inc]) if @concern_windows.key?(inc) }
+          end
 
           # Resolve table name: abstract models own no table; STI children share
           # their highest concrete ActiveRecord ancestor's table.

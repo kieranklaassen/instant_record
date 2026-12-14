@@ -12,6 +12,8 @@ end
 
 Windows order by `(created_at, id)`, so a windowed model needs a `created_at` column — and an index on `(partition, created_at, id)` keeps the queries flat at depth.
 
+The limit may be a constant, as `sync_window limit: PAGE_SIZE`. `bin/rails instant_record:compile` asks the loaded model for the number. A build without the app loaded, such as `InstantRecord::Compiler.build` with no `sync_windows:`, reads the source: an integer, or a constant the same file sets to one. It stops on anything else.
+
 Declaring a window changes three things:
 
 - **Fresh clients bootstrap.** A client that has never synced hydrates from `GET /instant_record/bootstrap` — current state, windowed per model, plus the change-log cursor — instead of replaying the whole change log. Windowless models still serialize in full.

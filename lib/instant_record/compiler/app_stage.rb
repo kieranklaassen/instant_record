@@ -153,7 +153,9 @@ module InstantRecord
 
       module_function
 
-      def analyze(source:, native: false, island: nil, overrides: nil, models: nil, migration_paths: nil, overlay_dir: nil)
+      # `sync_windows` is what the loaded app says of its models' windows (Compiler.sync_windows).
+      # It knows every number; the source tells those that are written in it.
+      def analyze(source:, native: false, island: nil, overrides: nil, models: nil, sync_windows: nil, migration_paths: nil, overlay_dir: nil)
         source_path = File.expand_path(source.to_s)
         file_config = Manifest.load_config(source_path, island: island)
         routes_config = Manifest.load_routes_config(source_path, island: island)
@@ -174,7 +176,8 @@ module InstantRecord
           overlay_dir: overlay_dir
         )
 
-        manifest_models = build_manifest_models(trace, explicit_models: models, island_mode: route_analysis.has_local_first)
+        manifest_models = build_manifest_models(trace, explicit_models: models, island_mode: route_analysis.has_local_first, sync_windows: sync_windows)
+        unread_windows = sync_windows ? [] : unread_sync_windows(trace, manifest_models)
         server_routes = Manifest.deduplicate_routes(route_analysis.server_routes + merged_overrides[:server_routes])
 
         manifest = Manifest.new(
@@ -193,7 +196,7 @@ module InstantRecord
             "screens" => trace.screens
           },
           "includes" => merged_overrides[:include],
-          "diagnostics" => trace.diagnostics
+          "diagnostics" => trace.diagnostics + unread_windows
         )
 
         StageResult.new(
@@ -204,7 +207,7 @@ module InstantRecord
         )
       end
 
-      def stage(source:, target:, native: false, island: nil, overrides: nil, models: nil, migration_paths: nil, overlay_dir: nil, manifest_path: nil)
+      def stage(source:, target:, native: false, island: nil, overrides: nil, models: nil, sync_windows: nil, migration_paths: nil, overlay_dir: nil, manifest_path: nil)
         src_root = File.realpath(source)
         dst_root = File.expand_path(target.to_s)
         analysis = analyze(
@@ -213,9 +216,13 @@ module InstantRecord
           island: island,
           overrides: overrides,
           models: models,
+          sync_windows: sync_windows,
           migration_paths: migration_paths,
           overlay_dir: overlay_dir
         )
+        # A build without its window syncs the whole table, and nothing would say so.
+        unread = analysis.manifest.diagnostics.select { |diagnostic| diagnostic["kind"] == "sync_window" }
+        raise BuildError, unread.map { |diagnostic| diagnostic["message"] }.join("\n") if unread.any?
 
         remove_if_present(dst_root)
         mkdir_or_mkpath(dst_root)
@@ -646,7 +653,7 @@ module InstantRecord
       end
       private_class_method :ensure_dir
 
-      def build_manifest_models(trace, explicit_models:, island_mode:)
+      def build_manifest_models(trace, explicit_models:, island_mode:, sync_windows: nil)
         discovered = trace.model_metadata.values.select { |meta| meta["syncable"] }
         by_name = discovered.to_h { |meta| [meta["name"], format_model_entry(meta)] }
 
@@ -658,9 +665,37 @@ module InstantRecord
           end
         end
 
-        by_name.keys.sort.map { |name| by_name[name] }
+        windows = sync_windows&.to_h { |name, spec| [name.to_s, format_sync_window(spec)] }
+        by_name.keys.sort.map do |name|
+          windows ? by_name[name].merge("sync_window" => windows[name]) : by_name[name]
+        end
       end
       private_class_method :build_manifest_models
+
+      def format_sync_window(spec)
+        limit, partition_by = spec.to_h.transform_keys(&:to_s).values_at("limit", "partition_by")
+        { "limit" => limit, "partition_by" => (partition_by.to_s unless partition_by.to_s.empty?) }
+      end
+      private_class_method :format_sync_window
+
+      # One diagnostic for each synced model whose window the source does not tell.
+      def unread_sync_windows(trace, manifest_models)
+        manifest_models.filter_map do |entry|
+          unread = trace.model_metadata.dig(entry["name"], "unread_sync_window")
+          next unless unread
+
+          {
+            "level" => "error",
+            "kind" => "sync_window",
+            "file" => unread["file"],
+            "line" => unread["line"],
+            "message" => "#{entry["name"]}'s sync window cannot be read at #{unread["file"]}:#{unread["line"]}: " \
+                         "`#{unread["source"]}`. Give it a positive integer, or a constant the same file sets to one, " \
+                         "or build with bin/rails instant_record:compile, which asks the loaded app."
+          }
+        end
+      end
+      private_class_method :unread_sync_windows
 
       def format_model_entry(meta)
         {
