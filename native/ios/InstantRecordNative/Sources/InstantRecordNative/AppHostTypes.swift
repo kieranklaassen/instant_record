@@ -133,6 +133,7 @@ extension AppHost {
 
     struct Outcome: Sendable {
         var ok = false
+        var stale = false
         var pending = 0
         var offline = false
         var outdated = false

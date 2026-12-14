@@ -89,6 +89,26 @@ extension AppHost {
         }
     }
 
+    func currentSyncEpoch() -> UInt64 {
+        lock.withLock { syncEpoch }
+    }
+
+    @discardableResult
+    func advanceSyncEpoch() -> UInt64 {
+        lock.withLock {
+            syncEpoch &+= 1
+            return syncEpoch
+        }
+    }
+
+    func isCurrentSyncEpoch(_ epoch: UInt64) -> Bool {
+        lock.withLock { syncEpoch == epoch }
+    }
+
+    func isCurrentSync(store: Store, epoch: UInt64) -> Bool {
+        databaseState == .open(store) && isCurrentSyncEpoch(epoch)
+    }
+
     // MARK: - Streaming
 
     // Follow the server's events while in front, from the database now open.
@@ -139,20 +159,31 @@ extension AppHost {
         passing += refreshing
         refreshing = []
         thread.run {
+            let syncEpoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
-                return self.ended(Outcome(ok: true, error: message), pagingToken: pagingToken)
+                return self.ended(Outcome(ok: true, error: message), pagingToken: pagingToken, syncEpoch: syncEpoch)
             }
-            guard let store = self.databaseState.store, self.engine.syncs, self.syncsWithServer else {
+            guard self.engine.syncs, self.syncsWithServer else {
                 // Nothing can sync. Say the pass ended, or the schedule
                 // would wait for it and never start another.
-                return self.ended(Outcome(ok: !self.engine.syncs || !self.syncsWithServer), pagingToken: pagingToken)
+                return self.ended(Outcome(ok: true), pagingToken: pagingToken, syncEpoch: syncEpoch)
+            }
+            guard let store = self.databaseState.store else {
+                // No database is open to sync. Release the schedule without backoff
+                // or clobbering UI state, so any queued pass runs once a store opens.
+                return self.ended(Outcome(stale: true), pagingToken: pagingToken, syncEpoch: syncEpoch)
             }
             self.run(store) { outcome in
-                self.ended(outcome, pagingToken: pagingToken)
+                self.ended(outcome, pagingToken: pagingToken, syncEpoch: syncEpoch)
                 // A tap between the fetch and the hand-over changed what the
                 // app wanted to send, or the server reset the database, which
                 // then starts over. Either goes out with a pass of its own.
-                if outcome.outdated { DispatchQueue.main.async { self.schedule.request() } }
+                if !outcome.stale, outcome.outdated {
+                    DispatchQueue.main.async {
+                        guard self.isCurrentSyncEpoch(syncEpoch) else { return }
+                        self.schedule.request()
+                    }
+                }
             }
         }
     }
@@ -164,6 +195,10 @@ extension AppHost {
     /// first, falling back seamlessly to `/bootstrap` on any miss or error.
     /// `then` runs on this thread when the pass has ended.
     func run(_ store: Store, allowShell: Bool = true, then: @escaping @Sendable (Outcome) -> Void) {
+        let syncEpoch = currentSyncEpoch()
+        guard databaseState == .open(store) else {
+            return then(Outcome(stale: true))
+        }
         guard let plan = engine.call("sync_plan", "").flatMap(Self.object) else {
             return then(Outcome(pending: pending(), error: engine.error(), nextRelease: nextRelease()))
         }
@@ -179,7 +214,7 @@ extension AppHost {
         if developing { shell = false }
         #endif
         if shell {
-            return hydrateFromShell(store, fingerprint: fingerprint, then: then)
+            return hydrateFromShell(store, fingerprint: fingerprint, syncEpoch: syncEpoch, then: then)
         }
         let position = position()
         var wanted: [(address: String, request: String)] = []
@@ -215,10 +250,12 @@ extension AppHost {
             let fetchedReplies = replies
             let fetchedOutcome = outcome
             self.thread.run {
-                var outcome = fetchedOutcome
                 // The database may have been changed for another while the
                 // answers were fetched. They are not this one's.
-                guard self.databaseState == .open(store) else { return then(outcome) }
+                guard self.isCurrentSync(store: store, epoch: syncEpoch) else {
+                    return then(Outcome(stale: true))
+                }
+                var outcome = fetchedOutcome
                 self.prepared = fetchedReplies
                 self.unanswered = false
                 let synced = self.engine.call("sync", store.endpoint)
@@ -238,20 +275,28 @@ extension AppHost {
         }
     }
 
-    private func ended(_ outcome: Outcome, pagingToken: PagingToken) {
-        draw()
-        if widgetsRetryNeeded { drawDueWidgets() }
+    private func ended(_ outcome: Outcome, pagingToken: PagingToken, syncEpoch: UInt64) {
+        let staleOnEngine = outcome.stale || !isCurrentSyncEpoch(syncEpoch)
+        if !staleOnEngine {
+            draw()
+            if widgetsRetryNeeded { drawDueWidgets() }
+        }
         DispatchQueue.main.async {
-            self.fetchingFirst = false
-            self.status.pending = outcome.pending
-            self.status.offline = outcome.offline
-            if let error = outcome.error { self.status.syncError = error } else if outcome.ok { self.status.syncError = "" }
-            // The server answers again, so a page that could not be had is asked
-            // for once its place is on show.
-            if outcome.ok, self.isCurrentPagingToken(pagingToken), self.paging.values.contains(.failed) {
-                self.paging = self.paging.filter { $0.value != .failed }
+            let stale = staleOnEngine || !self.isCurrentSyncEpoch(syncEpoch)
+            if stale {
+                self.schedule.finished(ok: true, pending: 0, nextRelease: nil)
+            } else {
+                self.fetchingFirst = false
+                self.status.pending = outcome.pending
+                self.status.offline = outcome.offline
+                if let error = outcome.error { self.status.syncError = error } else if outcome.ok { self.status.syncError = "" }
+                // The server answers again, so a page that could not be had is asked
+                // for once its place is on show.
+                if outcome.ok, self.isCurrentPagingToken(pagingToken), self.paging.values.contains(.failed) {
+                    self.paging = self.paging.filter { $0.value != .failed }
+                }
+                self.schedule.finished(ok: outcome.ok, pending: outcome.pending, nextRelease: outcome.nextRelease)
             }
-            self.schedule.finished(ok: outcome.ok, pending: outcome.pending, nextRelease: outcome.nextRelease)
             let waiting = self.passing
             self.passing = []
             waiting.forEach { $0() }
