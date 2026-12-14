@@ -52,6 +52,21 @@ enum FastLeaf {
         return resolved.words.opacity(1).lineLimit(resolved.lines ?? context.lineLimit)
     }
 
+    static func bareTextOrDate(_ node: Node, context: RenderContext) -> Text {
+        let rawWith = node.props.isEmpty ? "" : (node.props["with"] ?? "")
+        if rawWith.isEmpty {
+            if node.kind == "date" {
+                return DateNodeStyle.view(node: node, renderTheme: context.renderTheme, dateEpoch: context.dateEpoch)
+            }
+            return TextNodeStyle.resolve(node: node, styled: "", renderTheme: context.renderTheme).words
+        }
+        let parsed = ParsedStyle.of(rawWith)
+        if node.kind == "date" {
+            return DateNodeStyle.resolve(node: node, parsedWith: parsed, consume: true, renderTheme: context.renderTheme, dateEpoch: context.dateEpoch).words
+        }
+        return TextNodeStyle.resolve(node: node, styled: "", parsedWith: parsed, consume: true, renderTheme: context.renderTheme).words
+    }
+
     static func pillText(_ node: Node, context: RenderContext) -> some View {
         let rawWith = node.props["with"] ?? ""
         let parsed = ParsedStyle.of(rawWith)
@@ -60,11 +75,31 @@ enum FastLeaf {
             : TextNodeStyle.resolve(node: node, styled: "", parsedWith: parsed, consume: true, renderTheme: context.renderTheme)
         let boxSpec = parsed.textTailBoxSpec!
         return TextNodeStyle.render(resolved, lineLimit: context.lineLimit)
-            .modifier(FlatPillBox(
-                insets: boxSpec.insets,
-                background: boxSpec.backgroundToken.flatMap { Modified.color($0, theme: context.theme) } ?? .clear,
-                corner: boxSpec.corner!
-            ))
+            .padding(boxSpec.insets)
+            .background(boxSpec.backgroundToken.flatMap { Modified.color($0, theme: context.theme) } ?? .clear)
+            .clipShape(UnevenRoundedRectangle(cornerRadii: boxSpec.corner!, style: .continuous))
+    }
+
+    static func barePillText(_ node: Node, context: RenderContext) -> some View {
+        let rawWith = node.props["with"] ?? ""
+        let parsed = ParsedStyle.of(rawWith)
+        let resolved: TextNodeStyle.Resolved = node.kind == "date"
+            ? DateNodeStyle.resolve(node: node, parsedWith: parsed, consume: true, renderTheme: context.renderTheme, dateEpoch: context.dateEpoch)
+            : TextNodeStyle.resolve(node: node, styled: "", parsedWith: parsed, consume: true, renderTheme: context.renderTheme)
+        let boxSpec = parsed.textTailBoxSpec!
+        return resolved.words
+            .padding(boxSpec.insets)
+            .background(
+                boxSpec.backgroundToken.flatMap { Modified.color($0, theme: context.theme) } ?? .clear,
+                in: RoundedRectangle(cornerRadius: boxSpec.corner!.topLeading, style: .continuous)
+            )
+    }
+
+    static func spokenTintedImage(_ node: Node, context: RenderContext) -> some View {
+        let rawWith = node.props.isEmpty ? "" : (node.props["with"] ?? "")
+        let parsed: ParsedStyle? = rawWith.isEmpty ? nil : ParsedStyle.of(rawWith)
+        let resolved = ImageNodeStyle.resolve(node: node, parsedWith: parsed, consume: true, renderTheme: context.renderTheme)
+        return ImageNodeStyle.renderSpokenTinted(resolved, color: resolved.color ?? context.renderTheme.ink)
     }
 
     static func tintedImage(_ node: Node, context: RenderContext) -> some View {
@@ -72,17 +107,6 @@ enum FastLeaf {
         let parsed: ParsedStyle? = rawWith.isEmpty ? nil : ParsedStyle.of(rawWith)
         let resolved = ImageNodeStyle.resolve(node: node, parsedWith: parsed, consume: true, renderTheme: context.renderTheme)
         return ImageNodeStyle.renderTinted(resolved, color: resolved.color ?? context.renderTheme.ink)
-    }
-
-    static func cardBox(for node: Node, theme: Theme) -> FlatCardBox {
-        let boxSpec = ParsedStyle.of(node.props["with"] ?? "").boxSpec!
-        return FlatCardBox(
-            insets: boxSpec.insets,
-            background: boxSpec.backgroundToken.flatMap { Modified.color($0, theme: theme) } ?? .clear,
-            corner: boxSpec.corner!,
-            opacity: boxSpec.opacity,
-            badge: boxSpec.badge
-        )
     }
 }
 
@@ -395,6 +419,64 @@ enum FastListNode {
         return VerticalPartition(runKind: .general, runStart: count, runEnd: count, isHomogeneous: false)
     }
 
+    enum StyledCardSurfaceKind: Equatable, Sendable {
+        case noBackground
+        case paddedBackground
+        case clipped
+    }
+
+    static func hasExplicitLines(_ node: Node) -> Bool {
+        if !node.props.isEmpty {
+            if node.props["lines"] != nil { return true }
+            if let rawWith = node.props["with"], !rawWith.isEmpty, ParsedStyle.of(rawWith).scan.lines {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func styledCardSurfaceKind(_ nodes: [Node], range: Range<Int>, theme: Theme) -> StyledCardSurfaceKind {
+        var allNoBg = true
+        for index in range {
+            let row = nodes[index]
+            let rawWith = row.props["with"] ?? ""
+            guard let boxSpec = ParsedStyle.of(rawWith).boxSpec,
+                  boxSpec.insetsCoverCorner,
+                  boxSpec.hasUniformCorner else {
+                return .clipped
+            }
+            let h = row.children[0].children
+            let pillNode = h[h.count - 2]
+            guard let pillBox = ParsedStyle.of(pillNode.props["with"] ?? "").textTailBoxSpec,
+                  pillBox.pillPaddingCoversCorner else {
+                return .clipped
+            }
+            if h.count == 5, Icons.spoken(h[0].text).isEmpty {
+                return .clipped
+            }
+            if let token = boxSpec.backgroundToken, Modified.color(token, theme: theme) != nil {
+                allNoBg = false
+            }
+        }
+        return allNoBg ? .noBackground : .paddedBackground
+    }
+
+    static func allSplitHeadersUnboundedTail(_ nodes: [Node], range: Range<Int>, context: RenderContext) -> Bool {
+        guard context.lineLimit == nil else { return false }
+        for index in range {
+            let h = nodes[index].children[0].children
+            guard let last = h.last, !hasExplicitLines(last) else { return false }
+            if h.count >= 4, h[0].kind == "image", Icons.spoken(h[0].text).isEmpty {
+                return false
+            }
+            if h.count >= 4 {
+                let beforeLast = h[h.count - 2]
+                if beforeLast.kind != "spacer", hasExplicitLines(beforeLast) { return false }
+            }
+        }
+        return true
+    }
+
     static func classifyVertical(_ children: [Node], theme: Theme) -> VerticalListKind {
         let p = partition(children, theme: theme)
         return p.isHomogeneous ? p.runKind : .general
@@ -438,6 +520,33 @@ struct EquatableSplitHeaderView: View, Equatable {
                 FastLeaf.textOrDate(h[0], context: context)
                 Spacer(minLength: 8)
                 FastLeaf.textOrDate(h[2], context: context)
+            }
+        }
+    }
+}
+
+private struct EquatableBareTailSplitHeaderView: View, Equatable {
+    let header: Node
+    let context: RenderContext
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        RenderContext.same(lhs.context, rhs.context) && lhs.header == rhs.header
+    }
+
+    @ViewBuilder var body: some View {
+        let h = header.children
+        if h.count == 4 {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                FastLeaf.spokenTintedImage(h[0], context: context)
+                FastLeaf.textOrDate(h[1], context: context)
+                Spacer(minLength: 8)
+                FastLeaf.bareTextOrDate(h[3], context: context)
+            }
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                FastLeaf.textOrDate(h[0], context: context)
+                Spacer(minLength: 8)
+                FastLeaf.bareTextOrDate(h[2], context: context)
             }
         }
     }
@@ -588,7 +697,32 @@ struct FastInboxRowView: View, Equatable {
         }
         .accessibilityIdentifier(node.id)
         .swipeActions(edge: .trailing) {
-            EquatableSwipeIconButtonView(node: c[3], context: context).equatable()
+            SwipeButtonStyle.iconView(node: c[3], context: context)
+        }
+    }
+}
+
+private struct FastBareDateInboxRowView: View, Equatable {
+    let node: Node
+    let context: RenderContext
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        RenderContext.same(lhs.context, rhs.context) && sameFourChildRow(lhs.node, rhs.node)
+    }
+
+    var body: some View {
+        let c = node.children
+        NavigationLink(value: Route(node.props["link"] ?? "", node.params)) {
+            VStack(alignment: .leading, spacing: 3) {
+                EquatableBareTailSplitHeaderView(header: c[0], context: context).equatable()
+                FastLeaf.textOrDate(c[1], context: context)
+                FastLeaf.textOrDate(c[2], context: context)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .accessibilityIdentifier(node.id)
+        .swipeActions(edge: .trailing) {
+            SwipeButtonStyle.iconView(node: c[3], context: context)
         }
     }
 }
@@ -603,9 +737,27 @@ struct FastStyledInboxRowView: View, Equatable {
 
     var body: some View {
         let c = node.children
+        let h = c[0].children
+        let boxSpec = ParsedStyle.of(node.props["with"] ?? "").boxSpec!
+        let bg = boxSpec.backgroundToken.flatMap { Modified.color($0, theme: context.theme) } ?? .clear
         NavigationLink(value: Route(node.props["link"] ?? "", node.params)) {
             VStack(alignment: .leading, spacing: 3) {
-                EquatablePillSplitHeaderView(header: c[0], context: context).equatable()
+                if h.count == 5 {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        FastLeaf.tintedImage(h[0], context: context)
+                        FastLeaf.textOrDate(h[1], context: context)
+                        Spacer(minLength: 8)
+                        FastLeaf.pillText(h[3], context: context)
+                        FastLeaf.textOrDate(h[4], context: context)
+                    }
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        FastLeaf.textOrDate(h[0], context: context)
+                        Spacer(minLength: 8)
+                        FastLeaf.pillText(h[2], context: context)
+                        FastLeaf.textOrDate(h[3], context: context)
+                    }
+                }
                 FastLeaf.textOrDate(c[1], context: context)
                 FastLeaf.textOrOpacity(c[2], context: context)
             }
@@ -613,9 +765,105 @@ struct FastStyledInboxRowView: View, Equatable {
         }
         .accessibilityIdentifier(node.id)
         .swipeActions(edge: .trailing) {
-            EquatableSwipeIconButtonView(node: c[3], context: context).equatable()
+            SwipeButtonStyle.iconView(node: c[3], context: context)
         }
-        .modifier(FastLeaf.cardBox(for: node, theme: context.theme))
+        .padding(boxSpec.insets)
+        .background(bg)
+        .clipShape(UnevenRoundedRectangle(cornerRadii: boxSpec.corner!, style: .continuous))
+        .opacity(boxSpec.opacity)
+        .badge(boxSpec.badge)
+    }
+}
+
+private struct FastStyledPaddedInboxRowView: View, Equatable {
+    let node: Node
+    let context: RenderContext
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        RenderContext.same(lhs.context, rhs.context) && sameFourChildRow(lhs.node, rhs.node)
+    }
+
+    var body: some View {
+        let c = node.children
+        let h = c[0].children
+        let boxSpec = ParsedStyle.of(node.props["with"] ?? "").boxSpec!
+        let bg = boxSpec.backgroundToken.flatMap { Modified.color($0, theme: context.theme) } ?? .clear
+        NavigationLink(value: Route(node.props["link"] ?? "", node.params)) {
+            VStack(alignment: .leading, spacing: 3) {
+                if h.count == 5 {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        FastLeaf.spokenTintedImage(h[0], context: context)
+                        FastLeaf.textOrDate(h[1], context: context)
+                        Spacer(minLength: 8)
+                        FastLeaf.barePillText(h[3], context: context)
+                        FastLeaf.bareTextOrDate(h[4], context: context)
+                    }
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        FastLeaf.textOrDate(h[0], context: context)
+                        Spacer(minLength: 8)
+                        FastLeaf.barePillText(h[2], context: context)
+                        FastLeaf.bareTextOrDate(h[3], context: context)
+                    }
+                }
+                FastLeaf.textOrDate(c[1], context: context)
+                FastLeaf.textOrOpacity(c[2], context: context)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .accessibilityIdentifier(node.id)
+        .swipeActions(edge: .trailing) {
+            SwipeButtonStyle.iconView(node: c[3], context: context)
+        }
+        .padding(boxSpec.insets)
+        .background(bg, in: RoundedRectangle(cornerRadius: boxSpec.corner!.topLeading, style: .continuous))
+        .opacity(boxSpec.opacity)
+        .badge(boxSpec.badge)
+    }
+}
+
+private struct FastStyledNoBgInboxRowView: View, Equatable {
+    let node: Node
+    let context: RenderContext
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        RenderContext.same(lhs.context, rhs.context) && sameFourChildRow(lhs.node, rhs.node)
+    }
+
+    var body: some View {
+        let c = node.children
+        let h = c[0].children
+        let boxSpec = ParsedStyle.of(node.props["with"] ?? "").boxSpec!
+        NavigationLink(value: Route(node.props["link"] ?? "", node.params)) {
+            VStack(alignment: .leading, spacing: 3) {
+                if h.count == 5 {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        FastLeaf.spokenTintedImage(h[0], context: context)
+                        FastLeaf.textOrDate(h[1], context: context)
+                        Spacer(minLength: 8)
+                        FastLeaf.barePillText(h[3], context: context)
+                        FastLeaf.bareTextOrDate(h[4], context: context)
+                    }
+                } else {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        FastLeaf.textOrDate(h[0], context: context)
+                        Spacer(minLength: 8)
+                        FastLeaf.barePillText(h[2], context: context)
+                        FastLeaf.bareTextOrDate(h[3], context: context)
+                    }
+                }
+                FastLeaf.textOrDate(c[1], context: context)
+                FastLeaf.textOrOpacity(c[2], context: context)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .accessibilityIdentifier(node.id)
+        .swipeActions(edge: .trailing) {
+            SwipeButtonStyle.iconView(node: c[3], context: context)
+        }
+        .padding(boxSpec.insets)
+        .opacity(boxSpec.opacity)
+        .badge(boxSpec.badge)
     }
 }
 
@@ -867,12 +1115,25 @@ struct MixedListChildrenView: View {
                 FastTwoTextLinkedRowView(node: nodes[$0.index], context: context).equatable()
             }
         case .linkedHeaderTwoBodySwipeRows:
-            ForEach(KeyedSlice(nodes: nodes, lowerBound: partition.runStart, upperBound: partition.runEnd)) {
-                FastInboxRowView(node: nodes[$0.index], context: context).equatable()
+            let slice = KeyedSlice(nodes: nodes, lowerBound: partition.runStart, upperBound: partition.runEnd)
+            if FastListNode.allSplitHeadersUnboundedTail(nodes, range: partition.runStart..<partition.runEnd, context: context) {
+                ForEach(slice) { FastBareDateInboxRowView(node: nodes[$0.index], context: context).equatable() }
+            } else {
+                ForEach(slice) { FastInboxRowView(node: nodes[$0.index], context: context).equatable() }
             }
         case .styledCardHeaderTwoBodySwipeRows:
-            ForEach(KeyedSlice(nodes: nodes, lowerBound: partition.runStart, upperBound: partition.runEnd)) {
-                FastStyledInboxRowView(node: nodes[$0.index], context: context).equatable()
+            let slice = KeyedSlice(nodes: nodes, lowerBound: partition.runStart, upperBound: partition.runEnd)
+            if FastListNode.allSplitHeadersUnboundedTail(nodes, range: partition.runStart..<partition.runEnd, context: context) {
+                switch FastListNode.styledCardSurfaceKind(nodes, range: partition.runStart..<partition.runEnd, theme: context.theme) {
+                case .noBackground:
+                    ForEach(slice) { FastStyledNoBgInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                case .paddedBackground:
+                    ForEach(slice) { FastStyledPaddedInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                case .clipped:
+                    ForEach(slice) { FastStyledInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                }
+            } else {
+                ForEach(slice) { FastStyledInboxRowView(node: nodes[$0.index], context: context).equatable() }
             }
         case .unrolledTextRows:
             ForEach(KeyedSlice(nodes: nodes, lowerBound: partition.runStart, upperBound: partition.runEnd)) {
@@ -900,9 +1161,24 @@ struct ListChildrenView: View {
             case .linkedTwoTextRows:
                 ForEach(indices) { FastTwoTextLinkedRowView(node: nodes[$0.index], context: context).equatable() }
             case .linkedHeaderTwoBodySwipeRows:
-                ForEach(indices) { FastInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                if FastListNode.allSplitHeadersUnboundedTail(nodes, range: 0..<nodes.count, context: context) {
+                    ForEach(indices) { FastBareDateInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                } else {
+                    ForEach(indices) { FastInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                }
             case .styledCardHeaderTwoBodySwipeRows:
-                ForEach(indices) { FastStyledInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                if FastListNode.allSplitHeadersUnboundedTail(nodes, range: 0..<nodes.count, context: context) {
+                    switch FastListNode.styledCardSurfaceKind(nodes, range: 0..<nodes.count, theme: context.theme) {
+                    case .noBackground:
+                        ForEach(indices) { FastStyledNoBgInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                    case .paddedBackground:
+                        ForEach(indices) { FastStyledPaddedInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                    case .clipped:
+                        ForEach(indices) { FastStyledInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                    }
+                } else {
+                    ForEach(indices) { FastStyledInboxRowView(node: nodes[$0.index], context: context).equatable() }
+                }
             case .unrolledTextRows:
                 ForEach(indices) { FastTextRowView(node: nodes[$0.index], context: context).equatable() }
             case .general:
@@ -970,12 +1246,35 @@ enum StackNodeView {
                         ForEach(indices) { FastTwoTextLinkedRowView(node: children[$0.index], context: context).equatable() }
                     }
                 case .linkedHeaderTwoBodySwipeRows:
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(indices) { FastInboxRowView(node: children[$0.index], context: context).equatable() }
+                    if FastListNode.allSplitHeadersUnboundedTail(children, range: 0..<children.count, context: context) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(indices) { FastBareDateInboxRowView(node: children[$0.index], context: context).equatable() }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(indices) { FastInboxRowView(node: children[$0.index], context: context).equatable() }
+                        }
                     }
                 case .styledCardHeaderTwoBodySwipeRows:
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(indices) { FastStyledInboxRowView(node: children[$0.index], context: context).equatable() }
+                    if FastListNode.allSplitHeadersUnboundedTail(children, range: 0..<children.count, context: context) {
+                        switch FastListNode.styledCardSurfaceKind(children, range: 0..<children.count, theme: context.theme) {
+                        case .noBackground:
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(indices) { FastStyledNoBgInboxRowView(node: children[$0.index], context: context).equatable() }
+                            }
+                        case .paddedBackground:
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(indices) { FastStyledPaddedInboxRowView(node: children[$0.index], context: context).equatable() }
+                            }
+                        case .clipped:
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(indices) { FastStyledInboxRowView(node: children[$0.index], context: context).equatable() }
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(indices) { FastStyledInboxRowView(node: children[$0.index], context: context).equatable() }
+                        }
                     }
                 case .unrolledTextRows:
                     VStack(alignment: .leading, spacing: 3) {

@@ -661,4 +661,44 @@ final class NodeTests: XCTestCase {
         XCTAssertTrue(recorder.tokens.allSatisfy { $0 == initialToken }, "Every render must keep the same @State identity across sibling changes")
     }
     #endif
+
+    func testMomentFormattedCacheMatchesAcrossDSTLocaleAndCalendarSwitches() throws {
+        var ny = Calendar(identifier: .gregorian)
+        ny.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        ny.locale = Locale(identifier: "en_US")
+
+        let now = try XCTUnwrap(Moment.date("2026-11-20T18:00:00Z"))
+        let nyEpoch = Moment.dayEpoch(now: now, calendar: ny)
+
+        // Two timestamps on the same prior day (across DST fallback day 2026-11-01) must format identically
+        // and match Date.FormatStyle directly on repeated lookups.
+        let dstBefore = "2026-11-01T05:30:00Z" // 01:30 EDT (Nov 1)
+        let dstAfter = "2026-11-01T06:30:00Z"  // 01:30 EST (Nov 1)
+        let expectedOther = Date.FormatStyle(locale: nyEpoch.locale, calendar: ny, timeZone: nyEpoch.timeZone)
+            .month(.abbreviated).day()
+            .format(try XCTUnwrap(Moment.date(dstBefore)))
+        XCTAssertEqual(Moment.written(dstBefore, in: nyEpoch), expectedOther)
+        XCTAssertEqual(Moment.written(dstAfter, in: nyEpoch), expectedOther)
+        XCTAssertEqual(Moment.written(dstBefore, in: nyEpoch), expectedOther)
+
+        // Same-day timestamps within the same minute share cached shortened time; different minutes differ.
+        let sameMinA = "2026-11-20T15:05:01Z"
+        let sameMinB = "2026-11-20T15:05:59Z"
+        let nextMin = "2026-11-20T15:06:00Z"
+        let expectedSame = Date.FormatStyle(date: .omitted, time: .shortened, locale: nyEpoch.locale, calendar: ny, timeZone: nyEpoch.timeZone)
+            .format(try XCTUnwrap(Moment.date(sameMinA)))
+        XCTAssertEqual(Moment.written(sameMinA, in: nyEpoch), expectedSame)
+        XCTAssertEqual(Moment.written(sameMinB, in: nyEpoch), expectedSame)
+        XCTAssertNotEqual(Moment.written(sameMinA, in: nyEpoch), Moment.written(nextMin, in: nyEpoch))
+
+        // Switching locale invalidates cached formatted strings cleanly.
+        var fr = ny
+        fr.locale = Locale(identifier: "fr_FR")
+        let frEpoch = Moment.dayEpoch(now: now, calendar: fr)
+        let expectedFR = Date.FormatStyle(locale: frEpoch.locale, calendar: fr, timeZone: frEpoch.timeZone)
+            .month(.abbreviated).day()
+            .format(try XCTUnwrap(Moment.date(dstBefore)))
+        XCTAssertEqual(Moment.written(dstBefore, in: frEpoch), expectedFR)
+        XCTAssertNotEqual(expectedOther, expectedFR)
+    }
 }

@@ -2972,4 +2972,97 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertGreaterThan(spacedGap, compactGap + 16, "second bottom bar's own spacing must increase vertical separation: compact=\(compactGap) spaced=\(spacedGap)")
     }
     #endif
+
+    @MainActor
+    func testStyledCardSurfaceKindAndUnboundedHeaderTailClassification() {
+        let host = makeHost()
+        let plainContext = RenderContext(route: host.root, host: host, first: false, idle: false, styled: "", renderTheme: .system, lineLimit: nil)
+        let limitedContext = RenderContext(route: host.root, host: host, first: false, idle: false, styled: "", renderTheme: .system, lineLimit: 2)
+
+        func styledRow(cardWith: String, pillWith: String, icon: String = "unread", dateWith: String = "font caption\ncolor muted\nmonospaced") -> Node {
+            Self.makeNode("row", id: "s1", params: ["thread": "s1"], props: ["link": "thread", "with": cardWith], children: [
+                Self.makeNode("stack", props: ["axis": "horizontal"], children: [
+                    Self.makeNode("image", text: icon, props: ["with": "color accent"]),
+                    Self.makeNode("text", text: "Sam Ortiz", props: ["with": "font headline\ncolor ink\nlines 1"]),
+                    Self.makeNode("spacer"),
+                    Self.makeNode("text", text: "Support", props: ["with": pillWith]),
+                    Self.makeNode("date", text: "2026-11-19T06:21:00Z", props: ["with": dateWith]),
+                ]),
+                Self.makeNode("text", text: "Subject", props: ["with": "font subheadline\nweight semibold\nlines 1"]),
+                Self.makeNode("text", text: "Preview", props: ["with": "color secondary\nopacity 0.9\nlines 2"]),
+                Self.makeNode("swipe", text: "Archive", action: "archive", props: ["role": "destructive", "image": "archive"]),
+            ])
+        }
+
+        let standardPill = "font caption2\nbold\ncolor white\npadding-x 6\npadding-y 2\nbackground tint\ncorner 6"
+        let standardCard = "padding 10\nbackground surface\ncorner 12\nopacity 0.85"
+        let standard = styledRow(cardWith: standardCard, pillWith: standardPill)
+
+        XCTAssertEqual(FastListNode.styledCardSurfaceKind([standard], range: 0..<1, theme: .system), .noBackground)
+        XCTAssertEqual(FastListNode.styledCardSurfaceKind([standard], range: 0..<1, theme: .cora), .paddedBackground)
+        XCTAssertTrue(FastListNode.allSplitHeadersUnboundedTail([standard], range: 0..<1, context: plainContext))
+        XCTAssertFalse(FastListNode.allSplitHeadersUnboundedTail([standard], range: 0..<1, context: limitedContext))
+
+        // Zero-padding card or uneven card corners must stay on the clipped path.
+        let unpaddedCard = styledRow(cardWith: "background surface\ncorner 12", pillWith: standardPill)
+        XCTAssertEqual(FastListNode.styledCardSurfaceKind([unpaddedCard], range: 0..<1, theme: .system), .clipped)
+        let unevenCard = styledRow(cardWith: "padding 10\nbackground surface\ncorner 12 4 12 4", pillWith: standardPill)
+        XCTAssertEqual(FastListNode.styledCardSurfaceKind([unevenCard], range: 0..<1, theme: .cora), .clipped)
+
+        // Zero-padding pill, zero-vertical-padding pill with horizontal inset < radius,
+        // or unspoken raw SF Symbol icon must stay on the clipped path.
+        let unpaddedPill = styledRow(cardWith: standardCard, pillWith: "font caption2\ncolor white\nbackground tint\ncorner 6")
+        XCTAssertEqual(FastListNode.styledCardSurfaceKind([unpaddedPill], range: 0..<1, theme: .system), .clipped)
+        let flatVerticalPill = styledRow(cardWith: standardCard, pillWith: "font caption2\ncolor white\npadding-x 6\nbackground tint\ncorner 16")
+        XCTAssertEqual(FastListNode.styledCardSurfaceKind([flatVerticalPill], range: 0..<1, theme: .system), .clipped)
+        XCTAssertFalse(ParsedStyle.of("padding-x 6\nbackground tint\ncorner 16").boxSpec?.pillPaddingCoversCorner ?? true)
+        XCTAssertFalse(ParsedStyle.of("padding-x 4\nbackground tint\ncorner 10").boxSpec?.pillPaddingCoversCorner ?? true)
+        XCTAssertTrue(ParsedStyle.of(standardPill).textTailBoxSpec?.pillPaddingCoversCorner ?? false)
+        let unspokenIcon = styledRow(cardWith: standardCard, pillWith: standardPill, icon: "star.fill")
+        XCTAssertEqual(FastListNode.styledCardSurfaceKind([unspokenIcon], range: 0..<1, theme: .system), .clipped)
+        XCTAssertFalse(FastListNode.allSplitHeadersUnboundedTail([unspokenIcon], range: 0..<1, context: plainContext))
+
+        // Explicit lines on trailing date or pill opts out of bare unbounded header tail.
+        let limitedDate = styledRow(cardWith: standardCard, pillWith: standardPill, dateWith: "font caption\nlines 1")
+        XCTAssertFalse(FastListNode.allSplitHeadersUnboundedTail([limitedDate], range: 0..<1, context: plainContext))
+        let limitedPill = styledRow(cardWith: standardCard, pillWith: standardPill + "\nlines 1")
+        XCTAssertFalse(FastListNode.allSplitHeadersUnboundedTail([limitedPill], range: 0..<1, context: plainContext))
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testModifiedLeafStyleApplyNonMotionRetainsCornerClippingOnArbitraryContainers() throws {
+        let host = makeHost()
+        let overflowChild = Self.makeNode("text", text: "X", props: [
+            "with": "padding 14\nbackground red\noffset-x -28\noffset-y -28"
+        ])
+        let clippedContainer = Self.makeNode("stack", props: ["with": "padding 10\ncorner 12"], children: [overflowChild])
+        let unclippedContainer = Self.makeNode("stack", props: ["with": "padding 10"], children: [overflowChild])
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 160, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        let hosting = NSHostingView(rootView: AnyView(EmptyView()))
+        hosting.frame = NSRect(x: 0, y: 0, width: 160, height: 120)
+        window.contentView = hosting
+
+        func render(_ node: Node) throws -> Data {
+            hosting.rootView = AnyView(
+                NodeView(node: node, route: host.root, host: host)
+                    .environment(\.colorScheme, .light)
+                    .environment(\.theme, .system)
+                    .frame(width: 160, height: 120)
+                    .background(Color.white)
+            )
+            return try XCTUnwrap(snapshotBitmap(hosting))
+        }
+
+        let clippedPixels = try render(clippedContainer)
+        let unclippedPixels = try render(unclippedContainer)
+        XCTAssertNotEqual(
+            clippedPixels,
+            unclippedPixels,
+            "ModifiedLeafStyle.applyNonMotion must keep .clipShape on arbitrary padding+corner containers even without a background"
+        )
+    }
+    #endif
 }
