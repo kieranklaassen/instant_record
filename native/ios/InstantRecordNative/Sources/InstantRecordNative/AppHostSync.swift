@@ -31,8 +31,7 @@ extension AppHost {
                     let input = Self.json(["key": key, "response": reply.body])
                     let kept = self.engine.call("history", input) != nil
                     if !kept { self.report() }
-                    self.draw()
-                    self.paged(key, failed: !kept)
+                    self.draw(paged: (key: key, failed: !kept))
                 }
             }
         }
@@ -248,9 +247,12 @@ extension AppHost {
 
     // A screen that cannot be drawn keeps the last one that could, and the
     // reason is shown.
-    func draw(recordsChanged: Bool? = nil) {
+    func draw(recordsChanged: Bool? = nil, paged: (key: String, failed: Bool)? = nil) {
         if case .unavailable(let message) = databaseState {
-            report(message)
+            DispatchQueue.main.async {
+                if let paged { self.paging[paged.key] = paged.failed ? .failed : nil }
+                self.say(message)
+            }
             return
         }
         let changed = recordsChanged ?? self.recordsChanged()
@@ -270,6 +272,7 @@ extension AppHost {
         let rendered = drawn
         let renderProblem = problem
         DispatchQueue.main.async {
+            if let paged { self.paging[paged.key] = paged.failed ? .failed : nil }
             let showing = self.showing
             for (route, node) in rendered where showing.contains(route) && self.screens[route] != node {
                 self.locals.declare(node, on: route)

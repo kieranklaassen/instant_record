@@ -3064,5 +3064,276 @@ final class ScreenViewTests: XCTestCase {
             "ModifiedLeafStyle.applyNonMotion must keep .clipShape on arbitrary padding+corner containers even without a background"
         )
     }
+
+    @MainActor
+    func testMoreNodeViewKeepsSpinnerIdentityAndLoadsConsecutivePagesInPlace() throws {
+        final class PagingScreenEngine: Engine, @unchecked Sendable {
+            private let lock = NSLock()
+            private var query: String? = "type=Message&before_id=m50"
+            private var rows = ["m50"]
+
+            var syncs: Bool { true }
+            func boot(database: String) -> Bool { true }
+            func open(database: String) -> Bool { true }
+            func onExchange(_ answer: @escaping (String) -> String) {}
+            func notice() -> String { "" }
+            func error() -> String { "HistoryError" }
+
+            func setState(query: String?, rows: [String]) {
+                lock.withLock {
+                    self.query = query
+                    self.rows = rows
+                }
+            }
+
+            func call(_ entry: String, _ input: String) -> String? {
+                switch entry {
+                case "cursor":
+                    return "cursor=1 pending=0 bootstrap=ready identity= notices=0"
+                case "sync_plan":
+                    return "{\"push\":\"\",\"bootstrap\":false}"
+                case "sync":
+                    return "unchanged"
+                case "history":
+                    lock.withLock {
+                        if query == "type=Message&before_id=m50" {
+                            // Replies-only page: visible rows stay unchanged, query advances to page 2.
+                            query = "type=Message&before_id=r1"
+                        } else if query == "type=Message&before_id=r1" {
+                            // Advance to r2, which then stays unchanged to prove no looping.
+                            query = "type=Message&before_id=r2"
+                        }
+                    }
+                    return ""
+                case "render":
+                    let (currentQuery, currentRows) = lock.withLock { (query, rows) }
+                    var parts: [String] = []
+                    if let currentQuery {
+                        parts.append("{\"kind\":\"more\",\"id\":\"older:history\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{\"query\":\"\(currentQuery)\"},\"children\":[]}")
+                    }
+                    for row in currentRows {
+                        parts.append("{\"kind\":\"row\",\"id\":\"\(row)\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"text\",\"id\":\"\",\"text\":\"\(row)\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]}]}")
+                    }
+                    return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"History\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"stack\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(parts.joined(separator: ","))]}]}"
+                default:
+                    return ""
+                }
+            }
+        }
+
+        func firstSpinner(in root: NSView) -> NSProgressIndicator? {
+            var stack: [NSView] = [root]
+            while let view = stack.popLast() {
+                if let indicator = view as? NSProgressIndicator { return indicator }
+                stack.append(contentsOf: view.subviews)
+            }
+            return nil
+        }
+
+        func pumpUntil(
+            _ hosting: NSHostingView<AnyView>,
+            timeout: TimeInterval = 3,
+            _ condition: () -> Bool
+        ) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition(), Date() < deadline {
+                hosting.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            hosting.layoutSubtreeIfNeeded()
+        }
+
+        let lock = NSLock()
+        var fetched: [String] = []
+        let page1Entered = DispatchSemaphore(value: 0)
+        let releasePage1 = DispatchSemaphore(value: 0)
+        let page2Entered = DispatchSemaphore(value: 0)
+        let releasePage2 = DispatchSemaphore(value: 0)
+        var failNext = false
+
+        let engine = PagingScreenEngine()
+        let route = Route("channel", ["channel": "history"])
+        let host = AppHost(
+            engine: engine,
+            root: route,
+            store: { _ in AppHost.Store(database: "/tmp/more-view-stability.sqlite3", endpoint: "http://example.test/chat") },
+            exchange: { request in
+                let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                let shouldFail = lock.withLock {
+                    if line.contains("/records?") { fetched.append(line) }
+                    return failNext
+                }
+                if line.contains("before_id=m50") {
+                    page1Entered.signal()
+                    releasePage1.wait()
+                } else if line.contains("before_id=r1") {
+                    page2Entered.signal()
+                    releasePage2.wait()
+                }
+                if shouldFail, line.contains("/records?") { return Transport.offline }
+                return "200\n{\"records\":[]}"
+            },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        host.start()
+        host.settle()
+
+        let (window, hosting) = hostInWindow(
+            ScreenView(route: route, host: host, first: true),
+            width: 390,
+            height: 240
+        )
+        defer {
+            releasePage1.signal()
+            releasePage2.signal()
+            window.orderOut(nil)
+        }
+
+        // 1. Initial appear fetches page 1 with a non-empty spinner.
+        XCTAssertEqual(page1Entered.wait(timeout: .now() + 3), .success)
+        let spinnerBefore = try XCTUnwrap(firstSpinner(in: hosting), "MoreNodeView should render a ProgressView")
+        let spinnerIDBefore = ObjectIdentifier(spinnerBefore)
+        XCTAssertGreaterThan(spinnerBefore.frame.width, 0)
+        XCTAssertGreaterThan(spinnerBefore.frame.height, 0)
+
+        // 2. Releasing page 1 updates `query` in place and automatically fetches page 2
+        //    WITHOUT tearing down or recreating the spinner view.
+        releasePage1.signal()
+        pumpUntil(hosting) {
+            lock.withLock { fetched.contains("GET /chat/records?type=Message&before_id=r1") }
+        }
+        XCTAssertEqual(page2Entered.wait(timeout: .now() + 3), .success)
+        let spinnerDuringPage2 = try XCTUnwrap(firstSpinner(in: hosting), "Spinner must remain mounted across query changes")
+        XCTAssertEqual(
+            ObjectIdentifier(spinnerDuringPage2),
+            spinnerIDBefore,
+            "MoreNodeView must keep spinner view identity instead of tearing down via .id(query)"
+        )
+        XCTAssertGreaterThan(spinnerDuringPage2.frame.width, 0)
+        XCTAssertGreaterThan(spinnerDuringPage2.frame.height, 0)
+
+        // 3. Releasing page 2 advances to r2 (which fetches once and keeps query at r2 without looping).
+        releasePage2.signal()
+        pumpUntil(hosting) {
+            lock.withLock { fetched.count >= 3 } && host.paging["older:history"] == nil
+        }
+        // Pump extra turns to verify unchanged `query` does NOT loop.
+        for _ in 0..<5 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+            hosting.layoutSubtreeIfNeeded()
+        }
+        host.settle()
+        XCTAssertEqual(
+            [
+                "GET /chat/records?type=Message&before_id=m50",
+                "GET /chat/records?type=Message&before_id=r1",
+                "GET /chat/records?type=Message&before_id=r2",
+            ],
+            lock.withLock { fetched },
+            "MoreNodeView must load each new query once and stop when query stops changing"
+        )
+
+        // 4. Failed state must not spuriously auto-load even if query changes.
+        lock.withLock { failNext = true }
+        host.loadMore("older:history", query: "type=Message&before_id=r2")
+        host.settle()
+        XCTAssertEqual(host.paging["older:history"], .failed)
+        pumpUntil(hosting) { firstSpinner(in: hosting) == nil }
+        let countAfterFailure = lock.withLock { fetched.count }
+        engine.setState(query: "type=Message&before_id=r3", rows: ["m50"])
+        host.screens[route] = Self.makeNode("screen", text: "History", children: [
+            Self.makeNode("stack", children: [
+                Self.makeNode("more", id: "older:history", props: ["query": "type=Message&before_id=r3"]),
+                Self.makeNode("row", id: "m50", children: [Self.makeNode("text", text: "m50")]),
+            ]),
+        ])
+        for _ in 0..<4 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+            hosting.layoutSubtreeIfNeeded()
+        }
+        host.settle()
+        XCTAssertEqual(lock.withLock { fetched.count }, countAfterFailure, "Failed MoreNodeView must not auto-load when query changes")
+
+        // 5. Clearing `.failed` remounts the spinner and fetches the pending query;
+        //    once disappeared (off-screen), subsequent query changes must not trigger a load.
+        lock.withLock { failNext = false }
+        host.paging["older:history"] = nil
+        pumpUntil(hosting) {
+            lock.withLock { fetched.contains("GET /chat/records?type=Message&before_id=r3") }
+                && host.paging["older:history"] == nil
+                && firstSpinner(in: hosting) != nil
+        }
+        XCTAssertTrue(
+            lock.withLock { fetched.contains("GET /chat/records?type=Message&before_id=r3") },
+            "Clearing .failed must fetch the pending r3 query"
+        )
+        XCTAssertNil(host.paging["older:history"])
+        XCTAssertNotNil(firstSpinner(in: hosting))
+
+        hosting.rootView = AnyView(Text("Scrolled away").frame(width: 390, height: 240))
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        let countAfterDisappear = lock.withLock { fetched.count }
+        host.screens[route] = Self.makeNode("screen", text: "History", children: [
+            Self.makeNode("stack", children: [
+                Self.makeNode("more", id: "older:history", props: ["query": "type=Message&before_id=r4"]),
+                Self.makeNode("row", id: "m50", children: [Self.makeNode("text", text: "m50")]),
+            ]),
+        ])
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        host.settle()
+        XCTAssertEqual(lock.withLock { fetched.count }, countAfterDisappear, "Off-screen MoreNodeView must not load on query change")
+    }
     #endif
+
+    func testMoreNodeViewTriggerHandlesConsecutivePagesNoLoopOffscreenAndFailed() {
+        let q1 = MoreNodeView.PageTarget(key: "older:history", query: "before_id=m50")
+        let q2 = MoreNodeView.PageTarget(key: "older:history", query: "before_id=r1")
+        let q3 = MoreNodeView.PageTarget(key: "older:history", query: "before_id=r2")
+        let q4 = MoreNodeView.PageTarget(key: "older:history", query: "before_id=r3")
+
+        var trigger = MoreNodeView.Trigger()
+
+        // Updating before appearing does nothing.
+        XCTAssertFalse(trigger.update(q1, state: nil))
+
+        // First appear loads q1.
+        XCTAssertTrue(trigger.appear(q1, state: nil))
+        XCTAssertTrue(trigger.visible)
+        XCTAssertEqual(trigger.lastRequested, q1)
+
+        // Duplicate appear or update with unchanged q1 does not loop.
+        XCTAssertFalse(trigger.appear(q1, state: nil))
+        XCTAssertFalse(trigger.update(q1, state: nil))
+
+        // Query changing while still loading is deferred without clobbering lastRequested,
+        // then triggers once paging state clears to nil.
+        XCTAssertFalse(trigger.update(q2, state: .loading))
+        XCTAssertEqual(trigger.lastRequested, q1)
+        XCTAssertTrue(trigger.update(q2, state: nil))
+        XCTAssertEqual(trigger.lastRequested, q2)
+
+        // Direct query advance while idle loads once.
+        XCTAssertTrue(trigger.update(q3, state: nil))
+        XCTAssertFalse(trigger.update(q3, state: nil))
+
+        // Disappearing suppresses loads while off-screen; reappearing loads the current query.
+        trigger.disappear()
+        XCTAssertFalse(trigger.visible)
+        XCTAssertNil(trigger.lastRequested)
+        XCTAssertFalse(trigger.update(q4, state: nil))
+        XCTAssertTrue(trigger.appear(q4, state: nil))
+
+        // Failed state suppresses automatic appear/update loads; retry (state == .loading)
+        // records the in-flight target without duplicating and still follows the next query.
+        trigger.disappear()
+        XCTAssertFalse(trigger.appear(q4, state: .failed))
+        XCTAssertFalse(trigger.update(q1, state: .failed))
+        trigger.disappear()
+        XCTAssertFalse(trigger.appear(q4, state: .loading))
+        XCTAssertEqual(trigger.lastRequested, q4)
+        XCTAssertFalse(trigger.update(q4, state: nil))
+        XCTAssertTrue(trigger.update(q1, state: nil))
+    }
 }

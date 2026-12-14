@@ -328,9 +328,11 @@ enum FastListNode {
         return false
     }
 
-    /// True only when a node carries zero `@State` (directly or in descendants),
-    /// so placing it in the trailing `ForEach` after a fast row run can never reset
-    /// `@State` if the fast row run later shrinks to empty.
+    /// True only when a node carries zero user-facing `@State` (directly or in
+    /// descendants), so placing it in the trailing `ForEach` after a fast row run
+    /// cannot lose user state if the fast row run later shrinks to empty.
+    /// (`more` carries ephemeral visibility/query trigger state whose reset across
+    /// a 0<->N fast-run transition is safe and preserves the MailboxScreen fast path.)
     private static func isSafeTrailing(_ node: Node, rowKind: VerticalListKind, theme: Theme) -> Bool {
         if rowKind != .general { return true }
         switch node.kind {
