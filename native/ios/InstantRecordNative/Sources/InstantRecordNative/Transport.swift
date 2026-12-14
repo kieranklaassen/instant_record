@@ -14,7 +14,10 @@ public struct Transport {
     private let prepare: (inout URLRequest) -> Void
 
     var session: URLSession {
-        sessionBox.session
+        guard let active = sessionBox.activeSession() else {
+            preconditionFailure("Transport.sessionBox is never invalidated before deinit")
+        }
+        return active
     }
 
     var hasSession: Bool {
@@ -37,63 +40,13 @@ public struct Transport {
         prepare: @escaping (inout URLRequest) -> Void = { _ in }
     ) {
         let sanitizedTimeout = timeout.isFinite && timeout > 0 ? timeout : 10
-        self.sessionBox = SessionBox {
+        self.sessionBox = SessionBox(invalidation: .finishTasks) {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = sanitizedTimeout
             configuration.waitsForConnectivity = false
             return sessionFactory(configuration)
         }
         self.prepare = prepare
-    }
-
-    private final class SessionBox: @unchecked Sendable {
-        private enum State {
-            case uninitialized(@Sendable () -> URLSession)
-            case initialized(URLSession)
-        }
-
-        private let lock = NSLock()
-        private var state: State
-
-        init(makeSession: @escaping @Sendable () -> URLSession) {
-            self.state = .uninitialized(makeSession)
-        }
-
-        deinit {
-            if case .initialized(let session) = state {
-                session.finishTasksAndInvalidate()
-            }
-        }
-
-        var hasSession: Bool {
-            lock.withLock {
-                if case .initialized = state { return true }
-                return false
-            }
-        }
-
-        var session: URLSession {
-            let make: @Sendable () -> URLSession
-            switch lock.withLock({ state }) {
-            case .initialized(let existing):
-                return existing
-            case .uninitialized(let factory):
-                make = factory
-            }
-
-            let created = make()
-            let winner: URLSession = lock.withLock {
-                if case .initialized(let existing) = state {
-                    return existing
-                }
-                state = .initialized(created)
-                return created
-            }
-            if winner !== created {
-                created.finishTasksAndInvalidate()
-            }
-            return winner
-        }
     }
 
     /// Apply this transport's request preparation (for example Authorization
@@ -242,6 +195,125 @@ public struct Transport {
         }.resume()
         done.wait()
         return result.get()
+    }
+}
+
+/// Thread-safe lazy (or pre-initialized) `URLSession` holder shared by
+/// `Transport`, `StreamClient`, and `TransportFileHTTPClient`.
+///
+/// Lazy sessions are constructed outside the lock on first use; any losing
+/// session from a concurrent first-access race (or a race against
+/// `invalidate()`) is invalidated immediately. Invalidation runs at most once
+/// via explicit `invalidate()` or `deinit`.
+final class SessionBox: @unchecked Sendable {
+    enum Invalidation: Sendable {
+        case finishTasks
+        case cancelTasks
+
+        func apply(to session: URLSession) {
+            switch self {
+            case .finishTasks:
+                session.finishTasksAndInvalidate()
+            case .cancelTasks:
+                session.invalidateAndCancel()
+            }
+        }
+    }
+
+    private enum State {
+        case uninitialized(@Sendable () -> URLSession)
+        case initialized(URLSession)
+        case invalidated
+    }
+
+    private let lock = NSLock()
+    private let invalidation: Invalidation
+    private var state: State
+
+    init(
+        invalidation: Invalidation = .finishTasks,
+        makeSession: @escaping @Sendable () -> URLSession
+    ) {
+        self.invalidation = invalidation
+        self.state = .uninitialized(makeSession)
+    }
+
+    init(
+        session: URLSession,
+        invalidation: Invalidation = .finishTasks
+    ) {
+        self.invalidation = invalidation
+        self.state = .initialized(session)
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    var hasSession: Bool {
+        lock.withLock {
+            if case .initialized = state { return true }
+            return false
+        }
+    }
+
+    var isInvalidated: Bool {
+        lock.withLock {
+            if case .invalidated = state { return true }
+            return false
+        }
+    }
+
+    func activeSession() -> URLSession? {
+        let make: @Sendable () -> URLSession
+        switch lock.withLock({ state }) {
+        case .initialized(let existing):
+            return existing
+        case .invalidated:
+            return nil
+        case .uninitialized(let factory):
+            make = factory
+        }
+
+        let created = make()
+        enum InstallOutcome {
+            case installed(URLSession, replaced: State)
+            case alreadyInitialized(URLSession)
+            case alreadyInvalidated
+        }
+        let outcome: InstallOutcome = lock.withLock {
+            switch state {
+            case .uninitialized:
+                let previous = state
+                state = .initialized(created)
+                return .installed(created, replaced: previous)
+            case .initialized(let existing):
+                return .alreadyInitialized(existing)
+            case .invalidated:
+                return .alreadyInvalidated
+            }
+        }
+        switch outcome {
+        case .installed(let session, replaced: _):
+            return session
+        case .alreadyInitialized(let existing):
+            invalidation.apply(to: created)
+            return existing
+        case .alreadyInvalidated:
+            invalidation.apply(to: created)
+            return nil
+        }
+    }
+
+    func invalidate() {
+        let previous: State = lock.withLock {
+            let current = state
+            state = .invalidated
+            return current
+        }
+        if case .initialized(let session) = previous {
+            invalidation.apply(to: session)
+        }
     }
 }
 

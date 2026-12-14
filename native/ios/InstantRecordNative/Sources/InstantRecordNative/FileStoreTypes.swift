@@ -108,23 +108,48 @@ public protocol FileHTTPClient: Sendable {
 /// `Transport` so authentication headers and request preparation apply to file
 /// transfers too.
 public final class TransportFileHTTPClient: FileHTTPClient, @unchecked Sendable {
-    private let session: URLSession
+    private let sessionBox: SessionBox
     private let transport: Transport
 
+    var session: URLSession {
+        guard let active = sessionBox.activeSession() else {
+            preconditionFailure("TransportFileHTTPClient.sessionBox is never invalidated before deinit")
+        }
+        return active
+    }
+
+    var hasSession: Bool {
+        sessionBox.hasSession
+    }
+
     public convenience init(transport: Transport = Transport(), timeout: TimeInterval = 120) {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.waitsForConnectivity = false
-        self.init(transport: transport, session: URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil))
+        self.init(
+            transport: transport,
+            timeout: timeout,
+            sessionFactory: { configuration in
+                URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil)
+            }
+        )
+    }
+
+    init(
+        transport: Transport = Transport(),
+        timeout: TimeInterval = 120,
+        sessionFactory: @escaping @Sendable (URLSessionConfiguration) -> URLSession
+    ) {
+        let sanitizedTimeout = timeout.isFinite && timeout > 0 ? timeout : 120
+        self.transport = transport
+        self.sessionBox = SessionBox(invalidation: .finishTasks) {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = sanitizedTimeout
+            configuration.waitsForConnectivity = false
+            return sessionFactory(configuration)
+        }
     }
 
     init(transport: Transport = Transport(), session: URLSession) {
         self.transport = transport
-        self.session = session
-    }
-
-    deinit {
-        session.finishTasksAndInvalidate()
+        self.sessionBox = SessionBox(session: session, invalidation: .finishTasks)
     }
 
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {

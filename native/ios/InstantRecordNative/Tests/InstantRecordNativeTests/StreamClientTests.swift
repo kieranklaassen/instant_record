@@ -1285,6 +1285,295 @@ final class StreamClientTests: XCTestCase {
         XCTAssertEqual(["stream id: 2\nevent: change\ndata: {\"fresh\":true}\n\n"], streamCalls)
     }
 
+    func testDefaultSessionIsNotAllocatedOnInitDeinitNilAddressOrInvalidExchange() async {
+        let factoryCalls = Locked(0)
+
+        // 1. Unused StreamClient allocates nothing on init or deinit.
+        do {
+            let unused = StreamClient(
+                transport: Transport(),
+                address: { nil },
+                feed: { _, _ in },
+                sessionFactory: { configuration in
+                    factoryCalls.withLock { $0 += 1 }
+                    return URLSession(configuration: configuration)
+                }
+            )
+            XCTAssertFalse(unused.hasSession)
+        }
+        XCTAssertEqual(0, factoryCalls.current)
+
+        // 2. start() seeing address() == nil sleeps without allocating a URLSession.
+        let nilAddressSlept = expectation(description: "slept on nil address without creating session")
+        let nilClient = StreamClient(
+            transport: Transport(),
+            address: { nil },
+            feed: { _, _ in },
+            sessionFactory: { configuration in
+                factoryCalls.withLock { $0 += 1 }
+                return URLSession(configuration: configuration)
+            },
+            sleep: { _ in
+                nilAddressSlept.fulfill()
+                try await Self.waitForCancellation()
+            }
+        )
+        nilClient.start()
+        await fulfillment(of: [nilAddressSlept], timeout: 5)
+        nilClient.stop()
+        XCTAssertFalse(nilClient.hasSession)
+        XCTAssertEqual(0, factoryCalls.current)
+
+        // 3. start() seeing an invalid address/header exchange sleeps without allocating a URLSession.
+        let invalidStore = AppHost.Store(
+            database: "/tmp/lazy-invalid.sqlite3",
+            endpoint: "http://example.test/instant_record",
+            headers: ["Bad Name": "value"]
+        )
+        let invalidSlept = expectation(description: "slept on invalid exchange without creating session")
+        let invalidClient = StreamClient(
+            transport: Transport(),
+            address: { ("\(invalidStore.endpoint)/events?after=0", invalidStore) },
+            feed: { _, _ in },
+            sessionFactory: { configuration in
+                factoryCalls.withLock { $0 += 1 }
+                return URLSession(configuration: configuration)
+            },
+            sleep: { _ in
+                invalidSlept.fulfill()
+                try await Self.waitForCancellation()
+            }
+        )
+        invalidClient.start()
+        await fulfillment(of: [invalidSlept], timeout: 5)
+        invalidClient.stop()
+        XCTAssertFalse(invalidClient.hasSession)
+        XCTAssertEqual(0, factoryCalls.current)
+
+        // 4. Default initializer uses ephemeral 90s configuration with CredentialsStayHome lazily.
+        let defaultClient = StreamClient(
+            transport: Transport(),
+            address: { nil },
+            feed: { _, _ in }
+        )
+        XCTAssertFalse(defaultClient.hasSession)
+        let defaultSession = defaultClient.session
+        XCTAssertNotNil(defaultSession)
+        XCTAssertTrue(defaultClient.hasSession)
+        XCTAssertEqual(90, defaultSession?.configuration.timeoutIntervalForRequest)
+        XCTAssertTrue(defaultSession?.delegate is CredentialsStayHome)
+    }
+
+    func testLazySessionAllocatesOnceReusesAcrossReconnectsAndInvalidatesOnceOnDeinit() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/lazy-reuse.sqlite3", endpoint: "http://\(host)/instant_record")
+        let requestCount = Locked(0)
+        let factoryCalls = Locked(0)
+        let observedTimeout = Locked<TimeInterval?>(nil)
+        let invalidationCount = Locked(0)
+        let invalidated = expectation(description: "lazy StreamClient URLSession invalidated on deinit")
+        let reconnected = expectation(description: "stream reconnected across stop/start and reconnect")
+        let delivered = Locked<[String]>([])
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            let attempt = requestCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            stub.sendResponse(statusCode: 200)
+            stub.send("id: \(attempt)\ndata: {\"n\":\(attempt)}\n\n")
+            stub.finish()
+        }
+
+        let spy = SessionInvalidationSpy {
+            let count = invalidationCount.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                invalidated.fulfill()
+            }
+        }
+
+        let sleepCount = Locked(0)
+        let firstStopReady = expectation(description: "two reconnects completed before stop")
+        let holder = LifetimeBox(
+            StreamClient(
+                transport: Transport(),
+                address: { ("\(store.endpoint)/events?after=0", store) },
+                feed: { event, _ in
+                    delivered.withLock { $0.append(event) }
+                },
+                sessionFactory: { configuration in
+                    factoryCalls.withLock { $0 += 1 }
+                    observedTimeout.withLock { $0 = configuration.timeoutIntervalForRequest }
+                    configuration.protocolClasses = [StreamStubURLProtocol.self]
+                    return URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+                },
+                sleep: { _ in
+                    let count = sleepCount.withLock { value -> Int in
+                        value += 1
+                        return value
+                    }
+                    if count == 2 {
+                        firstStopReady.fulfill()
+                        try await Self.waitForCancellation()
+                    }
+                    if count >= 3 {
+                        reconnected.fulfill()
+                        try await Self.waitForCancellation()
+                    }
+                }
+            )
+        )
+
+        XCTAssertFalse(holder.value!.hasSession)
+        XCTAssertEqual(0, factoryCalls.current)
+
+        holder.value?.start()
+        await fulfillment(of: [firstStopReady], timeout: 5)
+        XCTAssertTrue(holder.value!.hasSession)
+        XCTAssertEqual(1, factoryCalls.current)
+        XCTAssertEqual(90, observedTimeout.current)
+        XCTAssertEqual(0, invalidationCount.current)
+
+        holder.value?.stop()
+        holder.value?.start()
+        await fulfillment(of: [reconnected], timeout: 5)
+        holder.value?.stop()
+
+        XCTAssertEqual(1, factoryCalls.current, "Session must be allocated at most once across reconnects and restarts")
+        XCTAssertEqual(3, requestCount.current)
+        XCTAssertEqual(3, delivered.current.count)
+        XCTAssertEqual(0, invalidationCount.current)
+
+        holder.release()
+        XCTAssertNil(holder.weakValue, "StreamClient should deallocate immediately once released")
+        await fulfillment(of: [invalidated], timeout: 5)
+        // Give any erroneous second invalidation callback a chance to fire.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(1, invalidationCount.current)
+    }
+
+    func testDeinitWhileRunningLazySessionCancelsInFlightStreamAndInvalidatesOnce() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/lazy-deinit-running.sqlite3", endpoint: "http://\(host)/instant_record")
+        let factoryCalls = Locked(0)
+        let invalidationCount = Locked(0)
+        let liveEventDelivered = expectation(description: "lazy live stream delivered first event")
+        let cancelled = expectation(description: "in-flight lazy stream cancelled on deinit")
+        let invalidated = expectation(description: "lazy URLSession invalidated on deinit")
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            stub.whenStopped { cancelled.fulfill() }
+            stub.sendResponse(statusCode: 200)
+            stub.send("id: 1\ndata: {\"live\":true}\n\n")
+        }
+
+        let spy = SessionInvalidationSpy {
+            let count = invalidationCount.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                invalidated.fulfill()
+            }
+        }
+        let delivered = Locked(0)
+        let holder = LifetimeBox(
+            StreamClient(
+                transport: Transport(),
+                address: { ("\(store.endpoint)/events?after=0", store) },
+                feed: { _, _ in
+                    let count = delivered.withLock { value -> Int in
+                        value += 1
+                        return value
+                    }
+                    if count == 1 { liveEventDelivered.fulfill() }
+                },
+                sessionFactory: { configuration in
+                    factoryCalls.withLock { $0 += 1 }
+                    configuration.protocolClasses = [StreamStubURLProtocol.self]
+                    return URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+                },
+                sleep: { _ in try await Self.waitForCancellation() }
+            )
+        )
+
+        XCTAssertFalse(holder.value!.hasSession)
+        holder.value?.start()
+        await fulfillment(of: [liveEventDelivered], timeout: 5)
+        XCTAssertEqual(1, factoryCalls.current)
+        XCTAssertNotNil(holder.weakValue)
+
+        holder.release()
+        XCTAssertNil(holder.weakValue, "StreamClient should deallocate immediately once released")
+        await fulfillment(of: [cancelled, invalidated], timeout: 5)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(1, invalidationCount.current)
+    }
+
+    func testDeinitRacingWithLazySessionFactoryInvalidatesCreatedSessionWithoutStartingRequest() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/lazy-deinit-race.sqlite3", endpoint: "http://\(host)/instant_record")
+        let enteredFactory = expectation(description: "follow entered lazy session factory")
+        let invalidated = expectation(description: "raced lazy session invalidated immediately")
+        let releaseFactory = DispatchSemaphore(value: 0)
+        defer { releaseFactory.signal() }
+
+        let requestCount = Locked(0)
+        let invalidationCount = Locked(0)
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            requestCount.withLock { $0 += 1 }
+            stub.sendResponse(statusCode: 200)
+            stub.finish()
+        }
+
+        let spy = SessionInvalidationSpy {
+            let count = invalidationCount.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                invalidated.fulfill()
+            }
+        }
+
+        let holder = LifetimeBox(
+            StreamClient(
+                transport: Transport(),
+                address: { ("\(store.endpoint)/events?after=0", store) },
+                feed: { _, _ in },
+                sessionFactory: { configuration in
+                    enteredFactory.fulfill()
+                    _ = releaseFactory.wait(timeout: .now() + 5)
+                    configuration.protocolClasses = [StreamStubURLProtocol.self]
+                    return URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+                },
+                sleep: { _ in try await Self.waitForCancellation() }
+            )
+        )
+
+        holder.value?.start()
+        await fulfillment(of: [enteredFactory], timeout: 5)
+
+        // Deallocate StreamClient while follow() is still constructing the lazy URLSession.
+        holder.release()
+        XCTAssertNil(holder.weakValue)
+        releaseFactory.signal()
+
+        await fulfillment(of: [invalidated], timeout: 5)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(0, requestCount.current, "Must not send request on a session created after deinit")
+        XCTAssertEqual(1, invalidationCount.current)
+    }
+
     // MARK: - Helpers
 
     private func decodeAll(_ bytes: [UInt8], with decoder: inout StreamClient.FrameDecoder) throws -> [String] {
