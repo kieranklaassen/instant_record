@@ -166,11 +166,18 @@ struct AppBanners: View {
 /// scroll view's insets and the bar's (iOS 27.2). And not as an inset of the
 /// stack, which draws them across the bar's buttons.
 struct StatusLines: ViewModifier {
-    let host: AppHost
+    @ObservedObject var host: AppHost
     var route: Route?
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
-    @ViewBuilder func body(content: Content) -> some View {
+    func body(content: Content) -> some View {
+        // The page makes room and takes it back, it does not jump. Only as a
+        // line comes or goes: other words in the same line move nothing.
+        page(content).animation(reduced ? nil : .smooth(duration: 0.35), value: [host.status.message == nil, host.notices.isEmpty])
+    }
+
+    @ViewBuilder private func page(_ content: Content) -> some View {
         let lines = AppBanners(host: host, theme: theme, inPage: true)
         // A web page knows nothing of the inset.
         if route?.pagePath != nil {
