@@ -151,6 +151,11 @@ public final class SyncSchedule {
         plan(0)
     }
 
+    /// Start retry backoff over when switching to another store.
+    func resetBackoff() {
+        wait = pace.retry
+    }
+
     /// The app came to the front or left it.
     public func front(_ on: Bool) {
         inFront = on

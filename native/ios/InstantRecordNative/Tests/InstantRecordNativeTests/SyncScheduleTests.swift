@@ -370,4 +370,21 @@ final class SyncScheduleTests: XCTestCase {
         }
         XCTAssertNil(weakPath, "NetworkPath must release cleanly after concurrent watch calls")
     }
+
+    func testResetBackoffRestoresBaseRetryWaitWithoutSchedulingOnItsOwn() {
+        schedule.request()
+        clock.fire()
+        schedule.finished(ok: false, pending: 1)
+        clock.fire()
+        schedule.finished(ok: false, pending: 1)
+        XCTAssertEqual([0.3, 2, 4], clock.planned)
+
+        schedule.resetBackoff()
+        XCTAssertEqual([0.3, 2, 4], clock.planned, "resetBackoff must not plan a pass by itself")
+
+        schedule.now()
+        clock.fire()
+        schedule.finished(ok: false, pending: 1)
+        XCTAssertEqual([0.3, 2, 4, 0, 2], clock.planned)
+    }
 }

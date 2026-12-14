@@ -2107,4 +2107,446 @@ final class AppHostTests: XCTestCase {
         XCTAssertEqual(["stream id: 8\nevent: change\ndata: {}\n\n", renderMailbox], engine.calls)
         XCTAssertEqual(["m3", "m2", "m1"], host.screens[mailbox]?.children.map(\.id))
     }
+
+    func testStoreSwitchDuringInFlightSyncErrorAndOfflinePreservesNewStoreStateAndSchedule() {
+        // Case 1: In-flight HTTP error for store A after switching to unbootstrapped store B.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let supportEntered = DispatchSemaphore(value: 0)
+            let releaseSupport = DispatchSemaphore(value: 0)
+            let holdSupport = Flag()
+            let recorded = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+            localEngine.onOpen = { path in
+                if path.contains("billing") {
+                    localEngine.bootstrapped = false
+                    localEngine.rows = []
+                } else {
+                    localEngine.bootstrapped = true
+                    localEngine.rows = ["m2", "m1"]
+                }
+                return true
+            }
+
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { request in
+                    let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                    recorded.withLock { $0.append(line) }
+                    if line.contains("/maya-support/events"), holdSupport.on {
+                        supportEntered.signal()
+                        releaseSupport.wait()
+                        return "500\nserver error"
+                    }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+            localEngine.calls = []
+            recorded.withLock { $0.removeAll() }
+
+            holdSupport.on = true
+            host.sync()
+            localClock.fire()
+            XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+            host.replace(with: billing)
+            until { host.root == self.billing && host.fetchingFirst }
+            XCTAssertTrue(host.fetchingFirst)
+
+            holdSupport.on = false
+            releaseSupport.signal()
+            host.settle()
+
+            XCTAssertTrue(host.fetchingFirst, "stale store A completion must not clear store B fetchingFirst")
+            XCTAssertEqual(AppHost.Status(), host.status, "stale store A HTTP error must not leak onto store B")
+            XCTAssertFalse(localEngine.calls.contains("sync " + support), "stale store A replies must not be synced into store B")
+            XCTAssertTrue(localClock.waiting, "store B's queued sync must be scheduled immediately after stale pass releases")
+            XCTAssertEqual(0.3, localClock.planned.last, "stale store A failure must not back off SyncSchedule")
+
+            localClock.fire()
+            host.settle()
+
+            XCTAssertFalse(host.fetchingFirst)
+            XCTAssertEqual(AppHost.Status(), host.status)
+            XCTAssertTrue(recorded.withLock { $0 }.contains("GET /maya-billing/bootstrap"))
+            XCTAssertFalse(localClock.waiting)
+        }
+
+        // Case 2: In-flight offline failure for store A (with prior backoff on store A) after switching to store B.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let supportEntered = DispatchSemaphore(value: 0)
+            let releaseSupport = DispatchSemaphore(value: 0)
+            let holdSupport = Flag()
+            let billingOffline = Flag()
+            let supportOffline = Flag()
+
+            localEngine.onOpen = { path in
+                if path.contains("billing") {
+                    localEngine.bootstrapped = false
+                    localEngine.rows = []
+                } else {
+                    localEngine.bootstrapped = true
+                    localEngine.rows = ["m2", "m1"]
+                }
+                return true
+            }
+
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { request in
+                    if request.contains("/maya-support/") {
+                        if holdSupport.on {
+                            supportEntered.signal()
+                            releaseSupport.wait()
+                            return Transport.offline
+                        }
+                        return supportOffline.on ? Transport.offline : "200\n"
+                    }
+                    if request.contains("/maya-billing/") {
+                        return billingOffline.on ? Transport.offline : "200\n"
+                    }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            // Drive store A offline once so SyncSchedule has already backed off (next wait = 10s).
+            supportOffline.on = true
+            host.sync()
+            localClock.fire()
+            host.settle()
+            XCTAssertTrue(host.status.offline)
+            XCTAssertEqual(5, localClock.planned.last)
+
+            // Fire store A's retry pass and pause it in flight.
+            holdSupport.on = true
+            localClock.fire()
+            XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+            // Switch to unbootstrapped store B while store A's retry is in flight.
+            host.replace(with: billing)
+            until { host.root == self.billing && host.fetchingFirst }
+            XCTAssertFalse(host.status.offline, "switching to store B must clear store A's prior offline status")
+
+            holdSupport.on = false
+            releaseSupport.signal()
+            host.settle()
+
+            XCTAssertTrue(host.fetchingFirst, "stale offline pass must not clear store B fetchingFirst")
+            XCTAssertEqual(AppHost.Status(), host.status, "stale offline failure must not leak onto store B")
+            XCTAssertTrue(localClock.waiting)
+            XCTAssertEqual(0.3, localClock.planned.last, "store B's queued pass must run at debounce delay, not backoff")
+
+            // If store B's first sync fails offline, backoff must start fresh at base retry (5s, not 10s/20s).
+            billingOffline.on = true
+            localClock.fire()
+            host.settle()
+            XCTAssertTrue(host.status.offline)
+            XCTAssertEqual(5, localClock.planned.last, "store B retry backoff must start at base pace.retry")
+
+            // Store B recovers cleanly on retry.
+            billingOffline.on = false
+            localClock.fire()
+            host.settle()
+            XCTAssertFalse(host.fetchingFirst)
+            XCTAssertEqual(AppHost.Status(), host.status)
+            XCTAssertFalse(localClock.waiting)
+        }
+    }
+
+    func testStoreSwitchViaStartDuringInFlightSyncFencesStaleCompletion() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let useBilling = Flag()
+        let supportEntered = DispatchSemaphore(value: 0)
+        let releaseSupport = DispatchSemaphore(value: 0)
+        let holdSupport = Flag()
+
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in
+                if useBilling.on {
+                    return AppHost.Store(database: "/tmp/maya-billing.sqlite3", endpoint: "http://example.test/maya-billing")
+                }
+                return AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: "http://example.test/maya-support")
+            },
+            exchange: { request in
+                if request.contains("/maya-support/"), holdSupport.on {
+                    supportEntered.signal()
+                    releaseSupport.wait()
+                    return "500\nboom"
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        holdSupport.on = true
+        host.sync()
+        localClock.fire()
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+        // Switch stores through start() to an unbootstrapped store B while store A's sync is in flight.
+        useBilling.on = true
+        localEngine.bootstrapped = false
+        host.start()
+        until { host.fetchingFirst }
+        XCTAssertTrue(host.fetchingFirst)
+
+        holdSupport.on = false
+        releaseSupport.signal()
+        host.settle()
+
+        XCTAssertTrue(host.fetchingFirst, "stale store A pass must not clear fetchingFirst set by start() for store B")
+        XCTAssertEqual(AppHost.Status(), host.status, "stale store A error must not leak after start() switched stores")
+        XCTAssertTrue(localClock.waiting)
+        XCTAssertEqual(0.3, localClock.planned.last)
+
+        localClock.fire()
+        host.settle()
+        XCTAssertFalse(host.fetchingFirst)
+        XCTAssertEqual(AppHost.Status(), host.status)
+    }
+
+    func testRefreshContinuationResolvesWhenStoreSwitchSupersedesInFlightPass() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let supportEntered = DispatchSemaphore(value: 0)
+        let releaseSupport = DispatchSemaphore(value: 0)
+        let holdSupport = Flag()
+        let refreshDone = Flag()
+
+        localEngine.onOpen = { path in
+            if path.contains("billing") {
+                localEngine.bootstrapped = false
+                localEngine.rows = []
+            }
+            return true
+        }
+
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { request in
+                if request.contains("/maya-support/"), holdSupport.on {
+                    supportEntered.signal()
+                    releaseSupport.wait()
+                    return Transport.offline
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        holdSupport.on = true
+        Task { @MainActor in
+            await host.refresh()
+            refreshDone.on = true
+        }
+        until { localClock.waiting }
+        localClock.fire()
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertFalse(refreshDone.on)
+
+        // Switch stores while the refresh-backed pass is in flight.
+        host.replace(with: billing)
+        until { host.root == self.billing && host.fetchingFirst }
+
+        holdSupport.on = false
+        releaseSupport.signal()
+        until { refreshDone.on }
+
+        XCTAssertTrue(refreshDone.on, "awaiting refresh() must resolve when its in-flight pass is superseded by a store switch")
+        XCTAssertTrue(host.fetchingFirst, "superseded refresh pass must not clear store B fetchingFirst")
+        XCTAssertEqual(AppHost.Status(), host.status, "superseded refresh pass must not leak offline status onto store B")
+        XCTAssertTrue(localClock.waiting)
+        XCTAssertEqual(0.3, localClock.planned.last)
+
+        localClock.fire()
+        host.settle()
+        XCTAssertFalse(host.fetchingFirst)
+        XCTAssertEqual(AppHost.Status(), host.status)
+    }
+
+    func testPassWhileClosedReleasesScheduleWithoutBackoffAndResolvesRefresh() {
+        let localEngine = FakeEngine()
+        localEngine.boots = false
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let refreshDone = Flag()
+
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        XCTAssertFalse(localClock.waiting, "a pass while databaseState is .closed must not spin a retry backoff timer")
+
+        Task { @MainActor in
+            await host.refresh()
+            refreshDone.on = true
+        }
+        until { localClock.waiting }
+        localClock.fire()
+        until { refreshDone.on }
+
+        XCTAssertTrue(refreshDone.on, "refresh() must resolve even when databaseState is .closed")
+        XCTAssertFalse(localClock.waiting)
+
+        localEngine.calls = []
+        host.replace(with: billing)
+        host.settle()
+        localClock.fire()
+        host.settle()
+        XCTAssertEqual("sync http://example.test/maya-billing", localEngine.calls.filter { $0.hasPrefix("sync ") }.last)
+    }
+
+    func testSyncCompletionFinishingJustBeforeStoreSwitchDoesNotLeakStatusOrBackoff() {
+        final class SyncSignallingEngine: Engine, @unchecked Sendable {
+            private let base = FakeEngine()
+            private let lock = NSLock()
+            private var watchSupportSync = false
+            let supportSynced = DispatchSemaphore(value: 0)
+
+            var calls: [String] { base.calls }
+            func armSupportSyncSignal() { lock.withLock { watchSupportSync = true } }
+            func boot(database: String) -> Bool { base.boot(database: database) }
+            func open(database: String) -> Bool {
+                let ok = base.open(database: database)
+                if database.contains("billing") {
+                    base.bootstrapped = false
+                    base.rows = []
+                }
+                return ok
+            }
+            func notice() -> String { base.notice() }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+            func call(_ entry: String, _ input: String) -> String? {
+                let result = base.call(entry, input)
+                if entry == "sync", input.contains("maya-support") {
+                    let shouldSignal = lock.withLock { () -> Bool in
+                        guard watchSupportSync else { return false }
+                        watchSupportSync = false
+                        return true
+                    }
+                    if shouldSignal { supportSynced.signal() }
+                }
+                return result
+            }
+        }
+
+        let signallingEngine = SyncSignallingEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let failSupport = Flag()
+        let billingOffline = Flag()
+
+        let host = AppHost(
+            engine: signallingEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { request in
+                if request.contains("/maya-support/"), failSupport.on {
+                    return "500\nboom"
+                }
+                if request.contains("/maya-billing/"), billingOffline.on {
+                    return Transport.offline
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        // Run a failing store A pass and hold the main thread while store A's `ended()`
+        // and store B's `replace(with:)` both finish on the engine thread before main drains.
+        failSupport.on = true
+        signallingEngine.armSupportSyncSignal()
+        host.sync()
+        localClock.fire()
+        XCTAssertEqual(signallingEngine.supportSynced.wait(timeout: .now() + 2), .success)
+        // Wait for store A's `ended()` to finish queueing onto DispatchQueue.main,
+        // then switch stores on the engine thread before main executes that block.
+        host.thread.wait()
+        host.replace(with: billing)
+        host.thread.wait()
+
+        // Now drain main: store A's queued `ended()` runs before store B's `arrive()`,
+        // and must be fenced by syncEpoch so it neither leaks status nor advances backoff.
+        host.settle()
+
+        XCTAssertEqual(billing, host.root)
+        XCTAssertTrue(host.fetchingFirst)
+        XCTAssertEqual(AppHost.Status(), host.status)
+        XCTAssertTrue(localClock.waiting)
+        XCTAssertEqual(0, localClock.planned.last)
+
+        billingOffline.on = true
+        localClock.fire()
+        host.settle()
+        XCTAssertTrue(host.status.offline)
+        XCTAssertEqual(5, localClock.planned.last, "store B retry must start at base pace.retry without store A's backoff")
+    }
 }

@@ -11,12 +11,14 @@ extension AppHost {
     // What SQLite keeps beside a database file.
     private static let companions = ["-wal", "-shm", "-journal"]
 
-    func hydrateFromShell(_ store: Store, fingerprint: String, then: @escaping @Sendable (Outcome) -> Void) {
+    func hydrateFromShell(_ store: Store, fingerprint: String, syncEpoch: UInt64, then: @escaping @Sendable (Outcome) -> Void) {
         let grantAddress = "\(store.endpoint)/shell?fingerprint=\(fingerprint)"
         let grantRequest = "GET \(grantAddress)\n"
         // On the engine's thread: no shell, so the rows are asked for.
         let bootstrap: @Sendable () -> Void = {
-            guard self.databaseState == .open(store) else { return then(Outcome()) }
+            guard self.isCurrentSync(store: store, epoch: syncEpoch) else {
+                return then(Outcome(stale: true))
+            }
             self.run(store, allowShell: false, then: then)
         }
         network.async {
@@ -27,7 +29,12 @@ extension AppHost {
             let grantAnswer = Self.withHeaders(grantRequest, store.headers).map(self.exchange) ?? Transport.offline
             let grantReply = Reply(grantAnswer)
             if grantReply.status == 0 {
-                return self.thread.run { then(Outcome(offline: true)) }
+                return self.thread.run {
+                    guard self.isCurrentSync(store: store, epoch: syncEpoch) else {
+                        return then(Outcome(stale: true))
+                    }
+                    then(Outcome(offline: true))
+                }
             }
             guard grantReply.status == 200,
                   let grant = Self.object(grantReply.body),
@@ -59,7 +66,7 @@ extension AppHost {
                     Self.removeSQLiteFiles(atPath: staged)
                     bootstrap()
                 }
-                guard self.databaseState == .open(store), self.position()["bootstrap"] == "needed", self.pending() == 0 else { return giveUp() }
+                guard self.isCurrentSync(store: store, epoch: syncEpoch), self.position()["bootstrap"] == "needed", self.pending() == 0 else { return giveUp() }
                 // The file is about to be another.
                 self.lender.letGo()
                 guard self.engine.open(database: staged) else { return giveUp() }
