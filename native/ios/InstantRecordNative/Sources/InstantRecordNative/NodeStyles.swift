@@ -533,6 +533,13 @@ enum ImageNodeStyle {
             .foregroundStyle(color)
     }
 
+    static func renderSpokenTinted(_ resolved: Resolved, color: Color) -> some View {
+        Image(systemName: resolved.symbol)
+            .imageScale(.small)
+            .accessibilityLabel(resolved.spoken)
+            .foregroundStyle(color)
+    }
+
     @ViewBuilder static func view(node: Node, parsedWith: ParsedStyle? = nil, renderTheme: RenderTheme) -> some View {
         render(resolve(node: node, parsedWith: parsedWith, consume: false, renderTheme: renderTheme))
     }
@@ -549,6 +556,51 @@ extension ParsedStyle.BoxSpec {
 
     var isCardBox: Bool {
         corner != nil && lines == nil
+    }
+
+    /// True when all four padding insets strictly exceed the maximum corner cut
+    /// (`R * (1 - 1/sqrt(2)) ≈ 0.2929 * R`), so inner content cannot intersect
+    /// the rounded clip arc and `.background(..., in: shape)` matches `.background + .clipShape`.
+    var insetsCoverCorner: Bool {
+        guard let corner else { return true }
+        let maxRadius = max(
+            max(corner.topLeading, corner.topTrailing),
+            max(corner.bottomLeading, corner.bottomTrailing)
+        )
+        let minInset = min(min(insets.top, insets.bottom), min(insets.leading, insets.trailing))
+        return minInset >= maxRadius * 0.35
+    }
+
+    var hasUniformCorner: Bool {
+        guard let corner else { return false }
+        return corner.topLeading == corner.topTrailing
+            && corner.topLeading == corner.bottomLeading
+            && corner.topLeading == corner.bottomTrailing
+    }
+
+    var pillPaddingCoversCorner: Bool {
+        guard let corner, hasUniformCorner else { return false }
+        let radius = corner.topLeading
+        guard radius >= 0,
+              insets.top >= 0, insets.bottom >= 0,
+              insets.leading >= 0, insets.trailing >= 0 else { return false }
+        if radius == 0 { return true }
+        let effectiveRadius = radius * 1.15
+        let continuousStart = radius * 1.53
+        let corners = [
+            (insets.leading, insets.top),
+            (insets.trailing, insets.top),
+            (insets.leading, insets.bottom),
+            (insets.trailing, insets.bottom),
+        ]
+        for (dx, dy) in corners {
+            if dy == 0 && dx < continuousStart { return false }
+            if dx == 0 && dy < continuousStart { return false }
+            let ox = max(0, effectiveRadius - dx)
+            let oy = max(0, effectiveRadius - dy)
+            if ox * ox + oy * oy > effectiveRadius * effectiveRadius { return false }
+        }
+        return true
     }
 }
 
@@ -615,12 +667,21 @@ enum ModifiedLeafStyle {
                 let effectiveLines: Int? = if let innerLines = resolved.lines { innerLines } else if let boxLines = boxSpec.lines { boxLines } else { context.lineLimit }
                 resolved.words.opacity(boxSpec.opacity).lineLimit(effectiveLines)
             } else if boxSpec.isPillBox, let corner = boxSpec.corner {
-                TextNodeStyle.render(resolved, lineLimit: context.lineLimit)
-                    .modifier(FlatPillBox(
-                        insets: boxSpec.insets,
-                        background: boxSpec.backgroundToken.flatMap { Modified.color($0, theme: context.theme) } ?? .clear,
-                        corner: corner
-                    ))
+                if boxSpec.pillPaddingCoversCorner {
+                    TextNodeStyle.render(resolved, lineLimit: context.lineLimit)
+                        .padding(boxSpec.insets)
+                        .background(
+                            boxSpec.backgroundToken.flatMap { Modified.color($0, theme: context.theme) } ?? .clear,
+                            in: RoundedRectangle(cornerRadius: corner.topLeading, style: .continuous)
+                        )
+                } else {
+                    TextNodeStyle.render(resolved, lineLimit: context.lineLimit)
+                        .modifier(FlatPillBox(
+                            insets: boxSpec.insets,
+                            background: boxSpec.backgroundToken.flatMap { Modified.color($0, theme: context.theme) } ?? .clear,
+                            corner: corner
+                        ))
+                }
             } else if boxSpec.isCardBox, let corner = boxSpec.corner {
                 TextNodeStyle.render(resolved, lineLimit: context.lineLimit)
                     .modifier(FlatCardBox(
