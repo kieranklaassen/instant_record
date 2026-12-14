@@ -24,9 +24,11 @@ import os
 /// - Protected by `lock` (`NSLock`): `visible`, `keptWidgets`, `typedState`
 ///   (versioned mirror of main-thread `@Published typed` with snapshot, epoch,
 ///   and per-key sequence numbers for lock-synchronized off-main reads/writes
-///   in `perform`, `local`, `held`, `hold`, and `write`). Lock ordering is
-///   strictly `AppHost.lock` -> `LocalState.lock` / `LocalState.Box.lock`,
-///   never inverted.
+///   in `perform`, `local`, `held`, `hold`, and `write`), `pagingFence`
+///   (generation and store-epoch fence synchronizing `paging` / `loadMore`
+///   across store switches and `askerChanged()`). Lock ordering is strictly
+///   `AppHost.lock` -> `LocalState.lock` / `LocalState.Box.lock`, never
+///   inverted.
 /// - Engine-thread-only (`thread`, plus `deinit` for `retainedStagedShell`):
 ///   `databaseState`, `retainedStagedShell`, `prepared`, `unanswered`,
 ///   `widgetsDue`, `widgetsRetryNeeded`, `pagesUnsettled`.
@@ -135,6 +137,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     let lock = NSLock()
     var visible: [Route]
     var typedState = TypedState()
+    var pagingFence = PagingFence()
     // Main-thread-only flag set while flushing a versioned off-main delta to `typed`.
     var flushingTypedToMain = false
     var schedule: SyncSchedule!
@@ -250,9 +253,14 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
                 host.unanswered = true
                 return Transport.offline
             }
+            let previous = self.databaseState.store
             if self.engine.boot(database: store.database) {
                 self.databaseState = .open(store)
                 self.clearRetainedStagedShell()
+                if let previous, previous != store {
+                    let pagingStoreEpoch = self.advancePagingStoreEpoch()
+                    DispatchQueue.main.async { self.finishPagingStoreSwitchOnMain(to: pagingStoreEpoch) }
+                }
             } else {
                 self.databaseState = .closed
                 self.report()
@@ -308,6 +316,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             DispatchQueue.main.async { self.askerChanged() }
             return
         }
+        resetPagingOnMain()
         typed = [:]
         follow()
         schedule.request()
@@ -343,10 +352,12 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             let leaving = self.databaseState.store
             if leaving?.database == next.database || !self.engine.syncs {
                 let another = leaving?.database != next.database
+                let storeChanged = leaving != next
                 let recovered = self.databaseState.unavailableMessage != nil
                 self.databaseState = .open(next)
                 self.clearRetainedStagedShell()
-                return self.arrive(at: route, another: another, recovered: recovered)
+                let pagingStoreEpoch = storeChanged ? self.advancePagingStoreEpoch() : nil
+                return self.arrive(at: route, another: another, recovered: recovered, pagingStoreEpoch: pagingStoreEpoch)
             }
             let switched = OSAllocatedUnfairLock(initialState: false)
             let change: @Sendable () -> Void = {
@@ -360,7 +371,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
                     let recovered = self.databaseState.unavailableMessage != nil
                     self.databaseState = .open(next)
                     self.clearRetainedStagedShell()
-                    self.arrive(at: route, another: true, recovered: recovered)
+                    let pagingStoreEpoch = self.advancePagingStoreEpoch()
+                    self.arrive(at: route, another: true, recovered: recovered, pagingStoreEpoch: pagingStoreEpoch)
                 } else if let unavailable = self.databaseState.unavailableMessage {
                     self.report(unavailable)
                 } else {
@@ -524,7 +536,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     // from the database now open, and shown together with the change, so
     // its rows are on screen before anything is fetched. Only a database
     // that has never synced has nothing to show yet.
-    private func arrive(at route: Route, another: Bool, recovered: Bool = false) {
+    private func arrive(at route: Route, another: Bool, recovered: Bool = false, pagingStoreEpoch: UInt64? = nil) {
         let drawn = engine.call("render", route.input()).flatMap { try? Node(json: $0) }
         let (pos, first) = opened()
         loadNoticesIfNeeded(from: pos)
@@ -540,6 +552,9 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             widgetsChanged()
         }
         DispatchQueue.main.async {
+            if let pagingStoreEpoch {
+                self.finishPagingStoreSwitchOnMain(to: pagingStoreEpoch)
+            }
             let fresh = another || self.root != route
             if recovered {
                 self.status.error = ""
