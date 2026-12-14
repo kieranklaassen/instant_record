@@ -1522,4 +1522,101 @@ final class AppHostTests: XCTestCase {
         XCTAssertEqual(host.root, billing)
         XCTAssertEqual(host.status.error, "")
     }
+
+    func testSettleDrainsMainQueueBehindSlowRunLoopSource() throws {
+        final class SourceState: @unchecked Sendable {
+            let ran = OSAllocatedUnfairLock(initialState: false)
+            let onFire: @MainActor () -> Void
+
+            init(onFire: @escaping @MainActor () -> Void) {
+                self.onFire = onFire
+            }
+        }
+
+        let host = host()
+        let targetRoute = thread
+        let state = SourceState {
+            host.path.append(targetRoute)
+        }
+        try withExtendedLifetime(state) {
+            var context = CFRunLoopSourceContext(
+                version: 0,
+                info: Unmanaged.passUnretained(state).toOpaque(),
+                retain: nil,
+                release: nil,
+                copyDescription: nil,
+                equal: nil,
+                hash: nil,
+                schedule: nil,
+                cancel: nil,
+                perform: { info in
+                    guard let info else { return }
+                    let state = Unmanaged<SourceState>.fromOpaque(info).takeUnretainedValue()
+                    Thread.sleep(forTimeInterval: 0.05)
+                    state.ran.withLock { $0 = true }
+                    MainActor.assumeIsolated { state.onFire() }
+                }
+            )
+            let source = try XCTUnwrap(CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context))
+            let runLoop = CFRunLoopGetMain()
+            CFRunLoopAddSource(runLoop, source, .defaultMode)
+            defer {
+                CFRunLoopRemoveSource(runLoop, source, .defaultMode)
+                CFRunLoopSourceInvalidate(source)
+            }
+
+            CFRunLoopSourceSignal(source)
+            host.settle()
+        }
+
+        XCTAssertTrue(state.ran.withLock { $0 }, "slow RunLoop source0 should have executed during settle()")
+        XCTAssertEqual([thread], host.path)
+        XCTAssertEqual("thread", host.screens[thread]?.text, "settle() must drain draw() publication behind a >10ms RunLoop source0")
+    }
+
+    func testSettleCompletesMultiHopChainBehindSlowMainQueueBacklog() {
+        let host = host(answer: { request in
+            request.contains("/records?") ? "200\n{\"records\":[],\"has_more\":false}" : "200\n"
+        })
+        engine.calls = []
+        fetched = []
+
+        let backlogRan = OSAllocatedUnfairLock(initialState: false)
+        let targetRoute = thread
+        DispatchQueue.main.async {
+            Thread.sleep(forTimeInterval: 0.05)
+            backlogRan.withLock { $0 = true }
+        }
+        DispatchQueue.main.async {
+            host.loadMore("older:support", query: "type=MailEntry&before_id=m1")
+            host.path.append(targetRoute)
+        }
+
+        host.settle()
+
+        XCTAssertTrue(backlogRan.withLock { $0 }, "queued main-queue backlog must run during settle()")
+        XCTAssertEqual(["GET /maya-support/records?type=MailEntry&before_id=m1"], lock.withLock { fetched })
+        XCTAssertTrue(engine.calls.contains { $0.hasPrefix("history ") }, "loadMore history handoff must finish during settle()")
+        XCTAssertNil(host.paging["older:support"], "loadMore paging state must clear after history and draw finish")
+        XCTAssertEqual([thread], host.path)
+        XCTAssertEqual("thread", host.screens[thread]?.text)
+    }
+
+    @MainActor
+    func testSettleFromReentrantMainActorTurnDoesNotStall() async {
+        let host = self.host()
+        engine.calls = []
+        engine.rows = ["m3", "m2", "m1"]
+        engine.noticeAfter = ["stream": "records_changed\nMailEntry:m3"]
+
+        await host.feed("id: 8\nevent: change\ndata: {}\n\n", from: AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: support))
+
+        let start = ProcessInfo.processInfo.systemUptime
+        host.settle()
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+
+        XCTAssertLessThan(elapsed, 1.0, "re-entrant settle() inside a @MainActor async turn must not stall")
+        XCTAssertEqual(["stream id: 8\nevent: change\ndata: {}\n\n", renderMailbox], engine.calls)
+        XCTAssertEqual(["m3", "m2", "m1"], host.screens[mailbox]?.children.map(\.id))
+    }
 }
