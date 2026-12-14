@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import XCTest
 @testable import InstantRecordNative
@@ -2870,7 +2871,39 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertEqual(host.path, [thread4], "pushed ItemNodeView replace must swap top route in place")
         XCTAssertEqual(host.root, Route("mailbox", ["member": "maya", "inbox": "support"]))
 
+        // The screen on show stays until the next one is drawn, which is told
+        // it opened once, however often the button is tapped.
+        let thread5 = Route("thread", ["id": "5"])
+        var drawnInTime: Bool?
+        let watching = host.$path.dropFirst().sink { if $0.last == thread5 { drawnInTime = host.screens[thread5] != nil } }
+        engine.calls = []
+        ItemNodeView.replace(thread5, opens: opens, host: host)
+        ItemNodeView.replace(thread5, opens: opens, host: host)
+        XCTAssertEqual(host.path, [thread4], "nothing is put in its place before there is something to see")
+        host.settle()
+        watching.cancel()
+        XCTAssertEqual(host.path, [thread5])
+        XCTAssertEqual(drawnInTime, true)
+        XCTAssertEqual(engine.calls.filter { $0 == "action thread id=5 open" }.count, 1, "\(engine.calls)")
+
+        // One that cannot be drawn goes there all the same, with what is wrong.
+        let thread6 = Route("thread", ["id": "6"])
+        engine.raises = ["render"]
+        ItemNodeView.replace(thread6, opens: opens, host: host)
+        host.settle()
+        XCTAssertEqual(host.path, [thread6])
+        host.settle()
+        XCTAssertNotEqual(host.status.error, "")
+        engine.raises = []
+
+        // Who went back before it was drawn stays there.
+        let thread7 = Route("thread", ["id": "7"])
+        ItemNodeView.replace(thread7, opens: opens, host: host)
         host.path = []
+        host.settle()
+        XCTAssertEqual(host.path, [])
+        XCTAssertNil(host.screens[thread7])
+
         host.settle()
         let billingRoot = Route("mailbox", ["member": "maya", "inbox": "billing"])
         ItemNodeView.replace(billingRoot, opens: opens, host: host)

@@ -150,7 +150,7 @@ row link: "swift:MapView", params: { "at" => shop.place }  # a SwiftUI view
 row link: "page:/orders/#{order.id}"                       # a Rails page
 ```
 
-`replace:`, on a button or a menu item, puts a Ruby screen in the first screen's place instead of over this one. Nothing is left under it to go back to. Use it where the next screen keeps its data in another database, as another account's does.
+`replace:`, on a button or a menu item, puts a Ruby screen in the first screen's place instead of over this one. Nothing is left under it to go back to. Use it where the next screen keeps its data in another database, as another account's does. In a screen that was opened over the first, it takes that screen's place: the next step of a lesson, with the list still under it. The old screen stays on show until the new one is drawn.
 
 ## Testing
 

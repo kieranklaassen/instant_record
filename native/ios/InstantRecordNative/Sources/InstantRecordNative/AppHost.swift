@@ -34,8 +34,8 @@ import os
 ///   properties (`screens`, `status`, `notices`, `fetchingFirst`, `paging`,
 ///   `typed`, `root`, `path`, `sheet`, and DEBUG `screenTrouble`/`pageTrouble`),
 ///   `guests`, `site`, `schedule`, `refreshing`, `inFront`, `undrawn`,
-///   `changed`, `switched`, `replaced`, `shared`, `linked`, `capabilities`, and
-///   DEBUG `redrawn`/`heardOffline`. Public imperative entry points that touch
+///   `changed`, `switched`, `replaced`, `shared`, `linked`, `coming`, `told`,
+///   `capabilities`, and DEBUG `redrawn`/`heardOffline`. Public imperative entry points that touch
 ///   main-thread-only state (`start`, `sync`, `front`, `replace(with:)`,
 ///   `loadMore`, `dismissError`) run synchronously on main and marshal off-main
 ///   calls onto `DispatchQueue.main.async` without blocking.
@@ -1055,8 +1055,52 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         if openingRoute != nil || showing != previousShowing { show() }
     }
 
+    // The screen a button is putting in another's place, until it is drawn,
+    // and the one that was told it opened before it went there.
+    private var coming: Route?
+    private var told: Route?
+
+    /// Draws a screen before `place` puts it in another's place, so that the
+    /// one on show stays until there is something to see. What takes longer
+    /// than `patience` goes there undrawn, for a tap that does nothing reads
+    /// as a tap that was missed.
+    @MainActor
+    func ready(_ route: Route, patience: TimeInterval = 0.4, place: @escaping @MainActor @Sendable () -> Void) {
+        guard route.isScreen, screens[route] == nil else { return place() }
+        // A second tap on the same button.
+        guard coming != route else { return }
+        let from = showing
+        coming = route
+        tellOpened(route)
+        let put: @MainActor @Sendable (Node?) -> Void = { [weak self] node in
+            guard let self, self.coming == route else { return }
+            self.coming = nil
+            // Who went elsewhere meanwhile is left there.
+            guard self.showing == from else { return }
+            if let node {
+                self.locals.declare(node, on: route)
+                self.screens[route] = node
+            }
+            // Some stacks tell of a new screen only once SwiftUI has seen it.
+            self.told = route
+            place()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                if self?.told == route { self?.told = nil }
+            }
+        }
+        thread.run {
+            let node = self.databaseState.unavailableMessage == nil ? self.described(route) : nil
+            DispatchQueue.main.async { MainActor.assumeIsolated { put(node) } }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + patience) { MainActor.assumeIsolated { put(nil) } }
+    }
+
     private func tellOpened(_ route: Route) {
         guard route.isScreen else { return }
+        if told == route {
+            told = nil
+            return
+        }
         if screens[route] == nil { locals.forget(route) }
         let args = linked == route ? ["from": "link"] : [:]
         linked = nil
@@ -1476,12 +1520,17 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         }
     }
 
+    // On the engine's thread. Nil when it cannot be drawn.
+    private func described(_ route: Route) -> Node? {
+        engine.call("render", route.input()).flatMap { try? Node(json: $0) }
+    }
+
     // The first screen changes. It is drawn here, on the engine's thread,
     // from the database now open, and shown together with the change, so
     // its rows are on screen before anything is fetched. Only a database
     // that has never synced has nothing to show yet.
     private func arrive(at route: Route, another: Bool, recovered: Bool = false) {
-        let drawn = engine.call("render", route.input()).flatMap { try? Node(json: $0) }
+        let drawn = described(route)
         let (pos, first) = opened()
         loadNoticesIfNeeded(from: pos)
         if another {

@@ -181,7 +181,9 @@ struct ScreenView: View {
         } else if let screen = drawn {
             NodeView(node: screen, route: route, host: host, first: first).modifier(MotionScreen())
         } else {
-            Color.clear
+            // Until it is drawn, the page it will stand on, and not the
+            // system's white.
+            (theme.page ?? .clear).ignoresSafeArea()
         }
     }
 
@@ -540,7 +542,7 @@ struct ItemNodeView: View {
     @MainActor
     static func replace(_ target: Route, opens: Opens, host: AppHost) {
         if let replace = opens.replace, opens.canReplace?() ?? true {
-            replace(target)
+            host.ready(target) { replace(target) }
         } else {
             host.replace(with: target)
         }
