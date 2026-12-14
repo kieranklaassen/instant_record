@@ -25,7 +25,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     private(set) var shares = false
     /// Lends that database to the release's pages, and to those of one before.
     var lender: DatabaseLender?
-    private var proxies: [ObjectIdentifier: ServerStream] = [:]
+    private(set) var proxies: [ObjectIdentifier: ServerStream] = [:]
     let server: URL
     let bundled: URL?
     let copies: URL
@@ -99,11 +99,22 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         // A release's own sync speaks to the server, through here, so that it
         // is one origin with its pages and carries the app's token.
         if release != nil, let url = task.request.url, url.host == "app", url.path == mount || url.path.hasPrefix(mount + "/") { return proxy(task, id) }
+        let epoch = cacheEpoch
+        let database = documents.object(forKey: webView) as String?
         Task {
-            let answer = await self.answer(task.request, of: self.documents.object(forKey: webView) as String?)
+            guard self.cacheEpoch == epoch, self.running[id] != nil else { return }
+            let answer = await self.answer(task.request, of: database)
             // A task that was stopped must not be answered.
-            guard self.running.removeValue(forKey: id) != nil, let url = answer.url,
-                  let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: answer.headers) else { return }
+            guard self.running.removeValue(forKey: id) != nil else { return }
+            guard self.cacheEpoch == epoch else {
+                task.didFailWithError(URLError(.cancelled))
+                return
+            }
+            guard let url = answer.url,
+                  let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: answer.headers) else {
+                task.didFailWithError(URLError(.badURL))
+                return
+            }
             task.didReceive(response)
             task.didReceive(answer.body)
             task.didFinish()
@@ -138,8 +149,10 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         guard let lender, shares || route != "open" else { return reply(route == "open" ? .json(["shared": false]) : .init(status: 404)) }
         if route == "sync" {
             Task {
+                guard borrower.there else { return }
                 // A release on trial has nobody to send to.
                 let said = await self.app?.passed() ?? ["pending": 0, "offline": true, "failed": false]
+                guard borrower.there else { return }
                 reply(.json(said))
             }
             return
@@ -178,7 +191,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         request.timeoutInterval = 60
         prepare(&request)
         app?.accountHeaders.forEach { request.setValue($1, forHTTPHeaderField: $0) }
-        proxies[id] = ServerStream(request, server: server, answered: { [weak self] http in
+        proxies[id] = ServerStream(request, server: server, configuration: session.configuration, answered: { [weak self] http in
             guard let self, let task = self.running[id] else { return }
             let headers = Self.proxyResponseHeaders(http.allHeaderFields)
             if let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers) { task.didReceive(answer) }
@@ -228,6 +241,31 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         routesEpoch &+= 1
         cookies = [:]
         try? FileManager.default.removeItem(at: copies)
+        let activeProxies = proxies
+        proxies = [:]
+        let activeBorrowers = borrowing
+        borrowing = [:]
+        var toFail: [(WKURLSchemeTask, Error)] = []
+        for (id, stream) in activeProxies {
+            stream.cancel()
+            if let task = running.removeValue(forKey: id) {
+                toFail.append((task, URLError(.userAuthenticationRequired)))
+            }
+        }
+        for (id, borrower) in activeBorrowers {
+            borrower.leave()
+            if let task = running.removeValue(forKey: id) {
+                toFail.append((task, URLError(.cancelled)))
+            }
+        }
+        let activeTasks = running
+        running = [:]
+        for task in activeTasks.values {
+            toFail.append((task, URLError(.cancelled)))
+        }
+        for (task, error) in toFail {
+            task.didFailWithError(error)
+        }
     }
 
     /// Whether the library draws what is at an address.
@@ -256,6 +294,10 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         )
     }
 
+    private func forgotten(_ url: URL, head: Bool = false) -> Answer {
+        plain(url, 503, "Another account was opened.", head: head)
+    }
+
     // To an address this app does not draw: the page script of a Turbo visit
     // reads the header, and a plain navigation runs the line.
     func away(to target: URL, at url: URL, head: Bool = false) -> Answer {
@@ -270,6 +312,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     }
 
     func answer(_ request: URLRequest, of database: String? = nil) async -> Answer {
+        let epoch = cacheEpoch
         let requestMethod = (request.httpMethod ?? "GET").uppercased()
         let head = requestMethod == "HEAD"
         let readOnly = requestMethod == "GET" || head
@@ -284,19 +327,31 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         #endif
         if readOnly, let file = bundledFile(url.path, in: bundled) { return file.answer(for: url, head: head) }
         if readOnly, isAsset(url.path) { return await asset(url, head: head) }
-        if routes.isEmpty { await learn() }
+        if routes.isEmpty {
+            await learn()
+            guard cacheEpoch == epoch else { return forgotten(url, head: head) }
+        }
 
         let sent = request.body
         guard let text = String(data: sent, encoding: .utf8), !text.contains("\0") else { return plain(url, 415, "A file cannot be sent from a page drawn on the device.", head: head) }
         let turbo = request.value(forHTTPHeaderField: "X-Turbo-Request-Id") != nil
         var method = HTTPText.method(requestMethod, type: request.value(forHTTPHeaderField: "Content-Type") ?? "", text: text)
         var (body, at) = (sent, url)
-        let activeRoutes = release == nil ? routes : LocalRoute.all(await fetchRoutes() ?? "")
+        let activeRoutes: [LocalRoute]
+        if release == nil {
+            activeRoutes = routes
+        } else {
+            let fetched = await fetchRoutes()
+            guard cacheEpoch == epoch else { return forgotten(url, head: head) }
+            activeRoutes = LocalRoute.all(fetched ?? "")
+        }
         let drawn = Self.matches(url, method: method, in: activeRoutes)
         // How a write stands is changed by a form of the gem's, and not by a
         // route of the app's. Then back to the page it stood on.
         if !drawn, method == "POST", app != nil, let form = WriteForm(path: url.path, mount: mount, body: text) {
-            if let problem = await takeForm(form, of: database) {
+            let problem = await takeForm(form, of: database)
+            guard cacheEpoch == epoch else { return forgotten(url, head: head) }
+            if let problem {
                 if turbo { return Answer(url: url, status: 422, headers: ["Content-Type": "text/vnd.turbo-stream.html; charset=utf-8"], body: Data(form.failureStream(problem).utf8)) }
                 return Answer(url: url, status: 422, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(form.failure(problem).utf8))
             }
@@ -313,6 +368,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         // A redirect is followed here: a web view follows none of a scheme's.
         for _ in 0..<5 {
             let said = await fetchPage(HTTPText.request(method: method, path: Self.path(at), headers: request.allHTTPHeaderFields ?? [:], body: body, host: Self.root.host!, cookies: cookies), of: readOnly ? nil : database)
+            guard cacheEpoch == epoch else { return forgotten(at, head: head) }
             guard let said else { return plain(at, 500, "The app could not draw this page.", head: head) }
             keep(said.cookies)
             guard [301, 302, 303, 307, 308].contains(said.status), let to = said.headers["location"].flatMap({ URL(string: $0, relativeTo: at)?.absoluteURL }) else {
