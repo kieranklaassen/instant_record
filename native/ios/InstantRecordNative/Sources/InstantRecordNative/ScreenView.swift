@@ -129,6 +129,7 @@ struct AppBanners: View {
             .padding(.vertical, 8)
             .background((failed ? AnyShapeStyle(.yellow.opacity(0.25)) : theme.fill.map(AnyShapeStyle.init) ?? AnyShapeStyle(.bar)), ignoresSafeAreaEdges: edges)
             .background { if let ground { Rectangle().fill(ground).ignoresSafeArea(edges: edges) } }
+            .transition(.move(edge: .top))
         }
     }
 
@@ -155,6 +156,7 @@ struct AppBanners: View {
             .padding(.vertical, 8)
             .background(Color.orange.opacity(0.18), ignoresSafeAreaEdges: host.status.message == nil ? edges : [])
             .background { if inPage, let ground { Rectangle().fill(ground) } }
+            .transition(.move(edge: .top))
         }
     }
 }
@@ -178,7 +180,8 @@ struct StatusLines: ViewModifier {
     }
 
     @ViewBuilder private func page(_ content: Content) -> some View {
-        let lines = AppBanners(host: host, theme: theme, inPage: true)
+        // A line slides out from under the bar, with the page at its lower edge.
+        let lines = AppBanners(host: host, theme: theme, inPage: true).clipped()
         // A web page knows nothing of the inset.
         if route?.pagePath != nil {
             VStack(spacing: 0) { lines; content }
