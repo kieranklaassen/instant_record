@@ -25,7 +25,7 @@
         <% else %>
           <h2 class="relay-author"><%= turn.author %></h2>
           <div class="relay-response">
-            <% assistant_blocks(turn.reply).each do |block| %>
+            <% AssistantBlocks.of(turn.reply).each do |block| %>
               <% if block[0] == "code" %>
                 <div class="relay-code"><button type="button" class="relay-copy" data-action="assistant-chat#copy">Copy code</button><pre><code><%= block[1] %></code></pre></div>
               <% elsif block[0] == "ul" %>

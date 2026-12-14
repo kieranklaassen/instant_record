@@ -102,9 +102,9 @@ extension Capabilities {
                 return ["passed": try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: arguments["reason"] ?? "Confirm it is you")]
             }
         case .keychain:
-            add("keychain.set") { try Keychain.set(Self.named($0), $0["value"] ?? ""); return [:] }
-            add("keychain.get") { try Keychain.get(Self.named($0)).map { ["value": $0] } ?? [:] }
-            add("keychain.delete") { try Keychain.delete(Self.named($0)); return [:] }
+            add("keychain.set") { try Keychain.set(Self.named($0), $0["value"] ?? "", for: .page); return [:] }
+            add("keychain.get") { try Keychain.get(Self.named($0), for: .page).map { ["value": $0] } ?? [:] }
+            add("keychain.delete") { try Keychain.delete(Self.named($0), for: .page); return [:] }
         case .location:
             add("location.current") { _ in
                 let place = try await Locator().current()
@@ -406,8 +406,21 @@ final class Sound {
     }
 }
 
+/// Small secrets by name, such as a session an app keeps between launches.
+/// They stay on this device, and a page cannot read them: what the `keychain`
+/// group keeps for pages is kept apart.
 @MainActor
-enum Keychain {
+public enum Keychain {
+    public static func set(_ name: String, _ value: String) throws { try set(name, value, for: .app) }
+    public static func get(_ name: String) throws -> String? { try get(name, for: .app) }
+    public static func delete(_ name: String) throws { try delete(name, for: .app) }
+
+    /// Whose secrets, by the keychain service they are kept under.
+    enum Keeper: String {
+        case app = "instant-record-app"
+        case page = "instant-record-capabilities"
+    }
+
     struct Store {
         let add: ([CFString: Any]) -> OSStatus
         let update: ([CFString: Any], [CFString: Any]) -> OSStatus
@@ -428,13 +441,12 @@ enum Keychain {
         }
     }
 
-    // A service of its own, so that a page cannot read what the app keeps.
-    private static func query(_ name: String) -> [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: "instant-record-capabilities", kSecAttrAccount: name]
+    private static func query(_ name: String, _ keeper: Keeper) -> [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: keeper.rawValue, kSecAttrAccount: name]
     }
 
-    static func set(_ name: String, _ value: String, store: Store = .system) throws {
-        let match = query(name)
+    static func set(_ name: String, _ value: String, for keeper: Keeper, store: Store = .system) throws {
+        let match = query(name, keeper)
         let attributes: [CFString: Any] = [
             kSecValueData: Data(value.utf8),
             kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
@@ -457,8 +469,8 @@ enum Keychain {
         throw Capabilities.Failure("The keychain answered \(addStatus)")
     }
 
-    static func get(_ name: String, store: Store = .system) throws -> String? {
-        var item = query(name)
+    static func get(_ name: String, for keeper: Keeper, store: Store = .system) throws -> String? {
+        var item = query(name, keeper)
         item[kSecReturnData] = true
         item[kSecMatchLimit] = kSecMatchLimitOne
         let (status, data) = store.copyMatching(item)
@@ -469,8 +481,8 @@ enum Keychain {
         return data.map { String(decoding: $0, as: UTF8.self) }
     }
 
-    static func delete(_ name: String, store: Store = .system) throws {
-        let status = store.delete(query(name))
+    static func delete(_ name: String, for keeper: Keeper, store: Store = .system) throws {
+        let status = store.delete(query(name, keeper))
         guard [errSecSuccess, errSecItemNotFound].contains(status) else {
             throw Capabilities.Failure("The keychain answered \(status)")
         }

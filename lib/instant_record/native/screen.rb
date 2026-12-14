@@ -191,10 +191,13 @@ module InstantRecord
       end
 
       # In a toolbar, `position` is "leading" or "trailing". A button given a
-      # block is a menu, and the block holds its items.
-      def button(label, action: "", args: Node.strings, role: "", image: "", position: "")
+      # block is a menu, and the block holds its items. One given a `link`,
+      # `replace` or `sheet` opens that screen with `params`, as a menu's item
+      # does.
+      def button(label, action: "", args: Node.strings, link: "", replace: "", sheet: "", params: Node.strings, role: "", image: "", position: "")
         node = add("button")
         act(node, label, action, args, role)
+        leads(node, link, replace, sheet, params)
         node.set("image", image)
         node.set("position", position)
         inside(node) { yield } if block_given?
@@ -208,17 +211,9 @@ module InstantRecord
       # it names comes up over this one and is dismissed, not gone back from.
       # `selected` gives it a tick.
       def item(title, action: "", args: Node.strings, link: "", replace: "", sheet: "", params: Node.strings, image: "", role: "", selected: false)
-        places = 0
-        places += 1 if link.length > 0
-        places += 1 if replace.length > 0
-        places += 1 if sheet.length > 0
-        raise ArgumentError, "Give a menu item one of link:, replace: or sheet:" if places > 1
         node = add("item")
         act(node, title, action, args, role)
-        node.link_params = params
-        node.set("link", link)
-        node.set("replace", replace)
-        node.set("sheet", sheet)
+        leads(node, link, replace, sheet, params)
         node.set("image", image)
         node.set("selected", "true") if selected
         node
@@ -1257,6 +1252,19 @@ module InstantRecord
         node.action = action
         node.args = args
         node.set("role", role)
+      end
+
+      # The screen a button or a menu's item opens, and how.
+      def leads(node, link, replace, sheet, params)
+        places = 0
+        places += 1 if link.length > 0
+        places += 1 if replace.length > 0
+        places += 1 if sheet.length > 0
+        raise ArgumentError, "Give a button or a menu's item one of link:, replace: or sheet:" if places > 1
+        node.link_params = params
+        node.set("link", link)
+        node.set("replace", replace)
+        node.set("sheet", sheet)
       end
 
       def typed(name, type, value)

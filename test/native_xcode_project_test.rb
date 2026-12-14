@@ -21,7 +21,7 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
     assert_equal Digest::SHA256.hexdigest(expected_pbxproj), Digest::SHA256.hexdigest(actual_pbxproj)
     assert_equal expected_scheme, actual_scheme
     assert_equal Digest::SHA256.hexdigest(expected_scheme), Digest::SHA256.hexdigest(actual_scheme)
-    assert_equal %w[ConversationView.swift InboxApp.swift InboxStoreFilename.swift InboxSummary.swift InstantRecordContracts.swift LibraryEngine.swift], project.sources
+    assert_equal %w[ConversationView.swift DemoSession.swift InboxApp.swift InboxStoreFilename.swift InboxSummary.swift InstantRecordContracts.swift LibraryEngine.swift], project.sources
   end
 
   test "the Inbox's engine wrapper is the one the generator gives a new app" do

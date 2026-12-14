@@ -12,6 +12,16 @@ class AuthNote < ApplicationRecord
   validates :audience, inclusion: { in: AUDIENCES }
   validates :owner_id, presence: true
 
+  # Who an audience is, in words a person reads.
+  def self.audience_label(audience)
+    case audience
+    when "everyone" then "Everyone"
+    when "members" then "Signed-in people"
+    when "admins" then "Admins"
+    else "Only its owner"
+    end
+  end
+
   server_only do
     # Signed out: public notes. Signed in: those, the members' notes and your
     # own. An admin also sees the admins' notes. A note for its owner alone is

@@ -92,7 +92,7 @@ class MailboxScreenTest < ActiveSupport::TestCase
   end
 
   test "the leading menu lists the member's inboxes, each opening in place of this one, with this one selected" do
-    menu = toolbar("maya/support").first
+    menu = inboxes_menu("maya/support")
 
     assert_equal ["leading", "person"], [menu.props["position"], menu.props["image"]]
     assert_equal %w[Support Billing], menu.children.map(&:text)
@@ -100,8 +100,15 @@ class MailboxScreenTest < ActiveSupport::TestCase
     assert_equal [nil, nil], menu.children.map { |item| item.props["link"] }
     assert_equal [at("maya/support"), at("maya/billing")], menu.children.map(&:link_params)
     assert_equal ["true", nil], menu.children.map { |item| item.props["selected"] }
-    assert_equal [nil, "true"], toolbar("maya/billing").first.children.map { |item| item.props["selected"] }
-    assert_equal %w[Support], toolbar("theo/support").first.children.map(&:text)
+    assert_equal [nil, "true"], inboxes_menu("maya/billing").children.map { |item| item.props["selected"] }
+    assert_equal %w[Support], inboxes_menu("theo/support").children.map(&:text)
+  end
+
+  test "the demos are a button of their own, in this screen's place" do
+    demos = toolbar("maya/support").find { |button| button.text == "Demos" }
+
+    assert_equal ["demos", "leading", nil], demos.props.values_at("replace", "position", "link")
+    assert_empty demos.children
   end
 
   test "the trailing menu chooses all mail or unread mail, and the choice travels in the screen's params" do
@@ -179,6 +186,8 @@ class MailboxScreenTest < ActiveSupport::TestCase
   def toolbar(arg)
     MailboxScreen.new(at(arg)).render.children.first.children.find { |node| node.kind == "toolbar" }.children
   end
+
+  def inboxes_menu(arg) = toolbar(arg).find { |button| button.text == "Inboxes" }
 
   def read(entry)
     @support.append!(id: SecureRandom.uuid, author: "maya", attributes: { kind: "read", parent_id: entry.id })

@@ -517,6 +517,13 @@ module InstantRecord
         !SyncMetadata.get("cursor").nil?
       end
 
+      # Whether the server emptied this database of one person's records and it
+      # has not started over yet. What else it holds is kept, so the bootstrap
+      # to come goes into this file and no other takes its place.
+      def reset?
+        !SyncMetadata.get("replay_from").nil?
+      end
+
       # The name the server gave the person this browser synced as, when the
       # server tells people apart. It is sent back with every request so the
       # server can say when that person has changed.
@@ -537,46 +544,53 @@ module InstantRecord
       # here now. Models every client may see keep their queued writes.
       def reset(event)
         types = Array(event["types"])
-        applying_remote do
-          types.each do |type|
-            model = InstantRecord.synced_model(type)
-            model.delete_all if model
-          end
-        end
-        destroyed_ids = []
-        OutboxMutation.all.each do |mutation|
-          drop = types.include?(mutation.record_type)
-          if !drop && mutation.mutator?
-            mutation.touched_records.each do |entry|
-              if types.include?(entry["type"])
-                drop = true
-                break
-              end
+        # All of it or none. An app killed halfway could be left with a cursor and
+        # no identity, and the server would never know to send it a reset again.
+        transaction_with_notes do
+          applying_remote do
+            types.each do |type|
+              model = InstantRecord.synced_model(type)
+              model.delete_all if model
             end
           end
-          if drop
-            destroyed_ids << mutation.id
-            mutation.destroy
+          destroyed_ids = []
+          OutboxMutation.all.each do |mutation|
+            drop = types.include?(mutation.record_type)
+            if !drop && mutation.mutator?
+              mutation.touched_records.each do |entry|
+                if types.include?(entry["type"])
+                  drop = true
+                  break
+                end
+              end
+            end
+            if drop
+              destroyed_ids << mutation.id
+              mutation.destroy
+            end
           end
-        end
-        Rebaser.reset_types(types)
-        SyncNotice.all.each do |notice|
-          notice.destroy if types.include?(notice.record_type) || touched_any?(notice.operation, notice.attempted_changes, types)
-        end
-        # The rows that stay were last brought up to date at this cursor. The
-        # bootstrap to come only adds and changes rows, so the poll after it
-        # starts here again and a destroy made in between is not missed.
-        SyncMetadata.set("replay_from", cursor) if bootstrapped? && SyncMetadata.get("replay_from").nil?
-        SyncMetadata.all.each do |entry|
-          if entry.key == "cursor" || entry.key == "identity" || entry.key == DRAIN_BATCH_LIMIT_KEY ||
-              entry.key.start_with?(HISTORY_KEY_PREFIX) ||
-              types.any? { |type| entry.key.start_with?("#{HLC::ROW_PREFIX}#{type}:") } ||
-              types.any? { |type| WriteStatus.mark_of?(entry.key, type) } ||
-              (entry.key.start_with?(RETRY_PREFIX) && destroyed_ids.include?(entry.key[RETRY_PREFIX.length..]))
-            entry.destroy
-          elsif entry.key.start_with?(QUARANTINE_PREFIX)
-            parsed = begin JSON.parse(entry.value) rescue nil end
-            entry.destroy if parsed && (types.include?(parsed["record_type"]) || touched_any?(parsed["operation"], parsed["changes"], types))
+          Rebaser.reset_types(types)
+          SyncNotice.all.each do |notice|
+            notice.destroy if types.include?(notice.record_type) || touched_any?(notice.operation, notice.attempted_changes, types)
+          end
+          # One made earlier in this pass was not told yet, and would show that
+          # person's words to the next.
+          recorded_notices.replace(recorded_notices.reject { |notice| types.include?(notice["record_type"]) || touched_any?(notice["operation"], notice["attempted_changes"], types) })
+          # The rows that stay were last brought up to date at this cursor. The
+          # bootstrap to come only adds and changes rows, so the poll after it
+          # starts here again and a destroy made in between is not missed.
+          SyncMetadata.set("replay_from", cursor) if bootstrapped? && SyncMetadata.get("replay_from").nil?
+          SyncMetadata.all.each do |entry|
+            if entry.key == "cursor" || entry.key == "identity" || entry.key == DRAIN_BATCH_LIMIT_KEY ||
+                entry.key.start_with?(HISTORY_KEY_PREFIX) ||
+                types.any? { |type| entry.key.start_with?("#{HLC::ROW_PREFIX}#{type}:") } ||
+                types.any? { |type| WriteStatus.mark_of?(entry.key, type) } ||
+                (entry.key.start_with?(RETRY_PREFIX) && destroyed_ids.include?(entry.key[RETRY_PREFIX.length..]))
+              entry.destroy
+            elsif entry.key.start_with?(QUARANTINE_PREFIX)
+              parsed = begin JSON.parse(entry.value) rescue nil end
+              entry.destroy if parsed && (types.include?(parsed["record_type"]) || touched_any?(parsed["operation"], parsed["changes"], types))
+            end
           end
         end
         unlisted_changes

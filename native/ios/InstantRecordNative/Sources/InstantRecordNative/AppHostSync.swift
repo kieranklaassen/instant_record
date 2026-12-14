@@ -72,8 +72,15 @@ extension AppHost {
     func feed(_ event: String, from store: Store) async {
         await onThread {
             guard self.databaseState == .open(store) else { return }
-            if self.engine.call("stream", event) == nil { self.report() }
+            let heard = self.engine.call("stream", event)
+            if heard == nil { self.report() }
             if self.recordsChanged() { self.draw(recordsChanged: true) }
+            // The event reset the database, which now starts over. Notices
+            // went with the rows they were about.
+            if heard?.hasSuffix(" bootstrap=needed") == true {
+                self.loadNoticesIfNeeded(from: self.position())
+                DispatchQueue.main.async { self.schedule.request() }
+            }
         }
     }
 
@@ -81,6 +88,8 @@ extension AppHost {
 
     // The schedule starts a pass on the main thread.
     func pass() {
+        passing += refreshing
+        refreshing = []
         thread.run {
             if case .unavailable(let message) = self.databaseState {
                 return self.ended(Outcome(ok: true, error: message))
@@ -93,7 +102,8 @@ extension AppHost {
             self.run(store) { outcome in
                 self.ended(outcome)
                 // A tap between the fetch and the hand-over changed what the
-                // app wanted to send. It goes out with a pass of its own.
+                // app wanted to send, or the server reset the database, which
+                // then starts over. Either goes out with a pass of its own.
                 if outcome.outdated { DispatchQueue.main.async { self.schedule.request() } }
             }
         }
@@ -113,7 +123,9 @@ extension AppHost {
         let needsBootstrap = plan["bootstrap"] as? Bool == true
         let planFingerprint = (plan["fingerprint"] as? String) ?? ""
         let fingerprint = planFingerprint.isEmpty ? shellFingerprint : planFingerprint
-        var shell = allowShell && needsBootstrap && push.isEmpty && !fingerprint.isEmpty
+        // A file that was reset starts over in place: what else it holds stays.
+        let wasReset = plan["reset"] as? Bool == true
+        var shell = allowShell && needsBootstrap && !wasReset && push.isEmpty && !fingerprint.isEmpty
         #if DEBUG
         // It would be a file of the phone's, and the database is on the Mac.
         if developing { shell = false }
@@ -168,7 +180,10 @@ extension AppHost {
                 let state = self.position()
                 outcome.pending = Int(state["pending"] ?? "") ?? 0
                 outcome.nextRelease = Self.releaseDelay(from: state)
-                outcome.outdated = self.unanswered && !outcome.offline
+                let reset = !needsBootstrap && synced != nil && state["bootstrap"] == "needed"
+                // Notices went with the rows they were about.
+                if reset { self.loadNoticesIfNeeded(from: state) }
+                outcome.outdated = (self.unanswered && !outcome.offline) || reset
                 outcome.ok = synced != nil && !outcome.offline && outcome.error == nil
                 then(outcome)
             }
@@ -183,9 +198,12 @@ extension AppHost {
             self.status.pending = outcome.pending
             self.status.offline = outcome.offline
             if let error = outcome.error { self.status.syncError = error } else if outcome.ok { self.status.syncError = "" }
+            // The server answers again, so a page that could not be had is asked
+            // for once its place is on show.
+            if outcome.ok, self.paging.values.contains(.failed) { self.paging = self.paging.filter { $0.value != .failed } }
             self.schedule.finished(ok: outcome.ok, pending: outcome.pending, nextRelease: outcome.nextRelease)
-            let waiting = self.refreshing
-            self.refreshing = []
+            let waiting = self.passing
+            self.passing = []
             waiting.forEach { $0() }
         }
     }

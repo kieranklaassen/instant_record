@@ -115,7 +115,7 @@ public final class TransportFileHTTPClient: FileHTTPClient, @unchecked Sendable 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
         configuration.waitsForConnectivity = false
-        self.init(transport: transport, session: URLSession(configuration: configuration))
+        self.init(transport: transport, session: URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil))
     }
 
     init(transport: Transport = Transport(), session: URLSession) {

@@ -31,7 +31,7 @@ class EntryBuilderTest < ActiveSupport::TestCase
         [kind, %w[wasm native].map { |target| Digest::SHA256.hexdigest(read(emit, "main_#{target}.rb"))[0, 16] }]
       end
 
-      assert_equal({ "full" => %w[a4c3092e25aed963 10559a7b58024398], "demo" => %w[55321577282bcf8f 744b89354bcf475e] }, rendered)
+      assert_equal({ "full" => %w[f24450b50120b11f afb4927964c4aa04], "demo" => %w[a8e9736e4dab09b2 bdee0e46ca17b368] }, rendered)
       assert_equal "class Release; end\n", read(emit, "app/models/release.rb")
     end
   end

@@ -119,6 +119,27 @@ class IdentityResetTest < Minitest::Test
     assert_equal "Open,Secret", InstantRecord::SyncMetadata.get("compiled_models")
   end
 
+  def test_a_refusal_in_the_pass_that_resets_is_told_for_the_types_that_stay_and_no_other
+    sync_as("key-of-ada", [record("Secret", "s-1"), record("Open", "o-1")])
+    told = []
+    InstantRecord::Client.notifier = Class.new do
+      define_method(:records_changed) { told.concat(InstantRecord::Client.changes_notice.lines.grep(/\Async_notice:/)) }
+    end.new
+    in_browser do
+      @secret.create!(id: "s-2", title: "ada's words")
+      @open.find("o-1").update!(title: "anyone's words")
+    end
+    @transport.define_singleton_method(:post_json) do |_path, payload|
+      { "results" => payload[:mutations].map { |mutation| { "mutation_id" => mutation[:id], "status" => "rejected", "reason" => "identity changed" } } }
+    end
+    @transport.events = [RESET]
+
+    in_browser { InstantRecord.tick }
+
+    assert_equal ["anyone's words"], told.map { |line| JSON.parse(line.delete_prefix("sync_notice:")).dig("attempted_changes", "title") }
+    assert_equal %w[Open], InstantRecord::SyncNotice.pluck(:record_type)
+  end
+
   def test_the_poll_after_the_new_bootstrap_starts_where_the_old_one_stopped
     sync_as("key-of-ada", [record("Open", "o-1")])
     @transport.events = [RESET]

@@ -413,6 +413,46 @@ final class AppHostTests: XCTestCase {
         XCTAssertEqual(["sync_plan", "sync " + support, renderMailbox], engine.calls)
     }
 
+    func testARefreshAskedForWhileAPassRunsReturnsAfterTheOneThatFollows() {
+        let fetching = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let hold = Flag(), returned = Flag()
+        let host = host(answer: { _ in
+            if hold.on {
+                fetching.signal()
+                release.wait()
+            }
+            return "200\n"
+        })
+        hold.on = true
+        host.sync()
+        clock.fire()
+        fetching.wait()
+
+        Task { @MainActor in
+            await host.refresh()
+            returned.on = true
+        }
+        until(timeout: 0.2) { returned.on }
+        hold.on = false
+        release.signal()
+        host.settle()
+        until(timeout: 0.2) { returned.on }
+        XCTAssertFalse(returned.on, "it was answered by a pass that had left before it was asked for")
+
+        pass(host)
+        until { returned.on }
+        XCTAssertTrue(returned.on)
+    }
+
+    func testWhatWasTypedGoesWhenSomeoneElseIsAsking() {
+        let host = host()
+        host.typed[mailbox] = ["note": "Mine alone"]
+
+        host.askerChanged()
+
+        XCTAssertEqual([:], host.typed)
+    }
+
     func testOfflineWithAWriteWaitingIsSaidAndTriedAgainUntilItGoes() {
         var reachable = true
         let host = host(answer: { _ in reachable ? "200\n" : Transport.offline })
@@ -622,6 +662,13 @@ final class AppHostTests: XCTestCase {
         XCTAssertEqual(.failed, host.paging["older:support"])
         XCTAssertFalse(engine.calls.contains { $0.hasPrefix("history") })
 
+        host.sync()
+        pass(host)
+        XCTAssertNil(host.paging["older:support"], "the server answered, and the page still says it could not be had")
+
+        host.loadMore("older:support", query: "type=MailEntry")
+        host.settle()
+        XCTAssertEqual(.failed, host.paging["older:support"])
         reachable = true
         host.loadMore("older:support", query: "type=MailEntry")
         host.settle()

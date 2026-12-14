@@ -1,5 +1,7 @@
 # Public personas for the demo. A private app would derive the person from its session.
 class MailDirectory
+  def self.members = ["maya", "theo", "jo"]
+
   def self.inboxes(member)
     case member
     when "maya" then ["support", "billing"]

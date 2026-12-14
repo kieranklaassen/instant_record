@@ -610,34 +610,34 @@ final class CapabilitiesTests: XCTestCase {
             }
         )
 
-        try Keychain.set("token", "v1", store: store)
-        XCTAssertEqual(try Keychain.get("token", store: store), "v1")
+        try Keychain.set("token", "v1", for: .page, store: store)
+        XCTAssertEqual(try Keychain.get("token", for: .page, store: store), "v1")
         XCTAssertEqual(deleteCount, 0)
 
-        try Keychain.set("token", "v2", store: store)
-        XCTAssertEqual(try Keychain.get("token", store: store), "v2")
+        try Keychain.set("token", "v2", for: .page, store: store)
+        XCTAssertEqual(try Keychain.get("token", for: .page, store: store), "v2")
         XCTAssertEqual(deleteCount, 0)
 
         failCopyWith = errSecInteractionNotAllowed
-        XCTAssertThrowsError(try Keychain.get("token", store: store)) { error in
+        XCTAssertThrowsError(try Keychain.get("token", for: .page, store: store)) { error in
             XCTAssertEqual(error as? Capabilities.Failure, .init("The keychain answered \(errSecInteractionNotAllowed)"))
         }
         failCopyWith = nil
 
         failUpdateWith = errSecInteractionNotAllowed
-        XCTAssertThrowsError(try Keychain.set("token", "v3", store: store)) { error in
+        XCTAssertThrowsError(try Keychain.set("token", "v3", for: .page, store: store)) { error in
             XCTAssertEqual(error as? Capabilities.Failure, .init("The keychain answered \(errSecInteractionNotAllowed)"))
         }
         failUpdateWith = nil
-        XCTAssertEqual(try Keychain.get("token", store: store), "v2")
+        XCTAssertEqual(try Keychain.get("token", for: .page, store: store), "v2")
         XCTAssertEqual(deleteCount, 0)
 
         failAddWith = errSecAuthFailed
-        XCTAssertThrowsError(try Keychain.set("other", "secret", store: store)) { error in
+        XCTAssertThrowsError(try Keychain.set("other", "secret", for: .page, store: store)) { error in
             XCTAssertEqual(error as? Capabilities.Failure, .init("The keychain answered \(errSecAuthFailed)"))
         }
         failAddWith = nil
-        XCTAssertNil(try Keychain.get("other", store: store))
+        XCTAssertNil(try Keychain.get("other", for: .page, store: store))
         XCTAssertEqual(deleteCount, 0)
 
         storage["raced"] = nil
@@ -655,14 +655,35 @@ final class CapabilitiesTests: XCTestCase {
             copyMatching: store.copyMatching,
             delete: store.delete
         )
-        try Keychain.set("raced", "final", store: raceStore)
-        XCTAssertEqual(try Keychain.get("raced", store: raceStore), "final")
+        try Keychain.set("raced", "final", for: .page, store: raceStore)
+        XCTAssertEqual(try Keychain.get("raced", for: .page, store: raceStore), "final")
         XCTAssertEqual(deleteCount, 0)
 
-        try Keychain.delete("token", store: store)
-        XCTAssertNil(try Keychain.get("token", store: store))
-        try Keychain.delete("token", store: store)
+        try Keychain.delete("token", for: .page, store: store)
+        XCTAssertNil(try Keychain.get("token", for: .page, store: store))
+        try Keychain.delete("token", for: .page, store: store)
         XCTAssertEqual(deleteCount, 2)
+    }
+
+    func testWhatTheAppKeepsIsNotWhatAPageReads() throws {
+        var storage: [String: Data] = [:]
+        let place: ([CFString: Any]) -> String = { "\($0[kSecAttrService] ?? "") \($0[kSecAttrAccount] ?? "")" }
+        let store = Keychain.Store(
+            add: { storage[place($0)] = $0[kSecValueData] as? Data; return errSecSuccess },
+            update: { query, attributes in
+                guard storage[place(query)] != nil else { return errSecItemNotFound }
+                storage[place(query)] = attributes[kSecValueData] as? Data
+                return errSecSuccess
+            },
+            copyMatching: { storage[place($0)].map { (errSecSuccess, $0) } ?? (errSecItemNotFound, nil) },
+            delete: { storage.removeValue(forKey: place($0)) == nil ? errSecItemNotFound : errSecSuccess }
+        )
+
+        try Keychain.set("session", "the app's", for: .app, store: store)
+        XCTAssertNil(try Keychain.get("session", for: .page, store: store))
+        try Keychain.set("session", "a page's", for: .page, store: store)
+        try Keychain.delete("session", for: .page, store: store)
+        XCTAssertEqual(try Keychain.get("session", for: .app, store: store), "the app's")
     }
 
     func testNotificationsCancelRejectsMissingEmptyOrWhitespaceIDAndScheduleNormalizesID() async {

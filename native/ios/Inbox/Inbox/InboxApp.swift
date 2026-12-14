@@ -1,21 +1,22 @@
 import InstantRecordNative
 import SwiftUI
 
-/// The Inbox demo on iPhone. Its screens are Ruby, in demo/app/screens. This
-/// file names the first one, says where a mailbox keeps its data, and
-/// registers the views that screens ask for by name.
+/// The demos on iPhone. Their screens are Ruby, in demo/app/screens. This
+/// file names the first one, says where each keeps its data, and registers
+/// the views that screens ask for by name.
 ///
 /// Launch arguments:
 ///   -server http://localhost:3000   the Rails demo
-///   -member maya -inbox support     who is reading which inbox
+///   -screen mailbox                 start in the Inbox and not at the list of demos
+///   -member maya -inbox support     who is reading which inbox there
 ///   -token <token>                  from bin/rails 'inbox:token[maya]'
 ///   -dev NO                         in a debug build, do not use bin/rails instant_record:dev
 ///   -follow NO                      do not follow the server's events while in front
-///   -reset YES                      start from an empty local database
+///   -reset YES                      start as a phone that was never used
 ///
 /// The server, member, inbox and token it was launched with are kept, and
 /// used the next time it is opened with none given, as it is from the home
-/// screen.
+/// screen, which shows the list of demos.
 @main
 struct InboxApp: App {
     @StateObject private var host: AppHost
@@ -33,14 +34,14 @@ struct InboxApp: App {
             if let value = given[name] as? String { defaults.set(value, forKey: name) }
         }
         let server = defaults.string(forKey: "server") ?? "http://localhost:3000"
-        let first = Route("mailbox", ["member": defaults.string(forKey: "member") ?? "maya", "inbox": defaults.string(forKey: "inbox") ?? "support"])
-        // Every request says who is asking, when the app was given a token.
-        let token = defaults.string(forKey: "token") ?? ""
-        let transport = Transport(prepare: { request in
-            if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
-        })
+        let member = defaults.string(forKey: "member") ?? "maya"
+        let first = defaults.string(forKey: "screen") == "mailbox"
+            ? Route("mailbox", ["member": member, "inbox": defaults.string(forKey: "inbox") ?? "support"])
+            : Route("demos")
+        let reset = defaults.bool(forKey: "reset")
+        let session = DemoSession(server: server, token: defaults.string(forKey: "token") ?? "", member: member, fresh: reset)
         let folder = URL.applicationSupportDirectory.appending(path: "mail")
-        if defaults.bool(forKey: "reset") { try? FileManager.default.removeItem(at: folder) }
+        if reset { try? FileManager.default.removeItem(at: folder) }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
         #if DEBUG
@@ -49,9 +50,13 @@ struct InboxApp: App {
         let engine: Engine = LibraryEngine()
         #endif
         // Each member's inbox has its own SQLite file (via ir_open) and syncs
-        // through the core /instant_record engine using partition & member headers.
+        // through the core /instant_record engine using partition & member
+        // headers. The other demos share one, synced as this phone's visitor.
         let host = AppHost(engine: engine, root: first, views: views, store: { route in
-            let member = route.params["member"] ?? "", inbox = route.params["inbox"] ?? ""
+            guard let member = route.params["member"], let inbox = route.params["inbox"] else {
+                return AppHost.Store(database: folder.appending(path: "demos.sqlite3").path, endpoint: "\(server)/instant_record",
+                                     headers: ["X-Instant-Record-Scope": session.visitor])
+            }
             let database = folder.appending(component: InboxStoreFilename.filename(member: member, inbox: inbox), directoryHint: .notDirectory).path
             return AppHost.Store(database: database,
                                  endpoint: "\(server)/instant_record",
@@ -59,12 +64,15 @@ struct InboxApp: App {
                                     "X-Instant-Record-Partition": "mailbox_id:\(inbox)",
                                     "X-Instant-Record-Member": member,
                                  ])
-        }, transport: transport, follows: defaults.object(forKey: "follow") == nil || defaults.bool(forKey: "follow"))
+        }, transport: Transport(prepare: session.prepare), follows: defaults.object(forKey: "follow") == nil || defaults.bool(forKey: "follow"))
+        let capabilities = Capabilities()
+        session.add(to: capabilities, of: host)
+        host.capabilities = capabilities
         host.start()
         _host = StateObject(wrappedValue: host)
     }
 
     var body: some Scene {
-        WindowGroup { AppView(host: host, waiting: "Getting your mail", theme: .cora) }
+        WindowGroup { AppView(host: host, waiting: "Getting what the server has", theme: .cora) }
     }
 }

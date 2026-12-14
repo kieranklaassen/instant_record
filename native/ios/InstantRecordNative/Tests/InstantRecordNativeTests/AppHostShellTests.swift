@@ -51,12 +51,19 @@ final class AppHostShellTests: XCTestCase {
         host.settle()
     }
 
+    // An async test holds the main queue, where the host puts its notices,
+    // until it waits.
+    private func mainQueue() async {
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    }
+
     private func makeHost(
         engine: SpyEngine,
         clock: ManualClock,
         reachability: ManualReachability = ManualReachability(),
         fetched: LockedArray<String>? = nil,
         offline: LockedFlag? = nil,
+        resets: LockedFlag? = nil,
         grantCursor: Int = 42,
         grantIdentity: String = "id-ada"
     ) -> AppHost {
@@ -88,6 +95,10 @@ final class AppHostShellTests: XCTestCase {
                 }
                 if line.contains("/shell?fingerprint=\(fp)") {
                     return "200\n{\"cursor\":\(grantCursor),\"identity\":\"\(grantIdentity)\",\"path\":\"/shell/file?token=signed\"}"
+                }
+                if resets?.value == true, line.contains("/events?") {
+                    resets?.value = false
+                    return "200\nevent: reset\ndata: {}\n\n"
                 }
                 return "200\n"
             },
@@ -164,6 +175,56 @@ final class AppHostShellTests: XCTestCase {
             fetched.values,
             ["GET /maya-support/shell?fingerprint=\(fingerprint)", "GET /maya-support/events?after=42&window=0&identity=id-ada"]
         )
+    }
+
+    private let refused = """
+    {"id":"n-1","mutation_id":"m-1","kind":"rejected","record_type":"AuthNote","record_id":"a-1","operation":"destroy","reason":"Not yours","attempted_changes":{},"server_attributes":{"title":"Payroll"},"server_version":1}
+    """
+
+    // A reset takes out what one person was sent and keeps the rest of the
+    // file, so the bootstrap after it must not swap the file for a shell.
+    func testAResetInAPassStartsOverAtOnceAndInTheSameFile() {
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        let clock = ManualClock()
+        let fetched = LockedArray<String>()
+        let resets = LockedFlag(true)
+        let host = makeHost(engine: engine, clock: clock, fetched: fetched, resets: resets)
+        host.start()
+
+        engine.told = ["sync": "records_changed\nsync_notice:" + refused]
+        pass(host, clock: clock)
+        XCTAssertEqual(fetched.values, ["GET /maya-support/events?after=7&window=0"])
+        XCTAssertEqual(host.notices, [], "a notice of the last person's outlived their rows")
+        pass(host, clock: clock)
+
+        XCTAssertEqual(fetched.values.last, "GET /maya-support/bootstrap")
+        XCTAssertEqual(fetched.values.count, 2)
+        XCTAssertEqual(engine.openCalls, [])
+    }
+
+    @MainActor
+    func testAResetOnTheStreamStartsOverAtOnceAndInTheSameFile() async {
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        let clock = ManualClock()
+        let fetched = LockedArray<String>()
+        let host = makeHost(engine: engine, clock: clock, fetched: fetched)
+        host.start()
+        engine.told = ["sync": "records_changed\nsync_notice:" + refused]
+        pass(host, clock: clock)
+        await mainQueue()
+        XCTAssertEqual(host.notices.map(\.id), ["n-1"])
+        engine.told = [:]
+        let before = fetched.values.count
+
+        await host.feed("event: reset\ndata: {}\n\n", from: AppHost.Store(database: dbPath("support"), endpoint: "http://example.test/maya-support"))
+        pass(host, clock: clock)
+        await mainQueue()
+
+        XCTAssertEqual(Array(fetched.values.dropFirst(before)), ["GET /maya-support/bootstrap"])
+        XCTAssertEqual(host.notices, [], "a notice of the last person's outlived their rows")
+        XCTAssertEqual(engine.openCalls, [])
     }
 
     func testPromotionFailureRollsBackTargetAndAllCompanionsWithLiveStagedForRescue() throws {
@@ -669,6 +730,7 @@ private final class SpyEngine: Engine, @unchecked Sendable {
         var identity: String = ""
         var rows: [String] = ["m1"]
         var push: String = ""
+        var reset: Bool = false
     }
 
     private let lock = NSLock()
@@ -683,6 +745,14 @@ private final class SpyEngine: Engine, @unchecked Sendable {
     private var exchangeHandler: (String) -> String = { _ in Transport.offline }
     private var useHandler: ((String, Int) -> UseOutcome)?
     private var fingerprintStorage = ""
+    private var lastEntry = ""
+    private var toldStorage: [String: String] = [:]
+
+    /// What each entry leaves to be told.
+    var told: [String: String] {
+        get { lock.withLock { toldStorage } }
+        set { lock.withLock { toldStorage = newValue } }
+    }
 
     var shellFingerprint: String {
         get { lock.withLock { fingerprintStorage } }
@@ -758,7 +828,10 @@ private final class SpyEngine: Engine, @unchecked Sendable {
     }
 
     func call(_ entry: String, _ input: String) -> String? {
-        lock.withLock { recordedCalls.append("\(entry) \(input)".trimmingCharacters(in: .whitespaces)) }
+        lock.withLock {
+            recordedCalls.append("\(entry) \(input)".trimmingCharacters(in: .whitespaces))
+            lastEntry = entry
+        }
         let (path, state, fp) = lock.withLock { () -> (String, DBState, String) in
             let p = currentPath ?? ""
             return (p, states[p] ?? DBState(), fingerprintStorage)
@@ -773,7 +846,7 @@ private final class SpyEngine: Engine, @unchecked Sendable {
             return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"\(screen)\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(items.joined(separator: ","))]}"
         case "sync_plan":
             let fpPart = fp.isEmpty ? "" : ",\"fingerprint\":\"\(fp)\""
-            return "{\"push\":\"\(state.push)\",\"bootstrap\":\(!state.bootstrapped)\(fpPart)}"
+            return "{\"push\":\"\(state.push)\",\"bootstrap\":\(!state.bootstrapped),\"reset\":\(state.reset)\(fpPart)}"
         case "cursor":
             return "cursor=\(state.cursor) pending=\(state.push.isEmpty ? 0 : 1) bootstrap=\(state.bootstrapped ? "ready" : "needed") identity=\(state.identity) notices=0"
         case "sync":
@@ -786,11 +859,19 @@ private final class SpyEngine: Engine, @unchecked Sendable {
             if reply.hasPrefix("2") {
                 lock.withLock {
                     var updated = states[path] ?? DBState()
-                    updated.bootstrapped = true
+                    updated.reset = reply.contains("event: reset")
+                    updated.bootstrapped = !updated.reset
                     states[path] = updated
                 }
             }
             return "changed"
+        case "stream":
+            let reset = input.contains("event: reset")
+            lock.withLock {
+                states[path]?.reset = reset
+                if reset { states[path]?.bootstrapped = false }
+            }
+            return "applied=1 cursor=\(state.cursor) bootstrap=\(reset ? "needed" : "ready")"
         case "notices":
             return "{\"ok\":true,\"notices\":[]}"
         case "request":
@@ -800,7 +881,7 @@ private final class SpyEngine: Engine, @unchecked Sendable {
         }
     }
 
-    func notice() -> String { "" }
+    func notice() -> String { lock.withLock { toldStorage[lastEntry] ?? "" } }
     func error() -> String { lock.withLock { lastError } }
     func onExchange(_ answer: @escaping (String) -> String) { lock.withLock { exchangeHandler = answer } }
 }

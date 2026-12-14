@@ -1,4 +1,21 @@
 # What each screen is opened with by bin/rails instant_record:dev:parity.
+# "assistant" is not among them: the link to a new chat holds an id made on the spot.
+demos:
+  - {}
+todo:
+  - {}
+chat:
+  - {}
+channel:
+  - { channel: channel-general }
+  - { channel: channel-general, thread: welcome-channel-general }
+  - { channel: dm-bot-ursula }
+  - { channel: none }
+assistant_chat:
+  - { chat: chat-scrollback }
+  - { chat: none }
+auth:
+  - {}
 mailbox:
   - { member: maya, inbox: support }
   - { member: maya, inbox: support, filter: unread }

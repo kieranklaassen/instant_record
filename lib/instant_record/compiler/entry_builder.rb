@@ -72,6 +72,7 @@ module InstantRecord
               push: push,
               mutation_ids: mutations.map { |m| m[:id] },
               bootstrap: !InstantRecord::Client.bootstrapped?,
+              reset: InstantRecord::Client.reset?,
               fingerprint: "<<shell_fingerprint>>"
             }
             plan[:headers] = headers unless headers.empty?

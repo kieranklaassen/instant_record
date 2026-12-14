@@ -303,4 +303,17 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual(2.5, Transport(timeout: 2.5).session.configuration.timeoutIntervalForRequest)
         XCTAssertEqual(10, Transport().session.configuration.timeoutIntervalForRequest)
     }
+
+    func testARedirectToAnotherServerGoesWithoutWhatSaysWhoIsAsking() throws {
+        let server = URL(string: "http://localhost:3000/files/1")!
+        func followed(_ address: String) -> [String: String] {
+            var request = URLRequest(url: URL(string: address)!)
+            for name in ["Cookie", "Authorization", "X-Instant-Record-Scope", "Accept"] { request.setValue("kept", forHTTPHeaderField: name) }
+            return CredentialsStayHome.follow(request, from: server).allHTTPHeaderFields ?? [:]
+        }
+
+        XCTAssertEqual(followed("http://localhost:3000/files/2").count, 4)
+        XCTAssertEqual(followed("https://storage.example/files/1"), ["Accept": "kept"])
+        XCTAssertEqual(followed("http://localhost:4000/files/1"), ["Accept": "kept"])
+    }
 }

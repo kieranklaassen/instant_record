@@ -54,6 +54,7 @@ class MailboxScreen < InstantRecord::Native::Screen
         more "older:#{inbox}", query: below(shown.last) if older && !shown.empty?
       end
       toolbar do
+        button "Demos", replace: "demos", image: "square.grid.2x2", position: "leading"
         button "Inboxes", image: "person", position: "leading" do
           MailDirectory.inboxes(member).each do |name|
             item name.capitalize, replace: "mailbox", params: place_in("#{name}"), image: "inbox", selected: name == inbox

@@ -2,13 +2,13 @@
 
 The guides, and the other two ways to make an app (SwiftUI views and Rails
 pages with native bars), are in [docs/ios](../../docs/ios/README.md). This is
-the reference for the renderer, sync and the Inbox demo.
+the reference for the renderer, sync and the demo app.
 
 A Rails app's screens, written in Ruby, drawn with stock iOS controls. The
 app's models, its sync client and its screens are compiled to a C library
 that runs inside the app. `InstantRecordNative` is a Swift package with no
 dependencies: it runs that library, decodes each screen's JSON and draws it.
-`Inbox` is the demo's app.
+`Inbox` is the demo site as an app: Todo, Chat, Assistant, Auth and the Inbox.
 
 ## Your own app
 
@@ -28,7 +28,7 @@ generator again with `--force`. `XcodeProject.new(packages: { "Maps" =>
 "../../maps" })` links another Swift package by its path from the app's
 folder.
 
-## The Inbox demo
+## The demo app
 
 ```sh
 ruby compiled/pipeline/build_native.rb iphonesimulator
@@ -40,14 +40,19 @@ xcrun simctl install booted build/Build/Products/Debug-iphonesimulator/Inbox.app
 xcrun simctl launch booted dev.instantrecord.Inbox -server http://localhost:3000
 ```
 
+It opens on the list of demos (`demo/app/screens/demos_screen.rb`). Todo,
+Chat, Assistant and Auth share one database and open over that list. Each
+teammate's inbox has a database of its own, so it takes the list's place, and
+its Demos button leads back. `-screen mailbox` starts in the inbox.
+
 `InboxApp.swift` lists the launch arguments: the member and inbox, a token,
 the dev mode, the sync timer and a reset. The server, member, inbox and
 token are kept in the app's settings, so the app opened again from the home
-screen, with no arguments, goes on where it was. Launch it with other
-values to change them. `-reset YES` still only empties the local databases.
-The token is kept as a plain setting, which is enough for a demo token. An
-app with real accounts keeps it in the Keychain. `ruby native/ios/Inbox/project.rb`
-writes `Inbox.xcodeproj` again.
+screen, with no arguments, asks the same server. Launch it with other
+values to change them. `-reset YES` empties the local databases, signs out
+and makes the phone a new visitor. The token is kept as a plain setting,
+which is enough for a demo token. `ruby native/ios/Inbox/project.rb` writes
+`Inbox.xcodeproj` again.
 
 ## A screen
 
@@ -275,10 +280,19 @@ deletes one but a launch with `-reset YES`.
 
 Switching account does not wait for the network. The host closes the
 database being left, opens the other (`ir_open`) and draws it from what is
-on the phone, and only then syncs it. "Getting your mail" shows only for a
-file that has never synced. Writes still waiting in the database being left
+on the phone, and only then syncs it. The words for a first sync
+(`AppView(waiting:)`) show only for a file that has never synced. Writes still waiting in the database being left
 get one pass first, for at most a second (`leaveWithin`). What did not go
 out by then waits in that file until it is opened again.
+
+When someone signs in or out, tell the host with `askerChanged()`. The server
+sees who asks by what `prepare` puts on each request. `askerChanged` asks for
+the events again as that person and syncs, and the server answers by having
+the phone drop the rows that were someone else's and start over. The file
+stays, with what it keeps of its own and the writes of models that belong to
+nobody. Their writes to their own rows go too, so `await host.refresh()`
+before the session changes sends what waits. An app that gives each account a
+file changes the store instead.
 
 ## Developing: no rebuild after an edit
 
@@ -298,40 +312,59 @@ name. They answer 404 unless that setting is on, the environment is local, and
 the request comes from this machine with a JSON content type, and they send no
 CORS headers, so a web page open in the developer's browser cannot reach them.
 
-## The token
+## The token and the session
 
 `Transport` takes a `prepare` closure that sees every request before it
-goes. The Inbox uses it to send `Authorization: Bearer <token>` when it is
-launched with `-token`. `bin/rails 'inbox:token[maya]'` prints one.
+goes. The demo app's is `DemoSession.prepare`. An inbox's requests get
+`Authorization: Bearer <token>` when the app was launched with `-token` and
+the inbox is that member's. `bin/rails 'inbox:token[maya]'` prints one.
 
 In the demo this is not what keeps mail private. Its members are public
 personas, and a request with no token is served, so that the browser demo
 works as before. Started with `INBOX_REQUIRE_TOKEN=1` the demo refuses a
 request without a valid token. The gem's own sync endpoints do not check
 it. An app with private data must require the token and take the member
-from it, not from the address. There is no sign-in screen yet.
+from it, not from the address.
+
+The Auth demo signs in with Rails' own session cookie. Its screen names
+`native:session.sign_in` and `native:session.sign_out`, which `DemoSession`
+registers as capabilities: it sends what waits, and changes nothing while
+some of it is left. Then it posts to Rails, keeps the cookie in the Keychain,
+puts it on the requests of the shared database and calls `askerChanged()`.
+Requests are told to leave cookies alone, because each
+`URLSession` has a jar of its own that would go on sending the old one.
 
 ## Tests
 
 - `swift test` in `InstantRecordNative` runs the package's tests on the Mac.
-- `native/ios/ui-test.sh` runs the Inbox's flows in the simulator. It
+- `native/ios/ui-test.sh` runs the demo app's flows in the simulator. It
   recreates a database of its own (`postgres:///instant_record_native_ui`),
-  seeds a fixed inbox, starts the demo with a token required, and stops it
-  afterwards, so it can be run again and again. It covers open and read,
-  reply, archive, switching inbox, unread only, the feedback form, opening
+  seeds it with fixed records, starts the demo with a token required, and
+  stops it afterwards, so it can be run again and again. Of the Inbox it
+  covers open and read, reply, archive, switching inbox, unread only, the feedback form, opening
   again with no arguments, older mail, a message
   arriving with no touch, pull to refresh, an archive the server refuses,
   an archive made offline that goes out when the server returns, and the
-  main controls in dark mode at the largest text size. The script refuses
-  to start when something already answers on its port.
+  main controls in dark mode at the largest text size. Of the other demos:
+  an issue added offline, a title the server refuses that is changed and
+  sent again, older messages on the way up, a reply in a thread, a question
+  Rails answers, each person's notes coming and going with the session, and
+  a session that outlives the app. The script refuses to start when something already answers on its port.
 
 ## What has run, and what has not
 
 On macOS arm64 with Xcode 27.2, in the iPhone 17 simulator on iOS 26.5:
-everything above, and a fresh `rails new` app with one synced model and one
-screen, generated, built and launched twice.
+everything above for the Inbox, and a fresh `rails new` app with one synced
+model and one screen, generated, built and launched twice.
 
-Not signed or run on a phone. No Android renderer, no sign-in screen. A tab bar
+Less of Todo, Chat, Assistant and Auth has run. On 2026-12-13, at aba6e38, 22
+of the app's 24 flows passed in the iPhone 17 simulator. One failed on a slow
+start and passed alone. `testAPageOfRepliesAloneIsFollowedByTheNextPage` fails,
+on a spinner whose frame is empty for a moment. Not run yet: those four demos in
+the dark at the largest text, and any flow, or `swift test`, since AppHost,
+FileStore, Node and MoreElements were split into more files.
+
+Not signed or run on a phone. No Android renderer. A tab bar
 comes with a hybrid app ([docs/ios](../../docs/ios/README.md)), which was run in
 the iPhone 17 simulator on iOS 27.2 against a Rails app with Turbo, in
 an earlier form of its helpers, with its Ruby screens asked of Rails (`-dev`) and not compiled.

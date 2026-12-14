@@ -344,9 +344,11 @@ struct ContentToolbarModifier: ViewModifier {
     }
 }
 
-/// Attaches `toolbar-overflow-menu` children unconditionally on iOS 27+ using
-/// `.toolbarOverflowMenu` so toggling between empty and populated never changes
-/// structural view identity.
+/// Attaches `toolbar-overflow-menu` children on iOS 27+ as a toolbar's
+/// `ToolbarOverflowMenu`. The toolbar is always there, so toggling between empty
+/// and populated never changes structural view identity, and the menu only when
+/// it has items: an empty one still puts a More button in the bar, which opens
+/// nothing.
 struct ToolbarOverflowMenuModifier: ViewModifier {
     let items: [Node.Keyed]
     let context: RenderContext
@@ -354,9 +356,11 @@ struct ToolbarOverflowMenuModifier: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         #if os(iOS)
         if #available(iOS 27, *) {
-            content.toolbarOverflowMenu {
+            content.toolbar {
                 if !items.isEmpty {
-                    ForEach(items) { NodeBodyView(node: $0.node, context: context) }
+                    ToolbarOverflowMenu {
+                        ForEach(items) { NodeBodyView(node: $0.node, context: context) }
+                    }
                 }
             }
         } else {

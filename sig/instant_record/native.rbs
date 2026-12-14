@@ -50,7 +50,7 @@ module InstantRecord
       def tab_sidebar_bottom_bar: () -> InstantRecord::Native::Node
       def tab_bottom_accessory: () -> InstantRecord::Native::Node
       def row: (?id: String, ?link: String, ?params: Hash[String, String]) -> InstantRecord::Native::Node
-      def button: (String label, ?action: String, ?args: Hash[String, String], ?role: String, ?image: String, ?position: String) -> InstantRecord::Native::Node
+      def button: (String label, ?action: String, ?args: Hash[String, String], ?link: String, ?replace: String, ?sheet: String, ?params: Hash[String, String], ?role: String, ?image: String, ?position: String) -> InstantRecord::Native::Node
       def item: (String title, ?action: String, ?args: Hash[String, String], ?link: String, ?replace: String, ?sheet: String, ?params: Hash[String, String], ?image: String, ?role: String, ?selected: bool) -> InstantRecord::Native::Node
       def swipe: (String label, action: String, ?args: Hash[String, String], ?role: String, ?edge: String, ?image: String) -> InstantRecord::Native::Node
       def field: (String name, ?label: String, ?value: String, ?multiline: bool) -> InstantRecord::Native::Node
@@ -143,6 +143,7 @@ module InstantRecord
       def bounds: (InstantRecord::Native::Node node, String min, String max, String step) -> InstantRecord::Native::Node
       def media: (InstantRecord::Native::Node node, String url, String label, String height) -> InstantRecord::Native::Node
       def act: (InstantRecord::Native::Node node, String label, String action, Hash[String, String] args, String role) -> nil
+      def leads: (InstantRecord::Native::Node node, String link, String replace, String sheet, Hash[String, String] params) -> nil
     end
 
     class Widget < Screen

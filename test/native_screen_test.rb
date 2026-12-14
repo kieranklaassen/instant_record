@@ -90,6 +90,17 @@ class NativeScreenTest < ActiveSupport::TestCase
     end
   end
 
+  class PlacesScreen < InstantRecord::Native::Screen
+    def body
+      toolbar do
+        button "Back", replace: "menu", params: { "box" => "in" }
+        button "New", link: "letter"
+        button "About", sheet: "about"
+        button "Both", link: "letter", sheet: "about" if param("both") == "yes"
+      end
+    end
+  end
+
   class SheetScreen < InstantRecord::Native::Screen
     def body
       toolbar { button("More") { item "About", sheet: "about", params: { "from" => "menu" } } }
@@ -410,6 +421,15 @@ class NativeScreenTest < ActiveSupport::TestCase
     assert_equal [nil, "menu"], sent.props.values_at("link", "replace")
     error = assert_raises(ArgumentError) { BothScreen.new.render }
     assert_match "one of link:, replace: or sheet:", error.message
+  end
+
+  test "a button opens a screen in each of the ways a menu item does" do
+    back, new, about = PlacesScreen.new.render.children.first.children
+
+    assert_equal ["menu", { "box" => "in" }], [back.props["replace"], back.link_params]
+    assert_equal ["letter", nil], new.props.values_at("link", "replace")
+    assert_equal ["about", ""], [about.props["sheet"], about.action]
+    assert_raises(ArgumentError) { PlacesScreen.new({ "both" => "yes" }).render }
   end
 
   test "a menu item may bring a screen up as a sheet" do

@@ -1,10 +1,10 @@
 #!/bin/sh
-# Runs the Inbox's flows in the iPhone simulator against a server of its own.
+# Runs the demo app's flows in the iPhone simulator against a server of its own.
 #
 #   native/ios/ui-test.sh                      every flow
 #   native/ios/ui-test.sh testReplyToAConversation
 #
-# It recreates a database, seeds a fixed inbox (demo/db/seeds/native_ui.rb),
+# It recreates a database, seeds it with fixed records (demo/db/seeds/native_ui.rb),
 # starts the Rails demo with a token required, runs the tests, and stops the
 # server. Nothing it changes outlives it, so it can be run again and again.
 # Build the simulator libraries first: ruby compiled/pipeline/build_native.rb iphonesimulator.
@@ -12,7 +12,7 @@
 #   DEVICE        the simulator, by name (iPhone 17)
 #   PORT          where the server listens (3917)
 #   UI_DATABASE   the database it may drop (postgres:///instant_record_native_ui)
-#   SHOTS         a folder: each test's last screen is saved there as a PNG
+#   SHOTS         a folder: each test's last screen, and those it asks for, are saved there as PNGs
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -63,7 +63,7 @@ trap finish EXIT
 # One xcodebuild run. While it runs, a test may ask for something only this
 # script can do, by writing a line to the signal file and waiting for the
 # file to go: stop or start the server, delete a message behind the app's
-# back, or keep its last screen as a picture.
+# back, or keep a screen as a picture.
 run_tests() {
   TEST_RUNNER_SIGNAL="$signal" TEST_RUNNER_SERVER="http://localhost:$port" TEST_RUNNER_TOKEN="$token" \
     xcodebuild test -project "$here/Inbox/Inbox.xcodeproj" -scheme Inbox -destination "platform=iOS Simulator,name=$device" \
@@ -95,15 +95,23 @@ xcrun simctl boot "$device" >/dev/null 2>&1 || true
 start_server
 
 if [ "$#" -gt 0 ]; then
-  for name in "$@"; do set -- "$@" "-only-testing:InboxUITests/InboxUITests/$name"; shift; done
+  for name in "$@"; do
+    class=$(basename "$(grep -l "func $name()" "$here"/Inbox/InboxUITests/*.swift)" .swift)
+    set -- "$@" "-only-testing:InboxUITests/$class/$name"
+    shift
+  done
   run_tests "$@"
   exit 0
 fi
 
-run_tests -skip-testing:InboxUITests/InboxUITests/testTheMainControlsCanBeReachedHoweverTheyAreShown
+shown_either_way="InboxUITests/InboxUITests/testTheMainControlsCanBeReachedHoweverTheyAreShown InboxUITests/DemosUITests/testEveryDemoCanBeReachedHoweverItIsShown"
+for test in $shown_either_way; do set -- "$@" "-skip-testing:$test"; done
+run_tests "$@"
 
-# The same screen in the dark and at the largest text size.
+# The same screens in the dark and at the largest text size.
 xcrun simctl ui "$device" appearance dark
 xcrun simctl ui "$device" content_size accessibility-extra-extra-extra-large
-run_tests -only-testing:InboxUITests/InboxUITests/testTheMainControlsCanBeReachedHoweverTheyAreShown
+set --
+for test in $shown_either_way; do set -- "$@" "-only-testing:$test"; done
+run_tests "$@"
 echo "All simulator flows passed."

@@ -33,11 +33,11 @@ import os
 /// - Main-thread-only (UI / `@MainActor` / `DispatchQueue.main`): all `@Published`
 ///   properties (`screens`, `status`, `notices`, `fetchingFirst`, `paging`,
 ///   `typed`, `root`, `path`, `sheet`, and DEBUG `screenTrouble`/`pageTrouble`),
-///   `guests`, `site`, `schedule`, `refreshing`, `inFront`, `undrawn`,
+///   `guests`, `site`, `schedule`, `refreshing`, `passing`, `inFront`, `undrawn`,
 ///   `changed`, `switched`, `replaced`, `shared`, `linked`, `capabilities`, and
 ///   DEBUG `redrawn`/`heardOffline`. Public imperative entry points that touch
 ///   main-thread-only state (`start`, `sync`, `front`, `replace(with:)`,
-///   `loadMore`, `dismissError`) run synchronously on main and marshal off-main
+///   `loadMore`, `askerChanged`, `dismissError`) run synchronously on main and marshal off-main
 ///   calls onto `DispatchQueue.main.async` without blocking.
 public final class AppHost: ObservableObject, @unchecked Sendable {
     /// The screens on show, as the app last described them.
@@ -139,7 +139,9 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     var flushingTypedToMain = false
     var schedule: SyncSchedule!
     var stream: StreamClient!
+    // Who waits for a pass, and who for the one that is running.
     var refreshing: [() -> Void] = []
+    var passing: [() -> Void] = []
     var inFront = false
     // True while the error on show is a screen that could not be drawn.
     var undrawn = false
@@ -296,8 +298,24 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Someone else is asking from now on: a person signed in, or out. The
+    /// stream that is open was asked for as the last one, so it is asked for
+    /// again, and the app syncs. What was typed and not sent is dropped, since
+    /// it was the last one's. Call it once `prepare` gives what the new one
+    /// sends.
+    public func askerChanged() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.askerChanged() }
+            return
+        }
+        typed = [:]
+        follow()
+        schedule.request()
+    }
+
     /// A pull on a list: sync now, and return when that pass has ended and
-    /// the screens have been drawn again.
+    /// the screens have been drawn again. A pass that is running already was
+    /// asked for with less, so the one after it is waited for.
     @MainActor
     public func refresh() async {
         await withCheckedContinuation { done in

@@ -852,10 +852,12 @@ struct MixedListChildrenView: View {
     let nodes: [Node]
     let context: RenderContext
     let partition: FastListNode.VerticalPartition
+    /// True where a list draws them as its rows, not a stack.
+    var rows = false
 
     @ViewBuilder var body: some View {
         ForEach(KeyedSlice(nodes: nodes, lowerBound: 0, upperBound: partition.runStart)) {
-            NodeBodyView(node: nodes[$0.index], context: context)
+            ListRowNodeView(node: nodes[$0.index], context: context, row: rows)
         }
         switch partition.runKind {
         case .general:
@@ -904,10 +906,26 @@ struct ListChildrenView: View {
             case .unrolledTextRows:
                 ForEach(indices) { FastTextRowView(node: nodes[$0.index], context: context).equatable() }
             case .general:
-                ForEach(indices) { NodeBodyView(node: nodes[$0.index], context: context) }
+                ForEach(indices) { ListRowNodeView(node: nodes[$0.index], context: context) }
             }
         } else {
-            MixedListChildrenView(nodes: nodes, context: context, partition: partition)
+            MixedListChildrenView(nodes: nodes, context: context, partition: partition, rows: true)
+        }
+    }
+}
+
+/// A row a list draws as NodeBodyView does. A button is told it is one, so a
+/// menu opens from anywhere on the row.
+struct ListRowNodeView: View {
+    let node: Node
+    let context: RenderContext
+    var row = true
+
+    @ViewBuilder var body: some View {
+        if row && node.kind == "button" {
+            NodeBodyView(node: node, context: context).environment(\.listRow, true)
+        } else {
+            NodeBodyView(node: node, context: context)
         }
     }
 }

@@ -412,7 +412,9 @@ struct PageNodeView: View {
         let searchBar = node.children(of: "search-bar").last
         let page = Group {
             if content.allSatisfy({ Self.isFullBleed($0.node) }) {
-                each(content)
+                // A pushed screen is drawn on the system's background, black in
+                // the dark. A list paints the page itself; a scroll does not.
+                each(content).background { theme.page?.ignoresSafeArea() }
             } else {
                 VStack(alignment: .leading, spacing: 8) { each(content) }
                     .padding()
@@ -474,8 +476,14 @@ private struct BottomBarView: View {
             (host.typed[context.route]?[$0.prop("name")] ?? $0.text).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         let childContext = context.withIdle(blank)
+        // A field that grows tells no baseline, so the bar lines up bottoms. A
+        // button as far in from the bottom as the field's words sits on their
+        // last line, and not under them.
         HStack(alignment: .bottom, spacing: 10) {
-            ForEach(KeyedIndices(nodes: under)) { NodeBodyView(node: under[$0.index], context: childContext) }
+            ForEach(KeyedIndices(nodes: under)) {
+                let one = under[$0.index]
+                NodeBodyView(node: one, context: childContext).padding(.vertical, fields.isEmpty || one.kind == "field" ? 0 : 8)
+            }
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
@@ -484,26 +492,47 @@ private struct BottomBarView: View {
     }
 }
 
-// A button: a label and an action for this screen. One that holds items opens
-// them as a menu.
+// A button: a label and an action for this screen, or the screen it opens. One
+// that holds items opens them as a menu.
 private struct ButtonNodeView: View {
     let node: Node
     let context: RenderContext
     private var theme: Theme { context.theme }
+    @Environment(\.opens) private var opens
 
+    @Environment(\.listRow) private var listRow
     private var role: ButtonRole? { node.prop("role") == "destructive" ? .destructive : nil }
 
     @ViewBuilder var body: some View {
         let items = node.children.isEmpty ? [] : node.keyed.filter { $0.node.kind == "item" }
         if items.isEmpty {
-            Button(role: role) { context.host.perform(node.action, args: node.args, on: context.route) } label: { label(image: node.prop("image")) }
-                .disabled(context.idle)
+            Button(role: role) {
+                if !ItemNodeView.open(node, opens: opens, host: context.host) {
+                    context.host.perform(node.action, args: node.args, on: context.route)
+                }
+            } label: { label(image: node.prop("image")) }
+                .disabled(context.idle && !ItemNodeView.opensScreen(node))
         } else {
             let menuContext = context.plain
             Menu {
                 ForEach(items) { NodeBodyView(node: $0.node, context: menuContext) }
-            } label: { label(image: node.prop("image")) }
+            } label: { menuLabel }
         }
+    }
+
+    // A menu is as wide as its label. One that is a list's row opens from
+    // anywhere on the row, as a button that is one does, where a tap and
+    // VoiceOver land; in a bar or a stack it keeps its own size.
+    @ViewBuilder private var menuLabel: some View {
+        #if os(iOS)
+        if listRow {
+            label(image: node.prop("image")).frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+        } else {
+            label(image: node.prop("image"))
+        }
+        #else
+        label(image: node.prop("image"))
+        #endif
     }
 
     private func label(image: String) -> some View {
@@ -515,6 +544,16 @@ private struct ButtonNodeView: View {
             }
         }
         .fontDesign(theme.ui)
+    }
+}
+
+private struct ListRowKey: EnvironmentKey { static let defaultValue = false }
+
+extension EnvironmentValues {
+    /// True for a button a list draws as a row of its own.
+    var listRow: Bool {
+        get { self[ListRowKey.self] }
+        set { self[ListRowKey.self] = newValue }
     }
 }
 
@@ -541,17 +580,31 @@ struct ItemNodeView: View {
         }
     }
 
+    static func opensScreen(_ node: Node) -> Bool {
+        ["replace", "sheet", "link"].contains { !node.prop($0).isEmpty }
+    }
+
+    /// Opens the screen a button or an item names, the way it names it.
+    /// False when it names none, and is an action.
+    @MainActor
+    static func open(_ node: Node, opens: Opens, host: AppHost) -> Bool {
+        if !node.prop("replace").isEmpty {
+            replace(Route(node.prop("replace"), node.params), opens: opens, host: host)
+        } else if !node.prop("sheet").isEmpty {
+            let target = Route(node.prop("sheet"), node.params)
+            if let sheet = opens.sheet { sheet(target) } else { host.sheet = target }
+        } else if !node.prop("link").isEmpty {
+            let target = Route(node.prop("link"), node.params)
+            if let push = opens.push { push(target) } else { host.path.append(target) }
+        } else {
+            return false
+        }
+        return true
+    }
+
     var body: some View {
         Button(role: role) {
-            if !node.prop("replace").isEmpty {
-                Self.replace(Route(node.prop("replace"), node.params), opens: opens, host: host)
-            } else if !node.prop("sheet").isEmpty {
-                let target = Route(node.prop("sheet"), node.params)
-                if let sheet = opens.sheet { sheet(target) } else { host.sheet = target }
-            } else if !node.prop("link").isEmpty {
-                let target = Route(node.prop("link"), node.params)
-                if let push = opens.push { push(target) } else { host.path.append(target) }
-            } else {
+            if !Self.open(node, opens: opens, host: host) {
                 host.perform(node.action, args: node.args, on: route)
             }
         } label: {
@@ -627,6 +680,9 @@ private struct MoreNodeView: View {
             }
             .accessibilityIdentifier("more")
             .onAppear { host.loadMore(node.id, query: node.prop("query")) }
+            // A page that added nothing to this screen leaves it in view, so it
+            // asks for the next one as a new view would.
+            .id(node.prop("query"))
         }
     }
 }
