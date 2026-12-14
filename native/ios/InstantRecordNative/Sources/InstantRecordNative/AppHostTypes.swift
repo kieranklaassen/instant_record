@@ -42,6 +42,36 @@ extension AppHost {
         }
     }
 
+    /// One-shot continuation box for `AppHost.refresh()` so task cancellation,
+    /// backgrounding, pass completion, and host teardown can each resume a
+    /// waiter from any thread at most once without leaking or double-resuming.
+    final class RefreshWaiter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var resolved = false
+
+        func attach(_ continuation: CheckedContinuation<Void, Never>) {
+            let immediate: CheckedContinuation<Void, Never>? = lock.withLock {
+                if resolved {
+                    return continuation
+                }
+                self.continuation = continuation
+                return nil
+            }
+            immediate?.resume()
+        }
+
+        func resume() {
+            let pending: CheckedContinuation<Void, Never>? = lock.withLock {
+                resolved = true
+                let current = continuation
+                continuation = nil
+                return current
+            }
+            pending?.resume()
+        }
+    }
+
     /// Where a first screen keeps its data: the SQLite file, the sync endpoint,
     /// and any per-store headers (e.g. X-Instant-Record-Partition).
     public struct Store: Equatable, Sendable {

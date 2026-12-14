@@ -93,6 +93,9 @@ extension AppHost {
         guard on != inFront else { return }
         schedule.front(on)
         inFront = on
+        if !on {
+            releaseQueuedRefreshWaiters()
+        }
         follow()
         // iOS may stop the app before they are due.
         if !on {
@@ -125,13 +128,37 @@ extension AppHost {
 
     /// A pull on a list: sync now, and return when that pass has ended and
     /// the screens have been drawn again. A pass that is running already was
-    /// asked for with less, so the one after it is waited for.
+    /// asked for with less, so the one after it is waited for. Returns early
+    /// if the calling task is cancelled or if `front(false)` is called before
+    /// the pass starts (an awaiting `refresh()` retains `self`, so releasing
+    /// external references will not unblock it, though `deinit` defensively
+    /// drains any remaining waiters).
     @MainActor
     public func refresh() async {
-        await withCheckedContinuation { done in
-            refreshing.append { done.resume() }
-            schedule.now()
+        guard !Task.isCancelled else { return }
+        let waiter = RefreshWaiter()
+        refreshing.append(waiter)
+        schedule.now()
+        defer { removeRefreshWaiter(waiter) }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { done in
+                waiter.attach(done)
+            }
+        } onCancel: {
+            waiter.resume()
         }
+    }
+
+    private func releaseQueuedRefreshWaiters() {
+        let waiting = refreshing
+        refreshing = []
+        for waiter in waiting { waiter.resume() }
+    }
+
+    @MainActor
+    private func removeRefreshWaiter(_ waiter: RefreshWaiter) {
+        refreshing.removeAll { $0 === waiter }
+        passing.removeAll { $0 === waiter }
     }
 
     // MARK: - Store Switching

@@ -36,6 +36,19 @@ final class AppHostTests: XCTestCase {
         host.settle()
     }
 
+    /// Async equivalent of `AppHost.settle()` for `@MainActor` async tests,
+    /// where `DispatchQueue.main` only drains across suspension points.
+    @MainActor
+    private func drain(_ host: AppHost) async {
+        for _ in 0..<3 {
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            host.thread.wait()
+            host.network.sync(flags: .barrier) {}
+        }
+        host.thread.wait()
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+    }
+
     func testItDrawsFromTheDatabaseBeforeItSyncsAndFetchesOffTheAppsThread() {
         let host = host()
 
@@ -437,6 +450,7 @@ final class AppHostTests: XCTestCase {
         hold.on = false
         release.signal()
         host.settle()
+        XCTAssertEqual(0, clock.planned.last, "refresh() asked for while a pass runs must schedule the follow-up immediately")
         until(timeout: 0.2) { returned.on }
         XCTAssertFalse(returned.on, "it was answered by a pass that had left before it was asked for")
 
@@ -2174,7 +2188,7 @@ final class AppHostTests: XCTestCase {
             XCTAssertEqual(AppHost.Status(), host.status, "stale store A HTTP error must not leak onto store B")
             XCTAssertFalse(localEngine.calls.contains("sync " + support), "stale store A replies must not be synced into store B")
             XCTAssertTrue(localClock.waiting, "store B's queued sync must be scheduled immediately after stale pass releases")
-            XCTAssertEqual(0.3, localClock.planned.last, "stale store A failure must not back off SyncSchedule")
+            XCTAssertEqual(0, localClock.planned.last, "stale store A failure must not back off SyncSchedule")
 
             localClock.fire()
             host.settle()
@@ -2261,7 +2275,7 @@ final class AppHostTests: XCTestCase {
             XCTAssertTrue(host.fetchingFirst, "stale offline pass must not clear store B fetchingFirst")
             XCTAssertEqual(AppHost.Status(), host.status, "stale offline failure must not leak onto store B")
             XCTAssertTrue(localClock.waiting)
-            XCTAssertEqual(0.3, localClock.planned.last, "store B's queued pass must run at debounce delay, not backoff")
+            XCTAssertEqual(0, localClock.planned.last, "store B's queued pass must run immediately, not with backoff")
 
             // If store B's first sync fails offline, backoff must start fresh at base retry (5s, not 10s/20s).
             billingOffline.on = true
@@ -2403,7 +2417,7 @@ final class AppHostTests: XCTestCase {
         XCTAssertTrue(host.fetchingFirst, "superseded refresh pass must not clear store B fetchingFirst")
         XCTAssertEqual(AppHost.Status(), host.status, "superseded refresh pass must not leak offline status onto store B")
         XCTAssertTrue(localClock.waiting)
-        XCTAssertEqual(0.3, localClock.planned.last)
+        XCTAssertEqual(0, localClock.planned.last)
 
         localClock.fire()
         host.settle()
@@ -3776,16 +3790,6 @@ final class AppHostTests: XCTestCase {
 
     @MainActor
     func testPageAndTakeMainDispatchesAreFencedBySyncEpoch() async throws {
-        func drain(_ host: AppHost) async {
-            for _ in 0..<3 {
-                await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
-                host.thread.wait()
-                host.network.sync(flags: .barrier) {}
-            }
-            host.thread.wait()
-            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
-        }
-
         // 1. page(_:of:) fences both pageTrouble and schedule.request() against stale syncEpoch.
         do {
             final class HookBox: @unchecked Sendable {
@@ -3915,5 +3919,553 @@ final class AppHostTests: XCTestCase {
             XCTAssertNil(freshProblem)
             XCTAssertTrue(localClock.waiting, "current-epoch sending take(_:of:) must call schedule.request()")
         }
+    }
+
+    @MainActor
+    func testRefreshReturnsImmediatelyWhenTaskIsAlreadyCancelled() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/refresh-precancel.sqlite3", endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+        let plannedBefore = localClock.planned
+        XCTAssertFalse(localClock.waiting)
+
+        let task = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await host.refresh()
+        }
+        await task.value
+
+        XCTAssertEqual(plannedBefore, localClock.planned, "pre-cancelled refresh() must not schedule a pass")
+        XCTAssertFalse(localClock.waiting)
+        XCTAssertTrue(host.refreshing.isEmpty)
+        XCTAssertTrue(host.passing.isEmpty)
+    }
+
+    @MainActor
+    func testRefreshCancellationWhileQueuedPrunesWaiterWithoutBreakingPeers() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/refresh-cancel-queued.sqlite3", endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+
+        let cancelledDone = Flag()
+        let peerDone = Flag()
+        let cancelledTask = Task { @MainActor in
+            await host.refresh()
+            cancelledDone.on = true
+        }
+        let peerTask = Task { @MainActor in
+            await host.refresh()
+            peerDone.on = true
+        }
+        for _ in 0..<400 where host.refreshing.count < 2 || !localClock.waiting {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(2, host.refreshing.count)
+
+        cancelledTask.cancel()
+        let cancelledReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await cancelledTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+
+        XCTAssertTrue(cancelledReturned, "cancelled queued refresh() must return promptly")
+        XCTAssertTrue(cancelledDone.on)
+        XCTAssertFalse(peerDone.on, "cancelling one waiter must not release its concurrent peer")
+        XCTAssertEqual(1, host.refreshing.count, "cancelled waiter must be pruned from refreshing")
+
+        localClock.fire()
+        let peerReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await peerTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+
+        XCTAssertTrue(peerReturned, "non-cancelled peer must resolve once the pass ends")
+        XCTAssertTrue(peerDone.on)
+        XCTAssertTrue(host.refreshing.isEmpty)
+        XCTAssertTrue(host.passing.isEmpty)
+    }
+
+    @MainActor
+    func testRefreshCancellationDuringInFlightPassPrunesWaiterWithoutBreakingPeers() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let hold = Flag()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/refresh-cancel-passing.sqlite3", endpoint: self.support) },
+            exchange: { _ in
+                if hold.on {
+                    entered.signal()
+                    release.wait()
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+
+        hold.on = true
+        let cancelledDone = Flag()
+        let peerDone = Flag()
+        let cancelledTask = Task { @MainActor in
+            await host.refresh()
+            cancelledDone.on = true
+        }
+        let peerTask = Task { @MainActor in
+            await host.refresh()
+            peerDone.on = true
+        }
+        for _ in 0..<400 where host.refreshing.count < 2 || !localClock.waiting {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        localClock.fire()
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(2, host.passing.count)
+
+        cancelledTask.cancel()
+        let cancelledReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await cancelledTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+
+        XCTAssertTrue(cancelledReturned, "cancelled in-flight refresh() must return promptly")
+        XCTAssertTrue(cancelledDone.on)
+        XCTAssertFalse(peerDone.on, "cancelling one in-flight waiter must not release its concurrent peer")
+        XCTAssertEqual(1, host.passing.count, "cancelled waiter must be pruned from passing")
+
+        hold.on = false
+        release.signal()
+        let peerReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await peerTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+
+        XCTAssertTrue(peerReturned, "non-cancelled in-flight peer must resolve when the pass ends")
+        XCTAssertTrue(peerDone.on)
+        XCTAssertTrue(host.refreshing.isEmpty)
+        XCTAssertTrue(host.passing.isEmpty)
+    }
+
+    @MainActor
+    func testFrontFalseReleasesQueuedRefreshWaitersWhileKeepingInFlightPassWaiters() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let hold = Flag()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/refresh-front-false.sqlite3", endpoint: self.support) },
+            exchange: { _ in
+                if hold.on {
+                    entered.signal()
+                    release.wait()
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+
+        // Case 1: No pass is running; front(false) cancels the scheduled timer and releases queued refresh().
+        host.front(true)
+        localClock.fire()
+        await drain(host)
+
+        let queuedTask = Task { @MainActor in await host.refresh() }
+        for _ in 0..<400 where host.refreshing.isEmpty || !localClock.waiting {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(1, host.refreshing.count)
+        XCTAssertTrue(localClock.waiting)
+
+        host.front(false)
+        let queuedReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await queuedTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(queuedReturned, "front(false) must release queued refresh() waiters when cancelling the pending timer")
+        XCTAssertFalse(localClock.waiting)
+        XCTAssertTrue(host.refreshing.isEmpty)
+
+        // Case 2: A pass is in flight; front(false) releases queued follow-up waiters while in-flight waiters finish with the pass.
+        host.front(true)
+        localClock.fire()
+        await drain(host)
+
+        hold.on = true
+        let inFlightDone = Flag()
+        let inFlightTask = Task { @MainActor in
+            await host.refresh()
+            inFlightDone.on = true
+        }
+        for _ in 0..<400 where host.refreshing.isEmpty || !localClock.waiting {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        localClock.fire()
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(1, host.passing.count)
+
+        let followUpTask = Task { @MainActor in await host.refresh() }
+        for _ in 0..<400 where host.refreshing.isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(1, host.refreshing.count)
+
+        host.front(false)
+        let followUpReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await followUpTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(followUpReturned, "front(false) must release queued follow-up refresh() waiters")
+        XCTAssertFalse(inFlightDone.on, "in-flight pass waiter must continue waiting for its running pass to finish")
+        XCTAssertEqual(1, host.passing.count)
+
+        hold.on = false
+        release.signal()
+        let inFlightReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await inFlightTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(inFlightReturned)
+        XCTAssertTrue(inFlightDone.on)
+        XCTAssertTrue(host.passing.isEmpty)
+        XCTAssertEqual(0, localClock.planned.last, "refresh() queued during a running pass must schedule the follow-up at 0s")
+    }
+
+    @MainActor
+    func testAppHostDeinitDrainsPendingRefreshAndPassingWaiters() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        weak var weakHost: AppHost?
+
+        let queuedWaiter = AppHost.RefreshWaiter()
+        let passingWaiter = AppHost.RefreshWaiter()
+        let queuedAttached = Flag()
+        let passingAttached = Flag()
+
+        let queuedTask = Task { @MainActor in
+            await withCheckedContinuation { done in
+                queuedWaiter.attach(done)
+                queuedAttached.on = true
+            }
+        }
+        let passingTask = Task { @MainActor in
+            await withCheckedContinuation { done in
+                passingWaiter.attach(done)
+                passingAttached.on = true
+            }
+        }
+        for _ in 0..<400 where !queuedAttached.on || !passingAttached.on {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(queuedAttached.on)
+        XCTAssertTrue(passingAttached.on)
+
+        autoreleasepool {
+            var host: AppHost? = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/refresh-deinit.sqlite3", endpoint: self.support) },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            host?.refreshing.append(queuedWaiter)
+            host?.passing.append(passingWaiter)
+            host = nil
+        }
+
+        XCTAssertNil(weakHost, "AppHost must deallocate cleanly")
+        let drained = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await queuedTask.value
+                await passingTask.value
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(drained, "AppHost.deinit must resume all pending refreshing and passing waiters")
+    }
+
+    func testRefreshWaiterResumeBeforeAttachAndRepeatedConcurrentResume() async {
+        // 1. resume() before attach(_:) resolves immediately on attach and ignores extra resumes.
+        let preResolved = AppHost.RefreshWaiter()
+        preResolved.resume()
+        preResolved.resume()
+        let resumedImmediately = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await withCheckedContinuation { done in
+                    preResolved.attach(done)
+                }
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(resumedImmediately, "attach(_:) after resume() must resume immediately")
+        preResolved.resume()
+
+        // 2. Repeated and concurrent resume() calls after attach(_:) resolve exactly once.
+        let attachedWaiter = AppHost.RefreshWaiter()
+        let attached = Flag()
+        let attachedCompleted = OSAllocatedUnfairLock(initialState: 0)
+        let attachedTask = Task {
+            await withCheckedContinuation { done in
+                attachedWaiter.attach(done)
+                attached.on = true
+            }
+            attachedCompleted.withLock { $0 += 1 }
+        }
+        for _ in 0..<400 where !attached.on {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(attached.on)
+        await Task.detached {
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                attachedWaiter.resume()
+            }
+        }.value
+        attachedWaiter.resume()
+        let attachedReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await attachedTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(attachedReturned, "attached waiter must resume when resumed concurrently")
+        XCTAssertEqual(1, attachedCompleted.withLock { $0 })
+
+        // 3. Concurrent attach(_:) and multi-thread resume() races resolve exactly once.
+        for _ in 0..<50 {
+            let waiter = AppHost.RefreshWaiter()
+            let completed = OSAllocatedUnfairLock(initialState: 0)
+            let finished = await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    await withCheckedContinuation { done in
+                        waiter.attach(done)
+                    }
+                    completed.withLock { $0 += 1 }
+                    return true
+                }
+                group.addTask {
+                    DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                        waiter.resume()
+                    }
+                    return false
+                }
+                var waiterFinished = false
+                for await isWaiter in group where isWaiter {
+                    waiterFinished = true
+                }
+                return waiterFinished
+            }
+            XCTAssertTrue(finished, "racing attach(_:) and concurrent resume() must resolve cleanly")
+            XCTAssertEqual(1, completed.withLock { $0 })
+            waiter.resume()
+        }
+    }
+
+    @MainActor
+    func testRefreshFollowUpWaiterStaysPendingWithSynchronousZeroClock() async {
+        final class ImmediateZeroClock: Timekeeper {
+            private(set) var planned: [TimeInterval] = []
+            private var block: (() -> Void)?
+
+            func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> () -> Void {
+                planned.append(seconds)
+                if seconds == 0 {
+                    block()
+                    return {}
+                }
+                self.block = block
+                return { self.block = nil }
+            }
+
+            func fire() {
+                let due = block
+                block = nil
+                due?()
+            }
+        }
+
+        let localEngine = FakeEngine()
+        let localClock = ImmediateZeroClock()
+        let gatePasses = Flag()
+        let passNumber = OSAllocatedUnfairLock(initialState: 0)
+        let pass1Entered = DispatchSemaphore(value: 0)
+        let pass1Release = DispatchSemaphore(value: 0)
+        let pass2Entered = DispatchSemaphore(value: 0)
+        let pass2Release = DispatchSemaphore(value: 0)
+        let pass1Released = OSAllocatedUnfairLock(initialState: false)
+        let pass2Released = OSAllocatedUnfairLock(initialState: false)
+        let releasePass1: () -> Void = {
+            if pass1Released.withLock({ let was = $0; $0 = true; return !was }) {
+                pass1Release.signal()
+            }
+        }
+        let releasePass2: () -> Void = {
+            if pass2Released.withLock({ let was = $0; $0 = true; return !was }) {
+                pass2Release.signal()
+            }
+        }
+        defer {
+            releasePass1()
+            releasePass2()
+        }
+
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/refresh-sync-zero-clock.sqlite3", endpoint: self.support) },
+            exchange: { _ in
+                if gatePasses.on {
+                    let current = passNumber.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if current == 1 {
+                        pass1Entered.signal()
+                        pass1Release.wait()
+                    } else if current == 2 {
+                        pass2Entered.signal()
+                        pass2Release.wait()
+                    }
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+
+        gatePasses.on = true
+
+        let firstDone = Flag()
+        let firstTask = Task { @MainActor in
+            await host.refresh()
+            firstDone.on = true
+        }
+        for _ in 0..<400 where host.passing.isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(1, host.passing.count)
+        XCTAssertEqual(pass1Entered.wait(timeout: .now() + 2), .success)
+
+        let secondDone = Flag()
+        let secondTask = Task { @MainActor in
+            await host.refresh()
+            secondDone.on = true
+        }
+        for _ in 0..<400 where host.refreshing.isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(1, host.refreshing.count)
+
+        releasePass1()
+        let firstReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await firstTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(firstReturned, "first refresh() must resolve when the first pass ends")
+        XCTAssertTrue(firstDone.on)
+
+        XCTAssertEqual(pass2Entered.wait(timeout: .now() + 2), .success, "0s follow-up pass must start immediately when first pass finishes")
+        for _ in 0..<2 {
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        }
+        XCTAssertFalse(secondDone.on, "follow-up refresh() waiter must stay pending until the second pass completes")
+        XCTAssertEqual(1, host.passing.count, "follow-up waiter must remain in passing while the second pass is in flight")
+        XCTAssertTrue(host.refreshing.isEmpty)
+
+        releasePass2()
+        let secondReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await secondTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        await drain(host)
+        XCTAssertTrue(secondReturned, "follow-up refresh() must resolve once the second pass completes")
+        XCTAssertTrue(secondDone.on)
+        XCTAssertEqual(2, passNumber.withLock { $0 })
+        XCTAssertEqual([0, 0], Array(localClock.planned.suffix(2)))
+        XCTAssertTrue(host.passing.isEmpty)
+        XCTAssertTrue(host.refreshing.isEmpty)
     }
 }

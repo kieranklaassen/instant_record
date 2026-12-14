@@ -363,6 +363,8 @@ extension AppHost {
         }
         DispatchQueue.main.async {
             let stale = staleOnEngine || !self.isCurrentSyncEpoch(syncEpoch)
+            let waiting = self.passing
+            self.passing = []
             if stale {
                 self.schedule.finished(ok: true, pending: 0, nextRelease: nil)
             } else {
@@ -377,9 +379,7 @@ extension AppHost {
                 }
                 self.schedule.finished(ok: outcome.ok, pending: outcome.pending, nextRelease: outcome.nextRelease)
             }
-            let waiting = self.passing
-            self.passing = []
-            waiting.forEach { $0() }
+            waiting.forEach { $0.resume() }
         }
     }
 

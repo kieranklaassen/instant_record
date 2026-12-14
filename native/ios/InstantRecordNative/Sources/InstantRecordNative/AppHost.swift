@@ -51,7 +51,8 @@ import Foundation
 /// - Main-thread-only (UI / `@MainActor` / `DispatchQueue.main`): all `@Published`
 ///   properties (`screens`, `status`, `notices`, `fetchingFirst`, `paging`,
 ///   `typed`, `root`, `path`, `sheet`, and DEBUG `screenTrouble`/`pageTrouble`),
-///   `guests`, `site`, `schedule`, `refreshing`, `passing`, `inFront`, `undrawn`,
+///   `guests`, `site`, `schedule`, `refreshing` and `passing` (plus `deinit`
+///   to drain pending `RefreshWaiter` continuations), `inFront`, `undrawn`,
 ///   `changed`, `switched`, `replaced`, `shared`, `linked`, `capabilities`, and
 ///   DEBUG `redrawn`/`heardOffline`. Public imperative entry points that touch
 ///   main-thread-only state (`start`, `sync`, `front`, `replace(with:)`,
@@ -158,8 +159,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     var schedule: SyncSchedule!
     var stream: StreamClient!
     // Who waits for a pass, and who for the one that is running.
-    var refreshing: [() -> Void] = []
-    var passing: [() -> Void] = []
+    var refreshing: [RefreshWaiter] = []
+    var passing: [RefreshWaiter] = []
     var inFront = false
     // True while the error on show is a screen that could not be drawn.
     var undrawn = false
@@ -203,6 +204,12 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     #endif
 
     deinit {
+        let pendingRefresh = refreshing
+        let pendingPass = passing
+        refreshing = []
+        passing = []
+        for waiter in pendingRefresh { waiter.resume() }
+        for waiter in pendingPass { waiter.resume() }
         if let retainedStagedShell {
             Self.removeSQLiteFiles(atPath: retainedStagedShell)
         }
