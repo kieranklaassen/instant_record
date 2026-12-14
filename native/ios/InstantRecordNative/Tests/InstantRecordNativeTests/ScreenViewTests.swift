@@ -2774,6 +2774,10 @@ final class ScreenViewTests: XCTestCase {
                 get { base.calls }
                 set { base.calls = newValue }
             }
+            var raises: Set<String> {
+                get { base.raises }
+                set { base.raises = newValue }
+            }
             init(rootJSON: String) { self.rootJSON = rootJSON }
             func boot(database: String) -> Bool { base.boot(database: database) }
             func open(database: String) -> Bool { base.open(database: database) }
