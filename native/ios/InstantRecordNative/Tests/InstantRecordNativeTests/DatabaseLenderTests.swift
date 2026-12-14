@@ -7,10 +7,12 @@ import XCTest
 private final class MemoryPages: EnginePages, @unchecked Sendable {
     var pages = [Data(repeating: 1, count: 16), Data(repeating: 2, count: 16)]
     var open = false, begun = 0, rolled = 0, closed = false, version = 1, refuses = false
+    var onBegin: (@Sendable () -> Void)?
     func begin() -> (size: Int, count: Int, version: Int)? {
         guard !open, !closed, !refuses else { return nil }
         open = true
         begun += 1
+        onBegin?()
         return (16, pages.count, version)
     }
     func read(first: Int, count: Int) -> Data? {
@@ -53,7 +55,7 @@ final class DatabaseLenderTests: XCTestCase {
         }
     }
 
-    private let thread = EngineThread()
+    private var thread: EngineThread!
     private var state = FixtureState()
     private var made: [MemoryPages] { state.made }
     private var path: String {
@@ -63,10 +65,20 @@ final class DatabaseLenderTests: XCTestCase {
     private var lender: DatabaseLender!
 
     override func setUp() {
+        thread = EngineThread()
         state = FixtureState()
         path = file()
         let fixture = state
         lender = DatabaseLender(run: thread.run, path: { fixture.path }, open: { _ in fixture.openPages() }, idle: 0.3, most: 0.9)
+    }
+
+    override func tearDown() {
+        lender?.close()
+        lender = nil
+        thread?.stop()
+        thread?.wait()
+        thread = nil
+        super.tearDown()
     }
 
     private func file() -> String {
@@ -602,6 +614,88 @@ final class DatabaseLenderTests: XCTestCase {
         XCTAssertTrue(receivedMatchesID.withLock { $0 })
         XCTAssertNil(handle.resolve(), "weak client handle must resolve to nil once client deallocated on main")
     }
+
+    private func asyncAnswer(_ ask: (@escaping DatabaseLender.Reply) -> Void) async -> DatabaseLender.Answer {
+        await withCheckedContinuation { done in
+            ask { answer in
+                done.resume(returning: answer)
+            }
+        }
+    }
+
+    func testOperationsAfterThreadStopCompleteImmediatelyWithoutHanging() async {
+        let openAnswer = await asyncAnswer { lender.open($0) }
+        let id = fields(openAnswer)["database"] as? String ?? ""
+        XCTAssertFalse(id.isEmpty)
+
+        thread.stop()
+        thread.wait()
+
+        // open -> .busy (503)
+        let postStopOpen = await asyncAnswer { lender.open($0) }
+        XCTAssertEqual(postStopOpen, .busy)
+
+        // lease with wanted == true -> .gone (410)
+        let postStopLease = await asyncAnswer { lender.lease(id, $0) }
+        XCTAssertEqual(postStopLease, .gone)
+
+        // lease with wanted == false -> does not reply
+        let unwantedReplied = Flag()
+        lender.lease(id, wanted: { false }) { _ in unwantedReplied.on = true }
+        XCTAssertFalse(unwantedReplied.on)
+
+        // copy -> false (no leaked continuation)
+        let copyPath = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString).path
+        let copied = await lender.copy(to: copyPath)
+        XCTAssertFalse(copied)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copyPath))
+    }
+
+    func testCloseDuringInFlightLeaseBeginRollsBackAndRepliesGoneWithoutServing() {
+        let id = opened()
+        XCTAssertFalse(id.isEmpty)
+        guard let pages = made.last else { return XCTFail("expected opened pages") }
+
+        let enteredBegin = DispatchSemaphore(value: 0)
+        let releaseBegin = DispatchSemaphore(value: 0)
+        pages.onBegin = {
+            enteredBegin.signal()
+            _ = releaseBegin.wait(timeout: .now() + 2)
+        }
+
+        let leaseDone = expectation(description: "lease answered .gone")
+        let answerBox = Box()
+        lender.lease(id) { answer in
+            answerBox.answer = answer
+            leaseDone.fulfill()
+        }
+
+        XCTAssertEqual(enteredBegin.wait(timeout: .now() + 2), .success)
+        lender.close()
+        releaseBegin.signal()
+
+        wait(for: [leaseDone], timeout: 2)
+        thread.wait()
+
+        XCTAssertEqual(answerBox.answer, .gone, "closing during begin() must reject the in-flight lease with .gone instead of entering serve()")
+        XCTAssertEqual(pages.rolled, 1, "in-flight begin() must roll back when closed before token publication")
+        XCTAssertFalse(pages.open)
+        XCTAssertEqual(wait { lender.open($0) }, .busy)
+    }
+
+    func testDeinitAfterThreadStopStillClosesOpenPages() {
+        let localThread = EngineThread()
+        let pages = MemoryPages()
+        let path = self.path
+        do {
+            let local = DatabaseLender(run: localThread.run, path: { path }, open: { _ in pages }, idle: 0.3, most: 0.9)
+            XCTAssertEqual(wait { local.open($0) }.status, 200)
+            localThread.stop()
+            localThread.wait()
+            XCTAssertFalse(pages.closed)
+        }
+        XCTAssertTrue(pages.closed, "deallocating DatabaseLender after EngineThread.stop() must still close open EnginePages")
+    }
 }
 
 /// Who may reach the database through the device's scheme.
@@ -624,16 +718,25 @@ final class LendingTests: XCTestCase {
         }
     }
 
-    private let thread = EngineThread()
+    private var thread: EngineThread!
     private var pages: LocalPages!
     private let web = WKWebView()
 
     override func setUp() async throws {
+        thread = EngineThread()
         let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try? Data("x".utf8).write(to: file)
         pages = LocalPages(app: nil, server: URL(string: "http://localhost:1")!, bundled: nil)
         pages.lender = DatabaseLender(run: thread.run, path: { file.path }, open: { _ in MemoryPages() }, idle: 0.3, most: 0.9)
         pages.turn(to: (file, .init(number: 1, requires: 1, routes: [], files: [:])), shares: true)
+    }
+
+    override func tearDown() async throws {
+        pages?.lender?.close()
+        pages = nil
+        thread?.stop()
+        thread?.wait()
+        thread = nil
     }
 
     private func ask(_ path: String, method: String = "POST", _ headers: [String: String] = ["Origin": "instant-record://app"]) async -> Task {

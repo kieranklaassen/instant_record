@@ -4468,4 +4468,321 @@ final class AppHostTests: XCTestCase {
         XCTAssertTrue(host.passing.isEmpty)
         XCTAssertTrue(host.refreshing.isEmpty)
     }
+
+    func testUnstartedHostDeallocationNeverSpawnsEngineThread() {
+        var host: AppHost? = AppHost(
+            engine: FakeEngine(),
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/unstarted.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        let engineThread = host!.thread
+        weak var weakHost: AppHost?
+        weakHost = host
+
+        XCTAssertFalse(engineThread.hasStarted)
+        XCTAssertFalse(engineThread.isExecuting)
+
+        host = nil
+
+        XCTAssertNil(weakHost)
+        XCTAssertFalse(engineThread.hasStarted, "deallocating an unstarted AppHost must never spawn a 16 MB OS thread")
+        XCTAssertFalse(engineThread.isExecuting)
+        XCTAssertTrue(engineThread.hasFinished)
+        engineThread.wait()
+    }
+
+    func testStartedHostDeallocationClosesLenderPagesOnEngineThreadAndStopsThread() throws {
+        final class TrackingPages: EnginePages, @unchecked Sendable {
+            private let lock = NSLock()
+            private var openedOn: ObjectIdentifier?
+            private var closedOn: ObjectIdentifier?
+            private var closeCountValue = 0
+            private var rolledBackValue = 0
+            var openLease = false
+
+            var openedThread: ObjectIdentifier? { lock.withLock { openedOn } }
+            var closedThread: ObjectIdentifier? { lock.withLock { closedOn } }
+            var closeCount: Int { lock.withLock { closeCountValue } }
+            var rolledBack: Int { lock.withLock { rolledBackValue } }
+
+            func recordOpen() { lock.withLock { openedOn = ObjectIdentifier(Thread.current) } }
+            func begin() -> (size: Int, count: Int, version: Int)? {
+                openLease = true
+                return (16, 2, 1)
+            }
+            func read(first: Int, count: Int) -> Data? { nil }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { false }
+            func rollback() {
+                if openLease {
+                    lock.withLock { rolledBackValue += 1 }
+                }
+                openLease = false
+            }
+            func copy(to path: String) -> Bool {
+                (try? Data("copy".utf8).write(to: URL(fileURLWithPath: path))) != nil
+            }
+            func close() {
+                lock.withLock {
+                    closedOn = ObjectIdentifier(Thread.current)
+                    closeCountValue += 1
+                }
+            }
+        }
+
+        final class PagesEngine: Engine, @unchecked Sendable {
+            let pages: TrackingPages
+            init(pages: TrackingPages) { self.pages = pages }
+            func boot(database: String) -> Bool { true }
+            func open(database: String) -> Bool { true }
+            func call(_ entry: String, _ input: String) -> String? {
+                switch entry {
+                case "render": return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"mailbox\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]}"
+                case "cursor": return "cursor=1 pending=0 bootstrap=ready"
+                default: return ""
+                }
+            }
+            func notice() -> String { "" }
+            func error() -> String { "" }
+            func onExchange(_ answer: @escaping (String) -> String) {}
+            func pages(of database: String) -> EnginePages? {
+                pages.recordOpen()
+                return pages
+            }
+        }
+
+        let dbURL = FileManager.default.temporaryDirectory.appending(path: "apphost-deinit-\(UUID().uuidString).sqlite3")
+        try Data("sqlite".utf8).write(to: dbURL)
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let pages = TrackingPages()
+        let pagesEngine = PagesEngine(pages: pages)
+        let callerThread = ObjectIdentifier(Thread.current)
+        let engineThread: EngineThread
+        weak var weakHost: AppHost?
+
+        do {
+            let host = AppHost(
+                engine: pagesEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: dbURL.path, endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            engineThread = host.thread
+            host.start()
+            host.settle()
+
+            let opened = expectation(description: "lender opened database")
+            host.lender.open { answer in
+                XCTAssertEqual(answer.status, 200)
+                opened.fulfill()
+            }
+            wait(for: [opened], timeout: 2)
+            host.settle()
+
+            XCTAssertNotNil(pages.openedThread)
+            XCTAssertNil(pages.closedThread)
+        }
+
+        XCTAssertNil(weakHost)
+        engineThread.wait()
+        XCTAssertTrue(engineThread.hasFinished)
+        if !engineThread.isFinished {
+            let exited = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in engineThread.isFinished }, object: nil)
+            wait(for: [exited], timeout: 2)
+        }
+        XCTAssertTrue(engineThread.isFinished, "OS thread must terminate after AppHost deallocates")
+        XCTAssertEqual(pages.closeCount, 1)
+        XCTAssertEqual(pages.closedThread, pages.openedThread, "AppHost.deinit must close lender EnginePages on the engine thread")
+        XCTAssertNotEqual(pages.closedThread, callerThread)
+    }
+
+    func testHostDeallocationRevokesActiveLeaseAndTerminatesThreadPromptly() throws {
+        final class LeasePages: EnginePages, @unchecked Sendable {
+            private let lock = NSLock()
+            private var openLease = false
+            private var rolledBackCount = 0
+            private var closedCount = 0
+            var rolledBack: Int { lock.withLock { rolledBackCount } }
+            var closed: Int { lock.withLock { closedCount } }
+            func begin() -> (size: Int, count: Int, version: Int)? {
+                lock.withLock { openLease = true }
+                return (16, 2, 1)
+            }
+            func read(first: Int, count: Int) -> Data? { nil }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { false }
+            func rollback() {
+                lock.withLock {
+                    if openLease { rolledBackCount += 1 }
+                    openLease = false
+                }
+            }
+            func copy(to path: String) -> Bool { false }
+            func close() { lock.withLock { closedCount += 1 } }
+        }
+
+        let dbURL = FileManager.default.temporaryDirectory.appending(path: "apphost-lease-deinit-\(UUID().uuidString).sqlite3")
+        try Data("sqlite".utf8).write(to: dbURL)
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let pages = LeasePages()
+        let leaseEngine = FakeEngine()
+        leaseEngine.lends = pages
+        let engineThread: EngineThread
+        let externalLender: DatabaseLender
+        weak var weakHost: AppHost?
+
+        do {
+            let host = AppHost(
+                engine: leaseEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: dbURL.path, endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            engineThread = host.thread
+            externalLender = host.lender
+            host.start()
+            host.settle()
+
+            let opened = expectation(description: "opened")
+            let dbID = OSAllocatedUnfairLock<String>(initialState: "")
+            externalLender.open { answer in
+                let fields = (try? JSONSerialization.jsonObject(with: answer.body)) as? [String: Any]
+                let id = fields?["database"] as? String ?? ""
+                dbID.withLock { $0 = id }
+                opened.fulfill()
+            }
+            wait(for: [opened], timeout: 2)
+
+            let leased = expectation(description: "leased")
+            externalLender.lease(dbID.withLock { $0 }) { answer in
+                XCTAssertEqual(answer.status, 200)
+                leased.fulfill()
+            }
+            wait(for: [leased], timeout: 2)
+        }
+
+        let began = Date()
+        XCTAssertNil(weakHost)
+        engineThread.wait()
+        XCTAssertLessThan(Date().timeIntervalSince(began), 1.0, "AppHost.deinit must revoke active lease promptly instead of waiting for 3s idle timeout")
+        XCTAssertTrue(engineThread.hasFinished)
+        XCTAssertEqual(pages.rolledBack, 1)
+        XCTAssertEqual(pages.closed, 1)
+
+        // Post-deinit external lender calls return immediately instead of hanging.
+        let postOpen = expectation(description: "post-deinit open")
+        externalLender.open { answer in
+            XCTAssertEqual(answer, .busy)
+            postOpen.fulfill()
+        }
+        wait(for: [postOpen], timeout: 2)
+    }
+
+    func testTrialDoneCleansUpTempFolderAfterAppHostDeallocates() async throws {
+        final class TrialPages: EnginePages, @unchecked Sendable {
+            private let lock = NSLock()
+            private var copiedPathsValue: [String] = []
+            private var closedCountValue = 0
+
+            var copiedPaths: [String] { lock.withLock { copiedPathsValue } }
+            var closedCount: Int { lock.withLock { closedCountValue } }
+
+            func begin() -> (size: Int, count: Int, version: Int)? { nil }
+            func read(first: Int, count: Int) -> Data? { nil }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { false }
+            func rollback() {}
+            func copy(to path: String) -> Bool {
+                lock.withLock { copiedPathsValue.append(path) }
+                return (try? Data("trial-copy".utf8).write(to: URL(fileURLWithPath: path))) != nil
+            }
+            func close() {
+                lock.withLock { closedCountValue += 1 }
+            }
+        }
+
+        let dbURL = FileManager.default.temporaryDirectory.appending(path: "apphost-trial-\(UUID().uuidString).sqlite3")
+        try Data("sqlite".utf8).write(to: dbURL)
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let mainPages = TrialPages()
+        let trialPages = TrialPages()
+        let trialEngine = FakeEngine()
+        trialEngine.lends = mainPages
+
+        let trialLender: DatabaseLender
+        let done: () -> Void
+        let engineThread: EngineThread
+        let trialFolder: URL
+        weak var weakHost: AppHost?
+
+        do {
+            let host = AppHost(
+                engine: trialEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: dbURL.path, endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            engineThread = host.thread
+            host.start()
+            host.settle()
+
+            let rawResult = await host.trial()
+            let result = try XCTUnwrap(rawResult)
+            trialLender = result.lender
+            done = result.done
+
+            let copiedPath = try XCTUnwrap(mainPages.copiedPaths.first)
+            trialFolder = URL(fileURLWithPath: copiedPath).deletingLastPathComponent()
+            XCTAssertTrue(FileManager.default.fileExists(atPath: trialFolder.path))
+
+            // Open pages on the trial lender before AppHost deallocates.
+            trialEngine.lends = trialPages
+            let trialOpened = expectation(description: "trial lender opened")
+            trialLender.open { answer in
+                XCTAssertEqual(answer.status, 200)
+                trialOpened.fulfill()
+            }
+            await fulfillment(of: [trialOpened], timeout: 2)
+            host.settle()
+        }
+
+        XCTAssertNil(weakHost)
+        engineThread.wait()
+        XCTAssertTrue(engineThread.hasFinished)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trialFolder.path), "trial folder should remain until done() is called")
+
+        // Calling done() after AppHost deallocated and EngineThread stopped must
+        // still close trial pages and remove the temporary folder without hanging.
+        done()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: trialFolder.path), "done() must remove trial temp folder even after EngineThread has stopped")
+        XCTAssertEqual(trialPages.closedCount, 1)
+
+        // Calling done() again is a clean no-op, and post-stop trialLender calls do not hang.
+        done()
+        let postDoneOpen = expectation(description: "post-stop trial open returns busy")
+        trialLender.open { answer in
+            XCTAssertEqual(answer, .busy)
+            postDoneOpen.fulfill()
+        }
+        await fulfillment(of: [postDoneOpen], timeout: 2)
+    }
 }

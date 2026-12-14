@@ -44,8 +44,19 @@ extension AppHost {
         let over = OSAllocatedUnfairLock(initialState: false)
         let trial = DatabaseLender(run: thread.run, path: { over.withLock { $0 } ? nil : copy }, open: { [weak self] path in self?.engine.pages(of: path) })
         return (trial, { [thread] in
-            thread.run {
-                over.withLock { $0 = true }
+            let first = over.withLock { already -> Bool in
+                guard !already else { return false }
+                already = true
+                return true
+            }
+            guard first else { return }
+            trial.close()
+            let enqueued = thread.run {
+                trial.letGo()
+                try? FileManager.default.removeItem(at: folder)
+            }
+            if !enqueued {
+                thread.wait()
                 trial.letGo()
                 try? FileManager.default.removeItem(at: folder)
             }

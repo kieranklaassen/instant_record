@@ -24,17 +24,19 @@ extension AppHost {
         network.async {
             // Whose shell it is follows from the account's headers.
             guard HTTPHeader.isAddress(grantAddress) else {
-                return self.thread.run(bootstrap)
+                self.thread.run(bootstrap)
+                return
             }
             let grantAnswer = Self.withHeaders(grantRequest, store.headers).map(self.exchange) ?? Transport.offline
             let grantReply = Reply(grantAnswer)
             if grantReply.status == 0 {
-                return self.thread.run {
+                self.thread.run {
                     guard self.isCurrentSync(store: store, epoch: syncEpoch) else {
                         return then(Outcome(stale: true))
                     }
                     then(Outcome(offline: true))
                 }
+                return
             }
             guard grantReply.status == 200,
                   let grant = Self.object(grantReply.body),
@@ -49,7 +51,8 @@ extension AppHost {
                   fetched.data.count >= Self.sqliteHeader.count,
                   fetched.data.prefix(Self.sqliteHeader.count) == Self.sqliteHeader
             else {
-                return self.thread.run(bootstrap)
+                self.thread.run(bootstrap)
+                return
             }
             let expectedIdentity = grant["identity"] as? String ?? ""
             let staged = store.database + ".shell.\(UUID().uuidString).tmp"
@@ -59,7 +62,8 @@ extension AppHost {
                 try fetched.data.write(to: stagedURL, options: .atomic)
             } catch {
                 Self.removeSQLiteFiles(atPath: staged)
-                return self.thread.run(bootstrap)
+                self.thread.run(bootstrap)
+                return
             }
             self.thread.run {
                 let giveUp = {
