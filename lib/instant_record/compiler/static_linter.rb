@@ -256,6 +256,7 @@ module InstantRecord
                            rel == "lib/instant_record/native/screen.rb" ||
                            rel.start_with?("lib/instant_record/native/screen/") ||
                            rel == "lib/instant_record/native/widget_kit.rb" ||
+                           rel.start_with?("lib/instant_record/native/widget_kit/") ||
                            rel == "lib/instant_record/native/node.rb"
 
           need_int = may_overflow_int?(entry)

@@ -167,15 +167,34 @@ class StaticLinterTest < ActiveSupport::TestCase
         end
       RUBY
 
+      FileUtils.mkdir_p(File.join(dir, "lib/instant_record/native/widget_kit"))
+      File.write(File.join(dir, "lib/instant_record/native/widget_kit/metric_tiles.rb"), <<~RUBY)
+        module InstantRecord
+          module Native
+            class Widget < Screen
+              def custom_tile(params: {})
+                params
+              end
+            end
+          end
+        end
+      RUBY
+
       result = StaticLinter.lint(dir, staged: true)
       refute result.ok?
 
       hash_issues = result.diagnostics.select { |d| d.rule == :untyped_screen_hash }
-      assert_equal ["app/screens/broken_screen.rb", "lib/instant_record/native/screen/controls.rb"], hash_issues.map(&:file).uniq
+      assert_equal [
+        "app/screens/broken_screen.rb",
+        "lib/instant_record/native/screen/controls.rb",
+        "lib/instant_record/native/widget_kit/metric_tiles.rb"
+      ], hash_issues.map(&:file).uniq
       assert_equal [2, 11, 12, 13, 16, 17, 18, 22, 29],
         hash_issues.select { |d| d.file == "app/screens/broken_screen.rb" }.map(&:line), hash_issues.map(&:to_s).join("\n")
       assert_equal [4],
         hash_issues.select { |d| d.file == "lib/instant_record/native/screen/controls.rb" }.map(&:line), hash_issues.map(&:to_s).join("\n")
+      assert_equal [4],
+        hash_issues.select { |d| d.file == "lib/instant_record/native/widget_kit/metric_tiles.rb" }.map(&:line), hash_issues.map(&:to_s).join("\n")
     end
   end
 
