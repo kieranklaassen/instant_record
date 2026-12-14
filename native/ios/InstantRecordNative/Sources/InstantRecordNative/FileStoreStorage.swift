@@ -49,6 +49,62 @@ extension FileStore {
         }
     }
 
+    func removeAll(where isGone: (String, String) -> Bool) async -> Int {
+        cancelDownloads(where: isGone)
+
+        let gone = allMetas(includeTorn: true).filter { isGone($0.type, $0.id) }
+        var removed = 0
+        var droppedNow: [StoredMeta] = []
+        var lockedMetas: [StoredMeta] = []
+
+        for meta in gone {
+            guard let key = Self.recordKey(meta.type, meta.id) else { continue }
+            guard tryLockRecord(key) else {
+                lockedMetas.append(meta)
+                continue
+            }
+            let dropped: StoredMeta?
+            if let current = readMeta(type: meta.type, id: meta.id, includeTorn: true),
+               isGone(current.type, current.id) {
+                dropRecord(type: meta.type, id: meta.id)
+                dropped = current
+            } else {
+                dropped = nil
+            }
+            unlockRecord(key)
+            if let dropped {
+                removed += 1
+                if !dropped.torn {
+                    droppedNow.append(dropped)
+                }
+            }
+        }
+        for dropped in droppedNow {
+            emit(.removed(type: dropped.type, id: dropped.id))
+        }
+
+        for meta in lockedMetas {
+            guard let key = Self.recordKey(meta.type, meta.id) else { continue }
+            let dropped: StoredMeta? = await withRecordLock(key) {
+                if let active = downloads[key], isGone(active.type, active.id) {
+                    invalidateDownload(key: key, active: active)
+                }
+                guard let current = readMeta(type: meta.type, id: meta.id, includeTorn: true),
+                      isGone(current.type, current.id) else {
+                    return nil
+                }
+                dropRecord(type: meta.type, id: meta.id)
+                return current
+            }
+            guard let dropped else { continue }
+            removed += 1
+            if !dropped.torn {
+                emit(.removed(type: dropped.type, id: dropped.id))
+            }
+        }
+        return removed
+    }
+
     // MARK: - Room & LRU Eviction
 
     func ensureRoom(for keep: StoredMeta, bytesToWrite: Int64) throws {
