@@ -51,6 +51,8 @@ public final class HybridSite {
         }
         self.app = app
         watchSwitch(on: app)
+        localGeneration &+= 1
+        opening = nil
         local = pages ?? LocalPages(app: app, server: server)
         scheduleLearn(waitForSettled: true) { site in
             site.tellRoutes()
@@ -92,53 +94,164 @@ public final class HybridSite {
         }
     }
 
+    private struct Epoch {
+        let accountGeneration: UInt64
+        let localGeneration: UInt64
+        let localID: ObjectIdentifier?
+    }
+
+    private struct OpeningRelease {
+        let number: Int
+        let localID: ObjectIdentifier?
+        let shares: Bool
+        let accountGeneration: UInt64
+    }
+
     private(set) weak var app: AppHost?
     private weak var switchApp: AppHost?
     var activeApp: AppHost? { app ?? switchApp }
     private var taking = false
-    var opening: Releases?
+    private(set) var accountGeneration: UInt64 = 0
+    private var localGeneration: UInt64 = 0
+    private var openingRelease: OpeningRelease?
+    private var seeingTask: Task<Void, Never>?
+    var opening: Releases? {
+        didSet {
+            if opening !== oldValue { openingRelease = nil }
+        }
+    }
     var heeding = false
     /// Another account was opened since the app was.
     private(set) var switched = false
 
+    private func captureEpoch() -> Epoch {
+        Epoch(
+            accountGeneration: accountGeneration,
+            localGeneration: localGeneration,
+            localID: local.map(ObjectIdentifier.init)
+        )
+    }
+
+    private func isCurrent(_ epoch: Epoch) -> Bool {
+        accountGeneration == epoch.accountGeneration
+            && localGeneration == epoch.localGeneration
+            && local.map(ObjectIdentifier.init) == epoch.localID
+    }
+
+    private func activateOpening(
+        _ release: (folder: URL, list: Releases.List),
+        before: URL?,
+        shares: Bool,
+        releases: Releases,
+        epoch: Epoch
+    ) {
+        turn(to: release, before: before, shares: shares)
+        opening = releases
+        openingRelease = OpeningRelease(
+            number: release.list.number,
+            localID: epoch.localID,
+            shares: shares,
+            accountGeneration: epoch.accountGeneration
+        )
+    }
+
     /// The release in use at launch, watched until a page of it has opened.
     func start(with releases: Releases) async {
-        guard let release = await releases.start() else { return }
+        let epoch = captureEpoch()
+        if switched, let current = await releases.current(), !(await releases.sharers().contains(current.list.number)) {
+            return
+        }
+        guard isCurrent(epoch), let release = await releases.start() else { return }
+        guard isCurrent(epoch) else {
+            await releases.left()
+            return
+        }
         // One goes on as it was taken into use: with the phone's database, or
         // with one of its own, in which writes may wait.
-        guard await releases.sharers().contains(release.list.number) else {
-            turn(to: release, before: await releases.previous())
-            opening = releases
+        let isSharer = await releases.sharers().contains(release.list.number)
+        guard isCurrent(epoch) else {
+            await releases.left()
+            return
+        }
+        guard isSharer else {
+            guard !switched else {
+                await releases.left()
+                return
+            }
+            let previous = await releases.previous()
+            guard !switched, isCurrent(epoch) else {
+                await releases.left()
+                return
+            }
+            activateOpening(release, before: previous, shares: false, releases: releases, epoch: epoch)
             return
         }
         // Nothing of it is in a database of its own, so the library may take over at once.
-        if await releases.caughtUp() { return await releases.retire() }
+        let caughtUp = await releases.caughtUp()
+        guard isCurrent(epoch) else {
+            await releases.left()
+            return
+        }
+        if caughtUp { return await releases.retire() }
         // Its schema is no longer the library's, which has its records and draws.
-        guard await Self.appShares(WeakAppBox(app), release.list) else { return await releases.left() }
-        turn(to: release, before: await releases.previous(), shares: true)
-        opening = releases
+        let shares = await Self.appShares(WeakAppBox(app), release.list)
+        guard isCurrent(epoch), shares else { return await releases.left() }
+        let previous = await releases.previous()
+        guard isCurrent(epoch) else { return await releases.left() }
+        activateOpening(release, before: previous, shares: true, releases: releases, epoch: epoch)
     }
 
     /// A page of this app was seen.
     func saw() {
-        guard let releases = opening, local?.release != nil else { return }
+        guard let releases = opening, let local, let active = local.release else { return }
+        if let opened = openingRelease {
+            guard opened.number == active.list.number,
+                  opened.localID == ObjectIdentifier(local),
+                  opened.shares || (!switched && opened.accountGeneration == accountGeneration) else {
+                opening = nil
+                return
+            }
+        } else if !local.shares && switched {
+            opening = nil
+            return
+        }
         opening = nil
-        Task { await releases.wasSeen() }
+        let previous = seeingTask
+        seeingTask = Task {
+            await previous?.value
+            await releases.wasSeen()
+        }
     }
 
     /// The app's own library is as new as the release: send what waits in
     /// the release, and draw with the library from the next launch.
     func retire(_ releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void) async {
+        let epoch = captureEpoch()
+        let expectedLocal = self.local
         guard let release = await releases.current(), await releases.caughtUp() else { return }
+        guard isCurrent(epoch) else { return }
         // One with no database of its own has nothing to send.
-        if await releases.sharers().contains(release.list.number), local?.release == nil || local?.shares == true {
+        let isSharer = await releases.sharers().contains(release.list.number)
+        guard isCurrent(epoch) else { return }
+        if isSharer, expectedLocal?.release == nil || expectedLocal?.shares == true {
             await releases.retire()
-            if local?.shares == true { turn(to: nil) }
+            if localGeneration == epoch.localGeneration, let currentLocal = self.local, currentLocal === expectedLocal,
+               currentLocal.shares, currentLocal.release?.list.number == release.list.number {
+                turn(to: nil)
+                if accountGeneration != epoch.accountGeneration {
+                    scheduleLearn { site in
+                        site.tellRoutes()
+                    }
+                }
+            }
             return
         }
+        guard !switched, isCurrent(epoch) else { return }
         let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: data)
         let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
-        if await trial.drained(path: path) { await releases.retire() }
+        if await trial.drained(path: path), !switched, isCurrent(epoch) {
+            await releases.retire()
+        }
     }
 
     private var ready: Task<Void, Never>?
@@ -150,20 +263,26 @@ public final class HybridSite {
     /// by the first one, so it waits for them.
     @discardableResult
     func update(from releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void, waiting: @escaping () -> Int, synced: Bool = true) async -> Result<Int, Error> {
-        guard let local, !taking else { return .failure(Releases.Trouble.old) }
+        guard let expectedLocal = local, !taking else { return .failure(Releases.Trouble.old) }
+        let epoch = captureEpoch()
         taking = true
         defer { taking = false }
         do {
             let release = try await releases.take()
+            guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
             let shares = await Self.appShares(WeakAppBox(app), release.list)
+            guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
             // It would open on an empty database of its own.
-            let first = !shares && (local.release == nil || local.shares)
+            let first = !shares && (expectedLocal.release == nil || expectedLocal.shares)
             let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
             let copy = shares ? await Self.appTrial(WeakAppBox(app)) : nil
-            guard !shares || copy != nil else { return .failure(Releases.Trouble.untried) }
             defer { copy?.done() }
+            guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
+            guard !shares || copy != nil else { return .failure(Releases.Trouble.untried) }
             let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: first ? data : .nonPersistent(), lender: copy?.lender)
-            switch await trial.run(path: path, synced: synced && first) {
+            let outcome = await trial.run(path: path, synced: synced && first)
+            guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
+            switch outcome {
             case .opened: break
             case .untried: return .failure(Releases.Trouble.untried)
             case .broken:
@@ -173,30 +292,64 @@ public final class HybridSite {
             }
             guard !first || waiting() == 0 else { return .failure(Releases.Trouble.old) }
             // What waits in the own database of the one in use is sent before it is left.
-            let own = shares && !local.shares ? local.release : nil
+            let own = shares && !expectedLocal.shares ? expectedLocal.release : nil
             func drained() async -> Bool {
                 guard let own else { return true }
                 return await ReleaseTrial(release: own, server: server, mount: mount, prepare: prepare, data: data).drained(path: path)
             }
             guard await drained() else { return .failure(Releases.Trouble.untried) }
+            guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
             // Written down first: the app may be put away before all is sent.
-            if let own { await releases.drain(own.list.number) }
-            try await releases.use(release.list.number, shares: shares)
-            turn(to: release, before: await releases.previous(), shares: shares)
+            if let own {
+                await releases.drain(own.list.number)
+                guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
+            }
+            // Clear opening and drain any in-flight saw() task before committing the new
+            // release so an older launch release's wasSeen() cannot mark the new release
+            // seen and disable its neverOpened rollback guard.
+            let clearedOpening: (releases: Releases, meta: OpeningRelease?)?
+            if self.opening === releases {
+                clearedOpening = (releases, openingRelease)
+                opening = nil
+            } else {
+                clearedOpening = nil
+            }
+            if let pendingSeeing = seeingTask {
+                await pendingSeeing.value
+                guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
+            }
+            do {
+                try await releases.use(release.list.number, shares: shares)
+            } catch {
+                if let clearedOpening, self.opening == nil, isCurrent(epoch),
+                   let active = local?.release,
+                   clearedOpening.meta == nil || clearedOpening.meta?.number == active.list.number {
+                    opening = clearedOpening.releases
+                    openingRelease = clearedOpening.meta
+                }
+                throw error
+            }
+            if self.opening === releases { opening = nil }
+            let previous = await releases.previous()
+            guard isCurrent(epoch) else {
+                if self.opening === releases { opening = nil }
+                return .failure(Releases.Trouble.untried)
+            }
+            // Seen at the next launch: turn(to:) clears opening because a page on show now is of what was before.
+            turn(to: release, before: previous, shares: shares)
             if own != nil {
                 // Its pages would go on writing where nobody looks any more,
                 // and what one wrote until now is sent.
                 tabs.forEach { $0.tab?.databaseReplaced() }
-                if await drained() { await releases.drained() }
+                if await drained(), isCurrent(epoch) { await releases.drained() }
             }
-            // Seen at the next launch: a page on show now is of what was before.
-            opening = nil
             return .success(release.list.number)
         } catch { return .failure(error) }
     }
 
     /// Use a release from the next page on. A page on show is left as it is.
     func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil, shares: Bool = false) {
+        opening = nil
         local?.turn(to: release, before: before, shares: shares)
         tellRoutes()
     }
@@ -232,6 +385,7 @@ public final class HybridSite {
     }
 
     func accountChanged() {
+        accountGeneration &+= 1
         local?.forget()
         // Records of a release's own are the account's it was taken for.
         switched = true
@@ -240,6 +394,8 @@ public final class HybridSite {
             scheduleLearn { site in
                 site.tellRoutes()
             }
+        } else {
+            opening = nil
         }
         tabs.forEach { $0.tab?.accountChanged() }
         accountSwitched.values.forEach { $0() }

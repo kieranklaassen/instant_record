@@ -215,8 +215,8 @@ struct HybridConfigStore {
         return HybridConfig.isSafePath(path) ? path : nil
     }
 
-    /// The server's config now. Nil, and nothing kept, unless it is a good one.
-    func fetch() -> HybridConfig? {
+    /// Fetches and validates the server's config without writing to `defaults`.
+    func fetchRaw() -> (config: HybridConfig, body: Data)? {
         guard let path = configPath,
               let url = URL(string: path, relativeTo: server)?.absoluteURL,
               Origin.matches(url, server) else { return nil }
@@ -224,7 +224,18 @@ struct HybridConfigStore {
         guard reply.status == 200 else { return nil }
         let body = Data(reply.body.utf8)
         guard let config = HybridConfig(json: body) else { return nil }
+        return (config, body)
+    }
+
+    /// Persists a previously validated config payload to `defaults`.
+    func keep(_ body: Data) {
         if defaults.data(forKey: key) != body { defaults.set(body, forKey: key) }
-        return config
+    }
+
+    /// The server's config now. Nil, and nothing kept, unless it is a good one.
+    func fetch() -> HybridConfig? {
+        guard let fetched = fetchRaw() else { return nil }
+        keep(fetched.body)
+        return fetched.config
     }
 }
