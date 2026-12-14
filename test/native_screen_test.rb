@@ -1165,6 +1165,101 @@ class NativeScreenTest < ActiveSupport::TestCase
     assert_equal "gesture ", fresh.props["with"][0, 8]
   end
 
+  test "inline props preserve order, updates, escaping, spill to hash and stay isolated on Screen defaults" do
+    node = InstantRecord::Native::Node.new("text", "hi")
+    node.set("first", "1")
+    node.set("second", "2")
+    node.set("third", "3")
+    assert_equal '{"kind":"text","id":"","text":"hi","action":"","params":{},"args":{},"props":{"first":"1","second":"2","third":"3"},"children":[]}', node.json
+
+    # Overwriting inline slots preserves key order and escapes newly assigned values.
+    node.set("second", "two \"quoted\"\nline")
+    assert_equal '{"kind":"text","id":"","text":"hi","action":"","params":{},"args":{},"props":{"first":"1","second":"two \\"quoted\\"\\nline","third":"3"},"children":[]}', node.json
+
+    # A fourth prop spills cleanly to a materialized hash preserving exact order.
+    node.set("fourth", "4")
+    assert_equal %w[first second third fourth], node.props.keys
+    assert_equal '{"kind":"text","id":"","text":"hi","action":"","params":{},"args":{},"props":{"first":"1","second":"two \\"quoted\\"\\nline","third":"3","fourth":"4"},"children":[]}', node.json
+
+    # Unsafe keys and empty keys are escaped and serialized properly.
+    odd_keys = InstantRecord::Native::Node.new("box\"1")
+    odd_keys.set("a\"b", "x\\y")
+    odd_keys.set("", "empty-key")
+    parsed_odd = JSON.parse(odd_keys.json)
+    assert_equal "box\"1", parsed_odd["kind"]
+    assert_equal({ "a\"b" => "x\\y", "" => "empty-key" }, parsed_odd["props"])
+
+    # Screen default empty hashes remain isolated and mutable per node.
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        list refreshable: true do
+          row(id: "r1") do
+            text "Line zero", lines: 0
+            text "Line ten", style: "headline", lines: 10
+            text "Line eleven", style: "body", tone: "secondary", lines: 11
+            swipe "Act", action: "act"
+            button "Tap", action: "tap"
+          end
+          row(id: "r2") do
+            swipe "Act2", action: "act2"
+            button "Tap2", action: "tap2"
+          end
+        end
+      end
+    end
+
+    root = screen.new.render
+    list_node = root.children.sole
+    r1, r2 = list_node.children
+    t0, t10, t11, s1, b1 = r1.children
+    s2, b2 = r2.children
+
+    assert_nil t0.props["lines"]
+    assert_equal({ "style" => "headline", "lines" => "10" }, t10.props)
+    assert_equal({ "style" => "body", "tone" => "secondary", "lines" => "11" }, t11.props)
+
+    r1.link_params["k"] = "v1"
+    s1.args["a"] = "1"
+    b1.link_params["b"] = "2"
+    b1.args["c"] = "3"
+
+    assert_equal({}, r2.link_params)
+    assert_equal({}, s2.args)
+    assert_equal({}, b2.link_params)
+    assert_equal({}, b2.args)
+
+    # Overwriting a Screen-set safe prop value still escapes unsafe content.
+    t10.set("lines", "1\"2")
+    assert_equal({ "style" => "headline", "lines" => "1\"2" }, JSON.parse(t10.json)["props"])
+
+    # on_pull removes "refresh" even when stored in an inline prop slot.
+    list_node.on_pull("sync")
+    refute list_node.props.key?("refresh")
+    assert_equal "gesture ", list_node.props["with"][0, 8]
+  end
+
+  test "Node#write preserves multi-byte prefixes when falling back to safe writer on broken UTF-8" do
+    broken = +"\"\xff\n"
+    byte = +"\xff"
+    byte.define_singleton_method(:ord) { 255 }
+    broken.define_singleton_method(:each_char) { |&block| ["\"", byte, "\n"].each(&block) }
+
+    node = InstantRecord::Native::Node.new("text", "ok")
+    node.set("note", broken)
+
+    out = +"café:"
+    returned = node.write(out)
+    assert_same out, returned
+    expected = "café:{\"kind\":\"text\",\"id\":\"\",\"text\":\"ok\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{\"note\":\"\\\"\xff\\n\"},\"children\":[]}"
+    assert_equal expected.b, out.b
+
+    # Real invalid UTF-8 inside an inline prop still raises ArgumentError.
+    invalid = "a\xffb".dup.force_encoding(Encoding::UTF_8)
+    bad_node = InstantRecord::Native::Node.new("text", "ok")
+    bad_node.set("note", invalid)
+    assert_raises(ArgumentError) { bad_node.json }
+  end
+
   test "section_actions, safe_area_bar, and tab chrome build their nodes cleanly" do
     screen = Class.new(InstantRecord::Native::Screen) do
       def body

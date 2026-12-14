@@ -16,6 +16,7 @@ module InstantRecord
       attr_accessor link_params: Hash[String, String]
       attr_accessor args: Hash[String, String]
       def self.strings: () -> Hash[String, String]
+      def self.empty_strings: () -> Hash[String, String]
       def styled: (String name, ?String value) -> InstantRecord::Native::Node
       def keyed: (String id) -> InstantRecord::Native::Node
       def on_drag: (String action, ?args: Hash[String, String], ?axis: String, ?threshold: String, ?label: String, ?priority: String) -> InstantRecord::Native::Node
@@ -28,8 +29,18 @@ module InstantRecord
       def gesture_node: (String kind, String action, Hash[String, String] args, String label) -> InstantRecord::Native::Node
       def add_gesture: (InstantRecord::Native::Node gesture) -> InstantRecord::Native::Node
       def set: (String name, String value) -> nil
+      def set_prop: (String name, String value) -> nil
+      def set_prop_safe: (String name, String value) -> nil
+      def set_p1: (String k1, String v1, ?Integer safe) -> nil
+      def set_p2: (String k1, String v1, String k2, String v2, ?Integer safe) -> nil
+      def set_p3: (String k1, String v1, String k2, String v2, String k3, String v3, ?Integer safe) -> nil
       def json: () -> String
       def write: (String out) -> String
+      def write_fast: (String out) -> String
+      def write_fast_hash_props: (String out) -> String
+      def write_fast_children: (String out) -> String
+      def write_fast_action_params_args: (String out) -> String
+      def write_safe: (String out) -> String
       def self.write_escaped: (String out, String value) -> String
       def self.write_escaped_slow: (String out, String value) -> String
       def self.quote: (String value) -> String

@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module InstantRecord
   module Native
     class Screen
@@ -119,7 +121,7 @@ module InstantRecord
       # Adding `table_column`s, `selection:`, `multiple:`, `sort:`,
       # `sort_order:`, `sortable:`, `action:`, or `sort_action:` renders
       # SwiftUI's native sortable and selectable `Table`.
-      def data_table(head: true, selection: "", multiple: false, sort: "", sort_order: "", sortable: false, action: "", sort_action: "", args: Node.strings, height: "")
+      def data_table(head: true, selection: "", multiple: false, sort: "", sort_order: "", sortable: false, action: "", sort_action: "", args: Node.empty_strings, height: "")
         node = add("table")
         node.action = action
         node.args = args
@@ -152,7 +154,7 @@ module InstantRecord
       # One row in a `data_table`. `id:` identifies the row for selection;
       # `sort_values:` maps column keys to explicit sortable strings when a
       # cell's formatted text differs from its sort key.
-      def table_line(id: "", sort_values: Node.strings)
+      def table_line(id: "", sort_values: Node.empty_strings)
         node = add("line")
         node.id = id
         node.args = sort_values
@@ -162,7 +164,7 @@ module InstantRecord
 
       # In a list: its rows take another order under a finger. `args` then
       # hold "order", the rows' ids with commas between. Give each row an id.
-      def reorderable(action:, args: Node.strings)
+      def reorderable(action:, args: Node.empty_strings)
         node = add("reorder")
         node.action = action
         node.args = args

@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module InstantRecord
   module Native
     # A home screen widget, written in Ruby: a screen whose file is
@@ -48,7 +50,7 @@ module InstantRecord
       # Where a tap on the widget leads: an address as in `link:` ("product",
       # "swift:MapView", "page:/orders/1"). A `row` with a `link` leads to its
       # own, in the sizes that have room for more than one.
-      def tile_opens(place, params: Node.strings)
+      def tile_opens(place, params: Node.empty_strings)
         node = add("opens")
         node.link_params = params
         node.set("link", place)
