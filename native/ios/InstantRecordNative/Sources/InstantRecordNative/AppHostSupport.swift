@@ -38,7 +38,10 @@ extension AppHost {
     // What `work` answers, run on the engine's thread. Not for a caller on the
     // main actor: it would leave the main thread before it joins the line.
     func onThread<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
-        await withCheckedContinuation { done in thread.run { done.resume(returning: work()) } }
+        await withCheckedContinuation { done in
+            let enqueued = thread.run { done.resume(returning: work()) }
+            precondition(enqueued, "EngineThread stopped while AppHost is still alive")
+        }
     }
 
     /// On the main thread, once Ruby has done and drawn what was asked so far.

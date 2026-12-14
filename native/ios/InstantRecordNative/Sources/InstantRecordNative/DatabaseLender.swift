@@ -54,7 +54,7 @@ final class DatabaseLender: @unchecked Sendable {
         let pages: EnginePages
     }
 
-    private let run: (@escaping @Sendable () -> Void) -> Void
+    private let run: (@escaping @Sendable () -> Void) -> Bool
     private let path: @Sendable () -> String?
     private let open: @Sendable (String) -> EnginePages?
     private let idle: TimeInterval
@@ -76,11 +76,12 @@ final class DatabaseLender: @unchecked Sendable {
     private var id: String?
     private var token: String?
     private var holder: ObjectIdentifier?
+    private var closed = false
     private var asked: [(ask: Ask, reply: Reply)] = []
 
-    /// - run: runs a block on the engine's thread.
+    /// - run: runs a block on the engine's thread, returning `false` if the thread has stopped.
     /// - path: the database open now, on that thread.
-    init(run: @escaping (@escaping @Sendable () -> Void) -> Void, path: @escaping @Sendable () -> String?, open: @escaping @Sendable (String) -> EnginePages?, idle: TimeInterval = 3, most: TimeInterval = 15) {
+    init(run: @escaping (@escaping @Sendable () -> Void) -> Bool, path: @escaping @Sendable () -> String?, open: @escaping @Sendable (String) -> EnginePages?, idle: TimeInterval = 3, most: TimeInterval = 15) {
         self.run = run
         self.path = path
         self.open = open
@@ -91,6 +92,7 @@ final class DatabaseLender: @unchecked Sendable {
 
     deinit {
         let left: [(ask: Ask, reply: Reply)] = lock.withLock {
+            closed = true
             id = nil
             let drained = clearLeaseLocked()
             lock.broadcast()
@@ -101,7 +103,9 @@ final class DatabaseLender: @unchecked Sendable {
             opened = nil
             let run = self.run
             let box = PagesBox(pages: openPages)
-            run { box.pages.close() }
+            if !run({ box.pages.close() }) {
+                box.pages.close()
+            }
         }
         left.forEach { $0.reply(.refused) }
     }
@@ -109,12 +113,15 @@ final class DatabaseLender: @unchecked Sendable {
     /// The database on loan now. A page that says another is not answered.
     var database: String? { lock.withLock { id } }
 
+    private var isClosed: Bool { lock.withLock { closed } }
+
     /// Which database a page is to use.
     func open(_ reply: @escaping Reply) {
-        run {
-            guard self.ensure(), let id = self.database else { return reply(.busy) }
+        let enqueued = run {
+            guard !self.isClosed, self.ensure(), let id = self.database else { return reply(.busy) }
             reply(.json(["shared": true, "database": id]))
         }
+        if !enqueued { reply(.busy) }
     }
 
     /// Whether the engine can lend at all, on its thread.
@@ -122,17 +129,27 @@ final class DatabaseLender: @unchecked Sendable {
 
     /// `wanted` says whether whoever asked is still there when its turn comes.
     func lease(_ database: String, for client: ClientHandle? = nil, wanted: @escaping @Sendable () -> Bool = { true }, _ reply: @escaping Reply) {
-        run {
+        let enqueued = run {
             guard wanted() else { return }
+            guard !self.isClosed else { return reply(.gone) }
             guard self.ensure(), self.database == database else { return reply(.gone) }
             guard let pages = self.pages, let state = pages.begin() else { return reply(.busy) }
             let token = UUID().uuidString
-            self.lock.withLock { (self.token, self.holder) = (token, client?.id) }
+            let installed: Bool = self.lock.withLock {
+                guard !self.closed else { return false }
+                (self.token, self.holder) = (token, client?.id)
+                return true
+            }
+            guard installed else {
+                pages.rollback()
+                return reply(.gone)
+            }
             var lent = Answer.json(["token": token, "size": state.size, "count": state.count, "version": "\(state.version).\(self.generation)"])
             lent.token = token
             reply(lent)
             if self.serve(pages, state) { self.wrote?(client) }
         }
+        if !enqueued, wanted() { reply(.gone) }
     }
 
     /// What the worker asks of its lease.
@@ -173,6 +190,18 @@ final class DatabaseLender: @unchecked Sendable {
         }
     }
 
+    /// Permanently closes this lender and revokes any active lease so the engine
+    /// thread finishes serving immediately and no in-flight lease can start after teardown.
+    func close() {
+        lock.withLock {
+            closed = true
+            guard token != nil else { return }
+            token = nil
+            holder = nil
+            lock.signal()
+        }
+    }
+
     /// Another database is about to be opened in this one's place. On the
     /// engine's thread.
     func letGo() {
@@ -184,7 +213,13 @@ final class DatabaseLender: @unchecked Sendable {
 
     /// A copy, for a release to be tried on.
     func copy(to path: String) async -> Bool {
-        await withCheckedContinuation { done in run { done.resume(returning: self.ensure() && self.pages?.copy(to: path) == true) } }
+        await withCheckedContinuation { done in
+            let enqueued = run {
+                guard !self.isClosed else { return done.resume(returning: false) }
+                done.resume(returning: self.ensure() && self.pages?.copy(to: path) == true)
+            }
+            if !enqueued { done.resume(returning: false) }
+        }
     }
 
     private static func file(_ path: String) -> UInt64? {

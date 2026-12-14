@@ -1371,6 +1371,10 @@ final class LocalPagesTests: XCTestCase {
         let dbFile = folder.appending(path: "lender.sqlite3")
         try Data("db".utf8).write(to: dbFile)
         let thread = EngineThread()
+        defer {
+            thread.stop()
+            thread.wait()
+        }
         let enginePages = CountingEnginePages()
         let lender = DatabaseLender(run: thread.run, path: { dbFile.path }, open: { _ in enginePages }, idle: 5, most: 10)
 

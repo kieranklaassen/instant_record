@@ -44,7 +44,8 @@ extension AppHost {
     func performNativeTask(_ action: String, args: [String: String] = [:], on route: Route) -> Task<Void, Never> {
         Task { @MainActor in
             let before: (state: DatabaseState, storeEpoch: UInt64) = await withCheckedContinuation { done in
-                self.thread.run { done.resume(returning: (self.databaseState, self.currentStoreEpoch())) }
+                let enqueued = self.thread.run { done.resume(returning: (self.databaseState, self.currentStoreEpoch())) }
+                precondition(enqueued, "EngineThread stopped while AppHost is still alive")
             }
             if case .unavailable(let message) = before.state {
                 guard self.isCurrentStoreEpoch(before.storeEpoch) else { return }
@@ -60,7 +61,7 @@ extension AppHost {
             }
             let answer = values
             let acted = await withCheckedContinuation { done in
-                self.thread.run {
+                let enqueued = self.thread.run {
                     // Another account was opened while the person was asked.
                     guard self.databaseState == before.state, self.isCurrentStoreEpoch(before.storeEpoch) else {
                         return done.resume(returning: false)
@@ -73,6 +74,7 @@ extension AppHost {
                     self.draw()
                     done.resume(returning: true)
                 }
+                precondition(enqueued, "EngineThread stopped while AppHost is still alive")
             }
             if acted, self.isCurrentStoreEpoch(before.storeEpoch) { self.schedule.request() }
         }

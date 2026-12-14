@@ -210,6 +210,12 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         passing = []
         for waiter in pendingRefresh { waiter.resume() }
         for waiter in pendingPass { waiter.resume() }
+        if let lender {
+            lender.close()
+            thread.stop(finishing: { lender.letGo() })
+        } else {
+            thread.stop()
+        }
         if let retainedStagedShell {
             Self.removeSQLiteFiles(atPath: retainedStagedShell)
         }
