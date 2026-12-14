@@ -61,7 +61,8 @@ public final class HybridHost: ObservableObject {
     private let prepare: (inout URLRequest) -> Void
     /// The release last taken over the air, or why one was not.
     @Published public private(set) var update: Result<Int, Error>?
-    private var reading = false
+    private var readingGeneration: UInt64?
+    private var pendingRefreshGeneration: UInt64?
     private var releasing = false
     private let switchWatchID = UUID()
 
@@ -102,15 +103,17 @@ public final class HybridHost: ObservableObject {
         site.watchAccountSwitch(switchWatchID) { [weak self] in self?.accountChanged() }
         // A release in use is there before the first page is asked for.
         if let releases {
+            let expectedLocal = site.local
             #if DEBUG
             let appBox = WeakBox(app)
             #endif
-            site.hold(until: Task { [weak site] in
+            site.hold(until: Task { [weak site, weak expectedLocal] in
                 #if DEBUG
                 // The pages are the Mac's while it draws the app.
                 if await Self.isDeveloping(appBox) { return }
                 #endif
-                await site?.start(with: releases)
+                guard let site, site.local === expectedLocal else { return }
+                await site.start(with: releases)
             })
         }
         show(config)
@@ -155,15 +158,21 @@ public final class HybridHost: ObservableObject {
 
     private func updateReleases() async {
         guard let releases, !releasing else { return }
+        let generation = accountGeneration
         releasing = true
         defer { releasing = false }
         #if DEBUG
         // And what waits to be sent is counted in the Mac's database.
         if await Self.isDeveloping(WeakBox(app)) { return }
+        guard accountGeneration == generation else { return }
         #endif
         await site.heed(releases, mount: mount, prepare: prepare)
+        guard accountGeneration == generation else { return }
         await site.retire(releases, mount: mount, prepare: prepare)
-        update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app = self.app] in app?.status.pending ?? 0 })
+        guard accountGeneration == generation else { return }
+        let result = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app = self.app] in app?.status.pending ?? 0 })
+        guard accountGeneration == generation else { return }
+        update = result
         await releases.tell()
     }
 
@@ -226,12 +235,31 @@ public final class HybridHost: ObservableObject {
     }
 
     func refresh() async {
-        guard !reading else { return }
-        reading = true
-        defer { reading = false }
-        let storeBox = UncheckedTransfer(value: store)
-        let fresh = await Task.detached { UncheckedTransfer(value: storeBox.value.fetch()) }.value.value
-        if let fresh, fresh != config { show(fresh) }
+        if let activeGeneration = readingGeneration {
+            if activeGeneration != accountGeneration {
+                pendingRefreshGeneration = accountGeneration
+            }
+            return
+        }
+        defer {
+            readingGeneration = nil
+            pendingRefreshGeneration = nil
+        }
+        while true {
+            let generation = accountGeneration
+            readingGeneration = generation
+            let storeBox = UncheckedTransfer(value: store)
+            let fetched = await Task.detached { UncheckedTransfer(value: storeBox.value.fetchRaw()) }.value.value
+            if accountGeneration == generation {
+                if let fetched {
+                    store.keep(fetched.body)
+                    if fetched.config != config { show(fetched.config) }
+                }
+                return
+            }
+            guard pendingRefreshGeneration == accountGeneration else { return }
+            pendingRefreshGeneration = nil
+        }
     }
 
     #if DEBUG

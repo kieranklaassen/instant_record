@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import SwiftUI
 import XCTest
@@ -860,5 +861,275 @@ final class HybridHostTests: XCTestCase {
         newApp.replace(with: Route("mailbox", ["account": "2"]))
         try await settle(newApp)
         XCTAssertEqual(host.accountGeneration, 1)
+    }
+
+    // MARK: - Async config refresh & release update account-switch fencing
+
+    func testRefreshDiscardsStaleAccountConfigAndRefetchesOnlyWhenRequestedAfterSwitch() async throws {
+        final class SequencedFetchGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var replies: [String]
+            private var blockIndex: Int?
+            private var count = 0
+            private var entered = false
+            let release = DispatchSemaphore(value: 0)
+
+            init(replies: [String], blockIndex: Int?) {
+                self.replies = replies
+                self.blockIndex = blockIndex
+            }
+
+            var calls: Int { lock.withLock { count } }
+            var didEnterBlocked: Bool { lock.withLock { entered } }
+
+            func reset(replies: [String], blockIndex: Int?) {
+                lock.withLock {
+                    self.replies = replies
+                    self.blockIndex = blockIndex
+                    self.count = 0
+                    self.entered = false
+                }
+            }
+
+            func exchange(_: String) -> String {
+                let (shouldBlock, reply): (Bool, String) = lock.withLock {
+                    let index = count
+                    count += 1
+                    let block = blockIndex == index
+                    if block { entered = true }
+                    let text = index < replies.count ? replies[index] : (replies.last ?? "0\n")
+                    return (block, text)
+                }
+                if shouldBlock {
+                    release.wait()
+                }
+                return reply
+            }
+        }
+
+        let engine = FakeEngine()
+        let app = AppHost(
+            engine: engine,
+            root: Route("mailbox", ["account": "1"]),
+            store: { route in
+                let account = route.params["account"] ?? "1"
+                return AppHost.Store(database: "db-\(account)", endpoint: "https://example.test/\(account)")
+            },
+            exchange: { _ in "0\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        app.start()
+        try await settle(app)
+
+        let accountA = #"200\#n{"tabs":[{"title":"AccountA","path":"/account-a"}]}"#
+        let accountB = #"200\#n{"tabs":[{"title":"AccountB","path":"/account-b"}]}"#
+        let gate = SequencedFetchGate(replies: [accountA], blockIndex: 0)
+
+        let site = makeSite()
+        let defaults = makeDefaults()
+        let configStore = HybridConfigStore(server: site.server, defaults: defaults, exchange: { _ in "0\n" })
+        let host = HybridHost(
+            site: site,
+            app: app,
+            screens: [],
+            views: Screens(),
+            defaults: defaults,
+            exchange: { gate.exchange($0) }
+        )
+
+        // 1. Account switch mid-refresh with no subsequent refresh discards Account A's config cleanly.
+        var released = false
+        defer { if !released { gate.release.signal() } }
+
+        let staleRefresh = Task { await host.refresh() }
+        for _ in 0..<200 where !gate.didEnterBlocked {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(gate.didEnterBlocked)
+
+        app.replace(with: Route("mailbox", ["account": "2"]))
+        try await settle(app)
+        XCTAssertEqual(host.accountGeneration, 1)
+
+        released = true
+        gate.release.signal()
+        await staleRefresh.value
+
+        XCTAssertEqual(host.config, .bare, "stale Account A config must not overwrite host.config after account switch")
+        XCTAssertEqual(host.shown.map(\.tab.path), ["/"])
+        XCTAssertNil(configStore.kept(), "superseded refresh must not persist stale Account A config to UserDefaults")
+        XCTAssertEqual(gate.calls, 1, "superseded refresh without a new request must bail without unsolicited re-fetch")
+
+        // 2. Account switch mid-refresh followed by a refresh() for the new account discards stale config and fetches the new account's config.
+        gate.reset(replies: [accountA, accountB], blockIndex: 0)
+        var releasedSecond = false
+        defer { if !releasedSecond { gate.release.signal() } }
+
+        let supersededRefresh = Task { await host.refresh() }
+        for _ in 0..<200 where !gate.didEnterBlocked {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(gate.didEnterBlocked)
+
+        app.replace(with: Route("mailbox", ["account": "3"]))
+        try await settle(app)
+        XCTAssertEqual(host.accountGeneration, 2)
+
+        // Concurrent refresh for Account 3 returns immediately without blocking and coalesces onto the active refresh loop.
+        await host.refresh()
+        XCTAssertEqual(gate.calls, 1)
+
+        releasedSecond = true
+        gate.release.signal()
+        await supersededRefresh.value
+
+        XCTAssertEqual(gate.calls, 2)
+        XCTAssertEqual(host.shown.map(\.tab.path), ["/account-b"], "new account's requested refresh must apply after discarding stale fetch")
+        XCTAssertEqual(configStore.kept()?.tabs.map(\.path), ["/account-b"], "current account's refresh must persist to UserDefaults")
+    }
+
+    func testUpdateReleasesDoesNotPublishStaleResultAcrossAccountSwitch() async throws {
+        final class GatedReleaseStore: @unchecked Sendable {
+            private let lock = NSLock()
+            private let key = Curve25519.Signing.PrivateKey()
+            private var served: [String: Data] = [:]
+            private var releaseFetches = 0
+            private var blockCallIndex: Int? = 0
+            private var entered = false
+            let release = DispatchSemaphore(value: 0)
+
+            var publicKey: String { key.publicKey.rawRepresentation.base64EncodedString() }
+            var didEnterBlocked: Bool { lock.withLock { entered } }
+
+            func publish(_ number: Int, html: String) throws {
+                let data = Data(html.utf8)
+                let digest = Releases.sum(data)
+                let list = try JSONEncoder().encode(Releases.List(number: number, requires: 1, routes: ["GET /todo"], files: ["index.html": digest]))
+                let envelope = try JSONEncoder().encode([
+                    "list": String(decoding: list, as: UTF8.self),
+                    "signature": key.signature(for: list).base64EncodedString(),
+                ])
+                lock.withLock {
+                    served["files/\(digest)"] = data
+                    served["release.json"] = envelope
+                }
+            }
+
+            func block(callIndex: Int?) {
+                lock.withLock {
+                    blockCallIndex = callIndex
+                    entered = false
+                }
+            }
+
+            func fetch(_ url: URL) async throws -> Data {
+                let path = url.path.replacingOccurrences(of: "/r/", with: "")
+                let block: Bool = lock.withLock {
+                    guard path == "release.json" else { return false }
+                    let current = releaseFetches
+                    releaseFetches += 1
+                    if blockCallIndex == current {
+                        entered = true
+                        return true
+                    }
+                    return false
+                }
+                if block {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        DispatchQueue.global().async { [release] in
+                            release.wait()
+                            continuation.resume()
+                        }
+                    }
+                }
+                guard let data = lock.withLock({ served[path] }) else { throw Releases.Trouble.unreachable }
+                return data
+            }
+        }
+
+        let releaseStore = GatedReleaseStore()
+        try releaseStore.publish(2, html: "<body><p>two</p><script>window.__spinel = { role: 'leader', marks: { firstResponse: 1 }, call: async () => ({ pending: 0 }) }</script></body>")
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "hybrid-host-releases-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let releases = try XCTUnwrap(Releases(
+            source: URL(string: "https://app.test/r")!,
+            key: releaseStore.publicKey,
+            built: 0,
+            folder: folder,
+            fetch: { try await releaseStore.fetch($0) }
+        ))
+
+        let engine = FakeEngine()
+        let app = AppHost(
+            engine: engine,
+            root: Route("mailbox", ["account": "1"]),
+            store: { route in
+                let account = route.params["account"] ?? "1"
+                return AppHost.Store(database: "db-\(account)", endpoint: "https://example.test/\(account)")
+            },
+            exchange: { _ in "0\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        app.start()
+        try await settle(app)
+
+        let host = HybridHost(
+            site: makeSite(),
+            releases: releases,
+            app: app,
+            screens: [],
+            views: Screens(),
+            defaults: makeDefaults(),
+            exchange: { _ in "0\n" }
+        )
+
+        var updates: [Result<Int, Error>] = []
+        let cancellable = host.$update.compactMap { $0 }.sink { updates.append($0) }
+        defer { cancellable.cancel() }
+
+        var releasedFirst = false
+        var releasedSecond = false
+        defer {
+            if !releasedFirst { releaseStore.release.signal() }
+            if !releasedSecond { releaseStore.release.signal() }
+        }
+
+        host.front()
+        for _ in 0..<200 where !releaseStore.didEnterBlocked {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(releaseStore.didEnterBlocked)
+
+        app.replace(with: Route("mailbox", ["account": "2"]))
+        try await settle(app)
+        XCTAssertEqual(host.accountGeneration, 1)
+
+        // Block call #2 so entering it deterministically proves call #1's updateReleases() finished.
+        releaseStore.block(callIndex: 1)
+        releasedFirst = true
+        releaseStore.release.signal()
+
+        for _ in 0..<200 where !releaseStore.didEnterBlocked {
+            host.front()
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(releaseStore.didEnterBlocked, "second front() should start once first updateReleases() exits")
+
+        XCTAssertTrue(updates.isEmpty, "account switch mid-updateReleases() must not publish a stale update result: \(updates)")
+        XCTAssertNil(host.update, "account switch mid-updateReleases() must leave host.update nil")
+        XCTAssertNil(host.site.local?.release)
+        let currentAfterSwitch = await releases.current()
+        XCTAssertNil(currentAfterSwitch)
+
+        // Let the second account's updateReleases() complete and confirm it succeeds cleanly.
+        releasedSecond = true
+        releaseStore.release.signal()
+        for _ in 0..<200 where host.update == nil {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(try? host.update?.get(), 2)
     }
 }
