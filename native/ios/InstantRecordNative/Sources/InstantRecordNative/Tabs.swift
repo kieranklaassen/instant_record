@@ -200,7 +200,7 @@ private struct TabStack: View {
     }
 }
 
-/// What a `tab_bar` draws, over the tabs. It is there while the tab on show is
+/// What a `tab_bar` draws, over the tabs and at their foot. It is there while the tab on show is
 /// at its first page: a page that was opened from it has the way back.
 private struct OwnTabBar: View {
     let bar: Node
@@ -210,13 +210,13 @@ private struct OwnTabBar: View {
     @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .bottom) {
             if token.path.isEmpty {
                 ForEach(bar.keyed) { NodeView(node: $0.node, route: route, host: host) }
                     .transition(.opacity)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .ignoresSafeArea(.keyboard)
         .animation(still ? nil : .easeInOut(duration: 0.22), value: token.path.isEmpty)
     }

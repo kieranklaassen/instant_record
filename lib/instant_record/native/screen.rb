@@ -390,12 +390,15 @@ module InstantRecord
       end
 
       # A bar of your own for a `tab_view`, in the place of the system's. What
-      # the block draws lies over the tabs, from edge to edge, while a tab shows
-      # its first page. `room` is how many points of that page's foot are kept
-      # free for it. A `local_set` of the tab view's value switches tabs:
+      # the block draws lies over the foot of the tabs, while a tab shows its
+      # first page. `room` is how many points of that page's foot are kept free
+      # for it. A `local_set` of the tab view's value switches tabs:
       #
       #   tab_bar room: 64 do
-      #     button "Sent", action: local_set("tab", "sent")
+      #     stack "horizontal" do
+      #       button "Inbox", action: local_set("tab", "inbox")
+      #       button "Sent", action: local_set("tab", "sent")
+      #     end
       #   end
       #
       # A Swift view in it reads the tab on show as `\.shownTab`.
