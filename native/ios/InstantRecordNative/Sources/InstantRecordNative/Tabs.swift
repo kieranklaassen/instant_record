@@ -165,7 +165,8 @@ private struct TabStack: View {
                         .modifier(MotionScreen())
                 }
             }
-            .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views).modifier(ZoomArrival(route: $0)) }
+            .modifier(StatusLines(host: host))
+            .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views).modifier(StatusLines(host: host, route: $0)).modifier(ZoomArrival(route: $0)) }
         }
         .modifier(ZoomStack())
         .environment(\.opens, Opens(
