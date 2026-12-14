@@ -45,6 +45,10 @@ module InstantRecord
         lib/instant_record/native/screen/graphics.rb
         lib/instant_record/native/screen/motion_and_local_state.rb
         lib/instant_record/native/widget_kit.rb
+        lib/instant_record/native/widget_kit/metric_tiles.rb
+        lib/instant_record/native/widget_kit/list_tiles.rb
+        lib/instant_record/native/widget_kit/time_and_info_tiles.rb
+        lib/instant_record/native/widget_kit/parts.rb
       ].freeze
 
       CHANGE_MODEL = "app/models/instant_record/change.rb".freeze

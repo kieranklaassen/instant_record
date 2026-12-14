@@ -1181,7 +1181,11 @@ class NativeVocabularyTest < ActiveSupport::TestCase
   end
 
   test "every style in the gem and its sample is one it knows" do
-    found = %w[lib/instant_record/native/widget_kit.rb test/native/sample_screen.rb].flat_map do |path|
+    widget_kit_paths = [
+      "lib/instant_record/native/widget_kit.rb",
+      *Dir.glob("lib/instant_record/native/widget_kit/*.rb", base: ROOT).sort
+    ]
+    found = (widget_kit_paths + ["test/native/sample_screen.rb"]).flat_map do |path|
       File.read(File.join(ROOT, path)).scan(/styled\("([^"]*)"(?:, "([^"]*)")?\)/).map { |name, value| [path, name, value.to_s] }
     end
     assert_operator found.size, :>, 40
