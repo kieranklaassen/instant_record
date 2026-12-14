@@ -26,11 +26,15 @@ import os
 ///   and per-key sequence numbers for lock-synchronized off-main reads/writes
 ///   in `perform`, `local`, `held`, `hold`, and `write`), `pagingFence`
 ///   (generation and store-epoch fence synchronizing `paging` / `loadMore`
-///   across store switches and `askerChanged()`), `syncEpoch` (monotonic
-///   store-switch fence incremented on `thread` whenever the active store
-///   changes so stale sync and shell-hydration completions are ignored). Lock
-///   ordering is strictly `AppHost.lock` -> `LocalState.lock` /
-///   `LocalState.Box.lock`, never inverted.
+///   across store switches and `askerChanged()`), `syncEpoch` (monotonic fence
+///   incremented on `thread` whenever the active store changes and on main in
+///   `askerChanged()`, so stale sync passes, shell hydrations, and SSE stream
+///   deliveries are ignored), and `replaceGeneration` (monotonic fence
+///   incremented on main in `start()` and `replace(with:)` so superseded
+///   `replace(with:)` switches and delayed `leaveWithin` flush callbacks become
+///   no-ops on `thread` before opening a stale database). Lock ordering is
+///   strictly `AppHost.lock` -> `LocalState.lock` / `LocalState.Box.lock`,
+///   never inverted.
 /// - Engine-thread-only (`thread`, plus `deinit` for `retainedStagedShell`):
 ///   `databaseState`, `retainedStagedShell`, `prepared`, `unanswered`,
 ///   `widgetsDue`, `widgetsRetryNeeded`, `pagesUnsettled`.
@@ -141,6 +145,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     var typedState = TypedState()
     var pagingFence = PagingFence()
     var syncEpoch: UInt64 = 0
+    var replaceGeneration: UInt64 = 0
     // Main-thread-only flag set while flushing a versioned off-main delta to `typed`.
     var flushingTypedToMain = false
     var schedule: SyncSchedule!
@@ -223,7 +228,11 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         lender = DatabaseLender(run: thread.run, path: { [weak self] in self?.databaseState.store?.database }, open: { [weak self] path in self?.engine.pages(of: path) })
         lender.wrote = { [weak self] client in self?.lent(to: client) }
         schedule = SyncSchedule(pace: pace, clock: clock) { [weak self] in self?.pass() }
-        stream = StreamClient(transport: transport, address: { [weak self] in await self?.streamAddress() }, feed: { [weak self] in await self?.feed($0, from: $1) })
+        stream = StreamClient(
+            transport: transport,
+            address: { [weak self] in await self?.streamAddress() },
+            feed: { [weak self] event, store, epoch in await self?.feed(event, from: store, epoch: epoch) }
+        )
         self.reachability.watch { [weak self] in
             guard let self else { return }
             if Thread.isMainThread {
@@ -244,6 +253,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             return
         }
         let store = store(root)
+        _ = advanceReplaceGeneration()
         #if DEBUG
         (engine as? DevelopmentEngine)?.heard = { [weak self] in self?.heard($0) }
         #endif
@@ -347,6 +357,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             DispatchQueue.main.async { self.askerChanged() }
             return
         }
+        advanceSyncEpoch()
         resetPagingOnMain()
         typed = [:]
         follow()
@@ -379,7 +390,9 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             return
         }
         let next = store(route)
+        let generation = advanceReplaceGeneration()
         thread.run {
+            guard self.isCurrentReplaceGeneration(generation) else { return }
             let leaving = self.databaseState.store
             if leaving?.database == next.database || !self.engine.syncs {
                 let another = leaving?.database != next.database
@@ -395,6 +408,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             }
             let switched = OSAllocatedUnfairLock(initialState: false)
             let change: @Sendable () -> Void = {
+                guard self.isCurrentReplaceGeneration(generation) else { return }
                 guard switched.withLock({ done -> Bool in
                     guard !done else { return false }
                     done = true
@@ -418,7 +432,10 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             }
             guard self.syncsWithServer, let leaving, self.pending() > 0 else { return change() }
             self.run(leaving) { _ in change() }
-            self.network.asyncAfter(deadline: .now() + self.leaveWithin) { self.thread.run(change) }
+            self.network.asyncAfter(deadline: .now() + self.leaveWithin) {
+                guard self.isCurrentReplaceGeneration(generation) else { return }
+                self.thread.run(change)
+            }
         }
     }
 

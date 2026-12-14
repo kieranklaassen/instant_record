@@ -19,7 +19,7 @@ extension AppHost {
             guard self.isCurrentSync(store: store, epoch: syncEpoch) else {
                 return then(Outcome(stale: true))
             }
-            self.run(store, allowShell: false, then: then)
+            self.run(store, allowShell: false, syncEpoch: syncEpoch, then: then)
         }
         network.async {
             // Whose shell it is follows from the account's headers.
