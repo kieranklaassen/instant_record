@@ -12,6 +12,10 @@ extension NodeParser {
                 h ^= UInt64(base[start + (length >> 1)]) << 16
                 h ^= UInt64(base[start + length - 2]) << 24
                 h ^= UInt64(base[start + length - 3]) << 32
+                if length >= 8 {
+                    h ^= UInt64(base[start + (length >> 2)]) << 40
+                    h ^= UInt64(base[start + length - 1 - (length >> 2)]) << 48
+                }
             }
         }
         h ^= h >> 30
@@ -21,11 +25,35 @@ extension NodeParser {
     }
 
     @inline(__always)
+    static func bytesEqual(_ a: UnsafePointer<UInt8>, _ b: UnsafePointer<UInt8>, count: Int) -> Bool {
+        var i = 0
+        while i + 8 <= count {
+            if UnsafeRawPointer(a.advanced(by: i)).loadUnaligned(as: UInt64.self)
+                != UnsafeRawPointer(b.advanced(by: i)).loadUnaligned(as: UInt64.self) {
+                return false
+            }
+            i += 8
+        }
+        if i < count {
+            if count >= 8 {
+                let tail = count - 8
+                return UnsafeRawPointer(a.advanced(by: tail)).loadUnaligned(as: UInt64.self)
+                    == UnsafeRawPointer(b.advanced(by: tail)).loadUnaligned(as: UInt64.self)
+            }
+            while i < count {
+                if a[i] != b[i] { return false }
+                i += 1
+            }
+        }
+        return true
+    }
+
+    @inline(__always)
     private func lookupCached(start: Int, length: Int) -> (slot: Int, hit: String?) {
         let slot = Self.sliceHash(base: base, start: start, length: length) & Self.cacheMask
         if !stringCache.isEmpty {
             let entry = stringCache[slot]
-            if entry.offset >= 0 && entry.length == length && memcmp(base.advanced(by: start), base.advanced(by: entry.offset), length) == 0 {
+            if entry.offset >= 0 && entry.length == length && Self.bytesEqual(base.advanced(by: start), base.advanced(by: entry.offset), count: length) {
                 return (slot, entry.value)
             }
         }
@@ -53,6 +81,22 @@ extension NodeParser {
             return ""
         }
         let start = index
+        #if _endian(little)
+        while index + 8 <= count {
+            let w = UnsafeRawPointer(base.advanced(by: index)).loadUnaligned(as: UInt64.self)
+            let q = w ^ 0x2222_2222_2222_2222
+            let s = w ^ 0x5C5C_5C5C_5C5C_5C5C
+            let bad = (w
+                | (w &- 0x2020_2020_2020_2020)
+                | ((q &- 0x0101_0101_0101_0101) & ~q)
+                | ((s &- 0x0101_0101_0101_0101) & ~s)) & 0x8080_8080_8080_8080
+            if bad != 0 {
+                index += bad.trailingZeroBitCount >> 3
+                break
+            }
+            index += 8
+        }
+        #endif
         while index < count {
             let b = base[index]
             if b >= 0x20 && b < 0x80 && b != 0x22 && b != 0x5C {
@@ -66,7 +110,7 @@ extension NodeParser {
                     if let known = Self.internToken(base: base, start: start, length: len) {
                         return known
                     }
-                    if len > 15 && count >= 256 {
+                    if len >= 2 && count >= 256 {
                         let (slot, hit) = lookupCached(start: start, length: len)
                         if let hit { return hit }
                         let value = String(decoding: UnsafeBufferPointer(start: base.advanced(by: start), count: len), as: UTF8.self)
@@ -121,12 +165,14 @@ extension NodeParser {
             if base[start] == 0x69 && base[start + 1] == 0x64 { return "id" }
         case 3:
             if base[start] == 0x72 && base[start + 1] == 0x6F && base[start + 2] == 0x77 { return "row" }
+            if base[start] == 0x69 && base[start + 1] == 0x6E && base[start + 2] == 0x74 { return "int" }
         case 4:
             switch base[start] {
             case 0x74:
                 if base[start + 1] == 0x65 && base[start + 2] == 0x78 && base[start + 3] == 0x74 { return "text" }
                 if base[start + 1] == 0x6F && base[start + 2] == 0x6E && base[start + 3] == 0x65 { return "tone" }
                 if base[start + 1] == 0x72 && base[start + 2] == 0x75 && base[start + 3] == 0x65 { return "true" }
+                if base[start + 1] == 0x79 && base[start + 2] == 0x70 && base[start + 3] == 0x65 { return "type" }
             case 0x64:
                 if base[start + 1] == 0x61 && base[start + 2] == 0x74 && base[start + 3] == 0x65 { return "date" }
             case 0x6C:
@@ -142,10 +188,15 @@ extension NodeParser {
                 if base[start + 1] == 0x64 && base[start + 2] == 0x67 && base[start + 3] == 0x65 { return "edge" }
             case 0x62:
                 if base[start + 1] == 0x6F && base[start + 2] == 0x64 && base[start + 3] == 0x79 { return "body" }
+                if base[start + 1] == 0x6F && base[start + 2] == 0x6F && base[start + 3] == 0x6C { return "bool" }
             case 0x69:
                 if base[start + 1] == 0x74 && base[start + 2] == 0x65 && base[start + 3] == 0x6D { return "item" }
             case 0x6D:
                 if base[start + 1] == 0x6F && base[start + 2] == 0x72 && base[start + 3] == 0x65 { return "more" }
+            case 0x6E:
+                if base[start + 1] == 0x61 && base[start + 2] == 0x6D && base[start + 3] == 0x65 { return "name" }
+            case 0x70:
+                if base[start + 1] == 0x72 && base[start + 2] == 0x6F && base[start + 3] == 0x70 { return "prop" }
             default: break
             }
         case 5:
@@ -154,8 +205,10 @@ extension NodeParser {
                 if base[start + 1] == 0x74 && base[start + 2] == 0x61 && base[start + 3] == 0x63 && base[start + 4] == 0x6B { return "stack" }
                 if base[start + 1] == 0x74 && base[start + 2] == 0x79 && base[start + 3] == 0x6C && base[start + 4] == 0x65 { return "style" }
                 if base[start + 1] == 0x77 && base[start + 2] == 0x69 && base[start + 3] == 0x70 && base[start + 4] == 0x65 { return "swipe" }
+                if base[start + 1] == 0x77 && base[start + 2] == 0x69 && base[start + 3] == 0x66 && base[start + 4] == 0x74 { return "swift" }
             case 0x6C:
                 if base[start + 1] == 0x69 && base[start + 2] == 0x6E && base[start + 3] == 0x65 && base[start + 4] == 0x73 { return "lines" }
+                if base[start + 1] == 0x61 && base[start + 2] == 0x62 && base[start + 3] == 0x65 && base[start + 4] == 0x6C { return "label" }
             case 0x69:
                 if base[start + 1] == 0x6D && base[start + 2] == 0x61 && base[start + 3] == 0x67 && base[start + 4] == 0x65 { return "image" }
             case 0x74:
@@ -163,6 +216,10 @@ extension NodeParser {
             case 0x66:
                 if base[start + 1] == 0x61 && base[start + 2] == 0x6C && base[start + 3] == 0x73 && base[start + 4] == 0x65 { return "false" }
                 if base[start + 1] == 0x69 && base[start + 2] == 0x65 && base[start + 3] == 0x6C && base[start + 4] == 0x64 { return "field" }
+            case 0x70:
+                if base[start + 1] == 0x72 && base[start + 2] == 0x6F && base[start + 3] == 0x70 && base[start + 4] == 0x73 { return "props" }
+            case 0x71:
+                if base[start + 1] == 0x75 && base[start + 2] == 0x65 && base[start + 3] == 0x72 && base[start + 4] == 0x79 { return "query" }
             default: break
             }
         case 6:
@@ -170,10 +227,14 @@ extension NodeParser {
             case 0x73:
                 if base[start + 1] == 0x70 && base[start + 2] == 0x61 && base[start + 3] == 0x63 && base[start + 4] == 0x65 && base[start + 5] == 0x72 { return "spacer" }
                 if base[start + 1] == 0x63 && base[start + 2] == 0x72 && base[start + 3] == 0x65 && base[start + 4] == 0x65 && base[start + 5] == 0x6E { return "screen" }
+                if base[start + 1] == 0x74 && base[start + 2] == 0x72 && base[start + 3] == 0x69 && base[start + 4] == 0x6E && base[start + 5] == 0x67 { return "string" }
             case 0x61:
                 if base[start + 1] == 0x63 && base[start + 2] == 0x63 && base[start + 3] == 0x65 && base[start + 4] == 0x6E && base[start + 5] == 0x74 { return "accent" }
             case 0x62:
                 if base[start + 1] == 0x75 && base[start + 2] == 0x74 && base[start + 3] == 0x74 && base[start + 4] == 0x6F && base[start + 5] == 0x6E { return "button" }
+                if base[start + 1] == 0x6F && base[start + 2] == 0x74 && base[start + 3] == 0x74 && base[start + 4] == 0x6F && base[start + 5] == 0x6D { return "bottom" }
+            case 0x72:
+                if base[start + 1] == 0x65 && base[start + 2] == 0x63 && base[start + 3] == 0x6F && base[start + 4] == 0x72 && base[start + 5] == 0x64 { return "record" }
             default: break
             }
         case 7:
@@ -187,6 +248,14 @@ extension NodeParser {
             case 0x6C:
                 if base[start + 1] == 0x65 && base[start + 2] == 0x61 && base[start + 3] == 0x64
                     && base[start + 4] == 0x69 && base[start + 5] == 0x6E && base[start + 6] == 0x67 { return "leading" }
+            case 0x72:
+                if base[start + 1] == 0x65 && base[start + 2] == 0x66 && base[start + 3] == 0x72
+                    && base[start + 4] == 0x65 && base[start + 5] == 0x73 && base[start + 6] == 0x68 { return "refresh" }
+                if base[start + 1] == 0x65 && base[start + 2] == 0x70 && base[start + 3] == 0x6C
+                    && base[start + 4] == 0x61 && base[start + 5] == 0x63 && base[start + 6] == 0x65 { return "replace" }
+            case 0x74:
+                if base[start + 1] == 0x6F && base[start + 2] == 0x6F && base[start + 3] == 0x6C
+                    && base[start + 4] == 0x62 && base[start + 5] == 0x61 && base[start + 6] == 0x72 { return "toolbar" }
             default: break
             }
         case 8:
@@ -200,6 +269,12 @@ extension NodeParser {
             case 0x76:
                 if base[start + 1] == 0x65 && base[start + 2] == 0x72 && base[start + 3] == 0x74
                     && base[start + 4] == 0x69 && base[start + 5] == 0x63 && base[start + 6] == 0x61 && base[start + 7] == 0x6C { return "vertical" }
+            case 0x70:
+                if base[start + 1] == 0x6F && base[start + 2] == 0x73 && base[start + 3] == 0x69
+                    && base[start + 4] == 0x74 && base[start + 5] == 0x69 && base[start + 6] == 0x6F && base[start + 7] == 0x6E { return "position" }
+            case 0x73:
+                if base[start + 1] == 0x65 && base[start + 2] == 0x6C && base[start + 3] == 0x65
+                    && base[start + 4] == 0x63 && base[start + 5] == 0x74 && base[start + 6] == 0x65 && base[start + 7] == 0x64 { return "selected" }
             default: break
             }
         case 9:
@@ -209,6 +284,9 @@ extension NodeParser {
             if base[start] == 0x68 && base[start + 1] == 0x6F && base[start + 2] == 0x72 && base[start + 3] == 0x69
                 && base[start + 4] == 0x7A && base[start + 5] == 0x6F && base[start + 6] == 0x6E && base[start + 7] == 0x74
                 && base[start + 8] == 0x61 && base[start + 9] == 0x6C { return "horizontal" }
+            if base[start] == 0x6E && base[start + 1] == 0x61 && base[start + 2] == 0x76 && base[start + 3] == 0x69
+                && base[start + 4] == 0x67 && base[start + 5] == 0x61 && base[start + 6] == 0x74 && base[start + 7] == 0x69
+                && base[start + 8] == 0x6F && base[start + 9] == 0x6E { return "navigation" }
         case 11:
             if base[start] == 0x73 && base[start + 1] == 0x75 && base[start + 2] == 0x62 && base[start + 3] == 0x68
                 && base[start + 4] == 0x65 && base[start + 5] == 0x61 && base[start + 6] == 0x64 && base[start + 7] == 0x6C

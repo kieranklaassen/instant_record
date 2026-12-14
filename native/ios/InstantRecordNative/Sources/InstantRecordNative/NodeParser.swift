@@ -10,6 +10,7 @@ enum NodeDecodeError: Error {
 struct NodeParser {
     static let maxDepth = 512
     static let cacheMask = 63
+    static let propsCacheMask = 127
 
     struct CacheEntry {
         var offset: Int = -1
@@ -128,10 +129,10 @@ struct NodeParser {
                 text = try parseString()
                 seen |= 1 << 2
             case .action:
-                action = try parseString()
+                action = try parseString(intern: true)
                 seen |= 1 << 3
             case .params:
-                params = try parseStringDict()
+                params = try parseStringDict(internKeys: true)
                 seen |= 1 << 4
             case .args:
                 args = try parseStringDict(internKeys: true)
@@ -165,46 +166,52 @@ struct NodeParser {
         return Node(kind: kind, id: id, text: text, action: action, params: params, args: args, props: props, children: children)
     }
 
+    @inline(__always)
+    private func matchesUInt64(at offset: Int, _ expected: UInt64) -> Bool {
+        UnsafeRawPointer(base.advanced(by: offset)).loadUnaligned(as: UInt64.self) == expected.littleEndian
+    }
+
+    @inline(__always)
+    private func matchesUInt32(at offset: Int, _ expected: UInt32) -> Bool {
+        UnsafeRawPointer(base.advanced(by: offset)).loadUnaligned(as: UInt32.self) == expected.littleEndian
+    }
+
+    @inline(__always)
+    private func matchesUInt16(at offset: Int, _ expected: UInt16) -> Bool {
+        UnsafeRawPointer(base.advanced(by: offset)).loadUnaligned(as: UInt16.self) == expected.littleEndian
+    }
+
     // Fast path for the canonical compact key order emitted by the Ruby view layer:
     // "kind","id","text","action","params","args","props","children".
     // Rewinds and returns nil on whitespace or alternate order before `children`.
     // Once `children` is parsed, never rewinds (avoids O(2^depth) backtracking).
     private mutating func parseCanonicalNodeBody() throws -> Node? {
         let saved = index
-        // "kind":
-        guard index + 7 <= count,
-              base[index] == 0x22, base[index + 1] == 0x6B, base[index + 2] == 0x69,
-              base[index + 3] == 0x6E, base[index + 4] == 0x64, base[index + 5] == 0x22,
-              base[index + 6] == 0x3A
-        else { return nil }
+        // "kind":"
+        guard index + 8 <= count, matchesUInt64(at: index, 0x223A22646E696B22) else { return nil }
         index += 7
-        guard index < count, base[index] == 0x22 else { index = saved; return nil }
         let kind = try parseStringRaw(intern: true)
 
         // ,"id":
-        guard index + 6 <= count,
-              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x69,
-              base[index + 3] == 0x64, base[index + 4] == 0x22, base[index + 5] == 0x3A
-        else { index = saved; return nil }
-        index += 6
         let id: String
-        if index + 1 < count, base[index] == 0x22, base[index + 1] == 0x22 {
-            index += 2
+        if index + 8 <= count, matchesUInt64(at: index, 0x22223A226469222C) { // ,"id":""
+            index += 8
             id = ""
         } else {
-            guard index < count, base[index] == 0x22 else { index = saved; return nil }
+            guard index + 7 <= count,
+                  matchesUInt32(at: index, 0x6469222C), // ,"id
+                  matchesUInt16(at: index + 4, 0x3A22), // ":
+                  base[index + 6] == 0x22               // "
+            else { index = saved; return nil }
+            index += 6
             id = try parseStringRaw(intern: false)
         }
 
         // ,"text":
-        guard index + 8 <= count,
-              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x74,
-              base[index + 3] == 0x65, base[index + 4] == 0x78, base[index + 5] == 0x74,
-              base[index + 6] == 0x22, base[index + 7] == 0x3A
-        else { index = saved; return nil }
+        guard index + 8 <= count, matchesUInt64(at: index, 0x3A2274786574222C) else { index = saved; return nil }
         index += 8
         let text: String
-        if index + 1 < count, base[index] == 0x22, base[index + 1] == 0x22 {
+        if index + 1 < count, matchesUInt16(at: index, 0x2222) { // ""
             index += 2
             text = ""
         } else {
@@ -212,81 +219,91 @@ struct NodeParser {
             text = try parseStringRaw(intern: false)
         }
 
-        // ,"action":
-        guard index + 10 <= count,
-              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x61,
-              base[index + 3] == 0x63, base[index + 4] == 0x74, base[index + 5] == 0x69,
-              base[index + 6] == 0x6F, base[index + 7] == 0x6E, base[index + 8] == 0x22,
-              base[index + 9] == 0x3A
-        else { index = saved; return nil }
-        index += 10
+        // ,"action":,"params":,"args": — fast-path the common all-empty triple ,"action":"","params":{},"args":{}
         let action: String
-        if index + 1 < count, base[index] == 0x22, base[index + 1] == 0x22 {
-            index += 2
-            action = ""
-        } else {
-            guard index < count, base[index] == 0x22 else { index = saved; return nil }
-            action = try parseStringRaw(intern: false)
-        }
-
-        // ,"params":
-        guard index + 10 <= count,
-              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x70,
-              base[index + 3] == 0x61, base[index + 4] == 0x72, base[index + 5] == 0x61,
-              base[index + 6] == 0x6D, base[index + 7] == 0x73, base[index + 8] == 0x22,
-              base[index + 9] == 0x3A
-        else { index = saved; return nil }
-        index += 10
         let params: [String: String]
-        if index + 1 < count, base[index] == 0x7B, base[index + 1] == 0x7D {
-            index += 2
-            params = [:]
-        } else {
-            params = try parseStringDict()
-        }
-
-        // ,"args":
-        guard index + 8 <= count,
-              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x61,
-              base[index + 3] == 0x72, base[index + 4] == 0x67, base[index + 5] == 0x73,
-              base[index + 6] == 0x22, base[index + 7] == 0x3A
-        else { index = saved; return nil }
-        index += 8
         let args: [String: String]
-        if index + 1 < count, base[index] == 0x7B, base[index + 1] == 0x7D {
-            index += 2
+        if index + 34 <= count,
+           matchesUInt64(at: index, 0x6E6F69746361222C),      // ,"action
+           matchesUInt64(at: index + 8, 0x6170222C22223A22),  // ":"","pa
+           matchesUInt64(at: index + 16, 0x7D7B3A22736D6172), // rams":{}
+           matchesUInt64(at: index + 24, 0x3A2273677261222C), // ,"args":
+           matchesUInt16(at: index + 32, 0x7D7B) {            // {}
+            index += 34
+            action = ""
+            params = [:]
             args = [:]
         } else {
-            args = try parseStringDict()
+            // ,"action":
+            guard index + 10 <= count,
+                  matchesUInt64(at: index, 0x6E6F69746361222C), // ,"action
+                  matchesUInt16(at: index + 8, 0x3A22)          // ":
+            else { index = saved; return nil }
+            index += 10
+            if index + 1 < count, matchesUInt16(at: index, 0x2222) { // ""
+                index += 2
+                action = ""
+            } else {
+                guard index < count, base[index] == 0x22 else { index = saved; return nil }
+                action = try parseStringRaw(intern: true)
+            }
+
+            // ,"params":
+            guard index + 10 <= count,
+                  matchesUInt64(at: index, 0x736D61726170222C), // ,"params
+                  matchesUInt16(at: index + 8, 0x3A22)          // ":
+            else { index = saved; return nil }
+            index += 10
+            if index + 1 < count, matchesUInt16(at: index, 0x7D7B) { // {}
+                index += 2
+                params = [:]
+            } else {
+                params = try parseStringDict(internKeys: true)
+            }
+
+            // ,"args":
+            guard index + 8 <= count, matchesUInt64(at: index, 0x3A2273677261222C) else { index = saved; return nil }
+            index += 8
+            if index + 1 < count, matchesUInt16(at: index, 0x7D7B) { // {}
+                index += 2
+                args = [:]
+            } else {
+                args = try parseStringDict(internKeys: true)
+            }
         }
 
         // ,"props":
         guard index + 9 <= count,
-              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x70,
-              base[index + 3] == 0x72, base[index + 4] == 0x6F, base[index + 5] == 0x70,
-              base[index + 6] == 0x73, base[index + 7] == 0x22, base[index + 8] == 0x3A
+              matchesUInt64(at: index, 0x2273706F7270222C), // ,"props"
+              base[index + 8] == 0x3A                       // :
         else { index = saved; return nil }
         index += 9
         let props: [String: String]
-        if index + 1 < count, base[index] == 0x7B, base[index + 1] == 0x7D {
+        if index + 1 < count, matchesUInt16(at: index, 0x7D7B) { // {}
             index += 2
             props = [:]
-        } else if count >= 256 && index + 10 < count && base[index] == 0x7B && base[index + 1] == 0x22 && base[index + 2] == 0x77 {
+        } else if count >= 256, index < count, base[index] == 0x7B {
             props = try parseCachedPropsDict()
         } else {
             props = try parseStringDict(intern: true)
         }
 
+        // ,"children":[]}` — fast-path leaf nodes
+        if index + 15 <= count,
+           matchesUInt64(at: index, 0x72646C696863222C),      // ,"childr
+           matchesUInt64(at: index + 7, 0x7D5D5B3A226E6572) { // ren":[]}
+            index += 15
+            return Node(kind: kind, id: id, text: text, action: action, params: params, args: args, props: props, children: [])
+        }
+
         // ,"children":
         guard index + 12 <= count,
-              base[index] == 0x2C, base[index + 1] == 0x22, base[index + 2] == 0x63,
-              base[index + 3] == 0x68, base[index + 4] == 0x69, base[index + 5] == 0x6C,
-              base[index + 6] == 0x64, base[index + 7] == 0x72, base[index + 8] == 0x65,
-              base[index + 9] == 0x6E, base[index + 10] == 0x22, base[index + 11] == 0x3A
+              matchesUInt64(at: index, 0x72646C696863222C), // ,"childr
+              matchesUInt32(at: index + 8, 0x3A226E65)      // en":
         else { index = saved; return nil }
         index += 12
         let children: [Node]
-        if index + 1 < count, base[index] == 0x5B, base[index + 1] == 0x5D {
+        if index + 1 < count, matchesUInt16(at: index, 0x5D5B) { // []
             index += 2
             children = []
         } else {

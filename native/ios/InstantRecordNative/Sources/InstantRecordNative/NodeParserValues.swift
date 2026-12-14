@@ -1,54 +1,91 @@
 import Foundation
 
 extension NodeParser {
-    /// Fast path for single-key `{"with":"..."}` props dictionaries emitted on styled nodes.
-    /// Entries are cached only after strict `parseStringRaw(intern: true)` validation succeeds,
-    /// so invalid escapes, control bytes, or invalid UTF-8 never match a cached dictionary.
+    /// Fast path for compact `props` dictionaries (`{...}`) on large screens.
+    /// Entries are cached only after strict `parseStringDict(intern: true)` validation succeeds
+    /// and consumes the exact scanned span, so invalid JSON, bad escapes, control bytes,
+    /// invalid UTF-8, or non-string values never enter or match the cache.
     mutating func parseCachedPropsDict() throws -> [String: String] {
-        // Check exact 9-byte prefix `{"with":"`
-        if count >= 256,
-           index + 10 < count,
-           base[index] == 0x7B, base[index + 1] == 0x22,
-           base[index + 2] == 0x77, base[index + 3] == 0x69, base[index + 4] == 0x74, base[index + 5] == 0x68,
-           base[index + 6] == 0x22, base[index + 7] == 0x3A, base[index + 8] == 0x22 {
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        if count >= 256, index + 1 < count, base[index] == 0x7B {
+            if base[index + 1] == 0x7D {
+                index += 2
+                return [:]
+            }
             let dictStart = index
-            let valStart = index + 9
-            var scan = valStart
-            while scan < count {
-                let c = base[scan]
-                if c == 0x22 { break }
-                if c == 0x5C {
-                    scan += 2
-                    continue
+            let innerStart = index + 1
+            let limit = min(count, innerStart + 512)
+            var scan = innerStart
+            outer: while scan < limit {
+                let b = base[scan]
+                if b == 0x7D { break } // '}'
+                if b == 0x22 { // '"'
+                    scan += 1
+                    while scan < limit {
+                        #if _endian(little)
+                        while scan + 8 <= limit {
+                            let w = UnsafeRawPointer(base.advanced(by: scan)).loadUnaligned(as: UInt64.self)
+                            let q = w ^ 0x2222_2222_2222_2222
+                            let s = w ^ 0x5C5C_5C5C_5C5C_5C5C
+                            let hit = (((q &- 0x0101_0101_0101_0101) & ~q)
+                                | ((s &- 0x0101_0101_0101_0101) & ~s)) & 0x8080_8080_8080_8080
+                            if hit != 0 {
+                                scan += hit.trailingZeroBitCount >> 3
+                                break
+                            }
+                            scan += 8
+                        }
+                        if scan >= limit { break }
+                        #endif
+                        let c = base[scan]
+                        if c != 0x22 && c != 0x5C {
+                            scan += 1
+                            continue
+                        }
+                        if c == 0x22 {
+                            scan += 1
+                            continue outer
+                        }
+                        scan += 2
+                    }
+                    break
+                }
+                if b == 0x7B { // '{'
+                    scan = limit
+                    break
                 }
                 scan += 1
             }
-            if scan + 1 < count && base[scan + 1] == 0x7D {
-                let valLen = scan - valStart
-                let slot = Self.sliceHash(base: base, start: valStart, length: valLen) & Self.cacheMask
+            if scan < limit && base[scan] == 0x7D {
+                let innerLen = scan - innerStart
+                let hashStart = innerLen >= 2 ? innerStart + 1 : innerStart
+                let hashLen = innerLen >= 2 ? innerLen - 2 : innerLen
+                let slot = Self.sliceHash(base: base, start: hashStart, length: hashLen) & Self.propsCacheMask
                 if !propsCache.isEmpty {
                     let entry = propsCache[slot]
-                    if entry.offset >= 0 && entry.length == valLen
-                        && memcmp(base.advanced(by: valStart), base.advanced(by: entry.offset), valLen) == 0 {
-                        index = scan + 2
+                    if entry.offset >= 0 && entry.length == innerLen
+                        && Self.bytesEqual(base.advanced(by: innerStart), base.advanced(by: entry.offset), count: innerLen) {
+                        index = scan + 1
                         return entry.value
                     }
                 }
-                index = valStart - 1 // opening '"' of value
-                let value = try parseStringRaw(intern: true)
-                if index < count && base[index] == 0x7D {
-                    index += 1
-                    let dict = ["with": value]
+                let dict = try parseStringDict(intern: true)
+                if index == scan + 1 {
                     if propsCache.isEmpty {
-                        propsCache = Array(repeating: DictCacheEntry(), count: Self.cacheMask + 1)
+                        propsCache = Array(repeating: DictCacheEntry(), count: Self.propsCacheMask + 1)
                     }
-                    propsCache[slot] = DictCacheEntry(offset: valStart, length: valLen, value: dict)
-                    return dict
+                    propsCache[slot] = DictCacheEntry(offset: innerStart, length: innerLen, value: dict)
                 }
-                index = dictStart
+                return dict
             }
+            index = dictStart
         }
         return try parseStringDict(intern: true)
+    }
+
+    @inline(__always)
+    private static func insertIfAbsent(_ dict: inout [String: String], key: String, value: String) {
+        { (_: inout String) in }(&dict[key, default: value])
     }
 
     mutating func parseStringDict(intern: Bool = false, internKeys: Bool = false) throws -> [String: String] {
@@ -91,7 +128,7 @@ extension NodeParser {
             if index < count, base[index] <= 0x20 { skipWhitespace() }
             guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
             let value = try parseStringRaw(intern: intern)
-            if dict[key] == nil { dict[key] = value }
+            Self.insertIfAbsent(&dict, key: key, value: value)
             if index < count, base[index] <= 0x20 { skipWhitespace() }
             guard index < count else { throw NodeDecodeError.invalidJSON }
             let sep = base[index]
