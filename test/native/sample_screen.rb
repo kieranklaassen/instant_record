@@ -142,6 +142,7 @@ class LettersScreen < InstantRecord::Native::Screen
           end
         end
         first_that_fits { text "Wide" }
+        first_that_fits(axis: "horizontal") { text "Across" }
         control_group { button "One", action: "one" }
         photo_picker "photo"
         qr_code "https://example.com"

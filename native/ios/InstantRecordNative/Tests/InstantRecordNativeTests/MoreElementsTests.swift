@@ -406,6 +406,7 @@ final class MoreElementsTests: XCTestCase {
             node("split-content", children: [node("text", text: "Standalone Content")]),
             node("split-detail", children: [node("text", text: "Standalone Detail")]),
             node("fit", children: [node("text", text: "Long version"), node("text", text: "Short")]),
+            node("fit", props: ["axis": "horizontal"], children: [node("text", text: "Long across"), node("text", text: "Short across")]),
             node("controls", children: [node("button", text: "One", action: "a"), node("button", text: "Two", action: "b")]),
             node("form", children: [node("text", text: "Setting")]),
             node("photo", text: "Choose", props: ["name": "pic"]),

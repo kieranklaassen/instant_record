@@ -72,7 +72,7 @@ struct MoreElementView: View {
         case "reorder": Reorder(node: node, route: route, host: host)
         case "split": Split { part("primary") } secondary: { part("secondary") }
         case "split-navigation": SplitNavigation(node: node, route: route, host: host)
-        case "fit": ViewThatFits { children }
+        case "fit": ViewThatFits(in: Fit.axes(node.prop("axis"))) { children }
         case "controls": ControlGroup { children }
         case "form": Form { children }.formStyle(.grouped)
         case "photo": Photo(label: node.text, put: put)
@@ -769,6 +769,17 @@ private struct Popover<Inside: View>: View {
     var body: some View {
         Button { open = true } label: { if image.isEmpty { Text(label) } else { Label(label, systemImage: Icons.symbol(image)) } }
             .popover(isPresented: $open) { VStack(alignment: .leading, spacing: 10) { inside() }.padding().presentationCompactAdaptation(.popover) }
+    }
+}
+
+/// What `fit` holds its children against: the width, the height, or both.
+enum Fit {
+    static func axes(_ name: String) -> Axis.Set {
+        switch name {
+        case "horizontal": .horizontal
+        case "vertical": .vertical
+        default: [.horizontal, .vertical]
+        }
     }
 }
 

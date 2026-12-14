@@ -913,9 +913,15 @@ module InstantRecord
         node
       end
 
-      # The first of its children that fits.
-      def first_that_fits
-        inside(add("fit")) { yield }
+      # The first of its children that fits, or the last one. With `axis`
+      # "horizontal" or "vertical" only its width or its height counts. For
+      # words on a button or on one line, say "horizontal": without it a large
+      # button did not fit by its height, where it had the room, and the last
+      # one was taken.
+      def first_that_fits(axis: "")
+        node = add("fit")
+        node.set("axis", axis)
+        inside(node) { yield }
       end
 
       def control_group
