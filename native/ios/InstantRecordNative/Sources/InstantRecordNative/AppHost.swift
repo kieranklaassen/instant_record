@@ -97,7 +97,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
 
     /// What the app's one line says: what went wrong with a tap or a screen,
     /// then what went wrong with sync, then whether it is offline, then how
-    /// many changes wait.
+    /// many changes wait. Its sentences are looked up in the app's own strings,
+    /// so an app in another language says them in that language.
     public struct Status: Equatable, Sendable {
         public var pending = 0
         public var offline = false
@@ -110,8 +111,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         public var message: String? {
             if !error.isEmpty { return error }
             if !syncError.isEmpty { return syncError }
-            if offline { return "Offline. Changes will send when you are back." }
-            if pending > 0 { return pending == 1 ? "1 change waiting to send" : "\(pending) changes waiting to send" }
+            if offline { return String(localized: "Offline. Changes will send when you are back.") }
+            if pending > 0 { return pending == 1 ? String(localized: "1 change waiting to send") : String(localized: "\(pending) changes waiting to send") }
             return nil
         }
     }
@@ -1216,7 +1217,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
                     break
                 }
                 if !reply.ok, outcome.error == nil {
-                    outcome.error = "Could not sync: \(request.prefix { $0 != "\n" }.replacingOccurrences(of: store.endpoint, with: "")) answered \(reply.status)"
+                    let asked = request.prefix { $0 != "\n" }.replacingOccurrences(of: store.endpoint, with: "")
+                    outcome.error = String(localized: "Could not sync: \(asked) answered \(reply.status)")
                 }
             }
             let fetchedReplies = replies

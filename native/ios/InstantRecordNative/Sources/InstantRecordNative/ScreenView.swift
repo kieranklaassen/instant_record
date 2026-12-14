@@ -128,8 +128,8 @@ struct AppBanners: View {
         if !host.notices.isEmpty {
             let count = host.notices.count
             let summary = count == 1
-                ? (host.notices[0].isConflict ? "1 sync conflict needs review" : "1 rejected change needs review")
-                : "\(count) sync notices need review"
+                ? (host.notices[0].isConflict ? String(localized: "1 sync conflict needs review") : String(localized: "1 rejected change needs review"))
+                : String(localized: "\(count) sync notices need review")
             HStack(alignment: .firstTextBaseline) {
                 Label(summary, systemImage: "exclamationmark.bubble")
                     .font(.footnote)

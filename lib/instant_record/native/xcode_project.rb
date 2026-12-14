@@ -28,7 +28,8 @@ module InstantRecord
     # and scripts of pages drawn on the device.
     #
     # Font files (.ttf, .otf) in `<name>/` are the app's resources: the
-    # renderer registers them when it starts, and a Theme names them.
+    # renderer registers them when it starts, and a Theme names them. So is a
+    # folder of one language, `nl.lproj`, with a Localizable.strings.
     #
     # `widgets` names a WidgetKit extension the app carries, "ShopWidgets",
     # whose files are in a folder of that name: Swift, Info.plist and
@@ -80,6 +81,7 @@ module InstantRecord
 
       def sources = swift_files(@name)
       def fonts = files(@name, ".ttf", ".otf")
+      def languages = folders(@name, ".lproj")
       def ui_tests = swift_files("#{@name}UITests")
 
       def widget_sources = @widgets ? swift_files(@widgets) : []
@@ -95,7 +97,7 @@ module InstantRecord
             source_build_files(tests),
             package_build_files(app),
             (build_file(:pages_build, "Pages", "Resources", ref: :pages_file) if @pages),
-            (font_build_files if fonts.any?),
+            (resource_build_files if resources.any?),
             *(widget_build_files(widgets) if widgets)
           ]),
           pbxproj_section("PBXContainerItemProxy", linked.map { |target| container_item_proxy(target) }),
@@ -105,7 +107,7 @@ module InstantRecord
             other_references(app),
             source_references(tests),
             (pages_reference if @pages),
-            (file_references(fonts, :font_file) { "file" } if fonts.any?),
+            (file_references(resources, :resource_file) { |file| languages.include?(file) ? "folder" : "file" } if resources.any?),
             product_reference(app),
             product_reference(tests),
             *(widget_references(widgets) if widgets)
@@ -188,7 +190,7 @@ module InstantRecord
         app_file app_other app_build test_file test_build resources pages_file pages_build
         widget_target widget_group widget_product widget_file widget_build widget_other widget_sources widget_frameworks
         widget_package_product widget_package_build widget_embed widget_embed_build widget_proxy widget_dependency
-        widget_configurations widget_debug widget_release font_file font_build].freeze
+        widget_configurations widget_debug widget_release resource_file resource_build].freeze
       KIND_INDEX = KINDS.each_with_index.to_h.freeze
 
       PROJECT_SETTINGS = [
@@ -304,10 +306,18 @@ module InstantRecord
         []
       end
 
-      def resources? = @pages || fonts.any?
+      def folders(subfolder, *endings)
+        dir = @folder.join(subfolder)
+        Dir.children(dir).select { |folder| folder.end_with?(*endings) && dir.join(folder).directory? }.sort
+      rescue Errno::ENOENT, Errno::ENOTDIR
+        []
+      end
 
-      def font_build_files
-        numbered(fonts) { |file, n| build_file(:font_build, file, "Resources", ref: :font_file, index: n) }
+      def resources = fonts + languages
+      def resources? = @pages || resources.any?
+
+      def resource_build_files
+        numbered(resources) { |file, n| build_file(:resource_build, file, "Resources", ref: :resource_file, index: n) }
       end
 
       def pbxproj_section(name, objects)
@@ -410,7 +420,7 @@ module InstantRecord
 
       def resources_phase
         entries = [(entry(id(:pages_build), "Pages in Resources") if @pages)]
-        entries += fonts.each_with_index.map { |file, n| entry(id(:font_build, n), "#{file} in Resources") }
+        entries += resources.each_with_index.map { |file, n| entry(id(:resource_build, n), "#{file} in Resources") }
         build_phase(:resources, "Resources", entries.compact.join("\n"))
       end
 
@@ -461,7 +471,7 @@ module InstantRecord
         end
         return listed unless target.prefix == :app
 
-        listed + fonts.each_with_index.map { |file, n| entry(id(:font_file, n), file) }
+        listed + resources.each_with_index.map { |file, n| entry(id(:resource_file, n), file) }
       end
 
       def group(kind, children:, comment: nil, path: nil, name: nil)

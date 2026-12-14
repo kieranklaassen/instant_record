@@ -70,6 +70,21 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
     end
   end
 
+  test "a folder of one language in the app's folder is carried whole, beside the fonts" do
+    Dir.mktmpdir do |folder|
+      FileUtils.mkdir_p(File.join(folder, "Shop/nl.lproj"))
+      File.write(File.join(folder, "Shop/ShopApp.swift"), "")
+      File.write(File.join(folder, "Shop/nl.lproj/Localizable.strings"), %("Review" = "Bekijken";))
+      File.write(File.join(folder, "Shop/Display.ttf"), "not a real font")
+      project = InstantRecord::Native::XcodeProject.new(folder: folder, name: "Shop", bundle_id: "com.example.Shop", package: "../pkg")
+
+      assert_equal %w[nl.lproj], project.languages
+      assert_includes project.pbxproj, "lastKnownFileType = folder; path = nl.lproj;"
+      assert_match(/isa = PBXResourcesBuildPhase;.*Display.ttf in Resources.*nl.lproj in Resources/m, project.pbxproj)
+      assert_unique_object_ids(project.pbxproj)
+    end
+  end
+
   test "an app with no libraries links none, and headers and libraries come together" do
     Dir.mktmpdir do |folder|
       FileUtils.mkdir_p(File.join(folder, "Shop"))
