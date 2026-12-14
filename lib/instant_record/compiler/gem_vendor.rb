@@ -37,6 +37,13 @@ module InstantRecord
         lib/instant_record/branch.rb
         lib/instant_record/native/node.rb
         lib/instant_record/native/screen.rb
+        lib/instant_record/native/screen/components.rb
+        lib/instant_record/native/screen/bars_and_navigation.rb
+        lib/instant_record/native/screen/controls.rb
+        lib/instant_record/native/screen/media_and_data.rb
+        lib/instant_record/native/screen/containers_and_presentations.rb
+        lib/instant_record/native/screen/graphics.rb
+        lib/instant_record/native/screen/motion_and_local_state.rb
         lib/instant_record/native/widget_kit.rb
       ].freeze
 

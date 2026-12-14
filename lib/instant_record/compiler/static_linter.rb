@@ -254,6 +254,7 @@ module InstantRecord
           rel = entry.rel
           in_screen_path = rel.start_with?("app/screens/") ||
                            rel == "lib/instant_record/native/screen.rb" ||
+                           rel.start_with?("lib/instant_record/native/screen/") ||
                            rel == "lib/instant_record/native/widget_kit.rb" ||
                            rel == "lib/instant_record/native/node.rb"
 

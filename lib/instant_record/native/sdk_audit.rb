@@ -205,7 +205,9 @@ module InstantRecord
         def names(part)
           @names ||= {}
           @names[part] ||= case part
-          when "screen" then ruby_methods("lib/instant_record/native/screen.rb")
+          when "screen"
+            (["lib/instant_record/native/screen.rb"] + Dir.glob("lib/instant_record/native/screen/*.rb", base: @root).sort)
+              .flat_map { |path| ruby_methods(path) }
           when "page" then ruby_methods(PARTS.fetch(part))
           when "capability" then read(PARTS.fetch(part)).scan(/\badd\("([^"]+)"\)/).flatten
           when "styled" then Vocabulary.names

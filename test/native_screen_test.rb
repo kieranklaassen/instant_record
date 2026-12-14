@@ -576,7 +576,11 @@ class NativeScreenTest < ActiveSupport::TestCase
   end
 
   test "the app draws every element Ruby has" do
-    ruby = File.read(File.expand_path("../lib/instant_record/native/screen.rb", __dir__))
+    screen_files = [
+      File.expand_path("../lib/instant_record/native/screen.rb", __dir__),
+      *Dir[File.expand_path("../lib/instant_record/native/screen/*.rb", __dir__)].sort
+    ]
+    ruby = screen_files.sum("") { |file| File.read(file) }
     swift = Dir[File.expand_path("../native/ios/InstantRecordNative/Sources/InstantRecordNative/*.swift", __dir__)].sum("") { |file| File.read(file) }
     kinds = ruby.scan(/(?:add|control)\("([a-z-]+)"/).flatten.uniq
     assert_operator kinds.size, :>, 70

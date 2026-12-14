@@ -310,6 +310,9 @@ class GemVendorTest < ActiveSupport::TestCase
     GemVendor::COPY.each do |rel|
       assert_includes GemVendor::COPY_DIRS, File.dirname(rel)
     end
+    Dir.glob("lib/instant_record/native/screen/*.rb", base: GEM_ROOT).sort.each do |rel|
+      assert_includes GemVendor::COPY, rel
+    end
 
     excluded_by_prefix = GemVendor.const_get(:EXCLUDED_DIRS_BY_PREFIX)
     reconstructed = excluded_by_prefix.flat_map do |parent, dirs|
