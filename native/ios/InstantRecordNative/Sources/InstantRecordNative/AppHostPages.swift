@@ -4,9 +4,11 @@ import os
 extension AppHost {
     // On the engine's thread.
     func lent(to client: DatabaseLender.ClientHandle?) {
+        let epoch = currentSyncEpoch()
         draw()
         widgetsChanged()
         DispatchQueue.main.async {
+            guard self.isCurrentSyncEpoch(epoch) else { return }
             self.shared?(client?.resolve())
             self.schedule.request()
         }
@@ -76,12 +78,13 @@ extension AppHost {
     /// known: another account's is not written to.
     func page(_ request: String, of database: String? = nil) async -> HTTPText.Reply? {
         let reading = request.hasPrefix("GET ") || request.hasPrefix("HEAD ")
-        let outcome: (text: String?, trouble: String??, shouldSync: Bool) = await onThread {
+        let outcome: (text: String?, trouble: String??, shouldSync: Bool, epoch: UInt64) = await onThread {
+            let epoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
                 self.report(message)
-                return (nil, nil, false)
+                return (nil, nil, false, epoch)
             }
-            if self.left(database) { return (nil, nil, false) }
+            if self.left(database) { return (nil, nil, false, epoch) }
             let text = self.engine.call("request", request)
             if text == nil { self.report() } else if !reading { self.draw() }
             #if DEBUG
@@ -93,13 +96,22 @@ extension AppHost {
                 let page = String(request.prefix { !$0.isNewline })
                 if WriteForm.shown(in: text) { self.pagesUnsettled[page] = 5 } else { self.pagesUnsettled[page] = nil }
             }
-            return (text, trouble, !reading)
+            return (text, trouble, !reading, epoch)
         }
         #if DEBUG
-        if let trouble = outcome.trouble { await MainActor.run { pageTrouble = trouble } }
+        let trouble = outcome.trouble
+        #else
+        let trouble: String?? = nil
         #endif
-        // What a form wrote goes to the server soon after, as a tap's does.
-        if outcome.shouldSync { await MainActor.run { schedule.request() } }
+        if trouble != nil || outcome.shouldSync {
+            await MainActor.run {
+                guard self.isCurrentSyncEpoch(outcome.epoch) else { return }
+                #if DEBUG
+                if let trouble { self.pageTrouble = trouble }
+                #endif
+                if outcome.shouldSync { self.schedule.request() }
+            }
+        }
         return outcome.text.flatMap(HTTPText.reply)
     }
 
@@ -108,13 +120,17 @@ extension AppHost {
         // What a release's pages show of writes is not known here.
         guard !pagesUnsettled.isEmpty || lender.database != nil else { return }
         pagesUnsettled = pagesUnsettled.compactMapValues { $0 > 1 ? $0 - 1 : nil }
-        DispatchQueue.main.async { self.changed?() }
+        let epoch = currentSyncEpoch()
+        DispatchQueue.main.async {
+            guard self.isCurrentSyncEpoch(epoch) else { return }
+            self.changed?()
+        }
     }
 
     // Whether `database`, when it is given, is not the one now open.
     // Engine's thread.
     func left(_ database: String?) -> Bool {
-        guard let database, let open = databaseState.store else { return false }
-        return open.database != database
+        guard let database else { return false }
+        return databaseState.store?.database != database
     }
 }

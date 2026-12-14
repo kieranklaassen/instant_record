@@ -15,6 +15,7 @@ extension AppHost {
         let fieldValues = typedValues(on: route)
         let mergedValues = locals.values(route).merging(fieldValues) { _, typed in typed }.merging(values) { _, explicit in explicit }
         thread.run {
+            let epoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
                 self.report(message)
                 return
@@ -24,19 +25,29 @@ extension AppHost {
             self.draw()
             // What was typed is forgotten once it has been handed over, unless
             // more was typed since.
-            if performed, !fieldValues.isEmpty {
-                DispatchQueue.main.async { if self.typed[route] == fieldValues { self.typed[route] = nil } }
+            let clearTyped = performed && !fieldValues.isEmpty
+            DispatchQueue.main.async {
+                guard self.isCurrentSyncEpoch(epoch) else { return }
+                if clearTyped, self.typed[route] == fieldValues { self.typed[route] = nil }
+                self.schedule.request()
             }
-            DispatchQueue.main.async { self.schedule.request() }
         }
     }
 
     // A tap on something the device does. The screen hears how it went under
     // the same action: what came of it in `values`, or an "error" there.
     private func performNative(_ action: String, args: [String: String], on route: Route) {
+        _ = performNativeTask(action, args: args, on: route)
+    }
+
+    @discardableResult
+    func performNativeTask(_ action: String, args: [String: String] = [:], on route: Route) -> Task<Void, Never> {
         Task { @MainActor in
-            let before = await withCheckedContinuation { done in self.thread.run { done.resume(returning: self.databaseState) } }
-            if case .unavailable(let message) = before {
+            let before: (state: DatabaseState, storeEpoch: UInt64) = await withCheckedContinuation { done in
+                self.thread.run { done.resume(returning: (self.databaseState, self.currentStoreEpoch())) }
+            }
+            if case .unavailable(let message) = before.state {
+                guard self.isCurrentStoreEpoch(before.storeEpoch) else { return }
                 self.say(message)
                 return
             }
@@ -51,7 +62,9 @@ extension AppHost {
             let acted = await withCheckedContinuation { done in
                 self.thread.run {
                     // Another account was opened while the person was asked.
-                    guard self.databaseState == before else { return done.resume(returning: false) }
+                    guard self.databaseState == before.state, self.isCurrentStoreEpoch(before.storeEpoch) else {
+                        return done.resume(returning: false)
+                    }
                     if case .unavailable(let message) = self.databaseState {
                         self.report(message)
                         return done.resume(returning: false)
@@ -61,7 +74,7 @@ extension AppHost {
                     done.resume(returning: true)
                 }
             }
-            if acted { self.schedule.request() }
+            if acted, self.isCurrentStoreEpoch(before.storeEpoch) { self.schedule.request() }
         }
     }
 
@@ -99,10 +112,11 @@ extension AppHost {
     public func changeWrite(_ action: WriteAction, type: String, id: String, mutation: String = "", overrides: [String: String] = [:], done: ((String?) -> Void)? = nil) {
         let onDone = done.map(MainThreadBox.init)
         thread.run {
+            let epoch = self.currentSyncEpoch()
             let available = self.databaseState.unavailableMessage == nil
             let problem = self.change(action, type: type, id: id, mutation: mutation, overrides: overrides)
             DispatchQueue.main.async {
-                if available && action.sends { self.schedule.request() }
+                if available && action.sends && self.isCurrentSyncEpoch(epoch) { self.schedule.request() }
                 onDone?.takeOnMain()?(problem)
             }
         }
@@ -110,16 +124,22 @@ extension AppHost {
 
     /// The same from a page's form. Answers what was wrong, or nil.
     func take(_ form: WriteForm, of database: String? = nil) async -> String? {
-        let outcome: (problem: String?, shouldSync: Bool) = await onThread {
+        let outcome: (problem: String?, shouldSync: Bool, epoch: UInt64) = await onThread {
+            let epoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
                 self.report(message)
-                return (message, false)
+                return (message, false, epoch)
             }
-            if self.left(database) { return ("Another account was opened.", false) }
+            if self.left(database) { return ("Another account was opened.", false, epoch) }
             let problem = self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides)
-            return (problem, form.action.sends)
+            return (problem, form.action.sends, epoch)
         }
-        if outcome.shouldSync { await MainActor.run { schedule.request() } }
+        if outcome.shouldSync {
+            await MainActor.run {
+                guard self.isCurrentSyncEpoch(outcome.epoch) else { return }
+                schedule.request()
+            }
+        }
         return outcome.problem
     }
 
@@ -130,6 +150,7 @@ extension AppHost {
             report(message)
             return message
         }
+        let epoch = currentSyncEpoch()
         let payload: [String: Any] = ["action": "write_" + action.rawValue, "type": type, "id": id, "mutation_id": mutation, "overrides": overrides]
         let input = Self.json(payload)
         guard let raw = engine.call("notices", input) else {
@@ -139,6 +160,7 @@ extension AppHost {
         let response = Self.notices(raw)
         let problem = response?.ok == false ? response?.error ?? "The write could not be changed." : nil
         DispatchQueue.main.async {
+            guard self.isCurrentSyncEpoch(epoch) else { return }
             if let list = response?.notices { self.notices = list }
             if let problem { self.say(problem) }
         }
@@ -150,6 +172,7 @@ extension AppHost {
         let payload: [String: Any] = ["action": action, "id": id, "overrides": overrides]
         let input = Self.json(payload)
         thread.run {
+            let epoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
                 self.report(message)
                 return
@@ -160,27 +183,36 @@ extension AppHost {
             }
             if let response = Self.notices(raw) {
                 DispatchQueue.main.async {
+                    guard self.isCurrentSyncEpoch(epoch) else { return }
                     if let list = response.notices { self.notices = list }
                     if !response.ok, let message = response.error { self.say(message) }
                 }
             }
             self.draw()
             if action == "retry" || action == "fork" {
-                DispatchQueue.main.async { self.schedule.request() }
+                DispatchQueue.main.async {
+                    guard self.isCurrentSyncEpoch(epoch) else { return }
+                    self.schedule.request()
+                }
             }
         }
     }
 
-    func loadNoticesIfNeeded(from position: [String: String]) {
+    func readNotices(from position: [String: String]) -> [SyncNotice]? {
         let count = Int(position["notices"] ?? "") ?? 0
-        guard count > 0 else {
-            DispatchQueue.main.async { self.notices = [] }
-            return
-        }
+        guard count > 0 else { return [] }
         guard let raw = engine.call("notices", "{\"action\":\"list\"}"),
-              let response = Self.notices(raw),
-              let list = response.notices else { return }
-        DispatchQueue.main.async { self.notices = list }
+              let response = Self.notices(raw) else { return nil }
+        return response.notices
+    }
+
+    func loadNoticesIfNeeded(from position: [String: String]) {
+        let epoch = currentSyncEpoch()
+        guard let list = readNotices(from: position) else { return }
+        DispatchQueue.main.async {
+            guard self.isCurrentSyncEpoch(epoch) else { return }
+            self.notices = list
+        }
     }
 
     // Whether the last call says records changed. The notices that came
@@ -192,7 +224,9 @@ extension AppHost {
     }
 
     private func mergeNotices(_ incoming: [SyncNotice]) {
+        let epoch = currentSyncEpoch()
         DispatchQueue.main.async {
+            guard self.isCurrentSyncEpoch(epoch) else { return }
             var merged = incoming
             let incomingIds = Set(incoming.map(\.id))
             for existing in self.notices where !incomingIds.contains(existing.id) {

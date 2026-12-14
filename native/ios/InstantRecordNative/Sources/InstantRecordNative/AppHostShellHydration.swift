@@ -90,7 +90,10 @@ extension AppHost {
                     self.clearRetainedStagedShell()
                     self.draw()
                     self.widgetsChanged()
-                    DispatchQueue.main.async { self.replaced?() }
+                    DispatchQueue.main.async {
+                        guard self.isCurrentSyncEpoch(syncEpoch) else { return }
+                        self.replaced?()
+                    }
                     // Hydrated and drawn; schedule an immediate catch-up pass from the shell's cursor.
                     then(Outcome(ok: true, pending: self.pending(), outdated: true, nextRelease: self.nextRelease()))
                 case .rolledBack:
@@ -200,6 +203,7 @@ extension AppHost {
         }
         retainedStagedShell = staged
         databaseState = .unavailable(message)
+        advanceStoreEpoch()
         report(message)
         DispatchQueue.main.async { self.stream.stop() }
         then(Outcome(ok: true, error: message))

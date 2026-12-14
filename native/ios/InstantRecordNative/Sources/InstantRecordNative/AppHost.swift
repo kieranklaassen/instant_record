@@ -28,13 +28,24 @@ import os
 ///   (generation and store-epoch fence synchronizing `paging` / `loadMore`
 ///   across store switches and `askerChanged()`), `syncEpoch` (monotonic fence
 ///   incremented on `thread` whenever the active store changes and on main in
-///   `askerChanged()`, so stale sync passes, shell hydrations, and SSE stream
-///   deliveries are ignored), and `replaceGeneration` (monotonic fence
-///   incremented on main in `start()` and `replace(with:)` so superseded
-///   `replace(with:)` switches and delayed `leaveWithin` flush callbacks become
-///   no-ops on `thread` before opening a stale database). Lock ordering is
-///   strictly `AppHost.lock` -> `LocalState.lock` / `LocalState.Box.lock`,
-///   never inverted.
+///   `askerChanged()`, so stale sync passes, shell hydrations, SSE stream
+///   deliveries, and main-thread `draw`/`report`/`notices`/`typed`-clear/
+///   `changed?()`/`schedule.request()` publications are ignored), `storeEpoch`
+///   (monotonic store-transition fence incremented on `thread` whenever
+///   `databaseState` changes store or enters/leaves `.closed`/`.unavailable`
+///   without advancing in `askerChanged()`, so `performNative` drops stale
+///   results across A->B->A store switches while preserving session-sign-in
+///   capabilities that call `askerChanged()` on the same store),
+///   `replaceGeneration` (monotonic fence incremented on main in `start()` and
+///   `replace(with:)` so superseded `replace(with:)` switches and delayed
+///   `leaveWithin` flush callbacks become no-ops on `thread` before opening a
+///   stale database), and `storePublicationFence` (engine-thread committed
+///   publication fence so superseded `start()` and `arrive(at:)` main-thread
+///   completions do not clobber the active store while preserving consistency
+///   when a subsequent `replace(with:)` fails `engine.open` and carrying
+///   forward unapplied store-switch metadata). Lock ordering is strictly
+///   `AppHost.lock` -> `LocalState.lock` / `LocalState.Box.lock`, never
+///   inverted.
 /// - Engine-thread-only (`thread`, plus `deinit` for `retainedStagedShell`):
 ///   `databaseState`, `retainedStagedShell`, `prepared`, `unanswered`,
 ///   `widgetsDue`, `widgetsRetryNeeded`, `pagesUnsettled`.
@@ -145,7 +156,9 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     var typedState = TypedState()
     var pagingFence = PagingFence()
     var syncEpoch: UInt64 = 0
+    var storeEpoch: UInt64 = 0
     var replaceGeneration: UInt64 = 0
+    var storePublicationFence = StorePublicationFence()
     // Main-thread-only flag set while flushing a versioned off-main delta to `typed`.
     var flushingTypedToMain = false
     var schedule: SyncSchedule!
@@ -269,46 +282,46 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             let previousState = self.databaseState
             let booted = self.engine.boot(database: store.database)
             let pagingStoreEpoch: UInt64?
+            let bootError: String?
             if booted {
                 self.databaseState = .open(store)
                 self.clearRetainedStagedShell()
                 if previousState != .open(store) {
-                    self.advanceSyncEpoch()
+                    self.advanceStoreTransitionEpochs()
                 }
                 if let previous = previousState.store, previous != store {
                     pagingStoreEpoch = self.advancePagingStoreEpoch()
                 } else {
                     pagingStoreEpoch = nil
                 }
+                bootError = nil
             } else {
                 if previousState != .closed {
-                    self.advanceSyncEpoch()
+                    self.advanceStoreTransitionEpochs()
                 }
                 self.databaseState = .closed
                 pagingStoreEpoch = nil
-                self.report()
+                bootError = self.engine.error()
             }
             let (pos, first) = self.opened()
             let pending = Int(pos["pending"] ?? "") ?? 0
+            let notices = self.readNotices(from: pos)
             let storeOpened = booted && previousState != .open(store)
             let recovered = booted && previousState.unavailableMessage != nil
+            let publication = self.commitStorePublication(
+                another: false,
+                recovered: recovered,
+                clearRecovered: !booted,
+                storeReset: storeOpened,
+                pagingStoreEpoch: pagingStoreEpoch
+            )
             DispatchQueue.main.async {
-                if let pagingStoreEpoch {
-                    self.finishPagingStoreSwitchOnMain(to: pagingStoreEpoch)
-                }
-                if storeOpened {
-                    self.status.pending = pending
-                    self.status.offline = false
-                    self.status.syncError = ""
-                    if recovered {
-                        self.status.error = ""
-                        self.undrawn = false
-                    }
-                    self.schedule.resetBackoff()
-                }
+                guard let applied = self.consumeStorePublication(publication) else { return }
+                self.applyStoreSwitchOnMain(applied, pending: pending)
+                if let notices { self.notices = notices }
                 self.fetchingFirst = first
             }
-            self.loadNoticesIfNeeded(from: pos)
+            if let bootError { self.report(bootError) }
             self.draw()
             self.widgetsChanged()
         }
@@ -401,7 +414,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
                 self.databaseState = .open(next)
                 self.clearRetainedStagedShell()
                 if storeChanged {
-                    self.advanceSyncEpoch()
+                    self.advanceStoreTransitionEpochs()
                 }
                 let pagingStoreEpoch = storeChanged ? self.advancePagingStoreEpoch() : nil
                 return self.arrive(at: route, another: another, recovered: recovered, pagingStoreEpoch: pagingStoreEpoch)
@@ -419,7 +432,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
                     let recovered = self.databaseState.unavailableMessage != nil
                     self.databaseState = .open(next)
                     self.clearRetainedStagedShell()
-                    self.advanceSyncEpoch()
+                    self.advanceStoreTransitionEpochs()
                     let pagingStoreEpoch = self.advancePagingStoreEpoch()
                     self.arrive(at: route, another: true, recovered: recovered, pagingStoreEpoch: pagingStoreEpoch)
                 } else if let unavailable = self.databaseState.unavailableMessage {
@@ -551,13 +564,17 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         let args = linked == route ? ["from": "link"] : [:]
         linked = nil
         thread.run {
+            let epoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
                 self.report(message)
                 return
             }
             self.act("open", args, [:], on: route)
             // Opening may write, as marking a message read does.
-            DispatchQueue.main.async { self.schedule.request() }
+            DispatchQueue.main.async {
+                guard self.isCurrentSyncEpoch(epoch) else { return }
+                self.schedule.request()
+            }
         }
     }
 
@@ -592,7 +609,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         let drawn = engine.call("render", route.input()).flatMap { try? Node(json: $0) }
         let (pos, first) = opened()
         let pending = Int(pos["pending"] ?? "") ?? 0
-        loadNoticesIfNeeded(from: pos)
+        let notices = readNotices(from: pos)
         if another {
             pagesUnsettled = [:]
             // What another account's widgets showed goes at once.
@@ -604,24 +621,21 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
             }
             widgetsChanged()
         }
+        let publication = commitStorePublication(
+            another: another,
+            recovered: recovered,
+            storeReset: pagingStoreEpoch != nil,
+            pagingStoreEpoch: pagingStoreEpoch
+        )
         DispatchQueue.main.async {
-            if let pagingStoreEpoch {
-                self.finishPagingStoreSwitchOnMain(to: pagingStoreEpoch)
-                self.status.pending = pending
-                self.status.offline = false
-                self.status.syncError = ""
-                self.schedule.resetBackoff()
-            }
-            let fresh = another || self.root != route
-            if recovered {
-                self.status.error = ""
-                self.status.syncError = ""
-                self.undrawn = false
-            }
+            guard let applied = self.consumeStorePublication(publication) else { return }
+            self.applyStoreSwitchOnMain(applied, pending: pending)
+            if let notices { self.notices = notices }
+            let fresh = applied.another || self.root != route
             self.root = route
             self.switched?()
             // Also when its first screen could not be drawn.
-            if another {
+            if applied.another {
                 self.typed = [:]
                 self.locals.forget(except: [])
             }
@@ -638,6 +652,23 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         }
     }
 
+    private func applyStoreSwitchOnMain(_ applied: StorePublication, pending: Int) {
+        if let pagingStoreEpoch = applied.pagingStoreEpoch {
+            finishPagingStoreSwitchOnMain(to: pagingStoreEpoch)
+        }
+        if applied.storeReset {
+            status.pending = pending
+            status.offline = false
+            status.syncError = ""
+            schedule.resetBackoff()
+        }
+        if applied.recovered {
+            status.error = ""
+            status.syncError = ""
+            undrawn = false
+        }
+    }
+
     // MARK: - Error Reporting & Development
 
     func report() {
@@ -645,7 +676,11 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     }
 
     func report(_ message: String) {
-        DispatchQueue.main.async { self.say(message) }
+        let epoch = currentSyncEpoch()
+        DispatchQueue.main.async {
+            guard self.isCurrentSyncEpoch(epoch) else { return }
+            self.say(message)
+        }
     }
 
     // On the main thread. It stays until it is dismissed.

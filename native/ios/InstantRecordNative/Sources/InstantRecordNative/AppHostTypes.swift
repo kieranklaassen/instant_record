@@ -99,6 +99,21 @@ extension AppHost {
         let token: PagingToken
     }
 
+    struct StorePublicationFence {
+        var generation: UInt64 = 0
+        var unappliedAnother = false
+        var unappliedRecovered = false
+        var unappliedStoreReset = false
+        var unappliedPagingStoreEpoch: UInt64?
+    }
+
+    struct StorePublication: Sendable {
+        let another: Bool
+        let recovered: Bool
+        let storeReset: Bool
+        let pagingStoreEpoch: UInt64?
+    }
+
     struct TypedState {
         var snapshot: [Route: [String: String]] = [:]
         var epoch: UInt64 = 0
