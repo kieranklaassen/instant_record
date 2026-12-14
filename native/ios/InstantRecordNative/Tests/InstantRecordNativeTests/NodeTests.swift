@@ -491,7 +491,7 @@ final class NodeTests: XCTestCase {
 
     @MainActor
     func testFieldMoreAndBottomBarReactToAppHostChangesWithoutNodeViewObservation() throws {
-        var failHistory = false
+        let failHistory = Flag()
         var bottomDraws = 0
         var views = Screens()
         views.register("BottomProbe") { _, _ -> Text in
@@ -500,7 +500,7 @@ final class NodeTests: XCTestCase {
         }
         let host = AppHost(engine: FakeEngine(), root: Route("mailbox", ["member": "maya"]), views: views,
                            store: { _ in AppHost.Store(database: "test-reactive.sqlite3", endpoint: "http://example.test") },
-                           exchange: { request in request.contains("/records?") && failHistory ? Transport.offline : "200\n{}" },
+                           exchange: { request in request.contains("/records?") && failHistory.on ? Transport.offline : "200\n{}" },
                            clock: ManualClock(), reachability: ManualReachability())
         host.start()
         host.settle()
@@ -529,9 +529,11 @@ final class NodeTests: XCTestCase {
         moreHosting.frame = NSRect(x: 0, y: 0, width: 320, height: 60)
         moreWindow.contentView = moreHosting
         pump(moreHosting)
+        host.settle()
+        XCTAssertNil(host.paging["older:inbox"])
         let loadingSize = moreHosting.fittingSize
 
-        failHistory = true
+        failHistory.on = true
         host.loadMore("older:inbox", query: "before_id=r3")
         host.settle()
         XCTAssertEqual(host.paging["older:inbox"], .failed)
