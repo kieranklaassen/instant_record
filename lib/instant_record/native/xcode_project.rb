@@ -29,7 +29,9 @@ module InstantRecord
     #
     # Font files (.ttf, .otf) in `<name>/` are the app's resources: the
     # renderer registers them when it starts, and a Theme names them. So is a
-    # folder of one language, `nl.lproj`, with a Localizable.strings.
+    # folder of one language, `nl.lproj`, with a Localizable.strings. The
+    # language an app falls back on is the CFBundleDevelopmentRegion of its
+    # Info.plist, or English.
     #
     # `widgets` names a WidgetKit extension the app carries, "ShopWidgets",
     # whose files are in a folder of that name: Swift, Info.plist and
@@ -82,6 +84,15 @@ module InstantRecord
       def sources = swift_files(@name)
       def fonts = files(@name, ".ttf", ".otf")
       def languages = folders(@name, ".lproj")
+
+      # Xcode writes the project's over the one in Info.plist, so it is taken
+      # from there.
+      def development_region
+        info = @folder.join(@name, "Info.plist")
+        named = info.read(encoding: "UTF-8")[%r{<key>CFBundleDevelopmentRegion</key>\s*<string>([\w-]+)</string>}, 1] if info.file?
+        named || "en"
+      end
+
       def ui_tests = swift_files("#{@name}UITests")
 
       def widget_sources = @widgets ? swift_files(@widgets) : []
@@ -516,6 +527,7 @@ module InstantRecord
       end
 
       def project_object(targets)
+        regions = %w[en Base] | [development_region] | languages.map { |folder| File.basename(folder, ".lproj") }
         package_refs = numbered(package_paths) { |path, n| entry(id(:package, n), %(XCLocalSwiftPackageReference "#{path}")) }
         pbx_object(<<~PBX)
           #{id(:project)} /* Project object */ = {
@@ -526,11 +538,10 @@ module InstantRecord
           	};
           	buildConfigurationList = #{id(:project_configurations)} /* Build configuration list for PBXProject "#{pbx_comment(@name)}" */;
           	compatibilityVersion = "Xcode 15.0";
-          	developmentRegion = en;
+          	developmentRegion = #{pbx_string(development_region)};
           	hasScannedForEncodings = 0;
           	knownRegions = (
-          		en,
-          		Base,
+          #{regions.map { |region| "\t\t#{pbx_string(region)}," }.join("\n")}
           	);
           	mainGroup = #{id(:root_group)};
           	packageReferences = (

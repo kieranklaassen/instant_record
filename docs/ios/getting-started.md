@@ -64,7 +64,7 @@ The gem says a few things itself: that there is no network, how many changes wai
 "Could not sync: %@ answered %lld" = "Bijwerken lukt nu niet.";
 ```
 
-The app's Info.plist names the language too, in `CFBundleLocalizations`, or iOS keeps to English.
+The app's Info.plist names the language too, in `CFBundleLocalizations`, or iOS keeps to English. An app that speaks one language, whatever the phone is set to, names it there as `CFBundleDevelopmentRegion` as well. The project takes it from there, for Xcode writes the project's own over it.
 
 ## While developing
 
