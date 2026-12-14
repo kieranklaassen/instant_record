@@ -387,6 +387,89 @@ final class NodeTests: XCTestCase {
         }
     }
 
+    func testGeneralizedPropsCacheDuplicateKeysAndParamsArgsInterningEdgeCases() throws {
+        // Long (>512 byte) props value exercises the uncached overflow fallback cleanly.
+        let longPropValue = String(repeating: "abcdef0123456789", count: 35)
+        let rows = (0..<16).map { n -> String in
+            let dupProps = n.isMultiple(of: 2)
+                ? #"{"style":"headline","style":"caption","lines":"1"}"#
+                : #"{"style":"caption","style":"headline","lines":"1"}"#
+            let braceAndEscapeProps = #"{"label":"brace } inside \"quoted\" \\","tone":"accent","utf8":"café ☕ 😀"}"#
+            return """
+            {"kind":"row","id":"r\(n)","text":"","action":"archive","params":{"member":"maya","inbox":"support","thread":"r\(n)","member":"ignored"},"args":{"id":"r\(n)","id":"ignored","\\u0069\\u0064":"escaped-dup","caf\\u00e9":"☕"},"props":{"link":"thread","role":"destructive","image":"archive"},"children":[\
+            {"kind":"text","id":"","text":"Person \(n)","action":"","params":{},"args":{},"props":\(dupProps),"children":[]},\
+            {"kind":"text","id":"","text":"Preview \(n) with 0123456789abcdef boundary","action":"","params":{},"args":{},"props":\(braceAndEscapeProps),"children":[]},\
+            {"kind":"text","id":"","text":"Spaces","action":"","params":{},"args":{},"props":{ },"children":[]},\
+            {"kind":"text","id":"","text":"Overflow","action":"","params":{},"args":{},"props":{"long":"\(longPropValue)"},"children":[]},\
+            {"kind":"swipe","id":"","text":"Archive","action":"archive","params":{},"args":{"id":"r\(n)"},"props":{"style":"subheadline","tone":"secondary","lines":"2"},"children":[]}]}
+            """
+        }
+        // Also test non-canonical key order (exercising parseRemainingNodeFields + parseCachedPropsDict with whitespace).
+        let nonCanonical = """
+        {"children":[],"props": { "style": "headline", "lines": "1" },"args":{"id":"nc1","id":"nc2"},"params":{"member":"maya","member":"other"},"action":"archive","text":"NonCanonical","id":"nc","kind":"swift"}
+        """
+        let payload = "{\"kind\":\"stack\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(rows.joined(separator: ",")),\(nonCanonical)]}"
+        XCTAssertGreaterThan(payload.utf8.count, 4096)
+
+        let fast = try Node(json: payload)
+        let standard = try JSONDecoder().decode(Node.self, from: Data(payload.utf8))
+        XCTAssertEqual(fast, standard)
+        XCTAssertEqual(fast.children[0].params["member"], "maya")
+        XCTAssertEqual(fast.children[0].args["id"], "r0")
+        XCTAssertEqual(fast.children[0].args["café"], "☕")
+        XCTAssertEqual(fast.children[0].children[0].prop("style"), "headline")
+        XCTAssertEqual(fast.children[1].children[0].prop("style"), "caption")
+        XCTAssertEqual(fast.children[0].children[1].prop("label"), #"brace } inside "quoted" \"#)
+        XCTAssertEqual(fast.children[0].children[1].prop("utf8"), "café ☕ 😀")
+        XCTAssertEqual(fast.children[0].children[2].props, [:])
+        XCTAssertEqual(fast.children[0].children[3].prop("long"), longPropValue)
+        XCTAssertEqual(fast.children.last?.kind, "swift")
+        XCTAssertEqual(fast.children.last?.props, ["style": "headline", "lines": "1"])
+        XCTAssertEqual(fast.children.last?.params, ["member": "maya"])
+        XCTAssertEqual(fast.children.last?.args, ["id": "nc1"])
+
+        // SWAR 8-byte boundary coverage for ASCII strings, raw DEL (0x7F), escapes, and UTF-8 at every alignment 0..<18.
+        for length in 0..<18 {
+            let body = String(repeating: "a", count: length)
+            let sample = #"{"kind":"text","id":"b\#(length)","text":"\#(body)"# + "\u{7F}" + #"\#(body)é","action":"act\#(length)","params":{"k\#(length)":"v\#(length)"},"args":{},"props":{"p":"\#(body)"},"children":[]}"#
+            XCTAssertEqual(try Node(json: sample), try JSONDecoder().decode(Node.self, from: Data(sample.utf8)))
+        }
+
+        // Warm generalized propsCache with valid multi-key dicts, then ensure malformed props never hit or poison it.
+        let warmNode = #"{"kind":"text","id":"warm","text":"Padding text so payload length exceeds 256 bytes and activates generalized propsCache","action":"archive","params":{"member":"maya"},"args":{"id":"warm"},"props":{"style":"headline","lines":"1"},"children":[]}"#
+        // Strict RFC 8259 trailing comma in props must be rejected by NodeParser even when propsCache is warm.
+        let trailingCommaProps = Data("{\"kind\":\"stack\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(warmNode),{\"kind\":\"text\",\"id\":\"bad\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{\"style\":\"headline\",\"lines\":\"1\",},\"children\":[]}]}".utf8)
+        XCTAssertThrowsError(try Node(jsonData: trailingCommaProps), "Generalized propsCache must reject trailing comma")
+
+        let malformedPropsPayloads: [(String, [UInt8])] = [
+            ("non-string value", Array(#"{"style":"headline","lines":1}"#.utf8)),
+            ("nested object", Array(#"{"style":{"nested":"1"}}"#.utf8)),
+            ("unclosed escaped quote", Array(#"{"style":"headline\"}"#.utf8)),
+            ("bad escape in multi-key props", Array(#"{"style":"head\xline","lines":"1"}"#.utf8)),
+            ("lone surrogate in multi-key props", Array(#"{"style":"headline","lines":"\uD800"}"#.utf8)),
+            ("raw NUL control byte at offset 0", Array(#"{"style":""#.utf8) + [0x00] + Array(#"headline","lines":"1"}"#.utf8)),
+            ("raw 0x1F control byte at SWAR boundary", Array(#"{"style":"0123456"#.utf8) + [0x1F] + Array(#"","lines":"1"}"#.utf8)),
+            ("invalid UTF-8 0xFF in props", Array(#"{"style":"head"#.utf8) + [0xFF] + Array(#"line","lines":"1"}"#.utf8)),
+            ("overlong UTF-8 in props key", Array(#"{"#.utf8) + [0x22, 0xC0, 0xAF, 0x22] + Array(#":"1"}"#.utf8)),
+        ]
+        for (label, rawProps) in malformedPropsPayloads {
+            let payloadData = Data("{\"kind\":\"stack\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(warmNode),{\"kind\":\"text\",\"id\":\"bad\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":".utf8)
+                + Data(rawProps)
+                + Data(",\"children\":[]}]}".utf8)
+            XCTAssertThrowsError(try Node(jsonData: payloadData), "Generalized propsCache must reject \(label)")
+            XCTAssertThrowsError(try JSONDecoder().decode(Node.self, from: payloadData), "JSONDecoder must reject \(label)")
+        }
+
+        // Control bytes at every byte offset 0..<16 inside a long ASCII text string must be rejected by SWAR scan.
+        for pos in 0..<16 {
+            var bytes = Array("0123456789abcdef0123456789".utf8)
+            bytes[pos] = 0x1F
+            let data = Data(#"{"kind":"text","id":"","text":""#.utf8) + Data(bytes) + Data(#"","action":"","params":{},"args":{},"props":{},"children":[]}"#.utf8)
+            XCTAssertThrowsError(try Node(jsonData: data), "SWAR scan must reject control byte at offset \(pos)")
+            XCTAssertThrowsError(try JSONDecoder().decode(Node.self, from: data))
+        }
+    }
+
     #if os(macOS)
     @MainActor
     private func allSubviews(of view: NSView) -> [NSView] {
