@@ -109,6 +109,18 @@ extension AppHost {
         databaseState == .open(store) && isCurrentSyncEpoch(epoch)
     }
 
+    @discardableResult
+    func advanceReplaceGeneration() -> UInt64 {
+        lock.withLock {
+            replaceGeneration &+= 1
+            return replaceGeneration
+        }
+    }
+
+    func isCurrentReplaceGeneration(_ generation: UInt64) -> Bool {
+        lock.withLock { replaceGeneration == generation }
+    }
+
     // MARK: - Streaming
 
     // Follow the server's events while in front, from the database now open.
@@ -122,23 +134,29 @@ extension AppHost {
         if inFront && engine.syncs && follows { stream.start() }
     }
 
-    // Where the stream client should ask, from the app's present cursor, and
-    // the database that address belongs to.
-    func streamAddress() async -> (address: String, store: Store)? {
+    // Where the stream client should ask, from the app's present cursor, the
+    // database that address belongs to, and the sync epoch fencing it.
+    func streamAddress() async -> (address: String, store: Store, epoch: UInt64)? {
         await onThread {
             guard let store = self.databaseState.store else { return nil }
+            let epoch = self.currentSyncEpoch()
             let position = self.position()
             guard let cursor = position["cursor"], position["bootstrap"] == "ready" else { return nil }
-            return ("\(store.endpoint)/events?after=\(cursor)\(Self.who(position))", store)
+            guard self.isCurrentSync(store: store, epoch: epoch) else { return nil }
+            return ("\(store.endpoint)/events?after=\(cursor)\(Self.who(position))", store, epoch)
         }
     }
 
     // One event from the server, handed to the app. The screens are drawn
-    // again when it says records changed. An event read for a database that
-    // has since been left is not this one's and is dropped.
-    func feed(_ event: String, from store: Store) async {
+    // again when it says records changed. An event read for a database or
+    // sync epoch that has since been superseded is dropped.
+    func feed(_ event: String, from store: Store, epoch: UInt64? = nil) async {
         await onThread {
-            guard self.databaseState == .open(store) else { return }
+            if let epoch {
+                guard self.isCurrentSync(store: store, epoch: epoch) else { return }
+            } else {
+                guard self.databaseState == .open(store) else { return }
+            }
             let heard = self.engine.call("stream", event)
             if heard == nil { self.report() }
             if self.recordsChanged() { self.draw(recordsChanged: true) }
@@ -146,7 +164,12 @@ extension AppHost {
             // went with the rows they were about.
             if heard?.hasSuffix(" bootstrap=needed") == true {
                 self.loadNoticesIfNeeded(from: self.position())
-                DispatchQueue.main.async { self.schedule.request() }
+                DispatchQueue.main.async {
+                    if let epoch {
+                        guard self.isCurrentSyncEpoch(epoch) else { return }
+                    }
+                    self.schedule.request()
+                }
             }
         }
     }
@@ -173,7 +196,7 @@ extension AppHost {
                 // or clobbering UI state, so any queued pass runs once a store opens.
                 return self.ended(Outcome(stale: true), pagingToken: pagingToken, syncEpoch: syncEpoch)
             }
-            self.run(store) { outcome in
+            self.run(store, syncEpoch: syncEpoch) { outcome in
                 self.ended(outcome, pagingToken: pagingToken, syncEpoch: syncEpoch)
                 // A tap between the fetch and the hand-over changed what the
                 // app wanted to send, or the server reset the database, which
@@ -194,9 +217,9 @@ extension AppHost {
     /// fingerprint, try hydrating from a prebuilt SQLite shell via `ir_open`
     /// first, falling back seamlessly to `/bootstrap` on any miss or error.
     /// `then` runs on this thread when the pass has ended.
-    func run(_ store: Store, allowShell: Bool = true, then: @escaping @Sendable (Outcome) -> Void) {
-        let syncEpoch = currentSyncEpoch()
-        guard databaseState == .open(store) else {
+    func run(_ store: Store, allowShell: Bool = true, syncEpoch: UInt64? = nil, then: @escaping @Sendable (Outcome) -> Void) {
+        let syncEpoch = syncEpoch ?? currentSyncEpoch()
+        guard isCurrentSync(store: store, epoch: syncEpoch) else {
             return then(Outcome(stale: true))
         }
         guard let plan = engine.call("sync_plan", "").flatMap(Self.object) else {

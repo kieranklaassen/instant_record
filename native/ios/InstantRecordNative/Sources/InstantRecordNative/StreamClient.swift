@@ -42,25 +42,26 @@ final class StreamClient: @unchecked Sendable {
     }
 
     private let requests: RequestBuilder
-    private let address: @Sendable () async -> (address: String, store: AppHost.Store)?
-    private let feed: @Sendable (String, AppHost.Store) async -> Void
+    private let address: @Sendable () async -> (address: String, store: AppHost.Store, epoch: UInt64)?
+    private let feed: @Sendable (String, AppHost.Store, UInt64) async -> Void
     private let session: URLSession
     private let maxFrameBytes: Int
     private let sleep: @Sendable (UInt64) async throws -> Void
     private let lock = NSLock()
     private var task: Task<Void, Never>?
 
-    /// `address` is where to ask from the app's present cursor and the
-    /// database that address belongs to, or nil while there is nothing to
-    /// follow. `feed` takes one event's text and that same database, so an
-    /// event that arrives after the app has moved to another is not given to it.
+    /// `address` is where to ask from the app's present cursor, the database
+    /// that address belongs to, and the sync epoch fencing it, or nil while
+    /// there is nothing to follow. `feed` takes one event's text, that same
+    /// database, and that sync epoch, so an event that arrives after the app
+    /// has moved to another database or asker is not given to it.
     /// When a custom `session` is supplied (for tests), `StreamClient` owns it
     /// and invalidates it on `deinit`. Non-positive `maxFrameBytes` values fall
     /// back to `defaultMaxFrameBytes`.
     init(
         transport: Transport,
-        address: @escaping @Sendable () async -> (address: String, store: AppHost.Store)?,
-        feed: @escaping @Sendable (String, AppHost.Store) async -> Void,
+        address: @escaping @Sendable () async -> (address: String, store: AppHost.Store, epoch: UInt64)?,
+        feed: @escaping @Sendable (String, AppHost.Store, UInt64) async -> Void,
         session: URLSession? = nil,
         maxFrameBytes: Int = StreamClient.defaultMaxFrameBytes,
         sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
@@ -78,6 +79,29 @@ final class StreamClient: @unchecked Sendable {
             configuration.timeoutIntervalForRequest = 90
             self.session = URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil)
         }
+    }
+
+    convenience init(
+        transport: Transport,
+        address: @escaping @Sendable () async -> (address: String, store: AppHost.Store)?,
+        feed: @escaping @Sendable (String, AppHost.Store) async -> Void,
+        session: URLSession? = nil,
+        maxFrameBytes: Int = StreamClient.defaultMaxFrameBytes,
+        sleep: @escaping @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    ) {
+        self.init(
+            transport: transport,
+            address: {
+                guard let target = await address() else { return nil }
+                return (target.address, target.store, 0)
+            },
+            feed: { event, store, _ in
+                await feed(event, store)
+            },
+            session: session,
+            maxFrameBytes: maxFrameBytes,
+            sleep: sleep
+        )
     }
 
     deinit {
@@ -119,8 +143,8 @@ final class StreamClient: @unchecked Sendable {
 
     private static func follow(
         requests: RequestBuilder,
-        address: @Sendable () async -> (address: String, store: AppHost.Store)?,
-        feed: @Sendable (String, AppHost.Store) async -> Void,
+        address: @Sendable () async -> (address: String, store: AppHost.Store, epoch: UInt64)?,
+        feed: @Sendable (String, AppHost.Store, UInt64) async -> Void,
         session: URLSession,
         maxFrameBytes: Int,
         sleep: @Sendable (UInt64) async throws -> Void
@@ -128,7 +152,7 @@ final class StreamClient: @unchecked Sendable {
         var wait: UInt64 = 5
         while !Task.isCancelled {
             do {
-                guard let (address, store) = await address() else {
+                guard let (address, store, epoch) = await address() else {
                     try await sleep(1_000_000_000)
                     continue
                 }
@@ -148,7 +172,7 @@ final class StreamClient: @unchecked Sendable {
                     if Task.isCancelled { return }
                     if let event = try decoder.append(byte) {
                         wait = 5
-                        await feed(event, store)
+                        await feed(event, store, epoch)
                         if Task.isCancelled { return }
                     }
                 }

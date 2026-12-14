@@ -2549,4 +2549,468 @@ final class AppHostTests: XCTestCase {
         XCTAssertTrue(host.status.offline)
         XCTAssertEqual(5, localClock.planned.last, "store B retry must start at base pace.retry without store A's backoff")
     }
+
+    func testSupersededReplaceWhileLeavingPendingWritesNeverOpensStaleDatabase() {
+        let sales = Route("mailbox", ["member": "maya", "inbox": "sales"])
+        let firstFlushEntered = DispatchSemaphore(value: 0)
+        let releaseFirstFlush = DispatchSemaphore(value: 0)
+        let firstFlushReturned = DispatchSemaphore(value: 0)
+        let flushCount = OSAllocatedUnfairLock(initialState: 0)
+
+        engine.onOpen = { path in
+            if path.contains("billing") {
+                self.engine.rows = ["b1"]
+            } else if path.contains("sales") {
+                self.engine.rows = ["s1"]
+            } else {
+                self.engine.rows = ["m2", "m1"]
+            }
+            return true
+        }
+
+        let host = host(leaveWithin: 0.12, answer: { request in
+            if request.contains("POST /maya-support/mutations") || request.contains("/maya-support/mutations") {
+                let attempt = flushCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    firstFlushEntered.signal()
+                    releaseFirstFlush.wait()
+                    defer { firstFlushReturned.signal() }
+                    return "200\n"
+                }
+            }
+            return "200\n"
+        })
+
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+        engine.calls = []
+        fetched = []
+
+        // Start A -> B while A has a pending write, pausing B's flush in flight.
+        host.replace(with: billing)
+        XCTAssertEqual(firstFlushEntered.wait(timeout: .now() + 2), .success)
+
+        // Before B's flush finishes or leaveWithin fires, supersede with A -> C.
+        host.replace(with: sales)
+        until { host.root == sales && host.screens[sales] != nil }
+
+        // Let B's leaveWithin timer fire, then release B's old flush request.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        releaseFirstFlush.signal()
+        XCTAssertEqual(firstFlushReturned.wait(timeout: .now() + 2), .success)
+        host.settle()
+
+        XCTAssertEqual(sales, host.root)
+        XCTAssertEqual(["s1"], host.screens[sales]?.children.map(\.id))
+        XCTAssertNil(host.screens[billing], "superseded switch must not publish stale store screens")
+        XCTAssertFalse(engine.calls.contains("open /tmp/maya-billing.sqlite3"), "superseded switch must never open stale database")
+        XCTAssertTrue(engine.calls.contains("open /tmp/maya-sales.sqlite3"))
+    }
+
+    func testSupersededReplaceReturningToSameDatabaseIgnoresStaleSwitchAndTimeout() {
+        let flushEntered = DispatchSemaphore(value: 0)
+        let releaseFlush = DispatchSemaphore(value: 0)
+        let flushReturned = DispatchSemaphore(value: 0)
+        let holdFlush = Flag()
+        holdFlush.on = true
+
+        let host = host(leaveWithin: 0.12, answer: { request in
+            if request.contains("/maya-support/mutations"), holdFlush.on {
+                holdFlush.on = false
+                flushEntered.signal()
+                releaseFlush.wait()
+                flushReturned.signal()
+            }
+            return "200\n"
+        })
+
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+        host.typed[mailbox] = ["draft": "keep me"]
+        engine.calls = []
+
+        // Start A -> B while A has a pending write, pausing B's flush in flight.
+        host.replace(with: billing)
+        XCTAssertEqual(flushEntered.wait(timeout: .now() + 2), .success)
+
+        // Immediately switch back to A (fast same-database path).
+        host.replace(with: mailbox)
+        host.thread.wait()
+
+        // Wait past leaveWithin so B's timer fires, then complete B's old flush.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        releaseFlush.signal()
+        XCTAssertEqual(flushReturned.wait(timeout: .now() + 2), .success)
+        host.settle()
+
+        XCTAssertEqual(mailbox, host.root)
+        XCTAssertNotNil(host.screens[mailbox])
+        XCTAssertNil(host.screens[billing])
+        XCTAssertEqual(["draft": "keep me"], host.typed[mailbox], "superseded switch must not wipe typed state after returning to A")
+        XCTAssertFalse(engine.calls.contains("open /tmp/maya-billing.sqlite3"), "superseded switch must never open B after returning to A")
+    }
+
+    func testStartCancelsPendingLeaveWithinReplace() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let flushEntered = DispatchSemaphore(value: 0)
+        let releaseFlush = DispatchSemaphore(value: 0)
+        let flushReturned = DispatchSemaphore(value: 0)
+        let holdFlush = Flag()
+        holdFlush.on = true
+
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            leaveWithin: 0.12,
+            exchange: { request in
+                if request.contains("/maya-support/mutations"), holdFlush.on {
+                    holdFlush.on = false
+                    flushEntered.signal()
+                    releaseFlush.wait()
+                    flushReturned.signal()
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+        localEngine.calls = []
+
+        host.replace(with: billing)
+        XCTAssertEqual(flushEntered.wait(timeout: .now() + 2), .success)
+
+        host.start()
+        host.thread.wait()
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        releaseFlush.signal()
+        XCTAssertEqual(flushReturned.wait(timeout: .now() + 2), .success)
+        host.settle()
+
+        XCTAssertEqual(mailbox, host.root)
+        XCTAssertNil(host.screens[billing])
+        XCTAssertFalse(localEngine.calls.contains("open /tmp/maya-billing.sqlite3"), "start() must cancel pending leaveWithin replace(with:)")
+    }
+
+    func testStartFollowedImmediatelyByReplaceBootsThenOpensTargetStore() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        host.thread.run {
+            entered.signal()
+            release.wait()
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+
+        host.start()
+        host.replace(with: billing)
+        release.signal()
+        host.settle()
+
+        XCTAssertEqual(billing, host.root)
+        XCTAssertEqual(["b1"], host.screens[billing]?.children.map(\.id))
+        XCTAssertEqual(
+            "boot /tmp/maya-support.sqlite3",
+            localEngine.calls.first,
+            "cold-boot start(); replace(with:) must boot the engine first"
+        )
+        XCTAssertTrue(localEngine.calls.contains("open /tmp/maya-billing.sqlite3"))
+    }
+
+    func testReplaceFollowedByFailedReplaceStaysConsistentOnOpenedStore() {
+        let locked = Route("mailbox", ["member": "maya", "inbox": "locked"])
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { request in
+                request.contains("/records?") ? "200\n{\"records\":[\"b-page\"],\"has_more\":false}" : "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        // Open billing on EngineThread and queue its arrive() on main, then immediately
+        // issue a failing replace(with: locked) before main drains.
+        host.replace(with: billing)
+        host.thread.wait()
+        host.replace(with: locked)
+        host.thread.wait()
+        host.settle()
+
+        XCTAssertEqual(billing, host.root, "root must reflect the billing database that remained open")
+        XCTAssertEqual(["b1"], host.screens[billing]?.children.map(\.id))
+        XCTAssertNil(host.screens[locked])
+        XCTAssertEqual("ArgumentError: No screen named nowhere", host.status.error, "failed open must still report its error")
+
+        // Paging fence must match billing's store epoch so loadMore works without split-brain.
+        localEngine.calls = []
+        host.loadMore("older:billing", query: "type=MailEntry&before_id=b1")
+        host.settle()
+        XCTAssertNil(host.paging["older:billing"])
+        XCTAssertEqual(1, localEngine.calls.filter { $0.hasPrefix("history ") }.count)
+    }
+
+    func testAskerChangedFencesInFlightSyncAndShellHydrationWhilePreservingPerformNative() {
+        // Case 1: askerChanged() during an in-flight sync pass on the same Store.
+        do {
+            let localEngine = FakeEngine()
+            localEngine.bootstrapped = false
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let userAEntered = DispatchSemaphore(value: 0)
+            let releaseUserA = DispatchSemaphore(value: 0)
+            let userAReturned = DispatchSemaphore(value: 0)
+            let asker = OSAllocatedUnfairLock(initialState: "alice")
+            let holdAlice = Flag()
+            holdAlice.on = true
+
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/shared-asker.sqlite3", endpoint: self.support) },
+                exchange: { request in
+                    let who = asker.withLock { $0 }
+                    if who == "alice", holdAlice.on, request.contains("/bootstrap") {
+                        holdAlice.on = false
+                        userAEntered.signal()
+                        releaseUserA.wait()
+                        defer { userAReturned.signal() }
+                        return "500\nalice-stale-error"
+                    }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            XCTAssertTrue(host.fetchingFirst)
+            localEngine.calls = []
+
+            localClock.fire()
+            XCTAssertEqual(userAEntered.wait(timeout: .now() + 2), .success)
+
+            // Bob signs in on the same shared Store while Alice's bootstrap is in flight.
+            asker.withLock { $0 = "bob" }
+            host.askerChanged()
+
+            releaseUserA.signal()
+            XCTAssertEqual(userAReturned.wait(timeout: .now() + 2), .success)
+            host.settle()
+
+            XCTAssertFalse(localEngine.calls.contains("sync " + support), "stale asker reply must not be synced into SQLite")
+            XCTAssertTrue(host.fetchingFirst, "stale asker pass must not clear fetchingFirst")
+            XCTAssertEqual(AppHost.Status(), host.status, "stale asker error must not clobber status")
+            XCTAssertTrue(localClock.waiting)
+            XCTAssertEqual(0.3, localClock.planned.last, "stale asker error must not back off SyncSchedule")
+
+            // Bob's subsequent sync pass succeeds cleanly.
+            localClock.fire()
+            host.settle()
+
+            XCTAssertTrue(localEngine.calls.contains("sync " + support))
+            XCTAssertFalse(host.fetchingFirst)
+            XCTAssertEqual(AppHost.Status(), host.status)
+            XCTAssertFalse(localClock.waiting)
+        }
+
+        // Case 2: askerChanged() during an in-flight shell hydration on the same Store.
+        do {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ir-asker-shell-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let dbPath = dir.appendingPathComponent("shared.sqlite3").path
+            let sqliteBytes = Data("SQLite format 3\0alice-shell".utf8)
+
+            let localEngine = FakeEngine()
+            localEngine.bootstrapped = false
+            localEngine.shellFingerprint = "fp-shared"
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let grantEntered = DispatchSemaphore(value: 0)
+            let releaseGrant = DispatchSemaphore(value: 0)
+            let grantReturned = DispatchSemaphore(value: 0)
+            let asker = OSAllocatedUnfairLock(initialState: "alice")
+            let holdGrant = Flag()
+            holdGrant.on = true
+            let downloadedPaths = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: dbPath, endpoint: self.support) },
+                exchange: { request in
+                    if request.contains("/shell?fingerprint=fp-shared") {
+                        let who = asker.withLock { $0 }
+                        if who == "alice", holdGrant.on {
+                            holdGrant.on = false
+                            grantEntered.signal()
+                            releaseGrant.wait()
+                            defer { grantReturned.signal() }
+                            return "200\n{\"path\":\"/shell/file?token=alice\",\"cursor\":10,\"identity\":\"id-alice\"}"
+                        }
+                        return "404\n"
+                    }
+                    return "200\n"
+                },
+                download: { address in
+                    downloadedPaths.withLock { $0.append(address) }
+                    return (200, sqliteBytes)
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            XCTAssertTrue(host.fetchingFirst)
+            localEngine.calls = []
+
+            localClock.fire()
+            XCTAssertEqual(grantEntered.wait(timeout: .now() + 2), .success)
+
+            asker.withLock { $0 = "bob" }
+            host.askerChanged()
+
+            releaseGrant.signal()
+            XCTAssertEqual(grantReturned.wait(timeout: .now() + 2), .success)
+            host.settle()
+
+            XCTAssertFalse(localEngine.calls.contains { $0.contains(".shell.") }, "stale asker shell must never be opened or promoted")
+            XCTAssertTrue(host.fetchingFirst, "stale asker shell hydration must not clear fetchingFirst")
+            let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.filter { $0.contains(".shell.") } ?? []
+            XCTAssertEqual([], leftovers, "rejected stale staged shell must be cleaned up")
+
+            // Bob's pass falls back to /bootstrap and completes cleanly.
+            localClock.fire()
+            host.settle()
+            XCTAssertFalse(host.fetchingFirst)
+            XCTAssertTrue(localEngine.calls.contains("sync " + support))
+        }
+    }
+
+    @MainActor
+    func testAskerChangedInsidePerformNativePreservesCapabilityDelivery() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/shared-native-session.sqlite3", endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("session.sign_in") { _ in
+            host.askerChanged()
+            let refreshTask = Task { @MainActor in await host.refresh() }
+            for _ in 0..<400 where host.refreshing.isEmpty || !localClock.waiting {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            localClock.fire()
+            await refreshTask.value
+            return ["person": "bob"]
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+
+        host.perform("native:session.sign_in", on: mailbox)
+        for _ in 0..<400 where !localEngine.calls.contains(where: { $0.contains("native:session.sign_in") }) {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        host.settle()
+
+        XCTAssertTrue(
+            localEngine.calls.contains("action mailbox inbox=support,member=maya native:session.sign_in  values person=bob")
+                || localEngine.calls.contains("action mailbox inbox=support,member=maya native:session.sign_in values person=bob"),
+            "performNative must still deliver facts after askerChanged() on the same Store; calls: \(localEngine.calls)"
+        )
+    }
+
+    @MainActor
+    func testStaleEpochStreamEventsAreDroppedAfterAskerChangedAndStoreReopen() async {
+        let host = self.host()
+        let first = await host.streamAddress()
+        XCTAssertNotNil(first)
+        guard let first else { return }
+
+        // Advance syncEpoch via askerChanged() on the same Store.
+        host.askerChanged()
+        let second = await host.streamAddress()
+        XCTAssertNotNil(second)
+        guard let second else { return }
+        XCTAssertEqual(first.store, second.store)
+        XCTAssertNotEqual(first.epoch, second.epoch)
+
+        engine.calls = []
+        await host.feed("id: 8\nevent: change\ndata: {\"user\":\"old\"}\n\n", from: first.store, epoch: first.epoch)
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("stream") }, "stale-epoch SSE event after askerChanged() must be dropped")
+
+        await host.feed("id: 9\nevent: change\ndata: {\"user\":\"new\"}\n\n", from: second.store, epoch: second.epoch)
+        XCTAssertEqual(["stream id: 9\nevent: change\ndata: {\"user\":\"new\"}\n\n"], engine.calls.filter { $0.hasPrefix("stream") })
+
+        // Switch away to billing and back to support so the exact same Store is open again at a new epoch.
+        host.replace(with: billing)
+        pass(host)
+        host.replace(with: mailbox)
+        pass(host)
+
+        let third = await host.streamAddress()
+        XCTAssertNotNil(third)
+        guard let third else { return }
+        XCTAssertEqual(first.store, third.store)
+        XCTAssertNotEqual(second.epoch, third.epoch)
+
+        engine.calls = []
+        await host.feed("id: 10\nevent: change\ndata: {\"reopen\":\"stale\"}\n\n", from: second.store, epoch: second.epoch)
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("stream") }, "stale-epoch SSE event after store reopen must be dropped")
+
+        await host.feed("id: 11\nevent: change\ndata: {\"reopen\":\"fresh\"}\n\n", from: third.store, epoch: third.epoch)
+        XCTAssertEqual(["stream id: 11\nevent: change\ndata: {\"reopen\":\"fresh\"}\n\n"], engine.calls.filter { $0.hasPrefix("stream") })
+    }
 }

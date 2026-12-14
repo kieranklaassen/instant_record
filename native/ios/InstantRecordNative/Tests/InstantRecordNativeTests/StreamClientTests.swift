@@ -1145,6 +1145,146 @@ final class StreamClientTests: XCTestCase {
         )
     }
 
+    func testPassesExactSyncEpochCapturedWithEachRequestToFeed() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/epoch.sqlite3", endpoint: "http://\(host)/instant_record")
+        let currentEpoch = Locked<UInt64>(1)
+        let delivered = Locked<[(event: String, store: AppHost.Store, epoch: UInt64)]>([])
+        let done = expectation(description: "two epochs delivered on same store")
+
+        StreamStubURLProtocol.register(id: host) { request, stub in
+            stub.sendResponse(statusCode: 200)
+            if request.url?.query?.contains("epoch=1") == true {
+                // Advance the epoch before the first request's bytes arrive.
+                currentEpoch.withLock { $0 = 2 }
+                stub.send("id: 1\ndata: {\"from\":\"epoch1\"}\n\n")
+            } else {
+                stub.send("id: 2\ndata: {\"from\":\"epoch2\"}\n\n")
+            }
+            stub.finish()
+        }
+
+        let sleepCount = Locked(0)
+        let client = StreamClient(
+            transport: Transport(),
+            address: {
+                let epoch = currentEpoch.current
+                return ("\(store.endpoint)/events?after=0&epoch=\(epoch)", store, epoch)
+            },
+            feed: { event, eventStore, epoch in
+                delivered.withLock { $0.append((event, eventStore, epoch)) }
+            },
+            session: makeSession(),
+            sleep: { _ in
+                let count = sleepCount.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                if count >= 2 {
+                    done.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [done], timeout: 5)
+        client.stop()
+
+        let items = delivered.current
+        XCTAssertEqual(2, items.count)
+        XCTAssertEqual("id: 1\ndata: {\"from\":\"epoch1\"}\n\n", items[0].event)
+        XCTAssertEqual(store, items[0].store)
+        XCTAssertEqual(1, items[0].epoch)
+        XCTAssertEqual("id: 2\ndata: {\"from\":\"epoch2\"}\n\n", items[1].event)
+        XCTAssertEqual(store, items[1].store)
+        XCTAssertEqual(2, items[1].epoch)
+    }
+
+    @MainActor
+    func testStreamClientEpochFencesStaleEventDeliveredToAppHostAfterAskerChanged() async {
+        let hostName = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: hostName) }
+
+        let endpoint = "http://\(hostName)/instant_record"
+        let store = AppHost.Store(database: "/tmp/stream-asker.sqlite3", endpoint: endpoint)
+        let engine = FakeEngine()
+        let clock = ManualClock()
+        let reachability = ManualReachability()
+        let appHost = AppHost(
+            engine: engine,
+            root: Route("mailbox", ["member": "maya", "inbox": "support"]),
+            store: { _ in store },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: clock,
+            reachability: reachability
+        )
+        appHost.start()
+        appHost.settle()
+        clock.fire()
+        appHost.settle()
+        engine.calls = []
+
+        let attempts = Locked(0)
+        let firstConnected = expectation(description: "first stream connected")
+        let firstStub = Locked<StreamStubHandle?>(nil)
+        let done = expectation(description: "second stream finished")
+
+        StreamStubURLProtocol.register(id: hostName) { _, stub in
+            let attempt = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            stub.sendResponse(statusCode: 200)
+            if attempt == 1 {
+                firstStub.withLock { $0 = stub }
+                firstConnected.fulfill()
+            } else {
+                stub.send("id: 2\nevent: change\ndata: {\"fresh\":true}\n\n")
+                stub.finish()
+            }
+        }
+
+        let sleepCount = Locked(0)
+        let client = StreamClient(
+            transport: Transport(),
+            address: { await appHost.streamAddress() },
+            feed: { event, eventStore, epoch in
+                await appHost.feed(event, from: eventStore, epoch: epoch)
+            },
+            session: makeSession(),
+            sleep: { _ in
+                let count = sleepCount.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                if count >= 2 {
+                    done.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [firstConnected], timeout: 5)
+
+        // Asker changes on main while the first SSE stream is still open on the same Store.
+        appHost.askerChanged()
+        firstStub.current?.send("id: 1\nevent: change\ndata: {\"stale\":true}\n\n")
+        firstStub.current?.finish()
+
+        await fulfillment(of: [done], timeout: 5)
+        client.stop()
+
+        let streamCalls = engine.calls.filter { $0.hasPrefix("stream") }
+        XCTAssertEqual(["stream id: 2\nevent: change\ndata: {\"fresh\":true}\n\n"], streamCalls)
+    }
+
     // MARK: - Helpers
 
     private func decodeAll(_ bytes: [UInt8], with decoder: inout StreamClient.FrameDecoder) throws -> [String] {
