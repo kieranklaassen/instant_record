@@ -121,6 +121,63 @@ extension AppHost {
         lock.withLock { replaceGeneration == generation }
     }
 
+    func currentStoreEpoch() -> UInt64 {
+        lock.withLock { storeEpoch }
+    }
+
+    func advanceStoreEpoch() {
+        lock.withLock { storeEpoch &+= 1 }
+    }
+
+    func advanceStoreTransitionEpochs() {
+        lock.withLock {
+            storeEpoch &+= 1
+            syncEpoch &+= 1
+        }
+    }
+
+    func isCurrentStoreEpoch(_ epoch: UInt64) -> Bool {
+        lock.withLock { storeEpoch == epoch }
+    }
+
+    func commitStorePublication(
+        another: Bool,
+        recovered: Bool,
+        clearRecovered: Bool = false,
+        storeReset: Bool,
+        pagingStoreEpoch: UInt64?
+    ) -> UInt64 {
+        lock.withLock {
+            storePublicationFence.generation &+= 1
+            if another { storePublicationFence.unappliedAnother = true }
+            if clearRecovered {
+                storePublicationFence.unappliedRecovered = false
+            } else if recovered {
+                storePublicationFence.unappliedRecovered = true
+            }
+            if storeReset { storePublicationFence.unappliedStoreReset = true }
+            if let pagingStoreEpoch { storePublicationFence.unappliedPagingStoreEpoch = pagingStoreEpoch }
+            return storePublicationFence.generation
+        }
+    }
+
+    func consumeStorePublication(_ generation: UInt64) -> StorePublication? {
+        lock.withLock {
+            guard storePublicationFence.generation == generation else { return nil }
+            let publication = StorePublication(
+                another: storePublicationFence.unappliedAnother,
+                recovered: storePublicationFence.unappliedRecovered,
+                storeReset: storePublicationFence.unappliedStoreReset,
+                pagingStoreEpoch: storePublicationFence.unappliedPagingStoreEpoch
+            )
+            storePublicationFence.unappliedAnother = false
+            storePublicationFence.unappliedRecovered = false
+            storePublicationFence.unappliedStoreReset = false
+            storePublicationFence.unappliedPagingStoreEpoch = nil
+            return publication
+        }
+    }
+
     // MARK: - Streaming
 
     // Follow the server's events while in front, from the database now open.
@@ -367,17 +424,24 @@ extension AppHost {
     // A screen that cannot be drawn keeps the last one that could, and the
     // reason is shown.
     func draw(recordsChanged: Bool? = nil, paged: PagingCompletion? = nil) {
+        let epoch = currentSyncEpoch()
         if case .unavailable(let message) = databaseState {
             DispatchQueue.main.async {
                 if let paged, self.isCurrentPagingToken(paged.token) {
                     self.paging[paged.key] = paged.failed ? .failed : nil
                 }
+                guard self.isCurrentSyncEpoch(epoch) else { return }
                 self.say(message)
             }
             return
         }
         let changed = recordsChanged ?? self.recordsChanged()
-        if changed { DispatchQueue.main.async { self.changed?() } }
+        if changed {
+            DispatchQueue.main.async {
+                guard self.isCurrentSyncEpoch(epoch) else { return }
+                self.changed?()
+            }
+        }
         // An engine that keeps nothing on the phone does not say.
         if changed { widgetsChanged() }
         let routes = lock.withLock { visible }
@@ -396,6 +460,7 @@ extension AppHost {
             if let paged, self.isCurrentPagingToken(paged.token) {
                 self.paging[paged.key] = paged.failed ? .failed : nil
             }
+            guard self.isCurrentSyncEpoch(epoch) else { return }
             let showing = self.showing
             for (route, node) in rendered where showing.contains(route) && self.screens[route] != node {
                 self.locals.declare(node, on: route)

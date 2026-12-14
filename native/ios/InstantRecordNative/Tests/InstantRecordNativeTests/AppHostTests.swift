@@ -3013,4 +3013,907 @@ final class AppHostTests: XCTestCase {
         await host.feed("id: 11\nevent: change\ndata: {\"reopen\":\"fresh\"}\n\n", from: third.store, epoch: third.epoch)
         XCTAssertEqual(["stream id: 11\nevent: change\ndata: {\"reopen\":\"fresh\"}\n\n"], engine.calls.filter { $0.hasPrefix("stream") })
     }
+
+    func testStaleDrawDoesNotClobberScreensErrorOrChangedAfterAskerChangedOrStoreSwitch() {
+        // Case 1: Stale draw queued on main before askerChanged() must not overwrite screens, error, or fire changed?().
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+            XCTAssertEqual(["m2", "m1"], host.screens[mailbox]?.children.map(\.id))
+
+            var changedCalls = 0
+            host.changed = { changedCalls += 1 }
+            localEngine.rows = ["stale-asker-row"]
+            host.thread.run { host.draw(recordsChanged: true) }
+            host.thread.wait()
+
+            // Advance syncEpoch on main before the stale draw's main-queue block runs.
+            host.askerChanged()
+            host.settle()
+
+            XCTAssertEqual(["m2", "m1"], host.screens[mailbox]?.children.map(\.id), "stale draw after askerChanged() must not overwrite screens")
+            XCTAssertEqual(0, changedCalls, "stale draw after askerChanged() must not fire changed?()")
+
+            // Also verify stale render error does not clobber status.error after askerChanged().
+            localEngine.raises.insert("render")
+            host.thread.run { host.draw() }
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+            XCTAssertEqual("", host.status.error, "stale draw error after askerChanged() must not set status.error")
+        }
+
+        // Case 2: Stale draw error and changed?() from Store A must not clobber Store B after replace(with:).
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            localEngine.onOpen = { path in
+                if path.contains("billing") {
+                    localEngine.raises.remove("render")
+                    localEngine.rows = ["b1"]
+                }
+                return true
+            }
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            var changedCalls = 0
+            host.changed = { changedCalls += 1 }
+            localEngine.raises.insert("render")
+            host.thread.run { host.draw(recordsChanged: true) }
+            host.thread.wait()
+
+            host.replace(with: billing)
+            host.thread.wait()
+            host.settle()
+
+            XCTAssertEqual(billing, host.root)
+            XCTAssertEqual(["b1"], host.screens[billing]?.children.map(\.id))
+            XCTAssertEqual("", host.status.error, "stale Store A render error must not leak onto Store B")
+            XCTAssertEqual(0, changedCalls, "stale Store A changed?() must not fire after switching to Store B")
+        }
+    }
+
+    func testSupersededArriveAndStartMainPublishesDoNotClobberActiveStore() {
+        // Case 1: replace(with: billing) immediately superseded by replace(with: sales) before main drains.
+        do {
+            let sales = Route("mailbox", ["member": "maya", "inbox": "sales"])
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            localEngine.onOpen = { path in
+                if path.contains("billing") {
+                    localEngine.rows = ["b1"]
+                } else if path.contains("sales") {
+                    localEngine.rows = ["s1"]
+                }
+                return true
+            }
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            var observedRoots: [Route] = []
+            let cancellable = host.$root.dropFirst().sink { observedRoots.append($0) }
+            defer { cancellable.cancel() }
+            var switchedCalls = 0
+            host.switched = { switchedCalls += 1 }
+
+            host.replace(with: billing)
+            host.thread.wait()
+            host.replace(with: sales)
+            host.thread.wait()
+            host.settle()
+
+            XCTAssertEqual(sales, host.root)
+            XCTAssertEqual([sales], observedRoots, "superseded arrive(billing) must not publish billing as root")
+            XCTAssertEqual(1, switchedCalls, "superseded arrive(billing) must not fire switched?()")
+            XCTAssertEqual(["s1"], host.screens[sales]?.children.map(\.id))
+            XCTAssertNil(host.screens[billing])
+        }
+
+        // Case 2: replace(with: billing) followed by same-DB replace(with: billingUnread) before main drains
+        // still applies store-switch cleanup (typed cleared, pagingFence synced) on the superseding arrival.
+        do {
+            let billingUnread = Route("mailbox", ["member": "maya", "inbox": "billing", "filter": "unread"])
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { request in
+                    request.contains("/records?") ? "200\n{\"records\":[\"b-page\"],\"has_more\":false}" : "200\n"
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            host.typed[mailbox] = ["draft": "store-a-draft"]
+            var observedRoots: [Route] = []
+            let cancellable = host.$root.dropFirst().sink { observedRoots.append($0) }
+            defer { cancellable.cancel() }
+
+            host.replace(with: billing)
+            host.thread.wait()
+            host.replace(with: billingUnread)
+            host.thread.wait()
+            host.settle()
+
+            XCTAssertEqual(billingUnread, host.root)
+            XCTAssertEqual([billingUnread], observedRoots, "superseded arrive(billing) must not flash billing")
+            XCTAssertEqual([:], host.typed, "store switch cleanup must still clear previous store's typed state")
+
+            localEngine.calls = []
+            host.loadMore("older:billing", query: "type=MailEntry&before_id=b1")
+            host.settle()
+            XCTAssertNil(host.paging["older:billing"])
+            XCTAssertEqual(1, localEngine.calls.filter { $0.hasPrefix("history ") }.count, "pagingFence must stay synced after carried-forward store switch")
+        }
+
+        // Case 3: start() superseded by replace(with: billing) before main drains does not publish start()'s fetchingFirst.
+        do {
+            let localEngine = FakeEngine()
+            localEngine.bootstrapped = true
+            localEngine.onOpen = { path in
+                if path.contains("billing") {
+                    localEngine.bootstrapped = false
+                    localEngine.rows = []
+                }
+                return true
+            }
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+
+            var observedFetchingFirst: [Bool] = []
+            let cancellable = host.$fetchingFirst.dropFirst().sink { observedFetchingFirst.append($0) }
+            defer { cancellable.cancel() }
+
+            host.start()
+            host.thread.wait()
+            host.replace(with: billing)
+            host.thread.wait()
+            host.settle()
+
+            XCTAssertEqual(billing, host.root)
+            XCTAssertTrue(host.fetchingFirst)
+            XCTAssertEqual([true], observedFetchingFirst, "superseded start() must not publish its stale fetchingFirst")
+        }
+
+        // Case 4: start() followed by askerChanged() before main drains still publishes fetchingFirst cleanly.
+        do {
+            let localEngine = FakeEngine()
+            localEngine.bootstrapped = false
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+
+            host.start()
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+
+            XCTAssertTrue(host.fetchingFirst, "start() + askerChanged() must preserve fetchingFirst for the open store")
+        }
+    }
+
+    func testStaleStoreNoticesDoNotOverwriteActiveStoreNotices() {
+        let noticeA = """
+        {"id":"n-a","mutation_id":"m-a","kind":"rejected","record_type":"MailEntry","record_id":"r-a","operation":"update","reason":"Store A rejected","attempted_changes":{},"server_attributes":{},"server_version":1}
+        """
+        let noticeB = """
+        {"id":"n-b","mutation_id":"m-b","kind":"rejected","record_type":"MailEntry","record_id":"r-b","operation":"update","reason":"Store B rejected","attempted_changes":{},"server_attributes":{},"server_version":1}
+        """
+
+        final class NoticeSwitchEngine: Engine, @unchecked Sendable {
+            private let base = FakeEngine()
+            private let lock = NSLock()
+            var activeDB = ""
+            var noticeToEmit = ""
+            var noticesByDB: [String: String] = [:]
+            var customNoticeResponses: [String: String] = [:]
+
+            func boot(database: String) -> Bool {
+                lock.withLock { activeDB = database }
+                return base.boot(database: database)
+            }
+            func open(database: String) -> Bool {
+                lock.withLock { activeDB = database }
+                return base.open(database: database)
+            }
+            func notice() -> String {
+                lock.withLock {
+                    let current = noticeToEmit
+                    noticeToEmit = ""
+                    return current
+                }
+            }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+            func call(_ entry: String, _ input: String) -> String? {
+                if entry == "cursor" {
+                    let count = lock.withLock { noticesByDB[activeDB] == nil ? 0 : 1 }
+                    return "cursor=7 pending=0 bootstrap=ready identity= notices=\(count)"
+                }
+                if entry == "notices" {
+                    let obj = (try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? [String: Any] ?? [:]
+                    let action = obj["action"] as? String ?? ""
+                    return lock.withLock {
+                        if let custom = customNoticeResponses[action] { return custom }
+                        if action == "list", let json = noticesByDB[activeDB] {
+                            return "{\"ok\":true,\"notices\":[\(json)]}"
+                        }
+                        return "{\"ok\":true,\"notices\":[]}"
+                    }
+                }
+                return base.call(entry, input)
+            }
+        }
+
+        let noticeEngine = NoticeSwitchEngine()
+        noticeEngine.noticesByDB["/tmp/maya-support.sqlite3"] = noticeA
+        noticeEngine.noticesByDB["/tmp/maya-billing.sqlite3"] = noticeB
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: noticeEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        XCTAssertEqual(["n-a"], host.notices.map(\.id))
+
+        // 1. Stale mergeNotices + loadNoticesIfNeeded from Store A queued before switching to Store B
+        // (and before askerChanged() where no new store loadNoticesIfNeeded overwrites it).
+        noticeEngine.noticeToEmit = "records_changed\nsync_notice:" + noticeA
+        var observedNoticeIDs: [[String]] = []
+        let noticesCancellable = host.$notices.dropFirst().sink { observedNoticeIDs.append($0.map(\.id)) }
+        defer { noticesCancellable.cancel() }
+
+        host.thread.run {
+            _ = host.recordsChanged()
+            host.loadNoticesIfNeeded(from: ["notices": "1"])
+        }
+        host.thread.wait()
+
+        host.replace(with: billing)
+        host.thread.wait()
+        host.settle()
+
+        XCTAssertEqual(["n-b"], host.notices.map(\.id), "Store A's stale loadNoticesIfNeeded/mergeNotices must not overwrite Store B's notices")
+        XCTAssertEqual([["n-b"]], observedNoticeIDs, "Store A's stale loadNoticesIfNeeded/mergeNotices must not publish after Store B opened")
+
+        // Stale mergeNotices + loadNoticesIfNeeded queued before askerChanged() must not overwrite notices.
+        noticeEngine.noticeToEmit = "records_changed\nsync_notice:" + noticeA
+        host.thread.run {
+            _ = host.recordsChanged()
+            host.loadNoticesIfNeeded(from: ["notices": "0"])
+        }
+        host.thread.wait()
+        host.askerChanged()
+        host.settle()
+
+        XCTAssertEqual(["n-b"], host.notices.map(\.id), "stale mergeNotices/loadNoticesIfNeeded before askerChanged() must not mutate notices")
+
+        // 2. Stale resolveNotice (returning error + notices) and changeWrite from Store B queued before switching back to Store A.
+        noticeEngine.customNoticeResponses["dismiss"] = "{\"ok\":false,\"error\":\"Stale resolve error\",\"notices\":[\(noticeB)]}"
+        noticeEngine.customNoticeResponses["write_amend"] = "{\"ok\":false,\"error\":\"Stale write error\",\"notices\":[\(noticeB)]}"
+
+        host.dismissNotice("n-b")
+        host.changeWrite(.amend, type: "MailEntry", id: "r-b")
+        host.thread.wait()
+
+        host.replace(with: mailbox)
+        host.thread.wait()
+        host.settle()
+
+        XCTAssertEqual(["n-a"], host.notices.map(\.id), "Store B's stale resolveNotice/changeWrite must not overwrite Store A's notices")
+        XCTAssertEqual("", host.status.error, "Store B's stale resolveNotice/changeWrite errors must not leak onto Store A")
+
+        // 3. Stale notice update before askerChanged() must not overwrite notices or error after askerChanged().
+        noticeEngine.customNoticeResponses["dismiss"] = "{\"ok\":false,\"error\":\"Old asker error\",\"notices\":[\(noticeB)]}"
+        host.dismissNotice("n-a")
+        host.thread.wait()
+        host.askerChanged()
+        host.settle()
+
+        XCTAssertEqual(["n-a"], host.notices.map(\.id), "stale resolveNotice before askerChanged() must not overwrite notices")
+        XCTAssertEqual("", host.status.error, "stale resolveNotice error before askerChanged() must not surface after askerChanged()")
+    }
+
+    @MainActor
+    func testPerformNativeFencesStoreRoundTripABA() async throws {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        var resumeCapability: (([String: Any]) -> Void)?
+        var capabilityEntered: CheckedContinuation<Void, Never>?
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("prompt.pick") { _ in
+            await withCheckedContinuation { continuation in
+                resumeCapability = { continuation.resume(returning: $0) }
+                capabilityEntered?.resume()
+                capabilityEntered = nil
+            }
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+
+        let nativeTask = host.performNativeTask("native:prompt.pick", on: mailbox)
+        if resumeCapability == nil {
+            await withCheckedContinuation { continuation in
+                capabilityEntered = continuation
+            }
+        }
+        let resume = try XCTUnwrap(resumeCapability)
+
+        // Switch Store A -> Store B -> Store A while the native capability prompt is suspended.
+        host.replace(with: billing)
+        host.settle()
+        host.replace(with: mailbox)
+        host.settle()
+        localEngine.calls = []
+
+        resume(["picked": "stale-from-first-visit"])
+        await nativeTask.value
+        host.settle()
+
+        XCTAssertFalse(
+            localEngine.calls.contains(where: { $0.contains("native:prompt.pick") }),
+            "performNative must drop stale results after an A->B->A store round-trip; calls: \(localEngine.calls)"
+        )
+    }
+
+    func testPerformDoesNotClearTypedTextAfterAskerChangedOrStoreSwitch() {
+        // Case 1: askerChanged() before perform's main-thread typed clear drains.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            host.typed[mailbox] = ["body": "hello"]
+            host.perform("archive", args: ["id": "m2"], on: mailbox)
+            host.thread.wait()
+
+            // New asker takes over and types the same text before the old perform's clear runs on main.
+            host.askerChanged()
+            host.typed[mailbox] = ["body": "hello"]
+            host.settle()
+
+            XCTAssertEqual(["body": "hello"], host.typed[mailbox], "completed action from previous asker must not clear new asker's typed text")
+        }
+
+        // Case 2: store switch via start() onto the same route before perform's typed clear drains.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let useSecondStore = Flag()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in
+                    let suffix = useSecondStore.on ? "store-b" : "store-a"
+                    return AppHost.Store(database: "/tmp/\(suffix).sqlite3", endpoint: "http://example.test/\(suffix)")
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            host.typed[mailbox] = ["body": "hello"]
+            host.perform("archive", args: ["id": "m2"], on: mailbox)
+            host.thread.wait()
+
+            useSecondStore.on = true
+            host.start()
+            host.thread.wait()
+            host.typed[mailbox] = ["body": "hello"]
+            host.settle()
+
+            XCTAssertEqual(["body": "hello"], host.typed[mailbox], "completed action from Store A must not clear typed text on Store B")
+        }
+    }
+
+    func testLeftReturnsTrueForNonNilDatabaseWhenClosedAndPageOrTakeRejectsIt() async throws {
+        let localEngine = FakeEngine()
+        localEngine.boots = false
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localEngine.calls = []
+
+        let leftNonNil = await host.onThread { host.left("/tmp/maya-support.sqlite3") }
+        let leftNil = await host.onThread { host.left(nil) }
+        XCTAssertTrue(leftNonNil, "left(_:) must return true for a non-nil database when databaseState is .closed")
+        XCTAssertFalse(leftNil, "left(nil) must remain false")
+
+        let reply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=stale", of: "/tmp/maya-support.sqlite3")
+        XCTAssertNil(reply)
+        XCTAssertEqual([], localEngine.calls, "page(_:of:) must not execute against a closed engine for a previous database")
+
+        let form = try XCTUnwrap(WriteForm(
+            path: "/ir/sync_notices/writes/retry",
+            mount: "/ir",
+            body: "record_type=Order&record_id=o-1"
+        ))
+        let problem = await host.take(form, of: "/tmp/maya-support.sqlite3")
+        XCTAssertEqual("Another account was opened.", problem)
+        XCTAssertEqual([], localEngine.calls, "take(_:of:) must not execute against a closed engine for a previous database")
+    }
+
+    func testStoreOpenNoticesSurviveAskerChangedBeforeMainDrains() {
+        let noticeA = """
+        {"id":"n-a","mutation_id":"m-a","kind":"rejected","record_type":"MailEntry","record_id":"r-a","operation":"update","reason":"Store A rejected","attempted_changes":{},"server_attributes":{},"server_version":1}
+        """
+        let noticeB = """
+        {"id":"n-b","mutation_id":"m-b","kind":"rejected","record_type":"MailEntry","record_id":"r-b","operation":"update","reason":"Store B rejected","attempted_changes":{},"server_attributes":{},"server_version":1}
+        """
+
+        final class StoreNoticeEngine: Engine, @unchecked Sendable {
+            private let base = FakeEngine()
+            private let lock = NSLock()
+            var activeDB = ""
+            var noticesByDB: [String: String] = [:]
+
+            func boot(database: String) -> Bool {
+                lock.withLock { activeDB = database }
+                return base.boot(database: database)
+            }
+            func open(database: String) -> Bool {
+                lock.withLock { activeDB = database }
+                return base.open(database: database)
+            }
+            func notice() -> String { base.notice() }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+            func call(_ entry: String, _ input: String) -> String? {
+                if entry == "cursor" {
+                    let count = lock.withLock { noticesByDB[activeDB] == nil ? 0 : 1 }
+                    return "cursor=7 pending=0 bootstrap=ready identity= notices=\(count)"
+                }
+                if entry == "notices" {
+                    return lock.withLock {
+                        if let json = noticesByDB[activeDB] {
+                            return "{\"ok\":true,\"notices\":[\(json)]}"
+                        }
+                        return "{\"ok\":true,\"notices\":[]}"
+                    }
+                }
+                return base.call(entry, input)
+            }
+        }
+
+        // Case 1: askerChanged() racing arrive(at:) before main drains still updates notices
+        // both to a store with notices and to a store with zero notices.
+        do {
+            let sales = Route("mailbox", ["member": "maya", "inbox": "sales"])
+            let noticeEngine = StoreNoticeEngine()
+            noticeEngine.noticesByDB["/tmp/maya-support.sqlite3"] = noticeA
+            noticeEngine.noticesByDB["/tmp/maya-billing.sqlite3"] = noticeB
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: noticeEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            XCTAssertEqual(["n-a"], host.notices.map(\.id))
+
+            host.replace(with: billing)
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+
+            XCTAssertEqual(billing, host.root)
+            XCTAssertEqual(["n-b"], host.notices.map(\.id), "askerChanged() racing arrive(at:) must not drop Store B's notices")
+
+            host.replace(with: sales)
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+
+            XCTAssertEqual(sales, host.root)
+            XCTAssertEqual([], host.notices.map(\.id), "askerChanged() racing arrive(at:) must still clear notices for a store with none")
+        }
+
+        // Case 2: askerChanged() racing start() before main drains still publishes the booted store's notices.
+        do {
+            let noticeEngine = StoreNoticeEngine()
+            noticeEngine.noticesByDB["/tmp/store-a.sqlite3"] = noticeA
+            noticeEngine.noticesByDB["/tmp/store-b.sqlite3"] = noticeB
+            let useSecondStore = Flag()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: noticeEngine,
+                root: mailbox,
+                store: { _ in
+                    let suffix = useSecondStore.on ? "store-b" : "store-a"
+                    return AppHost.Store(database: "/tmp/\(suffix).sqlite3", endpoint: "http://example.test/\(suffix)")
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+
+            host.start()
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+            XCTAssertEqual(["n-a"], host.notices.map(\.id), "askerChanged() racing initial start() must not drop Store A's notices")
+
+            useSecondStore.on = true
+            host.start()
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+            XCTAssertEqual(["n-b"], host.notices.map(\.id), "askerChanged() racing store-switching start() must not drop Store B's notices")
+        }
+    }
+
+    func testFailedStartDoesNotClearBootErrorViaCarriedForwardRecovered() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+
+        // Put the host into an unavailable state so the next open commits unappliedRecovered = true.
+        host.thread.run {
+            host.databaseState = .unavailable("Previous database unavailable")
+            host.report("Previous database unavailable")
+        }
+        host.settle()
+        XCTAssertEqual("Previous database unavailable", host.status.error)
+
+        // Recover via replace(with:) on EngineThread without draining main yet.
+        host.replace(with: billing)
+        host.thread.wait()
+
+        // Immediately supersede with a failing start() before the recovered publication drains on main.
+        localEngine.boots = false
+        host.start()
+        host.thread.wait()
+        host.settle()
+
+        XCTAssertEqual(
+            localEngine.error(),
+            host.status.error,
+            "failed start() must clear carried-forward unappliedRecovered and keep its boot error banner"
+        )
+    }
+
+    func testLentMainDispatchIsFencedBySyncEpoch() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        XCTAssertFalse(localClock.waiting)
+
+        var sharedCalls = 0
+        host.shared = { _ in sharedCalls += 1 }
+
+        let plannedBefore = localClock.planned
+        host.thread.run { host.lent(to: nil) }
+        host.thread.wait()
+        host.advanceSyncEpoch()
+        host.settle()
+
+        XCTAssertEqual(0, sharedCalls, "stale lent(to:) must not fire shared?()")
+        XCTAssertFalse(localClock.waiting, "stale lent(to:) must not call schedule.request()")
+        XCTAssertEqual(plannedBefore, localClock.planned)
+
+        host.thread.run { host.lent(to: nil) }
+        host.thread.wait()
+        host.askerChanged()
+        host.settle()
+        XCTAssertEqual(0, sharedCalls, "lent(to:) superseded by askerChanged() must not fire shared?()")
+
+        localClock.fire()
+        host.settle()
+        XCTAssertFalse(localClock.waiting)
+
+        host.thread.run { host.lent(to: nil) }
+        host.thread.wait()
+        host.settle()
+        XCTAssertEqual(1, sharedCalls, "current-epoch lent(to:) must fire shared?()")
+        XCTAssertTrue(localClock.waiting, "current-epoch lent(to:) must call schedule.request()")
+    }
+
+    @MainActor
+    func testPageAndTakeMainDispatchesAreFencedBySyncEpoch() async throws {
+        func drain(_ host: AppHost) async {
+            for _ in 0..<3 {
+                await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+                host.thread.wait()
+                host.network.sync(flags: .barrier) {}
+            }
+            host.thread.wait()
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        }
+
+        // 1. page(_:of:) fences both pageTrouble and schedule.request() against stale syncEpoch.
+        do {
+            final class HookBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var action: (@Sendable () -> Void)?
+                func set(_ action: (@Sendable () -> Void)?) { lock.withLock { self.action = action } }
+                func run() { lock.withLock { action }?() }
+            }
+
+            let requestHook = HookBox()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let devEngine = DevelopmentEngine(
+                server: "http://localhost:3000/instant_record",
+                library: FakeEngine(),
+                looks: true,
+                find: { _ in .init(url: "http://127.0.0.1:1", key: "k") },
+                post: { _, path, data in
+                    let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                    let entry = body["entry"] as? String ?? path
+                    func reply(_ payload: [String: Any]) -> DevelopmentEngine.Sent {
+                        .answered(200, (try? JSONSerialization.data(withJSONObject: payload)) ?? Data())
+                    }
+                    if entry == "boot" || entry == "open" || entry == "/drawn" {
+                        return reply(["ok": true, "out": "", "notice": "", "error": ""])
+                    }
+                    if entry == "cursor" {
+                        return reply(["ok": true, "out": "cursor=7 pending=0 bootstrap=ready identity= notices=0", "notice": "", "error": ""])
+                    }
+                    if entry == "sync_plan" {
+                        return reply(["ok": true, "out": "{\"push\":\"\",\"bootstrap\":false}", "notice": "", "error": ""])
+                    }
+                    if entry == "sync" {
+                        return reply(["ok": true, "out": "changed", "notice": "", "error": ""])
+                    }
+                    if entry == "render" {
+                        let screen = "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"mailbox\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]}"
+                        return reply(["ok": true, "out": screen, "notice": "", "error": ""])
+                    }
+                    if entry == "request" {
+                        requestHook.run()
+                        return reply(["ok": false, "error": "Stale page crash"])
+                    }
+                    return reply(["ok": true, "out": "", "notice": "", "error": ""])
+                },
+                listens: false
+            )
+            let host = AppHost(
+                engine: devEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support) },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+            XCTAssertNil(host.pageTrouble)
+
+            requestHook.set { host.advanceSyncEpoch() }
+            let staleReply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=stale")
+            XCTAssertNil(staleReply)
+            XCTAssertNil(host.pageTrouble, "stale page(_:of:) must not update pageTrouble")
+            XCTAssertFalse(localClock.waiting, "stale page(_:of:) must not call schedule.request()")
+
+            requestHook.set(nil)
+            let freshReply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=fresh")
+            XCTAssertNil(freshReply)
+            XCTAssertEqual("Stale page crash", host.pageTrouble, "current-epoch page(_:of:) must update pageTrouble")
+            XCTAssertTrue(localClock.waiting, "current-epoch write page(_:of:) must call schedule.request()")
+        }
+
+        // 2. take(_:of:) fences schedule.request() against stale syncEpoch.
+        do {
+            final class HookNoticesEngine: Engine, @unchecked Sendable {
+                private let base = FakeEngine()
+                private let lock = NSLock()
+                private var hook: (@Sendable () -> Void)?
+
+                func setHook(_ hook: (@Sendable () -> Void)?) { lock.withLock { self.hook = hook } }
+                func boot(database: String) -> Bool { base.boot(database: database) }
+                func open(database: String) -> Bool { base.open(database: database) }
+                func notice() -> String { base.notice() }
+                func error() -> String { base.error() }
+                func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+                func call(_ entry: String, _ input: String) -> String? {
+                    if entry == "notices" {
+                        lock.withLock { hook }?()
+                    }
+                    return base.call(entry, input)
+                }
+            }
+
+            let hookEngine = HookNoticesEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: hookEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support) },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+
+            let form = try XCTUnwrap(WriteForm(
+                path: "/ir/sync_notices/writes/retry",
+                mount: "/ir",
+                body: "record_type=Order&record_id=o-1"
+            ))
+
+            hookEngine.setHook { host.advanceSyncEpoch() }
+            let staleProblem = await host.take(form)
+            XCTAssertNil(staleProblem)
+            XCTAssertFalse(localClock.waiting, "stale take(_:of:) must not call schedule.request()")
+
+            hookEngine.setHook(nil)
+            let freshProblem = await host.take(form)
+            XCTAssertNil(freshProblem)
+            XCTAssertTrue(localClock.waiting, "current-epoch sending take(_:of:) must call schedule.request()")
+        }
+    }
 }
