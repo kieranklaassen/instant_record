@@ -32,13 +32,17 @@ public actor FileStore {
     let now: @Sendable () -> Date
     let fileManager = FileManager.default
 
-    private struct ActiveDownload {
+    struct ActiveDownload {
         let token: UUID
+        let type: String
+        let id: String
         let task: Task<URL, Error>
+        var progressListeners: [UUID: @Sendable (TransferProgress) -> Void]
     }
 
     private var listeners: [UUID: @Sendable (FileEvent) -> Void] = [:]
-    private var downloads: [String: ActiveDownload] = [:]
+    var downloads: [String: ActiveDownload] = [:]
+    var invalidatedDownloadTokens: Set<UUID> = []
     private var syncTask: Task<FileSyncResult, Never>?
     private var syncAgain = false
     private var lockedKeys: Set<String> = []
@@ -264,36 +268,49 @@ public actor FileStore {
         if let local = fileURL(forType: type, id: id) {
             return local
         }
-        if let existing = downloads[key] {
-            return try await existing.task.value
-        }
-        let token = UUID()
-        let task = Task<URL, Error> {
-            try await self.runDownload(key: key, token: token, type: type, id: id, onProgress: onProgress)
-        }
-        downloads[key] = ActiveDownload(token: token, task: task)
-        return try await task.value
-    }
-
-    private func runDownload(
-        key: String,
-        token: UUID,
-        type: String,
-        id: String,
-        onProgress: (@Sendable (TransferProgress) -> Void)?
-    ) async throws -> URL {
-        defer { finishDownload(key: key, token: token) }
-        return try await performDownload(type: type, id: id, onProgress: onProgress)
-    }
-
-    private func finishDownload(key: String, token: UUID) {
-        if downloads[key]?.token == token {
-            downloads.removeValue(forKey: key)
-        }
+        return try await joinOrStartDownload(key: key, type: type, id: id, onProgress: onProgress)
     }
 
     func isDownloading(_ key: String) -> Bool {
         downloads[key] != nil
+    }
+
+    func cancelDownload(forKey key: String) {
+        guard let active = downloads[key] else { return }
+        invalidateDownload(key: key, active: active)
+    }
+
+    func cancelDownloads(where isGone: (String, String) -> Bool) {
+        for (key, active) in downloads where isGone(active.type, active.id) {
+            invalidateDownload(key: key, active: active)
+        }
+    }
+
+    func invalidateDownload(key: String, active: ActiveDownload) {
+        invalidatedDownloadTokens.insert(active.token)
+        if downloads[key]?.token == active.token {
+            downloads.removeValue(forKey: key)
+        }
+        active.task.cancel()
+    }
+
+    func ensureDownloadActive(token: UUID) throws {
+        if invalidatedDownloadTokens.contains(token) {
+            throw CancellationError()
+        }
+    }
+
+    func removeProgressListener(key: String, downloadToken: UUID, listenerToken: UUID) {
+        guard var active = downloads[key], active.token == downloadToken else { return }
+        active.progressListeners.removeValue(forKey: listenerToken)
+        downloads[key] = active
+    }
+
+    func notifyDownloadProgress(key: String, token: UUID, progress: TransferProgress) {
+        guard let active = downloads[key], active.token == token else { return }
+        for listener in active.progressListeners.values {
+            listener(progress)
+        }
     }
 
     // MARK: - Introspection
@@ -332,7 +349,9 @@ public actor FileStore {
 
     public func remove(type: String, id: String) async {
         guard let key = Self.recordKey(type, id) else { return }
+        cancelDownload(forKey: key)
         await withRecordLock(key) {
+            cancelDownload(forKey: key)
             dropRecord(type: type, id: id)
         }
         emit(.removed(type: type, id: id))
@@ -340,34 +359,12 @@ public actor FileStore {
 
     @discardableResult
     public func prune(type: String, keepingIds: Set<String>) async -> Int {
-        await removeAll { $0.type == type && !keepingIds.contains($0.id) }
+        await removeAll { $0 == type && !keepingIds.contains($1) }
     }
 
     @discardableResult
     public func clear(type: String? = nil) async -> Int {
-        await removeAll { type == nil || $0.type == type }
-    }
-
-    private func removeAll(where isGone: (StoredMeta) -> Bool) async -> Int {
-        let gone = allMetas(includeTorn: true).filter(isGone)
-        var removed = 0
-        for meta in gone {
-            guard let key = Self.recordKey(meta.type, meta.id) else { continue }
-            let dropped: StoredMeta? = await withRecordLock(key) {
-                guard let current = readMeta(type: meta.type, id: meta.id, includeTorn: true),
-                      isGone(current) else {
-                    return nil
-                }
-                dropRecord(type: meta.type, id: meta.id)
-                return current
-            }
-            guard let dropped else { continue }
-            removed += 1
-            if !dropped.torn {
-                emit(.removed(type: dropped.type, id: dropped.id))
-            }
-        }
-        return removed
+        await removeAll { recordType, _ in type == nil || recordType == type }
     }
 
     /// Evict torn partials and already-uploaded, unpinned files (torn partials

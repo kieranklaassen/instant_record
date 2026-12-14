@@ -1625,6 +1625,590 @@ final class FileStoreTests: XCTestCase {
             XCTAssertNil(stored, id)
         }
     }
+
+    func testClearAndClearByTypeCancelInFlightDownloadDuringHeadWithoutResurrection() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+
+        // Part 1: clear() cancels an in-flight HEAD before any folder exists on disk.
+        let allHeadGate = AsyncGate()
+        let allHeadAttempts = LockedCounter()
+        let allGetCount = LockedCounter()
+        let allClient = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                if allHeadAttempts.increment() == 1 {
+                    await allHeadGate.enterAndWait()
+                }
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            _ = allGetCount.increment()
+            return rangeResponse(url: url, request: request, payload: payload)
+        }
+
+        let allStore = try FileStore(
+            directory: root.appendingPathComponent("clear-all-head"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: allClient
+        )
+        let allRecorder = EventRecorder()
+        _ = await allStore.subscribe { allRecorder.record($0) }
+
+        let cancelledAllTask = Task { try await allStore.download(type: "Clip", id: "pending") }
+        await allHeadGate.waitUntilEntered()
+
+        let folderAll = allStore.root.appendingPathComponent("type-Clip/pending", isDirectory: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folderAll.path))
+
+        let clearedAll = await allStore.clear()
+        XCTAssertEqual(clearedAll, 0)
+
+        await allHeadGate.release()
+        do {
+            _ = try await cancelledAllTask.value
+            XCTFail("Expected CancellationError when clear() runs during HEAD")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folderAll.path))
+        let allAfterStat = await allStore.stat(type: "Clip", id: "pending")
+        XCTAssertNil(allAfterStat)
+        let allAfterData = try await allStore.get(type: "Clip", id: "pending")
+        XCTAssertNil(allAfterData)
+        XCTAssertEqual(allGetCount.value, 0)
+        XCTAssertFalse(allRecorder.events.contains(.fetched(type: "Clip", id: "pending")))
+
+        // Subsequent fresh download succeeds cleanly.
+        let freshAllURL = try await allStore.download(type: "Clip", id: "pending")
+        XCTAssertEqual(try Data(contentsOf: freshAllURL), payload)
+        XCTAssertEqual(allHeadAttempts.value, 2)
+        XCTAssertTrue(allRecorder.events.contains(.fetched(type: "Clip", id: "pending")))
+
+        // Part 2: clear(type:) only cancels matching types during HEAD and leaves other types intact.
+        let clipGate = AsyncGate()
+        let coverGate = AsyncGate()
+        let clipHeadAttempts = LockedCounter()
+        let typedClient = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                if url.path.contains("/Clip/a"), clipHeadAttempts.increment() == 1 {
+                    await clipGate.enterAndWait()
+                } else if url.path.contains("/Cover/b") {
+                    await coverGate.enterAndWait()
+                }
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            return rangeResponse(url: url, request: request, payload: payload)
+        }
+
+        let typedStore = try FileStore(
+            directory: root.appendingPathComponent("clear-type-head"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: typedClient
+        )
+        let typedRecorder = EventRecorder()
+        _ = await typedStore.subscribe { typedRecorder.record($0) }
+
+        let clipTask = Task { try await typedStore.download(type: "Clip", id: "a") }
+        let coverTask = Task { try await typedStore.download(type: "Cover", id: "b") }
+        await clipGate.waitUntilEntered()
+        await coverGate.waitUntilEntered()
+
+        // Clearing an unrelated type cancels neither.
+        let clearedOther = await typedStore.clear(type: "Other")
+        XCTAssertEqual(clearedOther, 0)
+
+        // Clearing Clip cancels only Clip/a, while Cover/b finishes normally.
+        let clearedClip = await typedStore.clear(type: "Clip")
+        XCTAssertEqual(clearedClip, 0)
+
+        await clipGate.release()
+        await coverGate.release()
+
+        do {
+            _ = try await clipTask.value
+            XCTFail("Expected CancellationError for Clip/a after clear(type: Clip)")
+        } catch is CancellationError {
+            // Expected
+        }
+        let coverURL = try await coverTask.value
+        XCTAssertEqual(try Data(contentsOf: coverURL), payload)
+        XCTAssertTrue(typedRecorder.events.contains(.fetched(type: "Cover", id: "b")))
+        XCTAssertFalse(typedRecorder.events.contains(.fetched(type: "Clip", id: "a")))
+        let clipAfterClear = try await typedStore.get(type: "Clip", id: "a")
+        XCTAssertNil(clipAfterClear)
+
+        // Fresh download of Clip/a succeeds.
+        let redownloadedClip = try await typedStore.download(type: "Clip", id: "a")
+        XCTAssertEqual(try Data(contentsOf: redownloadedClip), payload)
+        XCTAssertEqual(clipHeadAttempts.value, 2)
+    }
+
+    func testPruneCancelsNonKeptInFlightDownloadsWhileKeptDownloadCompletes() async throws {
+        let keptPayload = Data("kept-payload-123".utf8)
+        let dropHeadPayload = Data("drop-head-123456".utf8)
+        let dropMidPayload = Data("drop-mid-1234567".utf8)
+
+        let keptGate = AsyncGate()
+        let dropHeadGate = AsyncGate()
+        let dropMidGate = AsyncGate()
+        let keptPaused = LockedFlag()
+        let dropMidPaused = LockedFlag()
+        let dropMidGetCount = LockedCounter()
+
+        let client = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            let payload: Data
+            if url.path.contains("/Clip/keep") {
+                payload = keptPayload
+                if request.httpMethod == "GET",
+                   request.value(forHTTPHeaderField: "Range") == "bytes=4-7",
+                   keptPaused.testAndSet() {
+                    await keptGate.enterAndWait()
+                }
+            } else if url.path.contains("/Clip/drop-head") {
+                payload = dropHeadPayload
+                if request.httpMethod == "HEAD" {
+                    await dropHeadGate.enterAndWait()
+                }
+            } else if url.path.contains("/Clip/drop-mid") {
+                payload = dropMidPayload
+                if request.httpMethod == "GET" {
+                    _ = dropMidGetCount.increment()
+                    if request.value(forHTTPHeaderField: "Range") == "bytes=4-7",
+                       dropMidPaused.testAndSet() {
+                        await dropMidGate.enterAndWait()
+                    }
+                }
+            } else {
+                let http = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (Data(), http)
+            }
+
+            if request.httpMethod == "HEAD" {
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            return rangeResponse(url: url, request: request, payload: payload)
+        }
+
+        let store = try FileStore(
+            directory: root.appendingPathComponent("prune-inflight"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: client
+        )
+        let recorder = EventRecorder()
+        _ = await store.subscribe { recorder.record($0) }
+
+        let keptTask = Task { try await store.download(type: "Clip", id: "keep") }
+        let dropHeadTask = Task { try await store.download(type: "Clip", id: "drop-head") }
+        let dropMidTask = Task { try await store.download(type: "Clip", id: "drop-mid") }
+
+        await keptGate.waitUntilEntered()
+        await dropHeadGate.waitUntilEntered()
+        await dropMidGate.waitUntilEntered()
+
+        // drop-mid already wrote chunk 1 to disk; prune removes its partial immediately and cancels both drops.
+        let dropMidFolder = store.root.appendingPathComponent("type-Clip/drop-mid", isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dropMidFolder.appendingPathComponent("partial").path))
+
+        let pruned = await store.prune(type: "Clip", keepingIds: ["keep"])
+        XCTAssertEqual(pruned, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dropMidFolder.path))
+
+        await keptGate.release()
+        await dropHeadGate.release()
+        await dropMidGate.release()
+
+        do {
+            _ = try await dropHeadTask.value
+            XCTFail("Expected CancellationError for pruned drop-head download")
+        } catch is CancellationError {
+            // Expected
+        }
+        do {
+            _ = try await dropMidTask.value
+            XCTFail("Expected CancellationError for pruned drop-mid download")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        let keptURL = try await keptTask.value
+        XCTAssertEqual(try Data(contentsOf: keptURL), keptPayload)
+        XCTAssertEqual(dropMidGetCount.value, 2)
+
+        let dropHeadStat = await store.stat(type: "Clip", id: "drop-head")
+        let dropMidStat = await store.stat(type: "Clip", id: "drop-mid")
+        XCTAssertNil(dropHeadStat)
+        XCTAssertNil(dropMidStat)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dropMidFolder.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.root.appendingPathComponent("type-Clip/drop-head", isDirectory: true).path))
+
+        XCTAssertTrue(recorder.events.contains(.fetched(type: "Clip", id: "keep")))
+        XCTAssertFalse(recorder.events.contains(.fetched(type: "Clip", id: "drop-head")))
+        XCTAssertFalse(recorder.events.contains(.fetched(type: "Clip", id: "drop-mid")))
+    }
+
+    func testRemoveCancelsMultiChunkDownloadCleansPartialsAndAllowsImmediateAttachOrRedownload() async throws {
+        let remotePayload = Data("0123456789abcdef".utf8)
+
+        // Case 1: remove() mid-download followed immediately by attach() before old GET returns.
+        let attachCaseGate = AsyncGate()
+        let attachCasePaused = LockedFlag()
+        let attachCaseGetCount = LockedCounter()
+        let attachClient = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(remotePayload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            _ = attachCaseGetCount.increment()
+            if request.value(forHTTPHeaderField: "Range") == "bytes=4-7",
+               attachCasePaused.testAndSet() {
+                await attachCaseGate.enterAndWait()
+            }
+            return rangeResponse(url: url, request: request, payload: remotePayload)
+        }
+
+        let attachStore = try FileStore(
+            directory: root.appendingPathComponent("remove-then-attach"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: attachClient
+        )
+        let attachRecorder = EventRecorder()
+        _ = await attachStore.subscribe { attachRecorder.record($0) }
+
+        let oldAttachDownload = Task { try await attachStore.download(type: "Clip", id: "item") }
+        await attachCaseGate.waitUntilEntered()
+
+        let attachFolder = attachStore.root.appendingPathComponent("type-Clip/item", isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: attachFolder.appendingPathComponent("partial").path))
+
+        // remove() completes promptly without blocking on the paused chunk 2 GET and wipes partial.
+        await attachStore.remove(type: "Clip", id: "item")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: attachFolder.path))
+
+        // Immediately attach a replacement record before the old cancelled GET resumes.
+        let replacement = Data("fresh-local-bytes".utf8)
+        _ = try await attachStore.attach(type: "Clip", id: "item", data: replacement)
+
+        await attachCaseGate.release()
+        do {
+            _ = try await oldAttachDownload.value
+            XCTFail("Expected CancellationError for removed in-flight download")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        // Old download stopped after chunk 2 (never requested chunks 3/4), did not emit .fetched,
+        // and did not clobber or delete the newly attached replacement file.
+        XCTAssertEqual(attachCaseGetCount.value, 2)
+        let storedReplacement = try await attachStore.get(type: "Clip", id: "item")
+        XCTAssertEqual(storedReplacement, replacement)
+        XCTAssertFalse(attachRecorder.events.contains(.fetched(type: "Clip", id: "item")))
+        XCTAssertEqual(
+            attachRecorder.events.filter {
+                switch $0 {
+                case .removed(type: "Clip", id: "item"), .added(type: "Clip", id: "item"):
+                    return true
+                default:
+                    return false
+                }
+            },
+            [.removed(type: "Clip", id: "item"), .added(type: "Clip", id: "item")]
+        )
+
+        // Case 2: remove() mid-download followed immediately by a fresh download before old GET returns.
+        let redownloadGate = AsyncGate()
+        let redownloadPaused = LockedFlag()
+        let headCount = LockedCounter()
+        let redownloadClient = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                _ = headCount.increment()
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(remotePayload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            if request.value(forHTTPHeaderField: "Range") == "bytes=4-7",
+               redownloadPaused.testAndSet() {
+                await redownloadGate.enterAndWait()
+            }
+            return rangeResponse(url: url, request: request, payload: remotePayload)
+        }
+
+        let redownloadStore = try FileStore(
+            directory: root.appendingPathComponent("remove-then-redownload"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: redownloadClient
+        )
+        let redownloadRecorder = EventRecorder()
+        _ = await redownloadStore.subscribe { redownloadRecorder.record($0) }
+
+        let staleDownload = Task { try await redownloadStore.download(type: "Clip", id: "item") }
+        await redownloadGate.waitUntilEntered()
+
+        await redownloadStore.remove(type: "Clip", id: "item")
+
+        // Start and complete a brand-new download while the old download's GET is still paused.
+        let freshURL = try await redownloadStore.download(type: "Clip", id: "item")
+        XCTAssertEqual(try Data(contentsOf: freshURL), remotePayload)
+        XCTAssertEqual(headCount.value, 2)
+
+        await redownloadGate.release()
+        do {
+            _ = try await staleDownload.value
+            XCTFail("Expected CancellationError for stale download")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        // Newly downloaded file remains intact and only one .fetched event was emitted (after .removed).
+        let freshBytes = try await redownloadStore.get(type: "Clip", id: "item")
+        XCTAssertEqual(freshBytes, remotePayload)
+        let lifecycle = redownloadRecorder.events.filter {
+            switch $0 {
+            case .removed(type: "Clip", id: "item"), .fetched(type: "Clip", id: "item"):
+                return true
+            default:
+                return false
+            }
+        }
+        XCTAssertEqual(lifecycle, [.removed(type: "Clip", id: "item"), .fetched(type: "Clip", id: "item")])
+    }
+
+    func testCoalescedDownloadFansOutProgressToAllConcurrentCallersAndUnregistersCancelledCallers() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+        let headGate = AsyncGate()
+        let chunk2Gate = AsyncGate()
+        let headCount = LockedCounter()
+        let getCount = LockedCounter()
+
+        let client = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                _ = headCount.increment()
+                await headGate.enterAndWait()
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            _ = getCount.increment()
+            if request.value(forHTTPHeaderField: "Range") == "bytes=4-7" {
+                await chunk2Gate.enterAndWait()
+            }
+            return rangeResponse(url: url, request: request, payload: payload)
+        }
+
+        let store = try FileStore(
+            directory: root.appendingPathComponent("progress-fanout"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: client
+        )
+
+        let progressA = LockedBox<[TransferProgress]>([])
+        let progressB = LockedBox<[TransferProgress]>([])
+        let progressC = LockedBox<[TransferProgress]>([])
+
+        let callerA = Task {
+            try await store.download(type: "Clip", id: "fanout") { update in
+                progressA.mutate { $0.append(update) }
+            }
+        }
+        await headGate.waitUntilEntered()
+
+        let callerB = Task {
+            try await store.download(type: "Clip", id: "fanout") { update in
+                progressB.mutate { $0.append(update) }
+            }
+        }
+        let callerC = Task {
+            try await store.download(type: "Clip", id: "fanout") { update in
+                progressC.mutate { $0.append(update) }
+            }
+        }
+        while await store.downloadProgressListenerCount(type: "Clip", id: "fanout") < 3 {
+            await Task.yield()
+        }
+
+        await headGate.release()
+        await chunk2Gate.waitUntilEntered()
+
+        // After chunk 1, all three callers received the first progress update.
+        XCTAssertEqual(progressA.get(), [TransferProgress(transferred: 4, size: 16)])
+        XCTAssertEqual(progressB.get(), [TransferProgress(transferred: 4, size: 16)])
+        XCTAssertEqual(progressC.get(), [TransferProgress(transferred: 4, size: 16)])
+
+        // Cancel caller C mid-transfer; its progress listener is unregistered before chunk 2 finishes.
+        callerC.cancel()
+        while await store.downloadProgressListenerCount(type: "Clip", id: "fanout") > 2 {
+            await Task.yield()
+        }
+
+        await chunk2Gate.release()
+
+        let urlA = try await callerA.value
+        let urlB = try await callerB.value
+        _ = try await callerC.value
+
+        XCTAssertEqual(urlA, urlB)
+        XCTAssertEqual(try Data(contentsOf: urlA), payload)
+        XCTAssertEqual(headCount.value, 1)
+        XCTAssertEqual(getCount.value, 4)
+
+        let expectedFull: [TransferProgress] = [
+            TransferProgress(transferred: 4, size: 16),
+            TransferProgress(transferred: 8, size: 16),
+            TransferProgress(transferred: 12, size: 16),
+            TransferProgress(transferred: 16, size: 16),
+        ]
+        XCTAssertEqual(progressA.get(), expectedFull)
+        XCTAssertEqual(progressB.get(), expectedFull)
+        XCTAssertEqual(progressC.get(), [TransferProgress(transferred: 4, size: 16)])
+
+        let remainingListeners = await store.downloadProgressListenerCount(type: "Clip", id: "fanout")
+        XCTAssertEqual(remainingListeners, 0)
+    }
+
+    func testMidDownloadPinAndUnpinPersistThroughCompletion() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+        let pinChunk2Gate = AsyncGate()
+        let unpinChunk2Gate = AsyncGate()
+
+        let client = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            if request.value(forHTTPHeaderField: "Range") == "bytes=4-7" {
+                if url.path.hasSuffix("/pin-mid") {
+                    await pinChunk2Gate.enterAndWait()
+                } else if url.path.hasSuffix("/unpin-mid") {
+                    await unpinChunk2Gate.enterAndWait()
+                }
+            }
+            return rangeResponse(url: url, request: request, payload: payload)
+        }
+
+        let store = try FileStore(
+            directory: root.appendingPathComponent("mid-download-pin"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: client
+        )
+
+        // Case 1: pin() during an in-flight download persists through remaining chunks and completion.
+        let pinDownload = Task { try await store.download(type: "Clip", id: "pin-mid") }
+        await pinChunk2Gate.waitUntilEntered()
+        let pinned = try await store.pin(type: "Clip", id: "pin-mid")
+        XCTAssertTrue(pinned)
+        await pinChunk2Gate.release()
+
+        let pinnedURL = try await pinDownload.value
+        XCTAssertEqual(try Data(contentsOf: pinnedURL), payload)
+        let pinnedStat = await store.stat(type: "Clip", id: "pin-mid")
+        XCTAssertEqual(pinnedStat?.pinned, true)
+        let freedWhilePinned = await store.free(bytes: Int64(payload.count))
+        XCTAssertEqual(freedWhilePinned, 0)
+
+        // Case 2: unpin() during a resumed download of a pinned partial persists through completion.
+        let partialFolder = store.root.appendingPathComponent("type-Clip/unpin-mid", isDirectory: true)
+        try FileManager.default.createDirectory(at: partialFolder, withIntermediateDirectories: true)
+        try Data("0123".utf8).write(to: partialFolder.appendingPathComponent("partial"))
+        let seededMeta = FileStore.StoredMeta(
+            type: "Clip",
+            id: "unpin-mid",
+            name: "",
+            contentType: "application/octet-stream",
+            size: Int64(payload.count),
+            piece: 4,
+            received: 4,
+            upload: nil,
+            complete: false,
+            uploaded: true,
+            pinned: true,
+            failed: nil,
+            addedAt: 100,
+            usedAt: 100
+        )
+        try JSONEncoder().encode(seededMeta).write(to: partialFolder.appendingPathComponent("meta.json"))
+
+        let unpinDownload = Task { try await store.download(type: "Clip", id: "unpin-mid") }
+        await unpinChunk2Gate.waitUntilEntered()
+        let unpinned = try await store.unpin(type: "Clip", id: "unpin-mid")
+        XCTAssertTrue(unpinned)
+        await unpinChunk2Gate.release()
+
+        let unpinnedURL = try await unpinDownload.value
+        XCTAssertEqual(try Data(contentsOf: unpinnedURL), payload)
+        let unpinnedStat = await store.stat(type: "Clip", id: "unpin-mid")
+        XCTAssertEqual(unpinnedStat?.pinned, false)
+        let freedAfterUnpin = await store.free(bytes: Int64(payload.count))
+        XCTAssertEqual(freedAfterUnpin, Int64(payload.count))
+    }
 }
 
 private func rangeResponse(url: URL, request: URLRequest, payload: Data) -> (Data, HTTPURLResponse) {
@@ -1727,6 +2311,10 @@ private final class LockedBox<T>: @unchecked Sendable {
 
     func get() -> T {
         lock.withLock { storage }
+    }
+
+    func mutate(_ transform: (inout T) -> Void) {
+        lock.withLock { transform(&storage) }
     }
 }
 

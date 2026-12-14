@@ -24,102 +24,263 @@ extension FileStore {
 
     // MARK: - Downloading
 
-    func performDownload(
+    private enum DownloadStart {
+        case cached(URL)
+        case finished(URL)
+        case ready(meta: StoredMeta, folder: URL, partialURL: URL)
+    }
+
+    private enum ChunkOutcome {
+        case inProgress(meta: StoredMeta, progress: TransferProgress)
+        case finished(url: URL, progress: TransferProgress)
+    }
+
+    func joinOrStartDownload(
+        key: String,
         type: String,
         id: String,
         onProgress: (@Sendable (TransferProgress) -> Void)?
     ) async throws -> URL {
-        guard let key = Self.recordKey(type, id) else {
-            throw FileStoreError.invalidRecord(type: type, id: id)
-        }
-        let localURL = try await withRecordLock(key) { () async throws -> URL in
-            if let existing = fileURL(forType: type, id: id) {
-                return existing
+        let listenerToken = onProgress != nil ? UUID() : nil
+        let downloadToken: UUID
+        let downloadTask: Task<URL, Error>
+        if var existing = downloads[key] {
+            if let listenerToken, let onProgress {
+                existing.progressListeners[listenerToken] = onProgress
+                downloads[key] = existing
             }
-
-            var meta = try await resolveDownloadMeta(type: type, id: id)
-            let folder = try createRecordFolder(type: type, id: id)
-            let partialURL = partialURL(in: folder)
-
-            let diskSize = fileSize(at: partialURL)
-            let committed = max(0, min(meta.received, min(diskSize, meta.size)))
-            meta.received = committed
-
-            do {
-                try ensureRoom(for: meta, bytesToWrite: meta.size - meta.received)
-            } catch {
-                dropRecord(type: type, id: id)
-                throw error
+            downloadToken = existing.token
+            downloadTask = existing.task
+        } else {
+            let token = UUID()
+            let task = Task<URL, Error> {
+                try await self.runDownload(key: key, token: token, type: type, id: id)
             }
-
-            try writeMeta(meta, in: folder)
-            if !fileManager.fileExists(atPath: partialURL.path) {
-                fileManager.createFile(atPath: partialURL.path, contents: nil)
-            }
-            if diskSize > committed {
-                let handle = try FileHandle(forUpdating: partialURL)
-                defer { try? handle.close() }
-                try handle.truncate(atOffset: UInt64(committed))
-            }
-
-            while meta.received < meta.size {
-                let step = meta.piece > 0 ? meta.piece : chunkSize
-                let from = meta.received
-                let expected = Int(min(Int64(step), meta.size - from))
-                let to = from + Int64(expected) - 1
-
-                var getRequest = try request("GET", type: type, id: id)
-                getRequest.setValue("bytes=\(from)-\(to)", forHTTPHeaderField: "Range")
-                let (body, response) = try await client.send(getRequest)
-                if response.statusCode == 404 {
-                    dropRecord(type: type, id: id)
-                }
-                try requireFile(response, type: type, id: id)
-
-                let nextReceived: Int64
-                if response.statusCode == 200 {
-                    guard Int64(body.count) == meta.size else {
-                        throw FileStoreError.unexpectedPieceSize(expected: Int(clamping: meta.size), actual: body.count)
-                    }
-                    try writeDownloadPiece(body, at: 0, truncate: true, to: partialURL)
-                    nextReceived = meta.size
-                } else {
-                    guard body.count == expected else {
-                        throw FileStoreError.unexpectedPieceSize(expected: expected, actual: body.count)
-                    }
-                    try writeDownloadPiece(body, at: from, truncate: false, to: partialURL)
-                    nextReceived = to + 1
-                }
-
-                meta.received = nextReceived
-                try writeMeta(meta, in: folder)
-
-                onProgress?(TransferProgress(transferred: meta.received, size: meta.size))
-                emit(.progress(type: type, id: id, transferred: meta.received, size: meta.size))
-            }
-
-            let contentURL = try keepPartial(partialURL, in: folder)
-            meta.complete = true
-            meta.usedAt = now().timeIntervalSince1970
-            try writeMeta(meta, in: folder)
-            return contentURL
+            let listeners = listenerToken.flatMap { id in onProgress.map { [id: $0] } } ?? [:]
+            downloads[key] = ActiveDownload(token: token, type: type, id: id, task: task, progressListeners: listeners)
+            downloadToken = token
+            downloadTask = task
         }
 
-        emit(.fetched(type: type, id: id))
-        return localURL
+        guard let listenerToken else {
+            return try await downloadTask.value
+        }
+        defer {
+            removeProgressListener(key: key, downloadToken: downloadToken, listenerToken: listenerToken)
+        }
+        return try await withTaskCancellationHandler {
+            try await downloadTask.value
+        } onCancel: {
+            Task {
+                await self.removeProgressListener(key: key, downloadToken: downloadToken, listenerToken: listenerToken)
+            }
+        }
     }
 
-    private func resolveDownloadMeta(type: String, id: String) async throws -> StoredMeta {
-        if var existing = readMeta(type: type, id: id),
-           existing.uploaded && !existing.complete && existing.size > 0 {
-            if existing.piece <= 0 {
-                existing.piece = chunkSize
+    private func runDownload(key: String, token: UUID, type: String, id: String) async throws -> URL {
+        defer {
+            if downloads[key]?.token == token {
+                downloads.removeValue(forKey: key)
             }
-            return existing
+            invalidatedDownloadTokens.remove(token)
+        }
+        do {
+            return try await performDownload(key: key, token: token, type: type, id: id)
+        } catch {
+            if invalidatedDownloadTokens.contains(token) {
+                throw CancellationError()
+            }
+            throw error
+        }
+    }
+
+    private func performDownload(key: String, token: UUID, type: String, id: String) async throws -> URL {
+        let state = try await resolveDownloadState(key: key, token: token, type: type, id: id)
+        var meta: StoredMeta
+        let folder: URL
+        let partialURL: URL
+
+        switch state {
+        case let .cached(url):
+            return url
+        case let .finished(url):
+            emit(.fetched(type: type, id: id))
+            return url
+        case let .ready(preparedMeta, preparedFolder, preparedPartialURL):
+            meta = preparedMeta
+            folder = preparedFolder
+            partialURL = preparedPartialURL
         }
 
+        while true {
+            try ensureDownloadActive(token: token)
+            let step = meta.piece > 0 ? meta.piece : chunkSize
+            let from = meta.received
+            let expected = Int(min(Int64(step), meta.size - from))
+            let to = from + Int64(expected) - 1
+
+            var getRequest = try request("GET", type: type, id: id)
+            getRequest.setValue("bytes=\(from)-\(to)", forHTTPHeaderField: "Range")
+            let (body, response) = try await client.send(getRequest)
+            try ensureDownloadActive(token: token)
+
+            let currentMeta = meta
+            let outcome = try await withRecordLock(key) { () throws -> ChunkOutcome in
+                try ensureDownloadActive(token: token)
+                return try applyDownloadChunk(
+                    body: body,
+                    response: response,
+                    meta: currentMeta,
+                    from: from,
+                    expected: expected,
+                    to: to,
+                    folder: folder,
+                    partialURL: partialURL
+                )
+            }
+
+            switch outcome {
+            case let .inProgress(updated, progress):
+                meta = updated
+                notifyDownloadProgress(key: key, token: token, progress: progress)
+                emit(.progress(type: type, id: id, transferred: progress.transferred, size: progress.size))
+            case let .finished(url, progress):
+                notifyDownloadProgress(key: key, token: token, progress: progress)
+                emit(.progress(type: type, id: id, transferred: progress.transferred, size: progress.size))
+                emit(.fetched(type: type, id: id))
+                return url
+            }
+        }
+    }
+
+    private func resolveDownloadState(
+        key: String,
+        token: UUID,
+        type: String,
+        id: String
+    ) async throws -> DownloadStart {
+        try ensureDownloadActive(token: token)
+        if let local = try await withRecordLock(key, { () throws -> DownloadStart? in
+            try ensureDownloadActive(token: token)
+            if let existing = fileURL(forType: type, id: id) {
+                return .cached(existing)
+            }
+            if var existing = readMeta(type: type, id: id),
+               existing.uploaded && !existing.complete && existing.size > 0 {
+                if existing.piece <= 0 {
+                    existing.piece = chunkSize
+                }
+                return try prepareDownloadFiles(meta: existing, dropExisting: false)
+            }
+            return nil
+        }) {
+            return local
+        }
+
+        let headMeta = try await fetchDownloadHead(token: token, type: type, id: id)
+        return try await withRecordLock(key) { () throws -> DownloadStart in
+            try ensureDownloadActive(token: token)
+            if let existing = fileURL(forType: type, id: id) {
+                return .cached(existing)
+            }
+            return try prepareDownloadFiles(meta: headMeta, dropExisting: true)
+        }
+    }
+
+    private func applyDownloadChunk(
+        body: Data,
+        response: HTTPURLResponse,
+        meta currentMeta: StoredMeta,
+        from: Int64,
+        expected: Int,
+        to: Int64,
+        folder: URL,
+        partialURL: URL
+    ) throws -> ChunkOutcome {
+        if response.statusCode == 404 {
+            dropRecord(type: currentMeta.type, id: currentMeta.id)
+        }
+        try requireFile(response, type: currentMeta.type, id: currentMeta.id)
+
+        let nextReceived: Int64
+        if response.statusCode == 200 {
+            guard Int64(body.count) == currentMeta.size else {
+                throw FileStoreError.unexpectedPieceSize(expected: Int(clamping: currentMeta.size), actual: body.count)
+            }
+            try writeDownloadPiece(body, at: 0, truncate: true, to: partialURL)
+            nextReceived = currentMeta.size
+        } else {
+            guard body.count == expected else {
+                throw FileStoreError.unexpectedPieceSize(expected: expected, actual: body.count)
+            }
+            try writeDownloadPiece(body, at: from, truncate: false, to: partialURL)
+            nextReceived = to + 1
+        }
+
+        var updated = currentMeta
+        if let onDisk = readMeta(in: folder, includeTorn: false) {
+            updated.pinned = onDisk.pinned
+        }
+        updated.received = nextReceived
+        let progress = TransferProgress(transferred: updated.received, size: updated.size)
+
+        if updated.received >= updated.size {
+            let contentURL = try finishDownloadFile(meta: updated, folder: folder, partialURL: partialURL)
+            return .finished(url: contentURL, progress: progress)
+        }
+        try writeMeta(updated, in: folder)
+        return .inProgress(meta: updated, progress: progress)
+    }
+
+    private func finishDownloadFile(meta initialMeta: StoredMeta, folder: URL, partialURL: URL) throws -> URL {
+        let contentURL = try keepPartial(partialURL, in: folder)
+        var meta = initialMeta
+        meta.complete = true
+        meta.usedAt = now().timeIntervalSince1970
+        try writeMeta(meta, in: folder)
+        return contentURL
+    }
+
+    private func prepareDownloadFiles(meta initialMeta: StoredMeta, dropExisting: Bool) throws -> DownloadStart {
+        var meta = initialMeta
+        if dropExisting {
+            dropRecord(type: meta.type, id: meta.id)
+        }
+        let folder = try createRecordFolder(type: meta.type, id: meta.id)
+        let partialURL = partialURL(in: folder)
+
+        let diskSize = fileSize(at: partialURL)
+        let committed = max(0, min(meta.received, min(diskSize, meta.size)))
+        meta.received = committed
+
+        do {
+            try ensureRoom(for: meta, bytesToWrite: meta.size - meta.received)
+        } catch {
+            dropRecord(type: meta.type, id: meta.id)
+            throw error
+        }
+
+        try writeMeta(meta, in: folder)
+        if !fileManager.fileExists(atPath: partialURL.path) {
+            fileManager.createFile(atPath: partialURL.path, contents: nil)
+        }
+        if diskSize > committed {
+            let handle = try FileHandle(forUpdating: partialURL)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: UInt64(committed))
+        }
+        if meta.received >= meta.size {
+            let contentURL = try finishDownloadFile(meta: meta, folder: folder, partialURL: partialURL)
+            return .finished(contentURL)
+        }
+        return .ready(meta: meta, folder: folder, partialURL: partialURL)
+    }
+
+    private func fetchDownloadHead(token: UUID, type: String, id: String) async throws -> StoredMeta {
+        try ensureDownloadActive(token: token)
         let headRequest = try request("HEAD", type: type, id: id)
         let (_, headResponse) = try await client.send(headRequest)
+        try ensureDownloadActive(token: token)
         try requireFile(headResponse, type: type, id: id)
         let size = headResponse.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init) ?? 0
         guard size > 0 else {
@@ -128,7 +289,6 @@ extension FileStore {
         let contentType = headResponse.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
         let advertised = headResponse.value(forHTTPHeaderField: "X-Instant-Record-Chunk-Size").flatMap(Int.init)
         let timestamp = now().timeIntervalSince1970
-        dropRecord(type: type, id: id)
         return StoredMeta(
             type: type,
             id: id,
@@ -163,6 +323,11 @@ extension FileStore {
         let (data, response) = try await client.send(request("GET", type: type, id: id))
         try requireFile(response, type: type, id: id)
         return data
+    }
+
+    internal func downloadProgressListenerCount(type: String, id: String) -> Int {
+        guard let key = Self.recordKey(type, id) else { return 0 }
+        return downloads[key]?.progressListeners.count ?? 0
     }
 
     // MARK: - Uploading
