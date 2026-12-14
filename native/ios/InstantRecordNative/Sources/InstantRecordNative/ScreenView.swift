@@ -659,16 +659,68 @@ private struct FieldNodeView: View {
 }
 
 // The list goes on at the server. Coming into view fetches the next page.
-private struct MoreNodeView: View {
+struct MoreNodeView: View {
+    struct PageTarget: Equatable, Sendable {
+        let key: String
+        let query: String
+
+        nonisolated init(key: String, query: String) {
+            self.key = key
+            self.query = query
+        }
+    }
+
+    struct Trigger: Equatable, Sendable {
+        var visible = false
+        var lastRequested: PageTarget?
+
+        nonisolated init(visible: Bool = false, lastRequested: PageTarget? = nil) {
+            self.visible = visible
+            self.lastRequested = lastRequested
+        }
+
+        nonisolated mutating func appear(_ target: PageTarget, state: AppHost.Paging?) -> Bool {
+            let wasVisible = visible
+            visible = true
+            switch state {
+            case nil:
+                guard !wasVisible || target != lastRequested else { return false }
+                lastRequested = target
+                return true
+            case .loading:
+                lastRequested = target
+                return false
+            case .failed:
+                return false
+            }
+        }
+
+        nonisolated mutating func disappear() {
+            visible = false
+            lastRequested = nil
+        }
+
+        nonisolated mutating func update(_ target: PageTarget, state: AppHost.Paging?) -> Bool {
+            guard visible, state == nil, target != lastRequested else { return false }
+            lastRequested = target
+            return true
+        }
+    }
+
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
     let renderTheme: RenderTheme
+    @State private var trigger = Trigger()
     private var theme: Theme { renderTheme.theme }
 
+    private var target: PageTarget { PageTarget(key: node.id, query: node.prop("query")) }
+
     @ViewBuilder var body: some View {
-        if host.paging[node.id] == .failed {
-            Button("Could not load more. Tap to retry") { host.loadMore(node.id, query: node.prop("query")) }
+        let currentTarget = target
+        let currentState = host.paging[currentTarget.key]
+        if currentState == .failed {
+            Button("Could not load more. Tap to retry") { host.loadMore(currentTarget.key, query: currentTarget.query) }
                 .font(.footnote)
                 .fontDesign(theme.ui)
                 .accessibilityIdentifier("more-failed")
@@ -679,10 +731,26 @@ private struct MoreNodeView: View {
                 Spacer()
             }
             .accessibilityIdentifier("more")
-            .onAppear { host.loadMore(node.id, query: node.prop("query")) }
-            // A page that added nothing to this screen leaves it in view, so it
-            // asks for the next one as a new view would.
-            .id(node.prop("query"))
+            .onAppear {
+                if trigger.appear(currentTarget, state: host.paging[currentTarget.key]) {
+                    host.loadMore(currentTarget.key, query: currentTarget.query)
+                }
+            }
+            .onDisappear {
+                trigger.disappear()
+            }
+            // A page that added nothing visible leaves the spinner in view with a
+            // new query; ask for the next page in place instead of recreating the view.
+            .onChange(of: currentTarget) { _, nextTarget in
+                if trigger.update(nextTarget, state: host.paging[nextTarget.key]) {
+                    host.loadMore(nextTarget.key, query: nextTarget.query)
+                }
+            }
+            .onChange(of: currentState) { _, _ in
+                if trigger.update(currentTarget, state: host.paging[currentTarget.key]) {
+                    host.loadMore(currentTarget.key, query: currentTarget.query)
+                }
+            }
         }
     }
 }

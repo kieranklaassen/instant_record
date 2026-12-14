@@ -1,3 +1,4 @@
+import Combine
 import os
 import XCTest
 @testable import InstantRecordNative
@@ -675,6 +676,140 @@ final class AppHostTests: XCTestCase {
 
         XCTAssertNil(host.paging["older:support"])
         XCTAssertTrue(engine.calls.contains { $0.hasPrefix("history") })
+    }
+
+    func testConsecutiveLoadMoreFromScreensObserverIsNotDroppedAndSuppressesDuplicates() {
+        final class PagingEngine: Engine, @unchecked Sendable {
+            private let lock = NSLock()
+            private var phase = 0
+            private var _raisesHistory = false
+            var raisesHistory: Bool {
+                get { lock.withLock { _raisesHistory } }
+                set { lock.withLock { _raisesHistory = newValue } }
+            }
+
+            var syncs: Bool { true }
+            func boot(database: String) -> Bool { true }
+            func open(database: String) -> Bool { true }
+            func onExchange(_ answer: @escaping (String) -> String) {}
+            func notice() -> String { "" }
+            func error() -> String { "HistoryError: failed" }
+
+            func call(_ entry: String, _ input: String) -> String? {
+                switch entry {
+                case "cursor":
+                    return "cursor=1 pending=0 bootstrap=ready identity= notices=0"
+                case "sync_plan":
+                    return "{\"push\":\"\",\"bootstrap\":false}"
+                case "sync":
+                    return "unchanged"
+                case "history":
+                    if raisesHistory { return nil }
+                    lock.withLock { phase += 1 }
+                    return ""
+                case "render":
+                    let currentPhase = lock.withLock { phase }
+                    let children: String
+                    switch currentPhase {
+                    case 0:
+                        children = """
+                        {"kind":"more","id":"older:history","text":"","action":"","params":{},"args":{},"props":{"query":"type=Message&before_id=m50"},"children":[]},
+                        {"kind":"row","id":"m50","text":"","action":"","params":{},"args":{},"props":{},"children":[]}
+                        """
+                    case 1:
+                        // Page 1 held replies only: visible rows stay unchanged while `more` advances its query.
+                        children = """
+                        {"kind":"more","id":"older:history","text":"","action":"","params":{},"args":{},"props":{"query":"type=Message&before_id=r1"},"children":[]},
+                        {"kind":"row","id":"m50","text":"","action":"","params":{},"args":{},"props":{},"children":[]}
+                        """
+                    default:
+                        children = """
+                        {"kind":"row","id":"history-parent","text":"","action":"","params":{},"args":{},"props":{},"children":[]},
+                        {"kind":"row","id":"m50","text":"","action":"","params":{},"args":{},"props":{},"children":[]}
+                        """
+                    }
+                    return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"channel\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(children)]}"
+                default:
+                    return ""
+                }
+            }
+        }
+
+        let pagingEngine = PagingEngine()
+        let page1Fetching = DispatchSemaphore(value: 0)
+        let releasePage1 = DispatchSemaphore(value: 0)
+        let holdPage1 = Flag()
+        holdPage1.on = true
+
+        let host = AppHost(
+            engine: pagingEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/paging-race.sqlite3", endpoint: self.support) },
+            exchange: { request in
+                let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                self.lock.withLock { self.fetched.append(line) }
+                if line.contains("/records?type=Message&before_id=m50"), holdPage1.on {
+                    page1Fetching.signal()
+                    releasePage1.wait()
+                }
+                return "200\n{\"records\":[]}"
+            },
+            clock: clock,
+            reachability: network
+        )
+        host.start()
+        pass(host)
+        lock.withLock { fetched.removeAll() }
+
+        var observedPagingOnPage1Update: [AppHost.Paging?] = []
+        var cancellables: Set<AnyCancellable> = []
+        host.$screens
+            .sink { screens in
+                guard let more = screens[self.mailbox]?.children.first(where: { $0.kind == "more" }),
+                      more.prop("query") == "type=Message&before_id=r1" else { return }
+                observedPagingOnPage1Update.append(host.paging[more.id])
+                // Immediately trigger page 2 in the same turn that `screens` publishes page 1's redraw.
+                host.loadMore(more.id, query: more.prop("query"))
+            }
+            .store(in: &cancellables)
+
+        host.loadMore("older:history", query: "type=Message&before_id=m50")
+        XCTAssertEqual(.loading, host.paging["older:history"])
+        XCTAssertEqual(page1Fetching.wait(timeout: .now() + 2), .success)
+
+        // Duplicate in-flight call for the same page must still be suppressed.
+        host.loadMore("older:history", query: "type=Message&before_id=m50")
+        holdPage1.on = false
+        releasePage1.signal()
+
+        until(timeout: 5) {
+            host.screens[self.mailbox]?.children.map(\.id) == ["history-parent", "m50"]
+                && host.paging["older:history"] == nil
+        }
+        host.settle()
+
+        XCTAssertEqual([nil], observedPagingOnPage1Update, "paging[key] must clear before updated screens publish so consecutive loadMore is not dropped")
+        XCTAssertEqual(
+            [
+                "GET /maya-support/records?type=Message&before_id=m50",
+                "GET /maya-support/records?type=Message&before_id=r1",
+            ],
+            lock.withLock { fetched }
+        )
+        XCTAssertEqual(["history-parent", "m50"], host.screens[mailbox]?.children.map(\.id))
+        XCTAssertNil(host.paging["older:history"])
+
+        // Engine `history` failure must still mark `.failed` and allow retry.
+        pagingEngine.raisesHistory = true
+        host.loadMore("older:history", query: "type=Message&before_id=retry")
+        host.settle()
+        XCTAssertEqual(.failed, host.paging["older:history"])
+        XCTAssertEqual("HistoryError: failed", host.status.error)
+
+        pagingEngine.raisesHistory = false
+        host.loadMore("older:history", query: "type=Message&before_id=retry")
+        host.settle()
+        XCTAssertNil(host.paging["older:history"])
     }
 
     @MainActor
