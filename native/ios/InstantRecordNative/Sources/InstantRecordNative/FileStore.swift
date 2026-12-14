@@ -32,12 +32,17 @@ public actor FileStore {
     let now: @Sendable () -> Date
     let fileManager = FileManager.default
 
+    struct DownloadWaiter {
+        let onProgress: (@Sendable (TransferProgress) -> Void)?
+        let continuation: CheckedContinuation<URL, Error>
+    }
+
     struct ActiveDownload {
         let token: UUID
         let type: String
         let id: String
-        let task: Task<URL, Error>
-        var progressListeners: [UUID: @Sendable (TransferProgress) -> Void]
+        let task: Task<Void, Never>
+        var waiters: [UUID: DownloadWaiter]
     }
 
     private var listeners: [UUID: @Sendable (FileEvent) -> Void] = [:]
@@ -242,12 +247,14 @@ public actor FileStore {
         id: String,
         onProgress: (@Sendable (TransferProgress) -> Void)? = nil
     ) async throws -> Data {
+        try Task.checkCancellation()
         try Self.requireValidKey(type: type, id: id)
         if let local = try get(type: type, id: id) {
             return local
         }
         do {
             let url = try await download(type: type, id: id, onProgress: onProgress)
+            try Task.checkCancellation()
             return try Data(contentsOf: url)
         } catch FileStoreError.noRoom {
             return try await fetchWholeUncached(type: type, id: id)
@@ -262,6 +269,7 @@ public actor FileStore {
         id: String,
         onProgress: (@Sendable (TransferProgress) -> Void)? = nil
     ) async throws -> URL {
+        try Task.checkCancellation()
         guard let key = Self.recordKey(type, id) else {
             throw FileStoreError.invalidRecord(type: type, id: id)
         }
@@ -288,28 +296,31 @@ public actor FileStore {
 
     func invalidateDownload(key: String, active: ActiveDownload) {
         invalidatedDownloadTokens.insert(active.token)
-        if downloads[key]?.token == active.token {
-            downloads.removeValue(forKey: key)
-        }
+        let removed = downloads[key]?.token == active.token ? downloads.removeValue(forKey: key) : nil
         active.task.cancel()
+        removed?.waiters.values.forEach { $0.continuation.resume(throwing: CancellationError()) }
+    }
+
+    func cancelDownloadWaiter(key: String, waiterToken: UUID) {
+        guard var active = downloads[key],
+              let waiter = active.waiters.removeValue(forKey: waiterToken) else { return }
+        downloads[key] = active
+        if active.waiters.isEmpty {
+            invalidateDownload(key: key, active: active)
+        }
+        waiter.continuation.resume(throwing: CancellationError())
     }
 
     func ensureDownloadActive(token: UUID) throws {
-        if invalidatedDownloadTokens.contains(token) {
+        if invalidatedDownloadTokens.contains(token) || Task.isCancelled {
             throw CancellationError()
         }
     }
 
-    func removeProgressListener(key: String, downloadToken: UUID, listenerToken: UUID) {
-        guard var active = downloads[key], active.token == downloadToken else { return }
-        active.progressListeners.removeValue(forKey: listenerToken)
-        downloads[key] = active
-    }
-
     func notifyDownloadProgress(key: String, token: UUID, progress: TransferProgress) {
         guard let active = downloads[key], active.token == token else { return }
-        for listener in active.progressListeners.values {
-            listener(progress)
+        for waiter in active.waiters.values {
+            waiter.onProgress?(progress)
         }
     }
 

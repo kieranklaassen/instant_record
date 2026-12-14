@@ -1151,19 +1151,23 @@ final class FileStoreTests: XCTestCase {
             client: client
         )
 
-        // Attempt 1: caller cancels while HEAD is in flight, then HEAD fails.
+        // Attempt 1: sole caller cancels while HEAD is in flight.
+        // Cancellation returns immediately with CancellationError and invalidates the download
+        // even before the blocked HEAD finishes and fails.
         let cancelledCaller = Task {
             try await store.download(type: "Clip", id: "retry")
         }
         await firstAttemptGate.waitUntilEntered()
         cancelledCaller.cancel()
-        await firstAttemptGate.release()
         do {
             _ = try await cancelledCaller.value
-            XCTFail("Expected attempt 1 to fail")
-        } catch let error as URLError {
-            XCTAssertEqual(error.code, .notConnectedToInternet)
+            XCTFail("Expected attempt 1 to fail with CancellationError")
+        } catch is CancellationError {
+            // Expected
         }
+        let stillDownloading = await store.isDownloading(FileStore.recordKey("Clip", "retry")!)
+        XCTAssertFalse(stillDownloading)
+        await firstAttemptGate.release()
 
         // Attempt 2: immediate subsequent caller must start a fresh download (not reuse attempt 1).
         do {
@@ -2315,17 +2319,22 @@ final class FileStoreTests: XCTestCase {
         XCTAssertEqual(progressB.get(), [TransferProgress(transferred: 4, size: 16)])
         XCTAssertEqual(progressC.get(), [TransferProgress(transferred: 4, size: 16)])
 
-        // Cancel caller C mid-transfer; its progress listener is unregistered before chunk 2 finishes.
+        // Cancel caller C mid-transfer; caller C fails immediately with CancellationError
+        // and its progress listener is unregistered before chunk 2 finishes.
         callerC.cancel()
-        while await store.downloadProgressListenerCount(type: "Clip", id: "fanout") > 2 {
-            await Task.yield()
+        do {
+            _ = try await callerC.value
+            XCTFail("Expected CancellationError for cancelled caller C")
+        } catch is CancellationError {
+            // Expected
         }
+        let listenersAfterCancel = await store.downloadProgressListenerCount(type: "Clip", id: "fanout")
+        XCTAssertEqual(listenersAfterCancel, 2)
 
         await chunk2Gate.release()
 
         let urlA = try await callerA.value
         let urlB = try await callerB.value
-        _ = try await callerC.value
 
         XCTAssertEqual(urlA, urlB)
         XCTAssertEqual(try Data(contentsOf: urlA), payload)
@@ -2431,6 +2440,542 @@ final class FileStoreTests: XCTestCase {
         let freedAfterUnpin = await store.free(bytes: Int64(payload.count))
         XCTAssertEqual(freedAfterUnpin, Int64(payload.count))
     }
+
+    func testDownloadAndOpenFromAlreadyCancelledTaskThrowImmediatelyWithoutNetwork() async throws {
+        let server = FakeFilesServer()
+        server.hold(type: "Clip", id: "remote", data: Data("0123456789abcdef".utf8))
+        let store = try makeStore(server: server, chunkSize: 4)
+        let budgetStore = try makeStore(server: server, chunkSize: 4, budget: 4)
+
+        let cancelledDownload = Task<URL, Error> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await store.download(type: "Clip", id: "remote")
+        }
+        do {
+            _ = try await cancelledDownload.value
+            XCTFail("Expected CancellationError from already-cancelled download")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        let cancelledOpen = Task<Data, Error> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await store.open(type: "Clip", id: "remote")
+        }
+        do {
+            _ = try await cancelledOpen.value
+            XCTFail("Expected CancellationError from already-cancelled open")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        let cancelledOverBudgetOpen = Task<Data, Error> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await budgetStore.open(type: "Clip", id: "remote")
+        }
+        do {
+            _ = try await cancelledOverBudgetOpen.value
+            XCTFail("Expected CancellationError from already-cancelled over-budget open")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        XCTAssertTrue(server.requests.isEmpty)
+        let key = try XCTUnwrap(FileStore.recordKey("Clip", "remote"))
+        let active = await store.isDownloading(key)
+        XCTAssertFalse(active)
+        let waiters = await waiterCount(in: store, type: "Clip", id: "remote")
+        XCTAssertEqual(waiters, 0)
+        let listeners = await store.downloadProgressListenerCount(type: "Clip", id: "remote")
+        XCTAssertEqual(listeners, 0)
+    }
+
+    func testSoleCallerCancellationCancelsUnderlyingDownloadAndPreservesResumablePartial() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+
+        for withProgress in [false, true] {
+            let label = withProgress ? "with-progress" : "no-progress"
+            let chunk2Gate = CancellableGate()
+            let pausedOnce = LockedFlag()
+            let headCount = LockedCounter()
+            let requestedRanges = LockedBox<[String]>([])
+
+            let client = ScriptedFileHTTPClient { request in
+                let url = request.url!
+                if request.httpMethod == "HEAD" {
+                    _ = headCount.increment()
+                    let http = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": String(payload.count),
+                        ]
+                    )!
+                    return (Data(), http)
+                }
+                let range = request.value(forHTTPHeaderField: "Range") ?? ""
+                requestedRanges.mutate { $0.append(range) }
+                if range == "bytes=4-7", pausedOnce.testAndSet() {
+                    try await chunk2Gate.enterAndWait()
+                }
+                return rangeResponse(url: url, request: request, payload: payload)
+            }
+
+            let store = try FileStore(
+                directory: root.appendingPathComponent("sole-cancel-\(label)"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+            let progress = LockedBox<[TransferProgress]>([])
+
+            let caller = Task {
+                if withProgress {
+                    return try await store.download(type: "Clip", id: "clip") { update in
+                        progress.mutate { $0.append(update) }
+                    }
+                }
+                return try await store.download(type: "Clip", id: "clip")
+            }
+
+            await chunk2Gate.waitUntilEntered()
+            caller.cancel()
+
+            // Caller fails promptly without waiting for chunk2Gate.release().
+            do {
+                _ = try await caller.value
+                XCTFail("Expected CancellationError for sole caller (\(label))")
+            } catch is CancellationError {
+                // Expected
+            }
+
+            // Underlying download task was cancelled and removed.
+            await chunk2Gate.waitUntilCancelled()
+            while await !store.invalidatedDownloadTokens.isEmpty {
+                await Task.yield()
+            }
+            let key = try XCTUnwrap(FileStore.recordKey("Clip", "clip"))
+            let stillDownloading = await store.isDownloading(key)
+            XCTAssertFalse(stillDownloading, label)
+            let remainingWaiters = await waiterCount(in: store, type: "Clip", id: "clip")
+            XCTAssertEqual(remainingWaiters, 0, label)
+            let remainingListeners = await store.downloadProgressListenerCount(type: "Clip", id: "clip")
+            XCTAssertEqual(remainingListeners, 0, label)
+            XCTAssertEqual(requestedRanges.get(), ["bytes=0-3", "bytes=4-7"], label)
+            if withProgress {
+                XCTAssertEqual(progress.get(), [TransferProgress(transferred: 4, size: 16)], label)
+            }
+
+            // Subsequent download resumes cleanly from committed chunk 1 without another HEAD.
+            requestedRanges.set([])
+            let resumedURL = try await store.download(type: "Clip", id: "clip")
+            XCTAssertEqual(try Data(contentsOf: resumedURL), payload, label)
+            XCTAssertEqual(headCount.value, 1, label)
+            XCTAssertEqual(requestedRanges.get(), ["bytes=4-7", "bytes=8-11", "bytes=12-15"], label)
+        }
+    }
+
+    func testOpenCancellationFailsPromptlyDuringDownloadAndDuringUncachedFallback() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+
+        // Part 1: open() cancelled mid-download stops underlying download and keeps partial resumable.
+        let chunk2Gate = CancellableGate()
+        let pausedOnce = LockedFlag()
+        let downloadClient = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            if request.value(forHTTPHeaderField: "Range") == "bytes=4-7", pausedOnce.testAndSet() {
+                try await chunk2Gate.enterAndWait()
+            }
+            return rangeResponse(url: url, request: request, payload: payload)
+        }
+        let store = try FileStore(
+            directory: root.appendingPathComponent("open-cancel-download"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: downloadClient
+        )
+
+        let openTask = Task { try await store.open(type: "Clip", id: "song") }
+        await chunk2Gate.waitUntilEntered()
+        openTask.cancel()
+
+        do {
+            _ = try await openTask.value
+            XCTFail("Expected CancellationError when open() is cancelled mid-download")
+        } catch is CancellationError {
+            // Expected
+        }
+        await chunk2Gate.waitUntilCancelled()
+        let resumedBytes = try await store.open(type: "Clip", id: "song")
+        XCTAssertEqual(resumedBytes, payload)
+
+        // Part 2: open() over budget falls back to fetchWholeUncached and honours cancellation there too.
+        let uncachedGate = CancellableGate()
+        let uncachedClient = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            try await uncachedGate.enterAndWait()
+            let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (payload, http)
+        }
+        let tightStore = try FileStore(
+            directory: root.appendingPathComponent("open-cancel-uncached"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            budget: 8,
+            client: uncachedClient
+        )
+
+        let uncachedTask = Task { try await tightStore.open(type: "Clip", id: "big") }
+        await uncachedGate.waitUntilEntered()
+        uncachedTask.cancel()
+        do {
+            _ = try await uncachedTask.value
+            XCTFail("Expected CancellationError when open() is cancelled during uncached fallback")
+        } catch is CancellationError {
+            // Expected
+        }
+        await uncachedGate.waitUntilCancelled()
+    }
+
+    func testSharedDownloadCancelsOnlyWhenLastWaiterCancels() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+
+        // Part 1: A and B share a download; cancelling A fails A promptly while B finishes without restart.
+        do {
+            let chunk2Gate = CancellableGate()
+            let headCount = LockedCounter()
+            let getCount = LockedCounter()
+            let client = ScriptedFileHTTPClient { request in
+                let url = request.url!
+                if request.httpMethod == "HEAD" {
+                    _ = headCount.increment()
+                    let http = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": String(payload.count),
+                        ]
+                    )!
+                    return (Data(), http)
+                }
+                _ = getCount.increment()
+                if request.value(forHTTPHeaderField: "Range") == "bytes=4-7" {
+                    try await chunk2Gate.enterAndWait()
+                }
+                return rangeResponse(url: url, request: request, payload: payload)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("shared-one-cancels"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+
+            let progressA = LockedBox<[TransferProgress]>([])
+            let progressB = LockedBox<[TransferProgress]>([])
+            let callerA = Task {
+                try await store.download(type: "Clip", id: "shared") { update in
+                    progressA.mutate { $0.append(update) }
+                }
+            }
+            await chunk2Gate.waitUntilEntered()
+
+            let callerB = Task {
+                try await store.download(type: "Clip", id: "shared") { update in
+                    progressB.mutate { $0.append(update) }
+                }
+            }
+            while await waiterCount(in: store, type: "Clip", id: "shared") < 2 {
+                await Task.yield()
+            }
+
+            callerA.cancel()
+            do {
+                _ = try await callerA.value
+                XCTFail("Expected CancellationError for caller A")
+            } catch is CancellationError {
+                // Expected
+            }
+
+            let key = try XCTUnwrap(FileStore.recordKey("Clip", "shared"))
+            let activeAfterA = await store.isDownloading(key)
+            XCTAssertTrue(activeAfterA)
+            let waitersAfterA = await waiterCount(in: store, type: "Clip", id: "shared")
+            XCTAssertEqual(waitersAfterA, 1)
+            let listenersAfterA = await store.downloadProgressListenerCount(type: "Clip", id: "shared")
+            XCTAssertEqual(listenersAfterA, 1)
+            let underlyingCancelled = await chunk2Gate.isCancelled
+            XCTAssertFalse(underlyingCancelled)
+
+            await chunk2Gate.release()
+            let urlB = try await callerB.value
+            XCTAssertEqual(try Data(contentsOf: urlB), payload)
+            XCTAssertEqual(headCount.value, 1)
+            XCTAssertEqual(getCount.value, 4)
+            XCTAssertEqual(progressA.get(), [TransferProgress(transferred: 4, size: 16)])
+            XCTAssertEqual(progressB.get(), [
+                TransferProgress(transferred: 8, size: 16),
+                TransferProgress(transferred: 12, size: 16),
+                TransferProgress(transferred: 16, size: 16),
+            ])
+        }
+
+        // Part 2: Cancelling BOTH A and B (without progress callbacks) cancels underlying download
+        // only when the second waiter cancels, and a later caller resumes cleanly.
+        do {
+            let chunk2Gate = CancellableGate()
+            let pausedOnce = LockedFlag()
+            let headCount = LockedCounter()
+            let requestedRanges = LockedBox<[String]>([])
+            let client = ScriptedFileHTTPClient { request in
+                let url = request.url!
+                if request.httpMethod == "HEAD" {
+                    _ = headCount.increment()
+                    let http = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": String(payload.count),
+                        ]
+                    )!
+                    return (Data(), http)
+                }
+                let range = request.value(forHTTPHeaderField: "Range") ?? ""
+                requestedRanges.mutate { $0.append(range) }
+                if range == "bytes=4-7", pausedOnce.testAndSet() {
+                    try await chunk2Gate.enterAndWait()
+                }
+                return rangeResponse(url: url, request: request, payload: payload)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("shared-both-cancel"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+
+            let callerA = Task { try await store.download(type: "Clip", id: "both") }
+            await chunk2Gate.waitUntilEntered()
+            let callerB = Task { try await store.download(type: "Clip", id: "both") }
+            while await waiterCount(in: store, type: "Clip", id: "both") < 2 {
+                await Task.yield()
+            }
+
+            callerA.cancel()
+            do {
+                _ = try await callerA.value
+                XCTFail("Expected CancellationError for caller A")
+            } catch is CancellationError {
+                // Expected
+            }
+            let key = try XCTUnwrap(FileStore.recordKey("Clip", "both"))
+            let activeAfterA = await store.isDownloading(key)
+            XCTAssertTrue(activeAfterA)
+            let cancelledAfterA = await chunk2Gate.isCancelled
+            XCTAssertFalse(cancelledAfterA)
+
+            callerB.cancel()
+            do {
+                _ = try await callerB.value
+                XCTFail("Expected CancellationError for caller B")
+            } catch is CancellationError {
+                // Expected
+            }
+            await chunk2Gate.waitUntilCancelled()
+            while await !store.invalidatedDownloadTokens.isEmpty {
+                await Task.yield()
+            }
+            let activeAfterB = await store.isDownloading(key)
+            XCTAssertFalse(activeAfterB)
+            let waitersAfterB = await waiterCount(in: store, type: "Clip", id: "both")
+            XCTAssertEqual(waitersAfterB, 0)
+
+            // Fresh caller resumes from chunk 1 without another HEAD.
+            requestedRanges.set([])
+            let resumedURL = try await store.download(type: "Clip", id: "both")
+            XCTAssertEqual(try Data(contentsOf: resumedURL), payload)
+            XCTAssertEqual(headCount.value, 1)
+            XCTAssertEqual(requestedRanges.get(), ["bytes=4-7", "bytes=8-11", "bytes=12-15"])
+        }
+    }
+
+    func testRemovePruneAndClearPromptlyFailMultipleDownloadWaitersWithoutResurrection() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+
+        enum InvalidationKind: String, CaseIterable {
+            case remove, prune, clear
+        }
+
+        for kind in InvalidationKind.allCases {
+            // Use non-cancelling AsyncGate to prove waiters fail IMMEDIATELY on invalidation
+            // and that a late HTTP response after invalidation never resurrects deleted files.
+            let chunk2Gate = AsyncGate()
+            let getCount = LockedCounter()
+            let client = ScriptedFileHTTPClient { request in
+                let url = request.url!
+                if request.httpMethod == "HEAD" {
+                    let http = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": String(payload.count),
+                        ]
+                    )!
+                    return (Data(), http)
+                }
+                _ = getCount.increment()
+                if request.value(forHTTPHeaderField: "Range") == "bytes=4-7" {
+                    await chunk2Gate.enterAndWait()
+                }
+                return rangeResponse(url: url, request: request, payload: payload)
+            }
+
+            let store = try FileStore(
+                directory: root.appendingPathComponent("invalidate-waiters-\(kind.rawValue)"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+
+            let callerA = Task {
+                try await store.download(type: "Clip", id: "target") { _ in }
+            }
+            await chunk2Gate.waitUntilEntered()
+            let callerB = Task {
+                try await store.download(type: "Clip", id: "target")
+            }
+            while await waiterCount(in: store, type: "Clip", id: "target") < 2 {
+                await Task.yield()
+            }
+
+            switch kind {
+            case .remove:
+                await store.remove(type: "Clip", id: "target")
+            case .prune:
+                _ = await store.prune(type: "Clip", keepingIds: [])
+            case .clear:
+                _ = await store.clear(type: "Clip")
+            }
+
+            // Both waiters fail with CancellationError immediately, BEFORE chunk2Gate.release().
+            do {
+                _ = try await callerA.value
+                XCTFail("Expected CancellationError for waiter A on \(kind.rawValue)")
+            } catch is CancellationError {
+                // Expected
+            }
+            do {
+                _ = try await callerB.value
+                XCTFail("Expected CancellationError for waiter B on \(kind.rawValue)")
+            } catch is CancellationError {
+                // Expected
+            }
+
+            let key = try XCTUnwrap(FileStore.recordKey("Clip", "target"))
+            let active = await store.isDownloading(key)
+            XCTAssertFalse(active, kind.rawValue)
+            let waiters = await waiterCount(in: store, type: "Clip", id: "target")
+            XCTAssertEqual(waiters, 0, kind.rawValue)
+            let listeners = await store.downloadProgressListenerCount(type: "Clip", id: "target")
+            XCTAssertEqual(listeners, 0, kind.rawValue)
+
+            // Releasing the late GET must unwind cleanly without resurrecting the deleted record
+            // or issuing further GETs.
+            await chunk2Gate.release()
+            while await !store.invalidatedDownloadTokens.isEmpty {
+                await Task.yield()
+            }
+            let dataAfter = try await store.get(type: "Clip", id: "target")
+            XCTAssertNil(dataAfter, kind.rawValue)
+            let folder = store.root.appendingPathComponent("type-Clip/target", isDirectory: true)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), kind.rawValue)
+            XCTAssertEqual(getCount.value, 2, kind.rawValue)
+        }
+    }
+
+    func testDownloadCancellationRaceInterleavingsNeverLeakOrDoubleResumeContinuations() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+        let server = FakeFilesServer()
+        let store = try makeStore(server: server, chunkSize: 4)
+
+        for iteration in 0..<50 {
+            let id = "race-\(iteration)"
+            server.hold(type: "Clip", id: id, data: payload)
+
+            let tasks = (0..<4).map { idx in
+                Task {
+                    try await store.download(type: "Clip", id: id) { _ in }
+                }
+            }
+            // Cancel subsets at different points (including immediately before actor registration).
+            tasks[0].cancel()
+            await Task.yield()
+            tasks[1].cancel()
+            if iteration % 2 == 0 {
+                tasks[2].cancel()
+                tasks[3].cancel()
+            }
+
+            for (idx, task) in tasks.enumerated() {
+                do {
+                    let url = try await task.value
+                    XCTAssertEqual(try Data(contentsOf: url), payload, "iter \(iteration) task \(idx)")
+                } catch is CancellationError {
+                    // Expected for cancelled callers
+                }
+            }
+
+            let key = try XCTUnwrap(FileStore.recordKey("Clip", id))
+            let stillActive = await store.isDownloading(key)
+            XCTAssertFalse(stillActive, "iter \(iteration)")
+            let remainingWaiters = await waiterCount(in: store, type: "Clip", id: id)
+            XCTAssertEqual(remainingWaiters, 0, "iter \(iteration)")
+            while await !store.invalidatedDownloadTokens.isEmpty {
+                await Task.yield()
+            }
+
+            // Regardless of whether all 4 cancelled or some survived, a fresh open always succeeds.
+            let finalBytes = try await store.open(type: "Clip", id: id)
+            XCTAssertEqual(finalBytes, payload, "iter \(iteration)")
+        }
+    }
+
+    private func waiterCount(in store: FileStore, type: String, id: String) async -> Int {
+        guard let key = FileStore.recordKey(type, id) else { return 0 }
+        return await store.downloads[key]?.waiters.count ?? 0
+    }
 }
 
 private func rangeResponse(url: URL, request: URLRequest, payload: Data) -> (Data, HTTPURLResponse) {
@@ -2487,6 +3032,74 @@ private actor AsyncGate {
         released = true
         for waiter in releaseWaiters { waiter.resume() }
         releaseWaiters.removeAll()
+    }
+}
+
+private actor CancellableGate {
+    private var entered = false
+    private var released = false
+    private var cancelled = false
+    private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+    private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    var isCancelled: Bool { cancelled }
+
+    func enterAndWait() async throws {
+        let token = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                entered = true
+                for waiter in enterWaiters { waiter.resume() }
+                enterWaiters.removeAll()
+                if Task.isCancelled {
+                    markCancelled()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if released {
+                    continuation.resume()
+                    return
+                }
+                releaseWaiters[token] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(token) }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { continuation in
+            enterWaiters.append(continuation)
+        }
+    }
+
+    func waitUntilCancelled() async {
+        if cancelled { return }
+        await withCheckedContinuation { continuation in
+            cancelWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters.values
+        releaseWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func cancelWaiter(_ token: UUID) {
+        markCancelled()
+        if let waiter = releaseWaiters.removeValue(forKey: token) {
+            waiter.resume(throwing: CancellationError())
+        }
+    }
+
+    private func markCancelled() {
+        cancelled = true
+        for waiter in cancelWaiters { waiter.resume() }
+        cancelWaiters.removeAll()
     }
 }
 

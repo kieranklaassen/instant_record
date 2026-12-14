@@ -41,57 +41,54 @@ extension FileStore {
         id: String,
         onProgress: (@Sendable (TransferProgress) -> Void)?
     ) async throws -> URL {
-        let listenerToken = onProgress != nil ? UUID() : nil
-        let downloadToken: UUID
-        let downloadTask: Task<URL, Error>
-        if var existing = downloads[key] {
-            if let listenerToken, let onProgress {
-                existing.progressListeners[listenerToken] = onProgress
-                downloads[key] = existing
-            }
-            downloadToken = existing.token
-            downloadTask = existing.task
-        } else {
-            let token = UUID()
-            let task = Task<URL, Error> {
-                try await self.runDownload(key: key, token: token, type: type, id: id)
-            }
-            let listeners = listenerToken.flatMap { id in onProgress.map { [id: $0] } } ?? [:]
-            downloads[key] = ActiveDownload(token: token, type: type, id: id, task: task, progressListeners: listeners)
-            downloadToken = token
-            downloadTask = task
-        }
-
-        guard let listenerToken else {
-            return try await downloadTask.value
-        }
-        defer {
-            removeProgressListener(key: key, downloadToken: downloadToken, listenerToken: listenerToken)
-        }
+        try Task.checkCancellation()
+        let waiterToken = UUID()
         return try await withTaskCancellationHandler {
-            try await downloadTask.value
-        } onCancel: {
-            Task {
-                await self.removeProgressListener(key: key, downloadToken: downloadToken, listenerToken: listenerToken)
+            try await withCheckedThrowingContinuation { continuation in
+                registerDownloadWaiter(
+                    key: key, type: type, id: id, waiterToken: waiterToken,
+                    onProgress: onProgress, continuation: continuation
+                )
             }
+        } onCancel: {
+            Task { await self.cancelDownloadWaiter(key: key, waiterToken: waiterToken) }
         }
     }
 
-    private func runDownload(key: String, token: UUID, type: String, id: String) async throws -> URL {
-        defer {
-            if downloads[key]?.token == token {
-                downloads.removeValue(forKey: key)
-            }
-            invalidatedDownloadTokens.remove(token)
+    private func registerDownloadWaiter(
+        key: String, type: String, id: String, waiterToken: UUID,
+        onProgress: (@Sendable (TransferProgress) -> Void)?,
+        continuation: CheckedContinuation<URL, Error>
+    ) {
+        if Task.isCancelled {
+            continuation.resume(throwing: CancellationError())
+            return
         }
+        if let local = fileURL(forType: type, id: id) {
+            continuation.resume(returning: local)
+            return
+        }
+        let waiter = DownloadWaiter(onProgress: onProgress, continuation: continuation)
+        if var existing = downloads[key] {
+            existing.waiters[waiterToken] = waiter
+            downloads[key] = existing
+            return
+        }
+        let token = UUID()
+        let task = Task<Void, Never> { await self.runDownload(key: key, token: token, type: type, id: id) }
+        downloads[key] = ActiveDownload(token: token, type: type, id: id, task: task, waiters: [waiterToken: waiter])
+    }
+
+    private func runDownload(key: String, token: UUID, type: String, id: String) async {
+        let result: Result<URL, Error>
         do {
-            return try await performDownload(key: key, token: token, type: type, id: id)
+            result = .success(try await performDownload(key: key, token: token, type: type, id: id))
         } catch {
-            if invalidatedDownloadTokens.contains(token) {
-                throw CancellationError()
-            }
-            throw error
+            result = .failure((invalidatedDownloadTokens.contains(token) || Task.isCancelled) ? CancellationError() : error)
         }
+        let removed = downloads[key]?.token == token ? downloads.removeValue(forKey: key) : nil
+        invalidatedDownloadTokens.remove(token)
+        removed?.waiters.values.forEach { $0.continuation.resume(with: result) }
     }
 
     private func performDownload(key: String, token: UUID, type: String, id: String) async throws -> URL {
@@ -319,15 +316,23 @@ extension FileStore {
     }
 
     func fetchWholeUncached(type: String, id: String) async throws -> Data {
+        try Task.checkCancellation()
         try Self.requireValidKey(type: type, id: id)
-        let (data, response) = try await client.send(request("GET", type: type, id: id))
+        let (data, response): (Data, HTTPURLResponse)
+        do {
+            (data, response) = try await client.send(request("GET", type: type, id: id))
+        } catch {
+            try Task.checkCancellation()
+            throw error
+        }
+        try Task.checkCancellation()
         try requireFile(response, type: type, id: id)
         return data
     }
 
     internal func downloadProgressListenerCount(type: String, id: String) -> Int {
         guard let key = Self.recordKey(type, id) else { return 0 }
-        return downloads[key]?.progressListeners.count ?? 0
+        return downloads[key]?.waiters.values.filter { $0.onProgress != nil }.count ?? 0
     }
 
     // MARK: - Uploading
