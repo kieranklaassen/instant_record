@@ -107,7 +107,7 @@ module InstantRecord
       end
 
       def render
-        root = Node.new("screen", "", 1)
+        root = Node.new("screen", "", Node::SAFE_KIND)
         @root = root
         @current_children = root.children
         body
@@ -132,7 +132,7 @@ module InstantRecord
       # `refreshable: true` lets a pull on the list sync and draw it again.
       def list(refreshable: false)
         node = add("list")
-        node.set_p1("refresh", "true", 6) if refreshable
+        node.set_p1("refresh", "true", Node::SAFE_P1_KV) if refreshable
         if block_given?
           parent = @current_children
           @current_children = node.children
@@ -201,14 +201,14 @@ module InstantRecord
           ls = lines <= 10 ? LINES[lines] : lines.to_s
           if style.empty?
             if tone.empty?
-              node.set_p1("lines", ls, 6)
+              node.set_p1("lines", ls, Node::SAFE_P1_KV)
             else
-              node.set_p2("tone", tone, "lines", ls, 26)
+              node.set_p2("tone", tone, "lines", ls, Node::SAFE_P2_KEYS_V2)
             end
           elsif tone.empty?
-            node.set_p2("style", style, "lines", ls, 26)
+            node.set_p2("style", style, "lines", ls, Node::SAFE_P2_KEYS_V2)
           else
-            node.set_p3("style", style, "tone", tone, "lines", ls, 106)
+            node.set_p3("style", style, "tone", tone, "lines", ls, Node::SAFE_P3_KEYS_V3)
           end
         elsif !style.empty?
           if tone.empty?
@@ -312,7 +312,7 @@ module InstantRecord
       private
 
       def add(kind, text = "")
-        node = Node.new(kind, text, 1)
+        node = Node.new(kind, text, Node::SAFE_KIND)
         @current_children << node
         node
       end

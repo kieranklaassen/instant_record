@@ -36,6 +36,7 @@ module InstantRecord
         lib/instant_record/client/notifier.rb
         lib/instant_record/branch.rb
         lib/instant_record/native/node.rb
+        lib/instant_record/native/node/writer.rb
         lib/instant_record/native/screen.rb
         lib/instant_record/native/screen/components.rb
         lib/instant_record/native/screen/bars_and_navigation.rb

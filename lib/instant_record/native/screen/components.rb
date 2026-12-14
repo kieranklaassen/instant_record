@@ -79,9 +79,9 @@ module InstantRecord
       def typed(name, type, value)
         node = add("prop", value)
         if name.empty?
-          node.set_p1("type", type, 6)
+          node.set_p1("type", type, Node::SAFE_P1_KV)
         else
-          node.set_p2("name", name, "type", type, 26)
+          node.set_p2("name", name, "type", type, Node::SAFE_P2_KEYS_V2)
         end
         node
       end

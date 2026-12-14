@@ -257,7 +257,8 @@ module InstantRecord
                            rel.start_with?("lib/instant_record/native/screen/") ||
                            rel == "lib/instant_record/native/widget_kit.rb" ||
                            rel.start_with?("lib/instant_record/native/widget_kit/") ||
-                           rel == "lib/instant_record/native/node.rb"
+                           rel == "lib/instant_record/native/node.rb" ||
+                           rel.start_with?("lib/instant_record/native/node/")
 
           need_int = may_overflow_int?(entry)
           need_screen = may_have_untyped_screen_hash?(entry, in_screen_path)

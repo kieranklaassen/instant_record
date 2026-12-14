@@ -1260,6 +1260,64 @@ class NativeScreenTest < ActiveSupport::TestCase
     assert_raises(ArgumentError) { bad_node.json }
   end
 
+  test "Node#styled keeps empty-name parity across inline slots and materialized props" do
+    slot1 = InstantRecord::Native::Node.new("text").styled("").styled("bold")
+    slot2 = InstantRecord::Native::Node.new("text")
+    slot2.set("a", "1")
+    slot2.styled("").styled("bold")
+
+    slot3 = InstantRecord::Native::Node.new("text")
+    slot3.set("a", "1")
+    slot3.set("b", "2")
+    slot3.styled("").styled("padding", "4")
+
+    materialized = InstantRecord::Native::Node.new("text")
+    materialized.props["a"] = "1"
+    materialized.styled("").styled("bold")
+
+    materialized_val = InstantRecord::Native::Node.new("text")
+    materialized_val.props["a"] = "1"
+    materialized_val.props["b"] = "2"
+    materialized_val.styled("").styled("padding", "4")
+
+    assert_equal "bold", JSON.parse(slot1.json).dig("props", "with")
+    assert_equal "bold", slot1.props["with"]
+    assert_equal JSON.parse(materialized.json), JSON.parse(slot2.json)
+    assert_equal "bold", slot2.props["with"]
+    assert_equal JSON.parse(materialized_val.json), JSON.parse(slot3.json)
+    assert_equal "padding 4", slot3.props["with"]
+  end
+
+  test "Node#set_p1, set_p2 and set_p3 fall back safely on materialized and non-fresh nodes" do
+    node_cls = InstantRecord::Native::Node
+
+    # Materialized node: existing props stay intact and unsafe values are escaped.
+    mat1 = node_cls.new("text", "hi")
+    mat1.props["existing"] = "keep"
+    mat1.set_p1("title", "a\"b\nc", node_cls::SAFE_P1_KV)
+    assert_equal({ "existing" => "keep", "title" => "a\"b\nc" }, JSON.parse(mat1.json)["props"])
+    assert_equal({ "existing" => "keep", "title" => "a\"b\nc" }, mat1.props)
+
+    mat2 = node_cls.new("text", "hi")
+    mat2.props["existing"] = "keep"
+    mat2.set_p2("style", "headline", "lines", "1\"2", node_cls::SAFE_P2_KEYS_V2)
+    assert_equal({ "existing" => "keep", "style" => "headline", "lines" => "1\"2" }, JSON.parse(mat2.json)["props"])
+    assert_equal({ "existing" => "keep", "style" => "headline", "lines" => "1\"2" }, mat2.props)
+
+    mat3 = node_cls.new("text", "hi")
+    mat3.props["existing"] = "keep"
+    mat3.set_p3("style", "body", "tone", "muted", "lines", "3\\4", node_cls::SAFE_P3_KEYS_V3)
+    assert_equal({ "existing" => "keep", "style" => "body", "tone" => "muted", "lines" => "3\\4" }, JSON.parse(mat3.json)["props"])
+    assert_equal({ "existing" => "keep", "style" => "body", "tone" => "muted", "lines" => "3\\4" }, mat3.props)
+
+    # Non-fresh inline node: existing slot is kept and overwritten safe slot clears safety bit.
+    occupied = node_cls.new("text", "hi")
+    occupied.set_p1("lines", "1", node_cls::SAFE_P1_KV)
+    occupied.set_p2("lines", "bad\"val", "tone", "q\"w", node_cls::SAFE_P2_KEYS_V2)
+    assert_equal({ "lines" => "bad\"val", "tone" => "q\"w" }, JSON.parse(occupied.json)["props"])
+    assert_equal({ "lines" => "bad\"val", "tone" => "q\"w" }, occupied.props)
+  end
+
   test "section_actions, safe_area_bar, and tab chrome build their nodes cleanly" do
     screen = Class.new(InstantRecord::Native::Screen) do
       def body
