@@ -2778,6 +2778,10 @@ final class ScreenViewTests: XCTestCase {
                 get { base.raises }
                 set { base.raises = newValue }
             }
+            var noticeAfter: [String: String] {
+                get { base.noticeAfter }
+                set { base.noticeAfter = newValue }
+            }
             init(rootJSON: String) { self.rootJSON = rootJSON }
             func boot(database: String) -> Bool { base.boot(database: database) }
             func open(database: String) -> Bool { base.open(database: database) }
@@ -2899,6 +2903,26 @@ final class ScreenViewTests: XCTestCase {
         host.settle()
         XCTAssertNotEqual(host.status.error, "")
         engine.raises = []
+
+        // What opening it changed is told, though it was drawn right after.
+        let thread8 = Route("thread", ["id": "8"])
+        var changes = 0
+        host.changed = { changes += 1 }
+        engine.noticeAfter = ["action": "records_changed"]
+        ItemNodeView.replace(thread8, opens: opens, host: host)
+        host.settle()
+        XCTAssertEqual(host.path, [thread8])
+        XCTAssertEqual(changes, 1)
+        engine.noticeAfter = [:]
+        host.changed = nil
+
+        // Who opened a page meanwhile keeps it, and the screen under it.
+        let thread9 = Route("thread", ["id": "9"])
+        ItemNodeView.replace(thread9, opens: opens, host: host)
+        host.path.append(Route("page:/help"))
+        host.settle()
+        XCTAssertEqual(host.path, [thread8, Route("page:/help")])
+        host.path = [thread8]
 
         // Who went back before it was drawn stays there.
         let thread7 = Route("thread", ["id": "7"])

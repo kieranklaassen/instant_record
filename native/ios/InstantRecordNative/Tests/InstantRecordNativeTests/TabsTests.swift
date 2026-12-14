@@ -543,6 +543,19 @@ final class TabsTests: XCTestCase {
         XCTAssertEqual(chrome.sidebarFooter, footer)
         XCTAssertEqual(chrome.sidebarBottomBar, bottomBar)
         XCTAssertEqual(chrome.bottomAccessory, accessory)
+        XCTAssertNil(chrome.bar)
+    }
+
+    func testABarOfTheAppsOwnAsksForRoomAndNeedsSomethingInIt() {
+        let bar = makeNode("tab-bar", props: ["room": "64"], children: [makeNode("button", text: "Menu")])
+        let inbox = makeNode("tab", text: "Inbox", props: ["value": "inbox"])
+        let chrome = TabChrome.extract(from: makeNode("tabs", props: ["name": "tab"], children: [bar, inbox]))
+        XCTAssertEqual(chrome.bar, bar)
+        XCTAssertFalse(chrome.hasSidebarChrome)
+        XCTAssertNil(TabChrome.extract(from: makeNode("tabs", props: ["name": "tab"], children: [makeNode("tab-bar"), inbox])).bar, "an empty bar leaves the system's")
+
+        XCTAssertEqual(TabBarRoom(points: "64").height, 64)
+        for nothing in ["", "0", "-8", "nan", "inf", "wide"] { XCTAssertEqual(TabBarRoom(points: nothing).height, 0, nothing) }
     }
 
     #if os(macOS)

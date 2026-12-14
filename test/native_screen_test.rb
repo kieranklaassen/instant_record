@@ -1183,6 +1183,8 @@ class NativeScreenTest < ActiveSupport::TestCase
           tab_sidebar_footer { text "Synced" }
           tab_sidebar_bottom_bar { button "Settings", action: "settings" }
           tab_bottom_accessory { text "Now Playing" }
+          tab_bar(room: 64) { button "Sent", action: local_set("tab", "sent") }
+          tab_bar
           tab_sidebar_header
           tab("Inbox", value: "inbox", image: "inbox") { text "Inbox" }
         end
@@ -1205,9 +1207,11 @@ class NativeScreenTest < ActiveSupport::TestCase
     assert_equal ["safe-area-bar", { "edge" => "trailing", "alignment" => "bottom" }, []],
                  [empty_bar.kind, empty_bar.props, empty_bar.children]
 
-    header, footer, bottom_bar, accessory, empty_header, inbox_tab = tabs.children
-    assert_equal %w[tab-sidebar-header tab-sidebar-footer tab-sidebar-bottom-bar tab-bottom-accessory tab-sidebar-header tab],
-                 [header, footer, bottom_bar, accessory, empty_header, inbox_tab].map(&:kind)
+    header, footer, bottom_bar, accessory, own_bar, empty_bar_of_own, empty_header, inbox_tab = tabs.children
+    assert_equal %w[tab-sidebar-header tab-sidebar-footer tab-sidebar-bottom-bar tab-bottom-accessory tab-bar tab-bar tab-sidebar-header tab],
+                 [header, footer, bottom_bar, accessory, own_bar, empty_bar_of_own, empty_header, inbox_tab].map(&:kind)
+    assert_equal [{ "room" => "64" }, ["local:set tab sent"]], [own_bar.props, own_bar.children.map(&:action)]
+    assert_equal [{ "room" => "0" }, []], [empty_bar_of_own.props, empty_bar_of_own.children]
     assert_equal ["Mailboxes"], header.children.map(&:text)
     assert_equal ["Synced"], footer.children.map(&:text)
     assert_equal ["Settings"], bottom_bar.children.map(&:text)

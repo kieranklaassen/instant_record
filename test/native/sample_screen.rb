@@ -119,6 +119,7 @@ class LettersScreen < InstantRecord::Native::Screen
           tab_sidebar_footer { text "Synced" }
           tab_sidebar_bottom_bar { button "Settings", action: "settings" }
           tab_bottom_accessory { text "Now Playing" }
+          tab_bar(room: 64) { button "Sent", action: local_set("tab", "sent") }
           tab("Inbox", value: "inbox", image: "inbox") { text "Inbox" }
         end
         phase_animator phases: "idle; pulse", trigger: "open", duration: "0.4", animation: "spring" do

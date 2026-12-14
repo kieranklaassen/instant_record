@@ -389,6 +389,23 @@ module InstantRecord
         node
       end
 
+      # A bar of your own for a `tab_view`, in the place of the system's. What
+      # the block draws lies over the tabs, from edge to edge, while a tab shows
+      # its first page. `room` is how many points of that page's foot are kept
+      # free for it. A `local_set` of the tab view's value switches tabs:
+      #
+      #   tab_bar room: 64 do
+      #     button "Sent", action: local_set("tab", "sent")
+      #   end
+      #
+      # A Swift view in it reads the tab on show as `\.shownTab`.
+      def tab_bar(room: 0)
+        node = add("tab-bar")
+        node.set("room", room.to_s)
+        inside(node) { yield } if block_given?
+        node
+      end
+
       # A box to type in. `label` is what it shows while empty and what it is
       # called aloud. What is typed stays on the phone until the next action
       # from this screen, reaches `perform` in `values` under `name`, and the

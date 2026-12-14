@@ -7,7 +7,7 @@ struct MoreElementView: View {
     static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "alert", "popover", "full-screen", "inspector", "inspector-content", "empty", "group", "labeled", "web-link", "layers",
                                      "shape", "gradient", "mesh", "canvas", "path", "clock", "table", "days", "paste", "reorder", "split", "split-navigation", "split-sidebar", "split-content", "split-detail", "fit", "controls", "form",
                                      "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit", "rename", "outline", "outline-branch",
-                                     "section-actions", "content-toolbar", "toolbar-overflow-menu", "safe-area-bar", "tab-sidebar-header", "tab-sidebar-footer", "tab-sidebar-bottom-bar", "tab-bottom-accessory",
+                                     "section-actions", "content-toolbar", "toolbar-overflow-menu", "safe-area-bar", "tab-sidebar-header", "tab-sidebar-footer", "tab-sidebar-bottom-bar", "tab-bottom-accessory", "tab-bar",
                                      "phase-animator", "keyframe-animator", "accessibility-children", "accessibility-representation", "accessibility-content"]
     let node: Node
     let route: Route
@@ -124,7 +124,7 @@ struct MoreElementView: View {
             } else {
                 Label(node.text, systemImage: Icons.symbol(node.prop("image")))
             }
-        case "section-actions", "content-toolbar", "toolbar-overflow-menu", "accessibility-content": children
+        case "section-actions", "content-toolbar", "toolbar-overflow-menu", "accessibility-content", "tab-bar": children
         case "phase-animator": PhaseAnimatorNodeView(node: node, route: route, host: host)
         case "keyframe-animator": KeyframeAnimatorNodeView(node: node, route: route, host: host)
         case "accessibility-children": AccessibilityChildrenView(node: node, route: route, host: host)
