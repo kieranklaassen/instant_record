@@ -557,6 +557,104 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual(Set(allCreated), Set(spy.invalidatedTags))
         XCTAssertEqual(allCreated.count, spy.invalidatedTags.count)
     }
+
+    func testSessionBoxInjectedSessionInvalidatesAtMostOnceAndRejectsPostInvalidationAccess() {
+        let spy = TransportSessionInvalidationSpy()
+        let session = URLSession(configuration: .ephemeral, delegate: spy, delegateQueue: nil)
+        session.sessionDescription = "injected"
+        let sessionID = ObjectIdentifier(session)
+
+        var box: SessionBox? = SessionBox(session: session, invalidation: .cancelTasks)
+        XCTAssertTrue(box!.hasSession)
+        XCTAssertFalse(box!.isInvalidated)
+        XCTAssertEqual(sessionID, box!.activeSession().map(ObjectIdentifier.init))
+
+        let invalidated = expectation(description: "Injected session invalidated once")
+        spy.expectInvalidation(of: [sessionID], fulfilling: invalidated)
+
+        box!.invalidate()
+        box!.invalidate()
+        XCTAssertFalse(box!.hasSession)
+        XCTAssertTrue(box!.isInvalidated)
+        XCTAssertNil(box!.activeSession())
+
+        box = nil
+        wait(for: [invalidated], timeout: 5)
+        XCTAssertEqual([sessionID], spy.invalidatedIDs)
+        XCTAssertEqual(["injected"], spy.invalidatedTags)
+    }
+
+    func testSessionBoxInvalidatedBeforeFirstAccessNeverCallsFactory() {
+        let factoryCalls = TransportLocked(0)
+        var box: SessionBox? = SessionBox(invalidation: .cancelTasks) {
+            factoryCalls.withLock { $0 += 1 }
+            return URLSession(configuration: .ephemeral)
+        }
+
+        XCTAssertFalse(box!.hasSession)
+        XCTAssertFalse(box!.isInvalidated)
+
+        box!.invalidate()
+        XCTAssertFalse(box!.hasSession)
+        XCTAssertTrue(box!.isInvalidated)
+        XCTAssertNil(box!.activeSession())
+        XCTAssertEqual(0, factoryCalls.current)
+
+        box = nil
+        XCTAssertEqual(0, factoryCalls.current)
+    }
+
+    func testSessionBoxInvalidateRacingWithFactoryImmediatelyInvalidatesCreatedSession() {
+        let spy = TransportSessionInvalidationSpy()
+        let enteredFactory = DispatchSemaphore(value: 0)
+        let releaseFactory = DispatchSemaphore(value: 0)
+        defer { releaseFactory.signal() }
+
+        let createdID = TransportLocked<ObjectIdentifier?>(nil)
+        var box: SessionBox? = SessionBox(invalidation: .cancelTasks) {
+            enteredFactory.signal()
+            _ = releaseFactory.wait(timeout: .now() + 5)
+            let session = URLSession(configuration: .ephemeral, delegate: spy, delegateQueue: nil)
+            session.sessionDescription = "raced-during-invalidate"
+            createdID.withLock { $0 = ObjectIdentifier(session) }
+            return session
+        }
+        weak let weakBox = box
+
+        let threadBox = TransportLocked<SessionBox?>(box)
+        let callerDone = DispatchGroup()
+        let returnedSession = TransportLocked<URLSession?>(nil)
+        callerDone.enter()
+        Thread.detachNewThread {
+            defer { callerDone.leave() }
+            let result: URLSession? = {
+                guard let current = threadBox.current else { return nil }
+                return current.activeSession()
+            }()
+            returnedSession.withLock { $0 = result }
+        }
+
+        XCTAssertEqual(.success, enteredFactory.wait(timeout: .now() + 5))
+        box!.invalidate()
+        XCTAssertTrue(box!.isInvalidated)
+        XCTAssertFalse(box!.hasSession)
+
+        let invalidated = expectation(description: "Raced session invalidated immediately")
+        spy.expectInvalidation(ofTags: ["raced-during-invalidate"], fulfilling: invalidated)
+        releaseFactory.signal()
+
+        XCTAssertEqual(.success, callerDone.wait(timeout: .now() + 5))
+        XCTAssertNil(returnedSession.current, "activeSession() must return nil when invalidated mid-factory")
+        XCTAssertFalse(box!.hasSession)
+        XCTAssertNil(box!.activeSession())
+
+        threadBox.withLock { $0 = nil }
+        box = nil
+        XCTAssertNil(weakBox, "SessionBox should deallocate once released")
+        wait(for: [invalidated], timeout: 5)
+        XCTAssertEqual(["raced-during-invalidate"], spy.invalidatedTags)
+        XCTAssertEqual([createdID.current!], spy.invalidatedIDs)
+    }
 }
 
 private final class TransportLocked<Value>: @unchecked Sendable {

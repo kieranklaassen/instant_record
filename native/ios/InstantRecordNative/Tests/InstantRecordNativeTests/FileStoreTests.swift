@@ -727,6 +727,228 @@ final class FileStoreTests: XCTestCase {
         await fulfillment(of: [invalidated], timeout: 2)
     }
 
+    func testTransportFileHTTPClientAllocatesSessionLazilySkipsOfflineAndInvalidatesOnDeinit() async throws {
+        let host = "filestore-lazy-\(UUID().uuidString.lowercased()).invalid"
+        defer { FileHTTPStubURLProtocol.unregister(host: host) }
+
+        FileHTTPStubURLProtocol.register(host: host) { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/octet-stream"]
+            )!
+            return (response, Data("ok".utf8))
+        }
+
+        // 1. Unused client never invokes sessionFactory on init or deinit.
+        let unusedFactoryCalls = LockedBox(0)
+        do {
+            let unused = TransportFileHTTPClient(sessionFactory: { configuration in
+                unusedFactoryCalls.withLock { $0 += 1 }
+                return URLSession(configuration: configuration)
+            })
+            XCTAssertFalse(unused.hasSession)
+        }
+        XCTAssertEqual(0, unusedFactoryCalls.get())
+
+        // 2. Development.offline short-circuits before allocating a URLSession.
+        #if DEBUG
+        let offlineFactoryCalls = LockedBox(0)
+        let offlineClient = TransportFileHTTPClient(sessionFactory: { configuration in
+            offlineFactoryCalls.withLock { $0 += 1 }
+            return URLSession(configuration: configuration)
+        })
+        let previousOffline = Development.offline
+        Development.offline = true
+        defer { Development.offline = previousOffline }
+        do {
+            _ = try await offlineClient.send(URLRequest(url: URL(string: "http://\(host)/offline")!))
+            XCTFail("Expected URLError.notConnectedToInternet while offline")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .notConnectedToInternet)
+        }
+        Development.offline = previousOffline
+        XCTAssertFalse(offlineClient.hasSession)
+        XCTAssertEqual(0, offlineFactoryCalls.get())
+        #endif
+
+        // 3. First real send allocates lazily, reuses across sends, and invalidates on deinit.
+        let factoryCalls = LockedBox(0)
+        let invalidationCount = LockedBox(0)
+        let invalidated = expectation(description: "Lazy file HTTP session invalidated on deinit")
+        let delegate = SessionInvalidationDelegate {
+            let count = invalidationCount.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                invalidated.fulfill()
+            }
+        }
+        let transport = Transport(prepare: {
+            $0.setValue("Bearer lazy-token", forHTTPHeaderField: "Authorization")
+        })
+        var client: TransportFileHTTPClient? = TransportFileHTTPClient(
+            transport: transport,
+            timeout: 45,
+            sessionFactory: { configuration in
+                factoryCalls.withLock { $0 += 1 }
+                configuration.protocolClasses = [FileHTTPStubURLProtocol.self]
+                return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+            }
+        )
+        weak let weakClient = client
+
+        XCTAssertFalse(client!.hasSession)
+        XCTAssertFalse(transport.hasSession)
+        XCTAssertEqual(0, factoryCalls.get())
+
+        let (firstData, firstResponse) = try await client!.send(URLRequest(url: URL(string: "http://\(host)/one")!))
+        XCTAssertEqual(200, firstResponse.statusCode)
+        XCTAssertEqual(Data("ok".utf8), firstData)
+        XCTAssertTrue(client!.hasSession)
+        XCTAssertFalse(transport.hasSession, "prepareRequest must not allocate Transport's own URLSession")
+        XCTAssertEqual(1, factoryCalls.get())
+        XCTAssertEqual(45, client!.session.configuration.timeoutIntervalForRequest)
+        XCTAssertFalse(client!.session.configuration.waitsForConnectivity)
+
+        let firstSessionID = ObjectIdentifier(client!.session)
+        let (secondData, secondResponse) = try await client!.send(URLRequest(url: URL(string: "http://\(host)/two")!))
+        XCTAssertEqual(200, secondResponse.statusCode)
+        XCTAssertEqual(Data("ok".utf8), secondData)
+        XCTAssertEqual(1, factoryCalls.get())
+        XCTAssertEqual(firstSessionID, ObjectIdentifier(client!.session))
+
+        client = nil
+        XCTAssertNil(weakClient)
+        await fulfillment(of: [invalidated], timeout: 5)
+        XCTAssertEqual(1, invalidationCount.get())
+    }
+
+    func testTransportFileHTTPClientSanitizesInvalidTimeoutsAndPreservesPositiveFiniteValues() {
+        for invalid in [0.0, -1.0, -5.0, Double.nan, Double.infinity, -Double.infinity] {
+            let client = TransportFileHTTPClient(timeout: invalid)
+            XCTAssertFalse(client.hasSession)
+            XCTAssertEqual(120, client.session.configuration.timeoutIntervalForRequest, "timeout \(invalid) should fall back to 120")
+            XCTAssertTrue(client.hasSession)
+            XCTAssertFalse(client.session.configuration.waitsForConnectivity)
+            XCTAssertTrue(client.session.delegate is CredentialsStayHome)
+        }
+
+        let custom = TransportFileHTTPClient(timeout: 30.5)
+        XCTAssertFalse(custom.hasSession)
+        XCTAssertEqual(30.5, custom.session.configuration.timeoutIntervalForRequest)
+        XCTAssertEqual(120, TransportFileHTTPClient().session.configuration.timeoutIntervalForRequest)
+    }
+
+    func testTransportFileHTTPClientConcurrentSendAllocatesOneWinningSessionAndInvalidatesLosers() async throws {
+        let host = "filestore-race-\(UUID().uuidString.lowercased()).invalid"
+        defer { FileHTTPStubURLProtocol.unregister(host: host) }
+
+        FileHTTPStubURLProtocol.register(host: host) { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: nil
+            )!
+            return (response, Data((request.url?.path ?? "").utf8))
+        }
+
+        let spy = FileSessionInvalidationSpy()
+        let createdTags = LockedBox<[String]>([])
+        let raceCount = 2
+        let workerCount = 4
+        let startBarrier = ConditionBarrier(count: workerCount)
+        let factoryBarrier = ConditionBarrier(count: raceCount)
+        let factoryEntries = LockedBox(0)
+
+        let clientBox = LockedBox<TransportFileHTTPClient?>(
+            TransportFileHTTPClient(sessionFactory: { configuration in
+                let entryIndex = factoryEntries.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                factoryBarrier.arriveAndWait(timeout: 2)
+                configuration.protocolClasses = [FileHTTPStubURLProtocol.self]
+                let session = URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+                let tag = "file-session-\(entryIndex)"
+                session.sessionDescription = tag
+                createdTags.mutate { $0.append(tag) }
+                return session
+            })
+        )
+        weak let weakClient = clientBox.get()
+
+        // Race first session creation across detached OS threads so the factory
+        // barrier never blocks Swift's cooperative concurrency pool.
+        let observedTags = LockedBox<[String]>([])
+        let workersDone = expectation(description: "Concurrent session workers finished")
+        workersDone.expectedFulfillmentCount = workerCount
+        for _ in 0..<workerCount {
+            Thread.detachNewThread {
+                defer { workersDone.fulfill() }
+                startBarrier.arriveAndWait(timeout: 5)
+                let tag: String? = {
+                    guard let client = clientBox.get() else { return nil }
+                    return client.session.sessionDescription
+                }()
+                if let tag {
+                    observedTags.mutate { $0.append(tag) }
+                }
+            }
+        }
+        await fulfillment(of: [workersDone], timeout: 5)
+
+        let observed = observedTags.get()
+        XCTAssertEqual(workerCount, observed.count)
+        let uniqueObserved = Set(observed)
+        XCTAssertEqual(1, uniqueObserved.count, "All concurrent callers must receive the exact same URLSession")
+
+        let winnerTag = try XCTUnwrap(uniqueObserved.first)
+        let allCreated = createdTags.get()
+        XCTAssertGreaterThanOrEqual(allCreated.count, raceCount, "Expected at least \(raceCount) concurrent callers to race in sessionFactory")
+
+        let loserTags = Set(allCreated).subtracting([winnerTag])
+        XCTAssertFalse(loserTags.isEmpty, "Expected at least one losing raced session")
+
+        let losersInvalidated = expectation(description: "Losing raced file sessions invalidated immediately")
+        spy.expectInvalidation(ofTags: loserTags, fulfilling: losersInvalidated)
+        await fulfillment(of: [losersInvalidated], timeout: 5)
+        XCTAssertFalse(spy.invalidatedTags.contains(winnerTag), "Winning session must remain valid while client is alive")
+
+        let replies = try await withThrowingTaskGroup(of: String.self) { group in
+            for i in 0..<4 {
+                group.addTask {
+                    let request = URLRequest(url: URL(string: "http://\(host)/part-\(i)")!)
+                    let client = clientBox.get()!
+                    let (data, response) = try await client.send(request)
+                    XCTAssertEqual(200, response.statusCode)
+                    return String(decoding: data, as: UTF8.self)
+                }
+            }
+            var collected: [String] = []
+            for try await body in group {
+                collected.append(body)
+            }
+            return collected
+        }
+
+        XCTAssertEqual(Set(["/part-0", "/part-1", "/part-2", "/part-3"]), Set(replies))
+        XCTAssertEqual(allCreated.count, createdTags.get().count, "Concurrent sends must reuse the winning session")
+        XCTAssertEqual(winnerTag, clientBox.get()?.session.sessionDescription)
+
+        let winnerInvalidated = expectation(description: "Winning file session invalidated on client deinit")
+        spy.expectInvalidation(ofTags: [winnerTag], fulfilling: winnerInvalidated)
+        clientBox.set(nil)
+        XCTAssertNil(weakClient)
+
+        await fulfillment(of: [winnerInvalidated], timeout: 5)
+        XCTAssertEqual(Set(allCreated), Set(spy.invalidatedTags))
+        XCTAssertEqual(allCreated.count, spy.invalidatedTags.count)
+    }
+
     func testEmptyTypeOrIdIsRejectedWithoutDeletingSiblingRecords() async throws {
         let server = FakeFilesServer()
         let store = try makeStore(server: server)
@@ -2315,6 +2537,85 @@ private final class LockedBox<T>: @unchecked Sendable {
 
     func mutate(_ transform: (inout T) -> Void) {
         lock.withLock { transform(&storage) }
+    }
+
+    func withLock<R>(_ body: (inout T) -> R) -> R {
+        lock.withLock { body(&storage) }
+    }
+}
+
+private final class ConditionBarrier: @unchecked Sendable {
+    private let condition = NSCondition()
+    private let target: Int
+    private var arrived = 0
+
+    init(count: Int) {
+        self.target = count
+    }
+
+    func arriveAndWait(timeout: TimeInterval) {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        condition.lock()
+        defer { condition.unlock() }
+        arrived += 1
+        if arrived >= target {
+            condition.broadcast()
+            return
+        }
+        while arrived < target {
+            if !condition.wait(until: deadline) {
+                break
+            }
+        }
+    }
+}
+
+private final class FileSessionInvalidationSpy: NSObject, URLSessionDelegate, @unchecked Sendable {
+    private struct TagWaiter {
+        let required: Set<String>
+        let expectation: XCTestExpectation
+    }
+
+    private let lock = NSLock()
+    private var tags: [String] = []
+    private var tagWaiters: [TagWaiter] = []
+
+    var invalidatedTags: [String] {
+        lock.withLock { tags }
+    }
+
+    func expectInvalidation(ofTags requiredTags: Set<String>, fulfilling expectation: XCTestExpectation) {
+        let alreadySatisfied: Bool = lock.withLock {
+            if requiredTags.isSubset(of: tags) {
+                return true
+            }
+            tagWaiters.append(TagWaiter(required: requiredTags, expectation: expectation))
+            return false
+        }
+        if alreadySatisfied {
+            expectation.fulfill()
+        }
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        let tag = session.sessionDescription
+        let ready: [XCTestExpectation] = lock.withLock {
+            if let tag, !tag.isEmpty {
+                tags.append(tag)
+            }
+            var matched: [XCTestExpectation] = []
+            tagWaiters.removeAll { waiter in
+                if waiter.required.isSubset(of: tags) {
+                    matched.append(waiter.expectation)
+                    return true
+                }
+                return false
+            }
+            return matched
+        }
+        for expectation in ready {
+            expectation.fulfill()
+        }
     }
 }
 
