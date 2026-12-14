@@ -401,16 +401,50 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     /// Returns when everything asked of the app so far has run and its
     /// results have been published. For tests.
     func settle() {
+        var canDrainMain = true
         for _ in 0..<3 {
+            if canDrainMain { canDrainMain = Self.drainMainQueue() }
             thread.wait()
             network.sync(flags: .barrier) {}
         }
         thread.wait()
-        if Thread.isMainThread {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-        } else {
+        if canDrainMain { _ = Self.drainMainQueue() }
+    }
+
+    /// Drains blocks already queued on `DispatchQueue.main` up to a sentinel.
+    /// Returns `false` when called re-entrantly from inside an active main-queue
+    /// turn (such as a `@MainActor` async continuation) where the main dispatch
+    /// port cannot re-enter until the caller yields, or when `timeout` expires.
+    private static func drainMainQueue(timeout: TimeInterval = 5) -> Bool {
+        if !Thread.isMainThread {
             DispatchQueue.main.sync {}
+            return true
         }
+        let drained = OSAllocatedUnfairLock(initialState: false)
+        DispatchQueue.main.async {
+            drained.withLock { $0 = true }
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        var consecutiveTimeouts = 0
+        while !drained.withLock({ $0 }) {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return false }
+            let slice = consecutiveTimeouts < 2 ? 0 : min(0.002, remaining)
+            let result = CFRunLoopRunInMode(.defaultMode, slice, true)
+            if drained.withLock({ $0 }) { return true }
+            switch result {
+            case .handledSource:
+                consecutiveTimeouts = 0
+            case .timedOut:
+                consecutiveTimeouts += 1
+                if consecutiveTimeouts >= 4 { return false }
+            case .stopped, .finished:
+                return false
+            @unknown default:
+                return false
+            }
+        }
+        return true
     }
 
     // MARK: - Navigation & Visible Routes
