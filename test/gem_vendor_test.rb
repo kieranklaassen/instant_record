@@ -310,6 +310,10 @@ class GemVendorTest < ActiveSupport::TestCase
     GemVendor::COPY.each do |rel|
       assert_includes GemVendor::COPY_DIRS, File.dirname(rel)
     end
+    Dir.glob("lib/instant_record/native/node/*.rb", base: GEM_ROOT).sort.tap do |node_files|
+      refute_empty node_files
+      node_files.each { |rel| assert_includes GemVendor::COPY, rel }
+    end
     Dir.glob("lib/instant_record/native/screen/*.rb", base: GEM_ROOT).sort.each do |rel|
       assert_includes GemVendor::COPY, rel
     end
