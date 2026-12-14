@@ -789,7 +789,7 @@ final class AppHostShellTests: XCTestCase {
         XCTAssertFalse(host.status.offline, "stale offline shell grant must not leak offline status onto store B")
         XCTAssertEqual(AppHost.Status(), host.status)
         XCTAssertTrue(clock.waiting)
-        XCTAssertEqual(0.3, clock.planned.last, "stale offline shell grant must not trigger retry backoff")
+        XCTAssertEqual(0, clock.planned.last, "stale offline shell grant must not trigger retry backoff")
 
         pass(host, clock: clock)
         XCTAssertFalse(host.fetchingFirst)
@@ -862,7 +862,7 @@ final class AppHostShellTests: XCTestCase {
             XCTAssertEqual(AppHost.Status(), host.status)
             XCTAssertFalse(fetched.values.contains("GET /maya-support/bootstrap"), "stale shell fallback must not run store A bootstrap")
             XCTAssertTrue(clock.waiting)
-            XCTAssertEqual(0.3, clock.planned.last)
+            XCTAssertEqual(0, clock.planned.last)
 
             pass(host, clock: clock)
             XCTAssertFalse(host.fetchingFirst)
@@ -941,7 +941,7 @@ final class AppHostShellTests: XCTestCase {
             XCTAssertFalse(engine.openCalls.contains { $0.contains(".shell.") }, "stale downloaded shell must not be opened on store B")
             XCTAssertFalse(fetched.values.contains("GET /maya-support/bootstrap"))
             XCTAssertTrue(clock.waiting)
-            XCTAssertEqual(0.3, clock.planned.last)
+            XCTAssertEqual(0, clock.planned.last)
 
             pass(host, clock: clock)
             XCTAssertFalse(host.fetchingFirst)

@@ -387,4 +387,106 @@ final class SyncScheduleTests: XCTestCase {
         schedule.finished(ok: false, pending: 1)
         XCTAssertEqual([0.3, 2, 4, 0, 2], clock.planned)
     }
+
+    func testImmediateFollowUpsDuringARunningPassScheduleAtZeroDelay() {
+        // now() during a running pass schedules follow-up at 0s, not pace.delay.
+        do {
+            let localClock = ManualClock()
+            var runs = 0
+            let local = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 5), clock: localClock) { runs += 1 }
+
+            local.request()
+            localClock.fire()
+            XCTAssertEqual(1, runs)
+
+            local.now()
+            local.finished(ok: true, pending: 0)
+            XCTAssertEqual([0.3, 0], localClock.planned)
+            XCTAssertTrue(localClock.waiting)
+            localClock.fire()
+            XCTAssertEqual(2, runs)
+        }
+
+        // reachable() during a running pass schedules follow-up at 0s and resets backoff.
+        do {
+            let localClock = ManualClock()
+            var runs = 0
+            let local = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 0), clock: localClock) { runs += 1 }
+
+            local.request()
+            localClock.fire()
+            local.finished(ok: false, pending: 1)
+            localClock.fire()
+            local.reachable()
+            local.finished(ok: false, pending: 1)
+
+            XCTAssertEqual([0.3, 2, 0], localClock.planned)
+            localClock.fire()
+            local.finished(ok: false, pending: 1)
+            XCTAssertEqual([0.3, 2, 0, 2], localClock.planned, "reachable() during a pass must reset backoff")
+            XCTAssertEqual(3, runs)
+        }
+
+        // front(true) during a running pass schedules follow-up at 0s.
+        do {
+            let localClock = ManualClock()
+            var runs = 0
+            let local = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 5), clock: localClock) { runs += 1 }
+
+            local.request()
+            localClock.fire()
+            local.front(true)
+            local.finished(ok: true, pending: 0)
+
+            XCTAssertEqual([0.3, 0], localClock.planned)
+            localClock.fire()
+            XCTAssertEqual(2, runs)
+        }
+
+        // request() alone during a running pass still uses pace.delay.
+        do {
+            let localClock = ManualClock()
+            let local = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 0), clock: localClock) {}
+
+            local.request()
+            localClock.fire()
+            local.request()
+            local.finished(ok: true, pending: 0)
+
+            XCTAssertEqual([0.3, 0.3], localClock.planned)
+        }
+
+        // request() followed by now(), and now() followed by request(), both keep 0s.
+        do {
+            let localClock = ManualClock()
+            let local = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 0), clock: localClock) {}
+
+            local.request()
+            localClock.fire()
+            local.request()
+            local.now()
+            local.finished(ok: true, pending: 0)
+            XCTAssertEqual([0.3, 0], localClock.planned)
+
+            localClock.fire()
+            local.now()
+            local.request()
+            local.finished(ok: true, pending: 0)
+            XCTAssertEqual([0.3, 0, 0], localClock.planned)
+        }
+
+        // request() during a running pass followed by front(false) preserves the follow-up to flush writes.
+        do {
+            let localClock = ManualClock()
+            let local = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 5), clock: localClock) {}
+
+            local.front(true)
+            localClock.fire()
+            local.request()
+            local.front(false)
+            local.finished(ok: true, pending: 0)
+            XCTAssertEqual([0, 0.3], localClock.planned)
+            XCTAssertTrue(localClock.waiting)
+        }
+    }
 }
