@@ -1158,7 +1158,7 @@ class NativeVocabularyTest < ActiveSupport::TestCase
   end
 
   test "every word is one the Swift looks for" do
-    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,GeneratedModifiers,Motion,Gestures,AccessibilityAndLayoutModifiers,DropAndDialogModifiers,FileDialogModifiers}.swift")].map { |path| File.read(path) }.join
+    swift = Dir[File.join(ROOT, SWIFT, "{Modifiers,StyleValueParsers,StyleSteps,GeneratedModifiers,Motion,Gestures,AccessibilityAndLayoutModifiers,DropAndDialogModifiers,FileDialogModifiers}.swift")].map { |path| File.read(path) }.join
     words = Vocabulary.all.flat_map { |style| [style, *style.values].flat_map { |one| one.words.map { |word| [style.name, word] } } }
     words += {
       "a colour" => Vocabulary::COLORS,
