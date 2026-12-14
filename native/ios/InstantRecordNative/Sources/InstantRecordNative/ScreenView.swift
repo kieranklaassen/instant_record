@@ -181,7 +181,9 @@ struct StatusLines: ViewModifier {
 
     @ViewBuilder private func page(_ content: Content) -> some View {
         // A line slides out from under the bar, with the page at its lower edge.
-        let lines = AppBanners(host: host, theme: theme, inPage: true).clipped()
+        // With no line the room is as wide as the page already, so that it only
+        // grows downward.
+        let lines = AppBanners(host: host, theme: theme, inPage: true).frame(maxWidth: .infinity, alignment: .topLeading).clipped()
         // A web page knows nothing of the inset.
         if route?.pagePath != nil {
             VStack(spacing: 0) { lines; content }
