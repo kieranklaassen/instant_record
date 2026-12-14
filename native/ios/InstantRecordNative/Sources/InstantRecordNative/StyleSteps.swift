@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// Small modifier steps and category renderers (`text`, `room`, `look`,
-/// `shortcut`) dispatched from `RareStyleStep`.
+/// `shortcut`, `button`, `list`, `contentType`, `keyboard`) dispatched from
+/// `RareStyleStep`.
 struct ReducedSymbolEffect: ViewModifier {
     let value: String
     @Environment(\.accessibilityReduceMotion) private var reduced
@@ -153,5 +154,70 @@ extension RareStyleStep {
         case "escape": view.keyboardShortcut(.cancelAction)
         default: if value.count == 1, let key = value.first { view.keyboardShortcut(KeyEquivalent(key)) } else { view }
         }
+    }
+
+    @ViewBuilder func button(_ view: Content, _ value: String) -> some View {
+        switch value {
+        case "prominent": view.buttonStyle(.borderedProminent)
+        case "bordered": view.buttonStyle(.bordered)
+        case "plain": view.buttonStyle(.plain)
+        case "glass": if #available(iOS 26, macOS 26, *) { view.buttonStyle(.glass) } else { view.buttonStyle(.bordered) }
+        case "glass-prominent": if #available(iOS 26, macOS 26, *) { view.buttonStyle(.glassProminent) } else { view.buttonStyle(.borderedProminent) }
+        default: view.buttonStyle(.borderless)
+        }
+    }
+
+    @ViewBuilder func list(_ view: Content, _ value: String) -> some View {
+        switch value {
+        case "plain": view.listStyle(.plain)
+        case "sidebar": view.listStyle(.sidebar)
+        #if os(iOS)
+        case "grouped": view.listStyle(.grouped)
+        case "inset": view.listStyle(.insetGrouped)
+        #endif
+        default: view
+        }
+    }
+
+    // What the field is for, so that the phone can fill it in.
+    @ViewBuilder func contentType(_ view: Content, _ value: String) -> some View {
+        #if os(iOS)
+        let type: UITextContentType? = switch value {
+        case "name": .name
+        case "username": .username
+        case "password": .password
+        case "new-password": .newPassword
+        case "code": .oneTimeCode
+        case "email": .emailAddress
+        case "phone": .telephoneNumber
+        case "url": .URL
+        case "organization": .organizationName
+        case "address": .fullStreetAddress
+        case "city": .addressCity
+        case "postcode": .postalCode
+        case "country": .countryName
+        default: nil
+        }
+        if let type { view.textContentType(type) } else { view }
+        #else
+        view
+        #endif
+    }
+
+    @ViewBuilder func keyboard(_ view: Content, _ value: String) -> some View {
+        #if os(iOS)
+        let type: UIKeyboardType = switch value {
+        case "email": .emailAddress
+        case "number": .numberPad
+        case "decimal": .decimalPad
+        case "phone": .phonePad
+        case "url": .URL
+        default: .default
+        }
+        view.keyboardType(type)
+            .textInputAutocapitalization((value == "email" || value == "url") ? .never : .sentences)
+        #else
+        view
+        #endif
     }
 }
