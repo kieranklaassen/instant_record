@@ -297,7 +297,11 @@ final class TransportTests: XCTestCase {
     func testInvalidTimeoutsFallBackToDefaultWhilePositiveFiniteValuesArePreserved() {
         for invalid in [0.0, -1.0, -5.0, Double.nan, Double.infinity, -Double.infinity] {
             let transport = Transport(timeout: invalid)
+            XCTAssertFalse(transport.hasSession)
             XCTAssertEqual(10, transport.session.configuration.timeoutIntervalForRequest, "timeout \(invalid) should fall back to 10")
+            XCTAssertTrue(transport.hasSession)
+            XCTAssertFalse(transport.session.configuration.waitsForConnectivity)
+            XCTAssertTrue(transport.session.delegate is CredentialsStayHome)
         }
 
         XCTAssertEqual(2.5, Transport(timeout: 2.5).session.configuration.timeoutIntervalForRequest)
@@ -316,4 +320,416 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual(followed("https://storage.example/files/1"), ["Accept": "kept"])
         XCTAssertEqual(followed("http://localhost:4000/files/1"), ["Accept": "kept"])
     }
+
+    func testSessionIsAllocatedLazilyAndSkippedForRequestPreparationCopiesAndInvalidRequests() {
+        let factoryCalls = TransportLocked(0)
+        let transport = Transport(
+            timeout: 4,
+            sessionFactory: { configuration in
+                factoryCalls.withLock { $0 += 1 }
+                return URLSession(configuration: configuration)
+            },
+            prepare: { $0.setValue("Bearer tok", forHTTPHeaderField: "Authorization") }
+        )
+
+        var manual = URLRequest(url: URL(string: "http://example.test/files/1")!)
+        transport.prepareRequest(&manual)
+        XCTAssertEqual("Bearer tok", manual.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNotNil(transport.request("GET http://example.test/events\n"))
+        XCTAssertNotNil(transport.request("POST http://example.test/mutations\n{}"))
+
+        let copy = transport
+        let capturedExchange = transport.exchange
+        let capturedDownload = transport.download
+        XCTAssertEqual(Transport.offline, capturedExchange("nonsense"))
+        XCTAssertNil(capturedDownload("not-a-url"))
+
+        XCTAssertFalse(transport.hasSession)
+        XCTAssertFalse(copy.hasSession)
+        XCTAssertEqual(0, factoryCalls.current)
+
+        let sessionID = ObjectIdentifier(copy.session)
+        XCTAssertEqual(1, factoryCalls.current)
+        XCTAssertTrue(transport.hasSession)
+        XCTAssertTrue(copy.hasSession)
+        XCTAssertEqual(sessionID, ObjectIdentifier(transport.session))
+        XCTAssertEqual(4, transport.session.configuration.timeoutIntervalForRequest)
+        XCTAssertFalse(transport.session.configuration.waitsForConnectivity)
+    }
+
+    func testSessionStaysAliveAcrossCopiesAndCapturedExchangeThenInvalidatesOnLastRelease() {
+        let host = "transport-lifecycle-\(UUID().uuidString.lowercased()).invalid"
+        defer { TransportStubURLProtocol.unregister(host: host) }
+
+        TransportStubURLProtocol.register(host: host) { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+            return (response, Data("\(request.url?.path ?? "")|\(auth)".utf8))
+        }
+
+        let spy = TransportSessionInvalidationSpy()
+        var transport: Transport? = Transport(
+            sessionFactory: { configuration in
+                configuration.protocolClasses = [TransportStubURLProtocol.self]
+                return URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+            },
+            prepare: { $0.setValue("Bearer live", forHTTPHeaderField: "Authorization") }
+        )
+        var copy: Transport? = transport
+        var capturedExchange: ((String) -> String)? = transport?.exchange
+
+        XCTAssertFalse(transport!.hasSession)
+        let sessionID = ObjectIdentifier(transport!.session)
+        XCTAssertTrue(transport!.hasSession)
+        XCTAssertTrue(copy!.hasSession)
+        XCTAssertEqual(sessionID, ObjectIdentifier(copy!.session))
+
+        // Releasing the original value keeps the shared session alive for the remaining copy and closure.
+        transport = nil
+        XCTAssertEqual("200\n/from-copy|Bearer live", copy!.exchange("GET http://\(host)/from-copy\n"))
+
+        // Releasing the copy keeps the session alive for the captured `exchange` closure.
+        copy = nil
+        XCTAssertEqual("200\n/from-closure|Bearer live", capturedExchange!("GET http://\(host)/from-closure\n"))
+        XCTAssertTrue(spy.invalidatedIDs.isEmpty)
+
+        let invalidated = expectation(description: "URLSession invalidated after last reference released")
+        spy.expectInvalidation(of: [sessionID], fulfilling: invalidated)
+        capturedExchange = nil
+
+        wait(for: [invalidated], timeout: 5)
+        XCTAssertEqual([sessionID], spy.invalidatedIDs)
+        XCTAssertTrue(spy.recordedErrors.allSatisfy { $0 == nil })
+    }
+
+    func testDownloadUsesLazySessionAndInvalidatesOnRelease() {
+        let host = "transport-download-\(UUID().uuidString.lowercased()).invalid"
+        defer { TransportStubURLProtocol.unregister(host: host) }
+
+        let expectedBytes = Data([0x01, 0x02, 0x03, 0xFF])
+        TransportStubURLProtocol.register(host: host) { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, expectedBytes)
+        }
+
+        let spy = TransportSessionInvalidationSpy()
+        var transport: Transport? = Transport(sessionFactory: { configuration in
+            configuration.protocolClasses = [TransportStubURLProtocol.self]
+            return URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+        })
+
+        XCTAssertFalse(transport!.hasSession)
+        let downloaded = transport!.download("http://\(host)/shell.sqlite")
+        XCTAssertEqual(200, downloaded?.status)
+        XCTAssertEqual(expectedBytes, downloaded?.data)
+        XCTAssertTrue(transport!.hasSession)
+
+        let sessionID = ObjectIdentifier(transport!.session)
+        let invalidated = expectation(description: "Download session invalidated on Transport release")
+        spy.expectInvalidation(of: [sessionID], fulfilling: invalidated)
+        transport = nil
+
+        wait(for: [invalidated], timeout: 5)
+        XCTAssertEqual([sessionID], spy.invalidatedIDs)
+    }
+
+    func testDeinitAllowsInFlightTaskToFinishBeforeInvalidating() {
+        let host = "transport-inflight-\(UUID().uuidString.lowercased()).invalid"
+        defer { TransportStubURLProtocol.unregister(host: host) }
+
+        let taskStarted = expectation(description: "In-flight request entered URLProtocol")
+        let releaseResponse = DispatchSemaphore(value: 0)
+        defer { releaseResponse.signal() }
+        TransportStubURLProtocol.register(host: host) { request in
+            taskStarted.fulfill()
+            _ = releaseResponse.wait(timeout: .now() + 5)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data("finished".utf8))
+        }
+
+        let spy = TransportSessionInvalidationSpy()
+        var transport: Transport? = Transport(sessionFactory: { configuration in
+            configuration.protocolClasses = [TransportStubURLProtocol.self]
+            return URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+        })
+
+        let sessionID = ObjectIdentifier(transport!.session)
+        let taskCompleted = expectation(description: "In-flight task finished without cancellation")
+        let outcome = TransportLocked<(status: Int?, body: String?, error: Error?)>((nil, nil, nil))
+
+        let request = URLRequest(url: URL(string: "http://\(host)/slow")!)
+        transport!.session.dataTask(with: request) { data, response, error in
+            outcome.withLock {
+                $0 = (
+                    (response as? HTTPURLResponse)?.statusCode,
+                    data.map { String(decoding: $0, as: UTF8.self) },
+                    error
+                )
+            }
+            taskCompleted.fulfill()
+        }.resume()
+
+        wait(for: [taskStarted], timeout: 5)
+
+        let invalidated = expectation(description: "Session invalidated after in-flight task finishes")
+        spy.expectInvalidation(of: [sessionID], fulfilling: invalidated)
+
+        // Drop the last reference to Transport while the task is still in flight.
+        transport = nil
+        releaseResponse.signal()
+
+        wait(for: [taskCompleted, invalidated], timeout: 5)
+        let result = outcome.current
+        XCTAssertEqual(200, result.status)
+        XCTAssertEqual("finished", result.body)
+        XCTAssertNil(result.error)
+        XCTAssertEqual([sessionID], spy.invalidatedIDs)
+    }
+
+    func testConcurrentFirstAccessReturnsSameSessionAndInvalidatesLosingRacedSessions() {
+        let spy = TransportSessionInvalidationSpy()
+        let createdTags = TransportLocked<[String]>([])
+        let raceCount = 2
+        let arrivedInFactory = DispatchGroup()
+        for _ in 0..<raceCount { arrivedInFactory.enter() }
+        let factoryEntries = TransportLocked(0)
+
+        var transport: Transport? = Transport(sessionFactory: { configuration in
+            let entryIndex = factoryEntries.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if entryIndex <= raceCount {
+                arrivedInFactory.leave()
+                _ = arrivedInFactory.wait(timeout: .now() + 2)
+            }
+            let session = URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+            let tag = "session-\(entryIndex)"
+            session.sessionDescription = tag
+            createdTags.withLock { $0.append(tag) }
+            return session
+        })
+
+        let workerCount = 4
+        let startGate = DispatchGroup()
+        startGate.enter()
+        let workersDone = DispatchGroup()
+        let observedTags = TransportLocked<[String]>([])
+        let box = TransportSendableRef(transport!)
+
+        for _ in 0..<workerCount {
+            workersDone.enter()
+            Thread.detachNewThread {
+                startGate.wait()
+                let tag = box.transport.session.sessionDescription ?? ""
+                observedTags.withLock { $0.append(tag) }
+                workersDone.leave()
+            }
+        }
+        startGate.leave()
+        XCTAssertEqual(.success, workersDone.wait(timeout: .now() + 5))
+
+        let observed = observedTags.current
+        XCTAssertEqual(workerCount, observed.count)
+        let uniqueObserved = Set(observed)
+        XCTAssertEqual(1, uniqueObserved.count, "All concurrent callers must receive the exact same URLSession")
+
+        let winnerTag = uniqueObserved.first!
+        let allCreated = createdTags.current
+        XCTAssertGreaterThanOrEqual(allCreated.count, raceCount, "Expected at least \(raceCount) threads to race in sessionFactory")
+
+        let loserTags = Set(allCreated).subtracting([winnerTag])
+        XCTAssertFalse(loserTags.isEmpty, "Expected at least one losing raced session")
+
+        let losersInvalidated = expectation(description: "Losing raced sessions invalidated immediately")
+        spy.expectInvalidation(ofTags: loserTags, fulfilling: losersInvalidated)
+        wait(for: [losersInvalidated], timeout: 5)
+        XCTAssertFalse(spy.invalidatedTags.contains(winnerTag), "Winning session must remain valid while Transport is alive")
+        XCTAssertEqual(winnerTag, transport!.session.sessionDescription)
+
+        let winnerInvalidated = expectation(description: "Winning session invalidated on final Transport release")
+        spy.expectInvalidation(ofTags: [winnerTag], fulfilling: winnerInvalidated)
+        // Release both `transport` and the test thread wrapper `box`.
+        box.release()
+        transport = nil
+
+        wait(for: [winnerInvalidated], timeout: 5)
+        XCTAssertEqual(Set(allCreated), Set(spy.invalidatedTags))
+        XCTAssertEqual(allCreated.count, spy.invalidatedTags.count)
+    }
+}
+
+private final class TransportLocked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ initial: Value) {
+        value = initial
+    }
+
+    func withLock<T>(_ body: (inout Value) -> T) -> T {
+        lock.withLock { body(&value) }
+    }
+
+    var current: Value {
+        lock.withLock { value }
+    }
+}
+
+private final class TransportSendableRef: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Transport?
+
+    init(_ transport: Transport) {
+        stored = transport
+    }
+
+    var transport: Transport {
+        lock.withLock { stored! }
+    }
+
+    func release() {
+        lock.withLock { stored = nil }
+    }
+}
+
+private final class TransportSessionInvalidationSpy: NSObject, URLSessionDelegate, @unchecked Sendable {
+    private struct Waiter {
+        let required: Set<ObjectIdentifier>
+        let expectation: XCTestExpectation
+    }
+
+    private struct TagWaiter {
+        let required: Set<String>
+        let expectation: XCTestExpectation
+    }
+
+    private let lock = NSLock()
+    private var invalidated: [ObjectIdentifier] = []
+    private var tags: [String] = []
+    private var errors: [Error?] = []
+    private var waiters: [Waiter] = []
+    private var tagWaiters: [TagWaiter] = []
+
+    var invalidatedIDs: [ObjectIdentifier] {
+        lock.withLock { invalidated }
+    }
+
+    var invalidatedTags: [String] {
+        lock.withLock { tags }
+    }
+
+    var recordedErrors: [Error?] {
+        lock.withLock { errors }
+    }
+
+    func expectInvalidation(of ids: Set<ObjectIdentifier>, fulfilling expectation: XCTestExpectation) {
+        let alreadySatisfied: Bool = lock.withLock {
+            if ids.isSubset(of: invalidated) {
+                return true
+            }
+            waiters.append(Waiter(required: ids, expectation: expectation))
+            return false
+        }
+        if alreadySatisfied {
+            expectation.fulfill()
+        }
+    }
+
+    func expectInvalidation(ofTags requiredTags: Set<String>, fulfilling expectation: XCTestExpectation) {
+        let alreadySatisfied: Bool = lock.withLock {
+            if requiredTags.isSubset(of: tags) {
+                return true
+            }
+            tagWaiters.append(TagWaiter(required: requiredTags, expectation: expectation))
+            return false
+        }
+        if alreadySatisfied {
+            expectation.fulfill()
+        }
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        let id = ObjectIdentifier(session)
+        let tag = session.sessionDescription
+        let ready: [XCTestExpectation] = lock.withLock {
+            invalidated.append(id)
+            if let tag, !tag.isEmpty {
+                tags.append(tag)
+            }
+            errors.append(error)
+            var matched: [XCTestExpectation] = []
+            waiters.removeAll { waiter in
+                if waiter.required.isSubset(of: invalidated) {
+                    matched.append(waiter.expectation)
+                    return true
+                }
+                return false
+            }
+            tagWaiters.removeAll { waiter in
+                if waiter.required.isSubset(of: tags) {
+                    matched.append(waiter.expectation)
+                    return true
+                }
+                return false
+            }
+            return matched
+        }
+        for expectation in ready {
+            expectation.fulfill()
+        }
+    }
+}
+
+private final class TransportStubRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [String: TransportStubURLProtocol.Handler] = [:]
+
+    func register(host: String, handler: @escaping TransportStubURLProtocol.Handler) {
+        lock.withLock { handlers[host] = handler }
+    }
+
+    func unregister(host: String) {
+        _ = lock.withLock { handlers.removeValue(forKey: host) }
+    }
+
+    func handler(for host: String) -> TransportStubURLProtocol.Handler? {
+        lock.withLock { handlers[host] }
+    }
+}
+
+private final class TransportStubURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest) -> (URLResponse, Data)
+
+    private static let registry = TransportStubRegistry()
+
+    static func register(host: String, handler: @escaping Handler) {
+        registry.register(host: host, handler: handler)
+    }
+
+    static func unregister(host: String) {
+        registry.unregister(host: host)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host else { return false }
+        return registry.handler(for: host) != nil
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let host = request.url?.host, let handler = Self.registry.handler(for: host) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let (response, data) = handler(request)
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

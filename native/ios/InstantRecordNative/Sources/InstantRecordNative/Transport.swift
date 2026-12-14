@@ -10,15 +10,90 @@ import Foundation
 /// should keep it thread-safe without relying on external locking.
 public struct Transport {
     public static let offline = "0\n"
-    let session: URLSession
+    private let sessionBox: SessionBox
     private let prepare: (inout URLRequest) -> Void
 
+    var session: URLSession {
+        sessionBox.session
+    }
+
+    var hasSession: Bool {
+        sessionBox.hasSession
+    }
+
     public init(timeout: TimeInterval = 10, prepare: @escaping (inout URLRequest) -> Void = { _ in }) {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout.isFinite && timeout > 0 ? timeout : 10
-        configuration.waitsForConnectivity = false
-        session = URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil)
+        self.init(
+            timeout: timeout,
+            sessionFactory: { configuration in
+                URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil)
+            },
+            prepare: prepare
+        )
+    }
+
+    init(
+        timeout: TimeInterval = 10,
+        sessionFactory: @escaping @Sendable (URLSessionConfiguration) -> URLSession,
+        prepare: @escaping (inout URLRequest) -> Void = { _ in }
+    ) {
+        let sanitizedTimeout = timeout.isFinite && timeout > 0 ? timeout : 10
+        self.sessionBox = SessionBox {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = sanitizedTimeout
+            configuration.waitsForConnectivity = false
+            return sessionFactory(configuration)
+        }
         self.prepare = prepare
+    }
+
+    private final class SessionBox: @unchecked Sendable {
+        private enum State {
+            case uninitialized(@Sendable () -> URLSession)
+            case initialized(URLSession)
+        }
+
+        private let lock = NSLock()
+        private var state: State
+
+        init(makeSession: @escaping @Sendable () -> URLSession) {
+            self.state = .uninitialized(makeSession)
+        }
+
+        deinit {
+            if case .initialized(let session) = state {
+                session.finishTasksAndInvalidate()
+            }
+        }
+
+        var hasSession: Bool {
+            lock.withLock {
+                if case .initialized = state { return true }
+                return false
+            }
+        }
+
+        var session: URLSession {
+            let make: @Sendable () -> URLSession
+            switch lock.withLock({ state }) {
+            case .initialized(let existing):
+                return existing
+            case .uninitialized(let factory):
+                make = factory
+            }
+
+            let created = make()
+            let winner: URLSession = lock.withLock {
+                if case .initialized(let existing) = state {
+                    return existing
+                }
+                state = .initialized(created)
+                return created
+            }
+            if winner !== created {
+                created.finishTasksAndInvalidate()
+            }
+            return winner
+        }
     }
 
     /// Apply this transport's request preparation (for example Authorization
