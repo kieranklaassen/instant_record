@@ -354,8 +354,15 @@ Requests are told to leave cookies alone, because each
 ## What has run, and what has not
 
 On macOS arm64 with Xcode 27.2, in the iPhone 17 simulator on iOS 26.5:
-everything above, and a fresh `rails new` app with one synced model and one
-screen, generated, built and launched twice.
+everything above for the Inbox, and a fresh `rails new` app with one synced
+model and one screen, generated, built and launched twice.
+
+Less of Todo, Chat, Assistant and Auth has run. On 2026-12-13, at aba6e38, 22
+of the app's 24 flows passed in the iPhone 17 simulator. One failed on a slow
+start and passed alone. `testAPageOfRepliesAloneIsFollowedByTheNextPage` fails,
+on a spinner whose frame is empty for a moment. Not run yet: those four demos in
+the dark at the largest text, and any flow, or `swift test`, since AppHost,
+FileStore, Node and MoreElements were split into more files.
 
 Not signed or run on a phone. No Android renderer. A tab bar
 comes with a hybrid app ([docs/ios](../../docs/ios/README.md)), which was run in
