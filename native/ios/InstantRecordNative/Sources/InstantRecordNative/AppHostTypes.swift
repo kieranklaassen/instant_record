@@ -82,6 +82,23 @@ extension AppHost {
         case loading, failed
     }
 
+    struct PagingFence {
+        var generation: UInt64 = 0
+        var storeEpoch: UInt64 = 0
+        var shownStoreEpoch: UInt64 = 0
+    }
+
+    struct PagingToken: Equatable, Sendable {
+        let generation: UInt64
+        let storeEpoch: UInt64
+    }
+
+    struct PagingCompletion: Sendable {
+        let key: String
+        let failed: Bool
+        let token: PagingToken
+    }
+
     struct TypedState {
         var snapshot: [Route: [String: String]] = [:]
         var epoch: UInt64 = 0

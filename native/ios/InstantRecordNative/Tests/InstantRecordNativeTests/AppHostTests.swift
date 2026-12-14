@@ -812,6 +812,312 @@ final class AppHostTests: XCTestCase {
         XCTAssertNil(host.paging["older:history"])
     }
 
+    func testStaleLoadMoreAfterStoreSwitchIsDiscardedAndDoesNotClobberNewStorePaging() {
+        let supportEntered = DispatchSemaphore(value: 0)
+        let releaseSupport = DispatchSemaphore(value: 0)
+        let supportReturned = DispatchSemaphore(value: 0)
+        let billingEntered = DispatchSemaphore(value: 0)
+        let releaseBilling = DispatchSemaphore(value: 0)
+        let holdSupport = Flag()
+        let holdBilling = Flag()
+        holdSupport.on = true
+        holdBilling.on = true
+
+        let host = host(answer: { request in
+            if request.contains("/maya-support/records?") {
+                if holdSupport.on {
+                    supportEntered.signal()
+                    releaseSupport.wait()
+                    defer { supportReturned.signal() }
+                    return "200\n{\"records\":[\"from-support\"],\"has_more\":false}"
+                }
+                return "200\n{\"records\":[\"from-support\"],\"has_more\":false}"
+            }
+            if request.contains("/maya-billing/records?") {
+                if holdBilling.on {
+                    billingEntered.signal()
+                    releaseBilling.wait()
+                }
+                return "200\n{\"records\":[\"from-billing\"],\"has_more\":false}"
+            }
+            return "200\n"
+        })
+        engine.calls = []
+
+        // Start a paging request on the support store and pause it in flight.
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=s1")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+        // Switch to the billing store while support's request is still in flight.
+        host.replace(with: billing)
+        until { host.root == self.billing && host.screens[self.billing] != nil }
+        XCTAssertNil(host.paging["older:inbox"], "store switch must clear prior store's paging state")
+
+        // Immediately start paging the same key on the billing store and pause it in flight.
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=b1")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(billingEntered.wait(timeout: .now() + 2), .success)
+
+        // Let the stale support response return while billing's request is still loading.
+        holdSupport.on = false
+        releaseSupport.signal()
+        XCTAssertEqual(supportReturned.wait(timeout: .now() + 2), .success)
+        host.thread.wait()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("history ") }, "stale support page must not be handed to billing's engine")
+        XCTAssertEqual(.loading, host.paging["older:inbox"], "stale support completion must not overwrite billing's active loading state")
+
+        // Now complete billing's request and verify only billing's payload is applied.
+        holdBilling.on = false
+        releaseBilling.signal()
+        host.settle()
+
+        let historyCalls = engine.calls.filter { $0.hasPrefix("history ") }
+        XCTAssertEqual(1, historyCalls.count)
+        let handed = try? JSONSerialization.jsonObject(with: Data((historyCalls.first ?? "").dropFirst(8).utf8)) as? [String: String]
+        XCTAssertEqual(["key": "older:inbox", "response": "{\"records\":[\"from-billing\"],\"has_more\":false}"], handed)
+        XCTAssertNil(host.paging["older:inbox"])
+    }
+
+    func testStaleFailedLoadMoreAfterStoreSwitchDoesNotMarkNewStoreFailedAndFailedOpenKeepsActiveStorePaging() {
+        let supportEntered = DispatchSemaphore(value: 0)
+        let releaseSupport = DispatchSemaphore(value: 0)
+        let holdSupport = Flag()
+        let failSupport = Flag()
+        holdSupport.on = true
+        failSupport.on = true
+
+        let host = host(answer: { request in
+            if request.contains("/maya-support/records?") {
+                if holdSupport.on {
+                    supportEntered.signal()
+                    releaseSupport.wait()
+                }
+                return failSupport.on ? Transport.offline : "200\n{\"records\":[\"support-ok\"]}"
+            }
+            if request.contains("/maya-billing/records?") {
+                return "200\n{\"records\":[\"billing-ok\"]}"
+            }
+            return "200\n"
+        })
+        engine.calls = []
+
+        // A failed store switch (`locked` cannot open) must not break the active store's in-flight loadMore.
+        failSupport.on = false
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=stay")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+        host.replace(with: Route("mailbox", ["member": "maya", "inbox": "locked"]))
+        until { !host.status.error.isEmpty }
+        XCTAssertEqual(mailbox, host.root)
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+
+        holdSupport.on = false
+        releaseSupport.signal()
+        host.settle()
+        XCTAssertNil(host.paging["older:inbox"])
+        XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("history ") }.count, "active store paging must still complete after a failed open")
+
+        // Leave a `.failed` entry on support, plus a second in-flight request that will fail after switching.
+        engine.calls = []
+        failSupport.on = true
+        host.loadMore("older:failed", query: "type=MailEntry&before_id=f1")
+        host.settle()
+        XCTAssertEqual(.failed, host.paging["older:failed"])
+
+        holdSupport.on = true
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=s2")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+        // Switch to billing: both `.failed` and `.loading` must clear immediately.
+        host.replace(with: billing)
+        until { host.root == self.billing && host.screens[self.billing] != nil }
+        XCTAssertEqual([:], host.paging)
+
+        // Release the stale failed request from support: it must not mark billing `.failed`.
+        holdSupport.on = false
+        releaseSupport.signal()
+        host.settle()
+
+        XCTAssertEqual([:], host.paging, "stale failed loadMore must not leak .failed onto the new store")
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("history ") })
+
+        // New store can immediately page the same key.
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=b2")
+        host.settle()
+        XCTAssertNil(host.paging["older:inbox"])
+        XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("history ") }.count)
+    }
+
+    func testAskerChangedClearsPagingAndFencesInFlightLoadMoreOnSharedDatabase() {
+        let userAEntered = DispatchSemaphore(value: 0)
+        let releaseUserA = DispatchSemaphore(value: 0)
+        let userAReturned = DispatchSemaphore(value: 0)
+        let userBEntered = DispatchSemaphore(value: 0)
+        let releaseUserB = DispatchSemaphore(value: 0)
+        let holdUserA = Flag()
+        let holdUserB = Flag()
+        let failUserA = Flag()
+        holdUserA.on = true
+        holdUserB.on = true
+
+        let host = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/shared.sqlite3", endpoint: self.support) },
+            exchange: { request in
+                let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                self.lock.withLock { self.fetched.append(line) }
+                if line.contains("before_id=failed") {
+                    return Transport.offline
+                }
+                if line.contains("before_id=userA") {
+                    if holdUserA.on {
+                        userAEntered.signal()
+                        releaseUserA.wait()
+                        defer { userAReturned.signal() }
+                        return failUserA.on ? "401\n" : "200\n{\"records\":[\"userA-secret\"],\"has_more\":false}"
+                    }
+                    return failUserA.on ? "401\n" : "200\n{\"records\":[\"userA-secret\"],\"has_more\":false}"
+                }
+                if line.contains("before_id=userB") {
+                    if holdUserB.on {
+                        userBEntered.signal()
+                        releaseUserB.wait()
+                    }
+                    return "200\n{\"records\":[\"userB-page\"],\"has_more\":false}"
+                }
+                return "200\n"
+            },
+            clock: clock,
+            reachability: network
+        )
+        host.start()
+        pass(host)
+        engine.calls = []
+
+        // Create a `.failed` entry and an in-flight `.loading` entry for User A.
+        host.loadMore("older:other", query: "type=MailEntry&before_id=failed")
+        host.settle()
+        XCTAssertEqual(.failed, host.paging["older:other"])
+
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=userA")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(userAEntered.wait(timeout: .now() + 2), .success)
+
+        // User B signs in on the same shared database.
+        host.askerChanged()
+        XCTAssertEqual([:], host.paging, "askerChanged() must clear both .loading and .failed paging state")
+
+        // User B immediately starts paging the same key.
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=userB")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(userBEntered.wait(timeout: .now() + 2), .success)
+
+        // User A's in-flight response returns on the shared database.
+        holdUserA.on = false
+        releaseUserA.signal()
+        XCTAssertEqual(userAReturned.wait(timeout: .now() + 2), .success)
+        host.thread.wait()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("history ") }, "User A's /records response must not be fed to history after askerChanged()")
+        XCTAssertEqual(.loading, host.paging["older:inbox"], "User A's stale completion must not clobber User B's loading state")
+
+        // User B's response completes cleanly.
+        holdUserB.on = false
+        releaseUserB.signal()
+        host.settle()
+
+        let historyCalls = engine.calls.filter { $0.hasPrefix("history ") }
+        XCTAssertEqual(1, historyCalls.count)
+        let handed = try? JSONSerialization.jsonObject(with: Data((historyCalls.first ?? "").dropFirst(8).utf8)) as? [String: String]
+        XCTAssertEqual(["key": "older:inbox", "response": "{\"records\":[\"userB-page\"],\"has_more\":false}"], handed)
+        XCTAssertNil(host.paging["older:inbox"])
+
+        // A stale 401/error response returning after askerChanged() must not set `.failed` either.
+        engine.calls = []
+        failUserA.on = true
+        holdUserA.on = true
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=userA")
+        XCTAssertEqual(userAEntered.wait(timeout: .now() + 2), .success)
+
+        host.askerChanged()
+        XCTAssertEqual([:], host.paging)
+
+        holdUserA.on = false
+        releaseUserA.signal()
+        XCTAssertEqual(userAReturned.wait(timeout: .now() + 2), .success)
+        host.settle()
+
+        XCTAssertEqual([:], host.paging, "stale failed loadMore after askerChanged() must not mark paging .failed")
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("history ") })
+    }
+
+    func testSharedDatabaseHeaderSwitchFencesInFlightLoadMore() {
+        let supportEntered = DispatchSemaphore(value: 0)
+        let releaseSupport = DispatchSemaphore(value: 0)
+        let holdSupport = Flag()
+        holdSupport.on = true
+
+        let host = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { route in
+                let inbox = route.params["inbox"] ?? "support"
+                return AppHost.Store(
+                    database: "/tmp/shared-partition.sqlite3",
+                    endpoint: self.support,
+                    headers: ["X-Instant-Record-Partition": "inbox:\(inbox)"]
+                )
+            },
+            exchange: { request in
+                if request.contains("/records?type=MailEntry&before_id=partA"), holdSupport.on {
+                    supportEntered.signal()
+                    releaseSupport.wait()
+                    return "200\n{\"records\":[\"partA\"]}"
+                }
+                if request.contains("/records?type=MailEntry&before_id=partB") {
+                    return "200\n{\"records\":[\"partB\"]}"
+                }
+                return "200\n"
+            },
+            clock: clock,
+            reachability: network
+        )
+        host.start()
+        pass(host)
+        engine.calls = []
+
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=partA")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+        // Same database path, different partition headers.
+        host.replace(with: billing)
+        until { host.root == self.billing && host.screens[self.billing] != nil }
+        XCTAssertNil(host.paging["older:inbox"])
+
+        holdSupport.on = false
+        releaseSupport.signal()
+        host.settle()
+
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("history ") }, "stale partition response must be discarded")
+        XCTAssertNil(host.paging["older:inbox"])
+
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=partB")
+        host.settle()
+        let historyCalls = engine.calls.filter { $0.hasPrefix("history ") }
+        XCTAssertEqual(1, historyCalls.count)
+        let handed = try? JSONSerialization.jsonObject(with: Data((historyCalls.first ?? "").dropFirst(8).utf8)) as? [String: String]
+        XCTAssertEqual(["key": "older:inbox", "response": "{\"records\":[\"partB\"]}"], handed)
+        XCTAssertNil(host.paging["older:inbox"])
+    }
+
     @MainActor
     func testAnEventFromTheServerIsHandedToTheAppAndDrawnWhenItChangedSomething() async {
         let host = self.host()

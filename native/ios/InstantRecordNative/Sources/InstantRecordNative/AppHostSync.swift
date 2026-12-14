@@ -11,11 +11,13 @@ extension AppHost {
             return
         }
         guard syncsWithServer, paging[key] != .loading else { return }
+        let token = currentPagingToken()
         paging[key] = .loading
         thread.run {
+            guard self.isCurrentPagingToken(token) else { return }
             guard let store = self.databaseState.store else {
                 if let message = self.databaseState.unavailableMessage { self.report(message) }
-                return self.paged(key, failed: true)
+                return self.paged(key, failed: true, token: token)
             }
             self.network.async {
                 let recordsAddress = "\(store.endpoint)/records?\(query)"
@@ -24,21 +26,67 @@ extension AppHost {
                     : Transport.offline
                 let reply = Reply(answer)
                 self.thread.run {
-                    guard reply.ok, self.databaseState == .open(store) else {
-                        if let message = self.databaseState.unavailableMessage { self.report(message) }
-                        return self.paged(key, failed: true)
+                    guard self.isCurrentPagingToken(token) else { return }
+                    guard self.databaseState == .open(store) else {
+                        if let message = self.databaseState.unavailableMessage {
+                            self.report(message)
+                            self.paged(key, failed: true, token: token)
+                        } else if self.databaseState == .closed {
+                            self.paged(key, failed: true, token: token)
+                        }
+                        return
+                    }
+                    guard reply.ok else {
+                        return self.paged(key, failed: true, token: token)
                     }
                     let input = Self.json(["key": key, "response": reply.body])
                     let kept = self.engine.call("history", input) != nil
                     if !kept { self.report() }
-                    self.draw(paged: (key: key, failed: !kept))
+                    self.draw(paged: PagingCompletion(key: key, failed: !kept, token: token))
                 }
             }
         }
     }
 
-    private func paged(_ key: String, failed: Bool) {
-        DispatchQueue.main.async { self.paging[key] = failed ? .failed : nil }
+    func currentPagingToken() -> PagingToken {
+        lock.withLock {
+            PagingToken(generation: pagingFence.generation, storeEpoch: pagingFence.shownStoreEpoch)
+        }
+    }
+
+    func isCurrentPagingToken(_ token: PagingToken) -> Bool {
+        lock.withLock {
+            pagingFence.generation == token.generation && pagingFence.storeEpoch == token.storeEpoch
+        }
+    }
+
+    func advancePagingStoreEpoch() -> UInt64 {
+        lock.withLock {
+            pagingFence.storeEpoch &+= 1
+            return pagingFence.storeEpoch
+        }
+    }
+
+    func finishPagingStoreSwitchOnMain(to storeEpoch: UInt64) {
+        lock.withLock {
+            pagingFence.generation &+= 1
+            pagingFence.shownStoreEpoch = storeEpoch
+        }
+        if !paging.isEmpty { paging = [:] }
+    }
+
+    func resetPagingOnMain() {
+        lock.withLock {
+            pagingFence.generation &+= 1
+        }
+        if !paging.isEmpty { paging = [:] }
+    }
+
+    private func paged(_ key: String, failed: Bool, token: PagingToken) {
+        DispatchQueue.main.async {
+            guard self.isCurrentPagingToken(token) else { return }
+            self.paging[key] = failed ? .failed : nil
+        }
     }
 
     // MARK: - Streaming
@@ -87,19 +135,20 @@ extension AppHost {
 
     // The schedule starts a pass on the main thread.
     func pass() {
+        let pagingToken = currentPagingToken()
         passing += refreshing
         refreshing = []
         thread.run {
             if case .unavailable(let message) = self.databaseState {
-                return self.ended(Outcome(ok: true, error: message))
+                return self.ended(Outcome(ok: true, error: message), pagingToken: pagingToken)
             }
             guard let store = self.databaseState.store, self.engine.syncs, self.syncsWithServer else {
                 // Nothing can sync. Say the pass ended, or the schedule
                 // would wait for it and never start another.
-                return self.ended(Outcome(ok: !self.engine.syncs || !self.syncsWithServer))
+                return self.ended(Outcome(ok: !self.engine.syncs || !self.syncsWithServer), pagingToken: pagingToken)
             }
             self.run(store) { outcome in
-                self.ended(outcome)
+                self.ended(outcome, pagingToken: pagingToken)
                 // A tap between the fetch and the hand-over changed what the
                 // app wanted to send, or the server reset the database, which
                 // then starts over. Either goes out with a pass of its own.
@@ -189,7 +238,7 @@ extension AppHost {
         }
     }
 
-    private func ended(_ outcome: Outcome) {
+    private func ended(_ outcome: Outcome, pagingToken: PagingToken) {
         draw()
         if widgetsRetryNeeded { drawDueWidgets() }
         DispatchQueue.main.async {
@@ -199,7 +248,9 @@ extension AppHost {
             if let error = outcome.error { self.status.syncError = error } else if outcome.ok { self.status.syncError = "" }
             // The server answers again, so a page that could not be had is asked
             // for once its place is on show.
-            if outcome.ok, self.paging.values.contains(.failed) { self.paging = self.paging.filter { $0.value != .failed } }
+            if outcome.ok, self.isCurrentPagingToken(pagingToken), self.paging.values.contains(.failed) {
+                self.paging = self.paging.filter { $0.value != .failed }
+            }
             self.schedule.finished(ok: outcome.ok, pending: outcome.pending, nextRelease: outcome.nextRelease)
             let waiting = self.passing
             self.passing = []
@@ -247,10 +298,12 @@ extension AppHost {
 
     // A screen that cannot be drawn keeps the last one that could, and the
     // reason is shown.
-    func draw(recordsChanged: Bool? = nil, paged: (key: String, failed: Bool)? = nil) {
+    func draw(recordsChanged: Bool? = nil, paged: PagingCompletion? = nil) {
         if case .unavailable(let message) = databaseState {
             DispatchQueue.main.async {
-                if let paged { self.paging[paged.key] = paged.failed ? .failed : nil }
+                if let paged, self.isCurrentPagingToken(paged.token) {
+                    self.paging[paged.key] = paged.failed ? .failed : nil
+                }
                 self.say(message)
             }
             return
@@ -272,7 +325,9 @@ extension AppHost {
         let rendered = drawn
         let renderProblem = problem
         DispatchQueue.main.async {
-            if let paged { self.paging[paged.key] = paged.failed ? .failed : nil }
+            if let paged, self.isCurrentPagingToken(paged.token) {
+                self.paging[paged.key] = paged.failed ? .failed : nil
+            }
             let showing = self.showing
             for (route, node) in rendered where showing.contains(route) && self.screens[route] != node {
                 self.locals.declare(node, on: route)
