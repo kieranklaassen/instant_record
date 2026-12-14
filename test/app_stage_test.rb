@@ -248,4 +248,44 @@ class AppStageTest < ActiveSupport::TestCase
       assert_equal plain_schema, File.read(File.join(target, "db/schema.rb"))
     end
   end
+
+  test "a window the source does not tell stops a build that was not given the loaded app's windows" do
+    Dir.mktmpdir do |dir|
+      app_root = File.join(dir, "app")
+      target = File.join(dir, "staged")
+      %w[app/models config db].each { |rel| FileUtils.mkdir_p(File.join(app_root, rel)) }
+      File.write(File.join(app_root, "config/routes.rb"), "Rails.application.routes.draw { root 'tasks#index' }\n")
+      File.write(File.join(app_root, "db/schema.rb"), "ActiveRecord::Schema[8.1].define(version: 1) do\nend\n")
+      task = File.join(app_root, "app/models/task.rb")
+      File.write(task, "class Task < ApplicationRecord\n  include InstantRecord::Syncable\n  sync_window limit: Settings.page, partition_by: :room_id\nend\n")
+      File.write(File.join(app_root, "app/models/plain.rb"), "class Plain\n  sync_window limit: Settings.page\nend\n")
+      stage = ->(**options) { InstantRecord::Compiler::AppStage.stage(source: app_root, target: target, **options).manifest }
+
+      message = "Task's sync window cannot be read at app/models/task.rb:3: `sync_window limit: Settings.page, partition_by: :room_id`. " \
+                "Give it a positive integer, or a constant the same file sets to one, or build with bin/rails instant_record:compile, which asks the loaded app."
+      error = assert_raises(InstantRecord::Compiler::BuildError) { stage.call }
+      assert_equal message, error.message
+      refute File.exist?(target)
+
+      # Looking at an app compiles nothing, so it is told and not stopped.
+      manifest = InstantRecord::Compiler.manifest(root: app_root)
+      assert_equal({}, manifest.sync_windows)
+      assert_equal [["error", "sync_window", "app/models/task.rb", 3, message]],
+        manifest.diagnostics.map { |diagnostic| diagnostic.values_at("level", "kind", "file", "line", "message") }
+
+      # What the loaded app says goes into the manifest, and is all that counts.
+      model = Struct.new(:name, :instant_record_sync_window)
+      windows = InstantRecord::Compiler.sync_windows([
+        model.new("Task", InstantRecord::SyncWindow.new(nil, limit: 20, partition_by: :room_id)), model.new("Plain", nil)
+      ])
+      assert_equal({ "Task" => { limit: 20, partition_by: "room_id" } }, windows)
+      manifest = stage.call(sync_windows: windows)
+      assert_equal({ "Task" => { "limit" => 20, "partition_by" => "room_id" } }, manifest.sync_windows)
+      assert_empty manifest.diagnostics
+
+      File.write(task, File.read(task).sub("Settings.page", "20"))
+      assert_equal manifest.to_h, stage.call.to_h
+      assert_equal({}, stage.call(sync_windows: {}).sync_windows)
+    end
+  end
 end

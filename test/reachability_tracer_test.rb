@@ -591,6 +591,53 @@ class ReachabilityTracerTest < ActiveSupport::TestCase
     end
   end
 
+  test "a sync window is read through the constants of its file, and one that is not told there is kept as written" do
+    with_views do
+      read = ->(source, concern: "") do
+        write_app("app/models/item.rb", source)
+        write_app("app/models/concerns/windowed.rb", concern)
+        [true, false].map do |island|
+          write_app("config/routes.rb", "Rails.application.routes.draw { #{"local_first { " if island}post 'a', to: 'a#create'#{" }" if island} }")
+          write_app("app/controllers/a_controller.rb", "")
+          routes = InstantRecord::Compiler::RouteAnalyzer.analyze(source_root: @app)
+          meta = InstantRecord::Compiler::ReachabilityTracer.trace(
+            source_root: @app, route_analysis: routes, overrides: { include: { models: %w[Item] } }
+          ).model_metadata.fetch("Item")
+          [meta["sync_window"]&.values_at("limit", "partition_by"), meta["unread_sync_window"]&.values_at("file", "line", "source")]
+        end.uniq.then { |found| assert_equal 1, found.size, source; found.first }
+      end
+
+      {
+        "class Item\n  PAGE = 50\n  sync_window limit: PAGE, partition_by: :room_id\nend" => [50, "room_id"],
+        "class Item\n  PAGE = 1_000\n  sync_window limit: Item::PAGE\nend" => [1000, nil],
+        "PAGE = 7\nclass Item\n  sync_window limit: ::PAGE, partition_by: nil\nend" => [7, nil],
+        "class Item\n  ROWS = 8\n  PAGE = ROWS\n  COLUMN = :day\n  sync_window limit: PAGE, partition_by: COLUMN\nend" => [8, "day"],
+        "module Chat\n  PAGE = 9\n  class Item\n    class Other\n      PAGE = 1\n    end\n    sync_window limit: PAGE\n  end\nend" => [9, nil],
+        "class Item\n  PAGE = 3\n  sync_window(\n    limit: PAGE\n  )\nend" => [3, nil],
+        "class Item\n  def self.widen(n) = sync_window(limit: n)\nend" => nil
+      }.each { |source, window| assert_equal [window, nil], read.(source), source }
+
+      {
+        "limit: Settings.page" => nil,
+        "limit: Other::PAGE, partition_by: :room_id" => nil,
+        "limit: 0" => nil,
+        "limit: 5, partition_by: COLUMN" => nil,
+        "**WINDOW" => nil,
+        "limit: PAGE" => "  PAGE = 5 if small?\n  PAGE = 50 unless small?\n"
+      }.each do |arguments, constants|
+        line = constants.to_s.lines.size + 2
+        assert_equal [nil, ["app/models/item.rb", line, "sync_window #{arguments}"]],
+          read.("class Item\n#{constants}  sync_window #{arguments}\nend"), arguments
+      end
+
+      concern = "module Windowed\n  PAGE = 20\n  included do\n    sync_window limit: PAGE\n  end\nend"
+      assert_equal [[20, nil], nil], read.("class Item\n  include Windowed\nend", concern: concern)
+      assert_equal [[2, nil], nil], read.("class Item\n  include Windowed\n  sync_window limit: 2\nend", concern: concern)
+      assert_equal [nil, ["app/models/concerns/windowed.rb", 4, "sync_window limit: page"]],
+        read.("class Item\n  include Windowed\nend", concern: concern.sub("limit: PAGE", "limit: page"))
+    end
+  end
+
   test "only a helper's public methods outside server_only bring it in" do
     with_views do
       write_app("app/helpers/h_helper.rb", <<~RUBY)

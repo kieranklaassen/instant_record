@@ -344,6 +344,7 @@ module InstantRecord
           island: @island,
           overrides: @overrides,
           models: @demo ? nil : @models,
+          sync_windows: @sync_windows,
           migration_paths: @migration_paths,
           overlay_dir: @demo ? File.join(@pipeline_dir, "demo") : nil,
           manifest_path: File.join(@build_dir, Manifest::FILENAME)
