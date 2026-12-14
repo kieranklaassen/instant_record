@@ -1,0 +1,142 @@
+import Foundation
+
+extension AppHost {
+    /// Carries a main-thread-only value across `EngineThread` back to the main
+    /// queue, ensuring it is consumed and released only on the main thread.
+    final class MainThreadBox<Value>: @unchecked Sendable {
+        private final class Holder: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        private let lock = NSLock()
+        private var holder: Holder?
+
+        init(_ value: Value) {
+            self.holder = Holder(value)
+        }
+
+        func takeOnMain() -> Value? {
+            precondition(Thread.isMainThread, "MainThreadBox must only be consumed on the main thread")
+            let taken = lock.withLock { () -> Holder? in
+                let current = holder
+                holder = nil
+                return current
+            }
+            let value = taken?.value
+            taken?.value = nil
+            return value
+        }
+
+        deinit {
+            let remaining = lock.withLock { () -> Holder? in
+                let current = holder
+                holder = nil
+                return current
+            }
+            if let remaining, !Thread.isMainThread {
+                DispatchQueue.main.async {
+                    remaining.value = nil
+                }
+            }
+        }
+    }
+
+    /// Where a first screen keeps its data: the SQLite file, the sync endpoint,
+    /// and any per-store headers (e.g. X-Instant-Record-Partition).
+    public struct Store: Equatable, Sendable {
+        public let database: String
+        public let endpoint: String
+        public let headers: [String: String]
+
+        public init(database: String, endpoint: String, headers: [String: String] = [:]) {
+            self.database = database
+            self.endpoint = endpoint
+            self.headers = headers
+        }
+    }
+
+    /// What the app's one line says: what went wrong with a tap or a screen,
+    /// then what went wrong with sync, then whether it is offline, then how
+    /// many changes wait.
+    public struct Status: Equatable, Sendable {
+        public var pending = 0
+        public var offline = false
+        /// What a tap, an opened screen or a draw reported. It stays until it
+        /// is dismissed, or, for a screen that could not be drawn, until it can.
+        public var error = ""
+        /// What the last sync pass reported. The next pass that succeeds clears it.
+        public var syncError = ""
+
+        public var message: String? {
+            if !error.isEmpty { return error }
+            if !syncError.isEmpty { return syncError }
+            if offline { return "Offline. Changes will send when you are back." }
+            if pending > 0 { return pending == 1 ? "1 change waiting to send" : "\(pending) changes waiting to send" }
+            return nil
+        }
+    }
+
+    /// How a list's next page stands, by the key its `more` element gave.
+    public enum Paging: Equatable, Sendable {
+        case loading, failed
+    }
+
+    struct TypedState {
+        var snapshot: [Route: [String: String]] = [:]
+        var epoch: UInt64 = 0
+        var sequence: UInt64 = 0
+        var versions: [Route: [String: UInt64]] = [:]
+
+        @discardableResult
+        mutating func record(_ value: String, for name: String, on route: Route) -> (epoch: UInt64, seq: UInt64) {
+            sequence &+= 1
+            let seq = sequence
+            snapshot[route, default: [:]][name] = value
+            versions[route, default: [:]][name] = seq
+            return (epoch, seq)
+        }
+    }
+
+    enum DatabaseState: Equatable, Sendable {
+        case closed
+        case open(Store)
+        case unavailable(String)
+
+        var store: Store? {
+            if case .open(let store) = self { return store }
+            return nil
+        }
+
+        var unavailableMessage: String? {
+            if case .unavailable(let message) = self { return message }
+            return nil
+        }
+    }
+
+    struct Outcome: Sendable {
+        var ok = false
+        var pending = 0
+        var offline = false
+        var outdated = false
+        var error: String?
+        var nextRelease: TimeInterval?
+    }
+
+    static func json(_ object: [String: Any]) -> String {
+        (try? JSONSerialization.data(withJSONObject: object)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
+
+    static func object(_ json: String) -> [String: Any]? {
+        (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+    }
+
+    static func withHeaders(_ request: String, _ headers: [String: String]) -> String? {
+        guard !headers.isEmpty else { return request }
+        guard let block = HTTPHeader.formattedBlock(headers),
+              let newline = request.firstIndex(of: "\n") else { return nil }
+        let line = request[..<newline]
+        let body = request[request.index(after: newline)...]
+        return "\(line)\n\(block)\n\n\(body)"
+    }
+}
