@@ -32,7 +32,8 @@ public final class HybridTab: NSObject, ObservableObject {
     var committedURL: URL?
     var provisionalNavigation: WKNavigation?
     private(set) var navigationGeneration: UInt64 = 0
-    private(set) var pendingNavigation: Task<Void, Never>?
+    private let pendingNavigationSlot = PendingNavigationSlot()
+    var pendingNavigation: Task<Void, Never>? { pendingNavigationSlot.current }
     private var watching: [NSKeyValueObservation] = []
     private let watchID = UUID()
     let forms = NSHashTable<WKBackForwardListItem>.weakObjects()
@@ -75,6 +76,7 @@ public final class HybridTab: NSObject, ObservableObject {
     }
 
     deinit {
+        pendingNavigationSlot.cancel()
         let site = site, id = watchID
         Task { @MainActor in site.unwatch(id) }
     }
@@ -113,8 +115,7 @@ public final class HybridTab: NSObject, ObservableObject {
     @discardableResult
     func beginNavigation(stopLoading: Bool = false) -> UInt64 {
         navigationGeneration &+= 1
-        pendingNavigation?.cancel()
-        pendingNavigation = nil
+        pendingNavigationSlot.cancel()
         if stopLoading, web.isLoading { web.stopLoading() }
         return navigationGeneration
     }
@@ -153,14 +154,19 @@ public final class HybridTab: NSObject, ObservableObject {
                 let site = self.site
                 let server = self.server
                 let here = LocalPages.local(url)
-                pendingNavigation = Task { [weak self] in
-                    await site.settled()
+                let slot = pendingNavigationSlot
+                let token = UUID()
+                let task = Task { [weak self] in
+                    defer { slot.clear(matching: token) }
+                    guard !Task.isCancelled else { return }
+                    await site.awaitSettled()
                     guard !Task.isCancelled, self?.navigationGeneration == generation else { return }
                     if local.routes.isEmpty { await local.learn() }
                     guard !Task.isCancelled, let self, self.navigationGeneration == generation else { return }
-                    self.pendingNavigation = nil
+                    slot.clear(matching: token)
                     self.move(to: local.has(here) ? here : LocalPages.remote(url, server: server), replace: replace)
                 }
+                slot.replace(with: task, token: token)?.cancel()
                 return
             }
             move(to: url, replace: replace)
@@ -299,4 +305,34 @@ private final class Answers: NSObject, WKScriptMessageHandlerWithReply {
 
 private extension URL {
     func atServer(_ server: URL) -> URL { scheme == LocalPages.scheme ? LocalPages.remote(self, server: server) : self }
+}
+
+private final class PendingNavigationSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entry: (token: UUID, task: Task<Void, Never>)?
+
+    var current: Task<Void, Never>? {
+        lock.withLock { entry?.task }
+    }
+
+    @discardableResult
+    func replace(with task: Task<Void, Never>?, token: UUID = UUID()) -> Task<Void, Never>? {
+        lock.withLock {
+            let previous = entry?.task
+            entry = task.map { (token: token, task: $0) }
+            return previous
+        }
+    }
+
+    func clear(matching token: UUID) {
+        lock.withLock {
+            if entry?.token == token {
+                entry = nil
+            }
+        }
+    }
+
+    func cancel() {
+        replace(with: nil)?.cancel()
+    }
 }

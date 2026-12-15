@@ -21,15 +21,23 @@ private final class SequencedRoutesEngine: Engine, @unchecked Sendable {
     private var blockedIndex: Int?
     private var callCount = 0
     private var entered = false
+    private let routesEnteredWaiter: AppHost.OneShotWaiter<Void>?
     let releaseBlocked = DispatchSemaphore(value: 0)
     private var syncPlanReply: String?
     private var blockSyncPlan: Bool
     private var syncPlanEntered = false
     let releaseSyncPlan = DispatchSemaphore(value: 0)
 
-    init(responses: [String?], blockOnCallIndex: Int? = nil, syncPlanReply: String? = nil, blockSyncPlan: Bool = false) {
+    init(
+        responses: [String?],
+        blockOnCallIndex: Int? = nil,
+        routesEnteredWaiter: AppHost.OneShotWaiter<Void>? = nil,
+        syncPlanReply: String? = nil,
+        blockSyncPlan: Bool = false
+    ) {
         self.responses = responses
         self.blockedIndex = blockOnCallIndex
+        self.routesEnteredWaiter = routesEnteredWaiter
         self.syncPlanReply = syncPlanReply
         self.blockSyncPlan = blockSyncPlan
     }
@@ -75,6 +83,7 @@ private final class SequencedRoutesEngine: Engine, @unchecked Sendable {
             return (block, text)
         }
         if shouldBlock {
+            routesEnteredWaiter?.resolve(())
             releaseBlocked.wait()
         }
         return reply
@@ -1093,5 +1102,232 @@ final class HybridSiteTests: XCTestCase {
         nextSite.draw(with: nil, pages: LocalPages(app: nil, server: server, bundled: nil))
         await nextSite.start(with: releases)
         XCTAssertEqual(openingCount(in: folder), 1, "release 3 launch try counter must remain intact on next start")
+    }
+
+    // MARK: - Task teardown and replacement
+
+    func testDeinitCancelsActiveLearnTaskAndReadyTaskPromptly() async throws {
+        // Case 1: HybridSite deallocates while ready is suspended and learnTask awaits settled().
+        do {
+            let engine = SequencedRoutesEngine(responses: ["GET /orders"])
+            let app = AppHost(
+                engine: engine,
+                root: Route("mailbox"),
+                store: { _ in AppHost.Store(database: "d", endpoint: "e") },
+                exchange: { _ in "0\n" },
+                reachability: ManualReachability()
+            )
+            app.start()
+
+            let readyEntered = AppHost.OneShotWaiter<Void>()
+            let readyCancelled = AppHost.OneShotWaiter<Void>()
+            let readyRelease = AppHost.OneShotWaiter<Bool>()
+            let readyTask = Task<Void, Never> {
+                readyEntered.resolve(())
+                let cancelled = await readyRelease.wait(cancellingWith: true)
+                if cancelled { readyCancelled.resolve(()) }
+            }
+
+            weak var weakSite: HybridSite?
+            let learnTask: Task<Void, Never>
+            do {
+                let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+                weakSite = site
+                site.hold(until: readyTask)
+                site.draw(with: app, pages: LocalPages(app: app, server: server))
+                learnTask = try XCTUnwrap(site.learnTask)
+                await withCheckedContinuation { readyEntered.attach($0) }
+                await Task.yield()
+            }
+
+            XCTAssertNil(weakSite, "HybridSite must deallocate while learnTask awaits settled()")
+            await withCheckedContinuation { readyCancelled.attach($0) }
+            XCTAssertTrue(readyTask.isCancelled, "HybridSite.deinit must cancel ready task")
+            XCTAssertTrue(learnTask.isCancelled, "HybridSite.deinit must cancel learnTask")
+            await readyTask.value
+            await learnTask.value
+            XCTAssertEqual(engine.routeCallCount, 0, "cancelled learnTask must not fetch routes after deinit")
+        }
+
+        // Case 2: HybridSite deallocates while learnTask is suspended inside local.learn().
+        do {
+            let routesEntered = AppHost.OneShotWaiter<Void>()
+            let engine = SequencedRoutesEngine(
+                responses: ["GET /orders"],
+                blockOnCallIndex: 0,
+                routesEnteredWaiter: routesEntered
+            )
+            let app = AppHost(
+                engine: engine,
+                root: Route("mailbox"),
+                store: { _ in AppHost.Store(database: "d", endpoint: "e") },
+                exchange: { _ in "0\n" },
+                reachability: ManualReachability()
+            )
+            app.start()
+
+            var released = false
+            defer { if !released { engine.releaseBlocked.signal() } }
+
+            let pages = LocalPages(app: app, server: server)
+            weak var weakSite: HybridSite?
+            let learnTask: Task<Void, Never>
+            do {
+                let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+                weakSite = site
+                site.draw(with: app, pages: pages)
+                learnTask = try XCTUnwrap(site.learnTask)
+                await withCheckedContinuation { routesEntered.attach($0) }
+            }
+
+            XCTAssertNil(weakSite, "HybridSite must deallocate while learnTask awaits local.learn()")
+            XCTAssertTrue(learnTask.isCancelled, "HybridSite.deinit must cancel in-flight learnTask synchronously")
+            released = true
+            engine.releaseBlocked.signal()
+            await learnTask.value
+            XCTAssertEqual(pages.routes, [], "cancelled learnTask must not populate LocalPages.routes")
+        }
+    }
+
+    func testHoldCancelsSupersededReadyTaskAndPreservesSameTask() async {
+        let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+
+        let firstEntered = AppHost.OneShotWaiter<Void>()
+        let firstCancelled = AppHost.OneShotWaiter<Void>()
+        let firstRelease = AppHost.OneShotWaiter<Bool>()
+        let firstReady = Task<Void, Never> {
+            firstEntered.resolve(())
+            let cancelled = await firstRelease.wait(cancellingWith: true)
+            if cancelled { firstCancelled.resolve(()) }
+        }
+
+        let secondEntered = AppHost.OneShotWaiter<Void>()
+        let secondRelease = AppHost.OneShotWaiter<Bool>()
+        let secondReady = Task<Void, Never> {
+            secondEntered.resolve(())
+            _ = await secondRelease.wait(cancellingWith: true)
+        }
+        defer { secondRelease.resolve(false) }
+
+        site.hold(until: firstReady)
+        await withCheckedContinuation { firstEntered.attach($0) }
+
+        site.hold(until: secondReady)
+        await withCheckedContinuation { firstCancelled.attach($0) }
+        XCTAssertTrue(firstReady.isCancelled, "hold(until:) must cancel the previously held ready task")
+        await firstReady.value
+
+        await withCheckedContinuation { secondEntered.attach($0) }
+        XCTAssertFalse(secondReady.isCancelled)
+
+        // Holding the same task again must not cancel it.
+        site.hold(until: secondReady)
+        XCTAssertFalse(secondReady.isCancelled)
+    }
+
+    func testDeinitAllowsStartedSawTaskToFinishRecordingWasSeen() async throws {
+        let store = ReleaseFixtureStore()
+        try store.publish(2, html: "<body><p>two</p></body>")
+        let folder = makeReleaseFolder()
+        let releases = try makeReleases(store: store, folder: folder)
+        _ = try await releases.take()
+        try await releases.use(2, shares: false)
+
+        weak var weakSite: HybridSite?
+        let seeingTask: Task<Void, Never>
+        do {
+            let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+            weakSite = site
+            site.draw(with: nil, pages: LocalPages(app: nil, server: server, bundled: nil))
+            await site.start(with: releases)
+            XCTAssertEqual(openingCount(in: folder), 1)
+            site.saw()
+            seeingTask = try XCTUnwrap(site.seeingTask)
+        }
+
+        XCTAssertNil(weakSite, "seeingTask must not retain HybridSite")
+        XCTAssertFalse(seeingTask.isCancelled, "HybridSite.deinit must let an already-started saw() task finish")
+        await seeingTask.value
+        XCTAssertNil(openingCount(in: folder), "wasSeen() must remove the opening launch-guard file after site deinit")
+    }
+
+    func testSettledWaitsForReadyOnCancellationWhileAwaitSettledWakesPromptly() async {
+        let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+        let readyGate = AppHost.OneShotWaiter<Void>()
+        let readyEntered = AppHost.OneShotWaiter<Void>()
+        let ready = Task<Void, Never> {
+            readyEntered.resolve(())
+            await withCheckedContinuation { readyGate.attach($0) }
+        }
+        defer { readyGate.resolve(()) }
+        site.hold(until: ready)
+        await withCheckedContinuation { readyEntered.attach($0) }
+
+        // Cancellation-aware awaitSettled() returns promptly without cancelling ready.
+        let cancellableWaiter = Task { @MainActor in
+            await site.awaitSettled()
+        }
+        await Task.yield()
+        cancellableWaiter.cancel()
+        await cancellableWaiter.value
+        XCTAssertFalse(ready.isCancelled, "awaitSettled() cancellation must not cancel the shared ready task")
+
+        // Non-cancellable settled() (used by ReleaseStages.heed) waits until ready completes even if cancelled.
+        var settledCompleted = false
+        let settledTask = Task { @MainActor in
+            await site.settled()
+            settledCompleted = true
+        }
+        await Task.yield()
+        settledTask.cancel()
+        await Task.yield()
+        XCTAssertFalse(settledCompleted, "settled() must not bypass ready when cancelled")
+        readyGate.resolve(())
+        await settledTask.value
+        XCTAssertTrue(settledCompleted)
+    }
+
+    func testCancelledUpdateRestoresOpeningWhenDrainingSeeingTask() async throws {
+        let store = ReleaseFixtureStore()
+        try store.publish(2, html: "<body><p>two</p></body>")
+        let folder = makeReleaseFolder()
+        let releases = try makeReleases(store: store, folder: folder)
+        _ = try await releases.take()
+        try await releases.use(2, shares: false)
+
+        let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+        site.draw(with: nil, pages: LocalPages(app: nil, server: server, bundled: nil))
+        await site.start(with: releases)
+        XCTAssertTrue(site.opening === releases)
+
+        let seeingGate = AppHost.OneShotWaiter<Void>()
+        let seeingEntered = AppHost.OneShotWaiter<Void>()
+        let blocker = Task<Void, Never> {
+            seeingEntered.resolve(())
+            await withCheckedContinuation { seeingGate.attach($0) }
+        }
+        defer { seeingGate.resolve(()) }
+        site.seeingTask = blocker
+        await withCheckedContinuation { seeingEntered.attach($0) }
+
+        try store.publish(3, html: """
+        <body><script>
+        window.__spinel = { role: 'leader', marks: { firstResponse: 1 }, call: async () => ({ pending: 0 }) };
+        </script></body>
+        """)
+        let updateTask = Task { @MainActor in
+            await site.update(from: releases, mount: "/instant_record", prepare: { _ in }, waiting: { 0 }, synced: false)
+        }
+        // Wait until update() has cleared opening and suspended on pendingSeeing.
+        try await wait("update clears opening before awaiting pendingSeeing") { site.opening == nil }
+        updateTask.cancel()
+        seeingGate.resolve(())
+        let result = await updateTask.value
+        if case .failure(let error) = result {
+            XCTAssertEqual(error as? Releases.Trouble, .untried)
+        } else {
+            XCTFail("Expected cancelled update to fail with .untried, got \(result)")
+        }
+        XCTAssertTrue(site.opening === releases, "cancelled update() must restore opening when isCurrent(epoch) still holds")
     }
 }

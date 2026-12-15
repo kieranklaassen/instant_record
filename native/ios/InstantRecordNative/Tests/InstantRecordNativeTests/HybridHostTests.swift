@@ -1132,4 +1132,223 @@ final class HybridHostTests: XCTestCase {
         }
         XCTAssertEqual(try? host.update?.get(), 2)
     }
+
+    // MARK: - Task teardown and tracking bag pruning
+
+    func testDeinitCancelsInFlightFrontRefreshTaskAndCancelledRefreshStopsMutationAndLoop() async {
+        final class BlockingExchangeGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var callCount = 0
+            private var shouldBlock = true
+            private var payload: String
+            private var enteredWaiter = AppHost.OneShotWaiter<Void>()
+            let release = DispatchSemaphore(value: 0)
+
+            init(payload: String) {
+                self.payload = payload
+            }
+
+            var calls: Int { lock.withLock { callCount } }
+
+            func reset(payload: String, block: Bool) {
+                lock.withLock {
+                    self.payload = payload
+                    self.shouldBlock = block
+                    self.enteredWaiter = AppHost.OneShotWaiter<Void>()
+                }
+            }
+
+            func waitUntilEntered() async {
+                let waiter = lock.withLock { enteredWaiter }
+                await withCheckedContinuation { waiter.attach($0) }
+            }
+
+            func exchange(_: String) -> String {
+                let (block, reply, waiter): (Bool, String, AppHost.OneShotWaiter<Void>) = lock.withLock {
+                    callCount += 1
+                    return (shouldBlock, payload, enteredWaiter)
+                }
+                waiter.resolve(())
+                if block {
+                    release.wait()
+                }
+                return reply
+            }
+        }
+
+        let updatedJSON = #"200\#n{"tabs":[{"title":"Orders","path":"/orders"}]}"#
+        let gate = BlockingExchangeGate(payload: updatedJSON)
+        let defaults = makeDefaults()
+        let configStore = HybridConfigStore(server: server, defaults: defaults, exchange: { _ in "0\n" })
+
+        // Part 1: HybridHost.deinit cancels in-flight front() refresh task promptly without retaining HybridHost.
+        var releasedFirst = false
+        defer { if !releasedFirst { gate.release.signal() } }
+
+        weak var weakHost: HybridHost?
+        let inFlightTasks: [Task<Void, Never>]
+        do {
+            let host = HybridHost(
+                site: makeSite(),
+                app: nil,
+                screens: [],
+                views: Screens(),
+                defaults: defaults,
+                exchange: { gate.exchange($0) }
+            )
+            weakHost = host
+            host.front()
+            XCTAssertEqual(host.activeFrontTaskCount, 1)
+            await gate.waitUntilEntered()
+            inFlightTasks = host.activeFrontTasks()
+            XCTAssertEqual(inFlightTasks.count, 1)
+        }
+
+        XCTAssertNil(weakHost, "HybridHost must deallocate immediately while front() refresh is in flight")
+        for task in inFlightTasks {
+            XCTAssertTrue(task.isCancelled, "HybridHost.deinit must cancel all active front() tasks")
+            await task.value
+        }
+        releasedFirst = true
+        gate.release.signal()
+        XCTAssertNil(configStore.kept(), "cancelled front() refresh must not persist config to UserDefaults")
+
+        // Part 2: Cancelling refresh() mid-fetch prevents applying config and suppresses pendingRefreshGeneration looping.
+        gate.reset(payload: updatedJSON, block: true)
+        var releasedSecond = false
+        defer { if !releasedSecond { gate.release.signal() } }
+
+        let host = HybridHost(
+            site: makeSite(),
+            app: nil,
+            screens: [],
+            views: Screens(),
+            defaults: defaults,
+            exchange: { gate.exchange($0) }
+        )
+        let callsBefore = gate.calls
+        let refreshTask = Task { await host.refresh() }
+        await gate.waitUntilEntered()
+
+        host.site.accountChanged()
+        XCTAssertEqual(host.accountGeneration, 1)
+        // Coalesce a second refresh for the new generation so pendingRefreshGeneration is armed.
+        await host.refresh()
+        XCTAssertEqual(gate.calls, callsBefore + 1)
+
+        refreshTask.cancel()
+        await refreshTask.value
+        releasedSecond = true
+        gate.release.signal()
+
+        XCTAssertEqual(gate.calls, callsBefore + 1, "cancelled refresh must not loop on pendingRefreshGeneration")
+        XCTAssertEqual(host.config, .bare, "cancelled refresh must not mutate host.config")
+        XCTAssertNil(configStore.kept(), "cancelled refresh must not persist config")
+
+        // Confirm readingGeneration was cleared so a subsequent refresh runs cleanly.
+        gate.reset(payload: updatedJSON, block: false)
+        await host.refresh()
+        XCTAssertEqual(host.shown.map(\.tab.path), ["/orders"])
+    }
+
+    func testDeinitReleasesHostDuringFrontUpdateReleasesWithoutCancellingReleaseStages() async throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let publicKey = key.publicKey.rawRepresentation.base64EncodedString()
+        let html = Data("<body><p>two</p></body>".utf8)
+        let digest = Releases.sum(html)
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "hybrid-host-teardown-release-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+
+        let fetchEntered = AppHost.OneShotWaiter<Void>()
+        let fetchRelease = AppHost.OneShotWaiter<Void>()
+        let sawCancellation = AppHost.OneShotWaiter<Bool>()
+        let releases = try XCTUnwrap(Releases(
+            source: URL(string: "https://app.test/r")!,
+            key: publicKey,
+            built: 0,
+            folder: folder,
+            fetch: { url in
+                let path = url.path.replacingOccurrences(of: "/r/", with: "")
+                if path == "release.json" {
+                    fetchEntered.resolve(())
+                    await withCheckedContinuation { fetchRelease.attach($0) }
+                    sawCancellation.resolve(Task.isCancelled)
+                    throw Releases.Trouble.unreachable
+                }
+                if path == "files/\(digest)" {
+                    return html
+                }
+                throw Releases.Trouble.unreachable
+            }
+        ))
+
+        let site = makeSite()
+        weak var weakHost: HybridHost?
+        let releaseTask: Task<Void, Never>
+        do {
+            let host = HybridHost(
+                site: site,
+                releases: releases,
+                app: nil,
+                screens: [],
+                views: Screens(),
+                defaults: makeDefaults(),
+                exchange: { _ in "0\n" }
+            )
+            weakHost = host
+            await site.readyTask?.value
+            host.front()
+            releaseTask = try XCTUnwrap(host.currentReleaseTask)
+            await withCheckedContinuation { fetchEntered.attach($0) }
+        }
+
+        XCTAssertNil(weakHost, "HybridHost must deallocate immediately while front() updateReleases is in flight")
+        XCTAssertFalse(releaseTask.isCancelled, "HybridHost.deinit must not cancel updateReleases while ReleaseStages/ReleaseTrial remain non-cancellable")
+        fetchRelease.resolve(())
+        await releaseTask.value
+        let wasCancelled = await withCheckedContinuation { sawCancellation.attach($0) }
+        XCTAssertFalse(wasCancelled)
+        let current = await releases.current()
+        XCTAssertNil(current)
+        XCTAssertNil(site.local?.release)
+    }
+
+    func testCompletedFrontTasksArePrunedFromTrackingBag() async throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let folder = FileManager.default.temporaryDirectory.appending(path: "hybrid-host-prune-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let releases = try XCTUnwrap(Releases(
+            source: URL(string: "https://app.test/r")!,
+            key: key.publicKey.rawRepresentation.base64EncodedString(),
+            built: 0,
+            folder: folder,
+            fetch: { _ in throw Releases.Trouble.unreachable }
+        ))
+
+        let host = HybridHost(
+            site: makeSite(),
+            releases: releases,
+            app: nil,
+            screens: [],
+            views: Screens(),
+            defaults: makeDefaults(),
+            exchange: { _ in "0\n" }
+        )
+        await host.site.readyTask?.value
+
+        for _ in 0..<3 {
+            host.front()
+            let batch = host.activeFrontTasks()
+            XCTAssertEqual(batch.count, 1)
+            for task in batch {
+                await task.value
+            }
+            if let releaseTask = host.currentReleaseTask {
+                await releaseTask.value
+            }
+            XCTAssertEqual(host.activeFrontTaskCount, 0, "completed front() tasks must be pruned from the tracking bag")
+            XCTAssertNil(host.currentReleaseTask)
+        }
+    }
 }
