@@ -126,19 +126,24 @@ enum FileDialogModifiers {
                     perform: perform
                 )
             case .success(let urls):
-                return Task.detached(priority: .userInitiated) {
+                return Task(priority: .userInitiated) { @MainActor in
                     guard !Task.isCancelled else { return }
-                    guard let payload = FileDialogModifiers.readImportedURLsIfActive(
-                        urls,
-                        maxInlineTextBytes: maxInlineTextBytes,
-                        onBeforeReadURL: onBeforeReadURL
-                    ) else {
+                    let waiter = AppHost.OneShotWaiter<[String: String]?>()
+                    // Offload synchronous file I/O from Swift's limited cooperative thread pool.
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        guard !waiter.isCancelled else { return }
+                        let payload = FileDialogModifiers.readImportedURLsIfActive(
+                            urls,
+                            maxInlineTextBytes: maxInlineTextBytes,
+                            isCancelled: { waiter.isCancelled },
+                            onBeforeReadURL: onBeforeReadURL
+                        )
+                        waiter.resolve(payload)
+                    }
+                    guard let payload = await waiter.wait(cancellingWith: nil), !Task.isCancelled else {
                         return
                     }
-                    await MainActor.run {
-                        guard !Task.isCancelled else { return }
-                        perform(action, payload)
-                    }
+                    perform(action, payload)
                 }
             }
         }
