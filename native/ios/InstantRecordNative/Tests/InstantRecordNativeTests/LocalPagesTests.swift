@@ -1919,4 +1919,207 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertEqual(syncTask.finishCount, 0)
         XCTAssertTrue(syncTask.errors.isEmpty)
     }
+
+    private final class MutableRequestSchemeTaskStub: NSObject, WKURLSchemeTask {
+        var request: URLRequest
+        private let onTerminal: (() -> Void)?
+        var responses: [URLResponse] = []
+        var body = Data()
+        var finishCount = 0
+        var errors: [Error] = []
+
+        init(_ request: URLRequest, onTerminal: (() -> Void)? = nil) {
+            self.request = request
+            self.onTerminal = onTerminal
+        }
+
+        func didReceive(_ response: URLResponse) { responses.append(response) }
+        func didReceive(_ data: Data) { body.append(data) }
+        func didFinish() {
+            finishCount += 1
+            onTerminal?()
+        }
+        func didFailWithError(_ error: Error) {
+            errors.append(error)
+            onTerminal?()
+        }
+    }
+
+    func testBundledFileRejectsEscapingSymlinksAndDirectoriesWhileServingRegularFiles() throws {
+        let fm = FileManager.default
+        let pagesDir = folder.appending(path: "Pages")
+        let assetsDir = pagesDir.appending(path: "assets")
+        let outsideDir = folder.appending(path: "outside-dir")
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try Data("outside-secret".utf8).write(to: outsideDir.appending(path: "leak.css"))
+        try Data("/*base*/".utf8).write(to: assetsDir.appending(path: "base.css"))
+        try Data().write(to: assetsDir.appending(path: "empty.css"))
+
+        // 1. Direct file symlink pointing outside bundled root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "escape.css").path,
+            withDestinationPath: folder.appending(path: "secret.css").path
+        )
+        // 2. Directory symlink pointing outside bundled root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "outside").path,
+            withDestinationPath: outsideDir.path
+        )
+        // 3. Un-fingerprinted fallback symlink pointing outside bundled root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "plain-escape.css").path,
+            withDestinationPath: folder.appending(path: "secret.css").path
+        )
+        // 4. Fingerprinted file symlink pointing outside bundled root when base.css exists inside root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "base-1a2b3c4d5e.css").path,
+            withDestinationPath: folder.appending(path: "secret.css").path
+        )
+        // 5. Dangling symlink inside bundled root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "dangling.css").path,
+            withDestinationPath: folder.appending(path: "does-not-exist.css").path
+        )
+        // 6. Regular symlink staying strictly inside bundled root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "alias.css").path,
+            withDestinationPath: "a.css"
+        )
+
+        let trailingSlashRoot = URL(fileURLWithPath: pagesDir.path + "/", isDirectory: true)
+        for root in [pagesDir, trailingSlashRoot] {
+            // Regular files and valid fingerprinted fallback inside temp-dir root still work.
+            let regular = try XCTUnwrap(pages.bundledFile("/assets/a.css", in: root))
+            XCTAssertEqual(String(decoding: regular.data, as: UTF8.self), "body{}")
+            let fingerprinted = try XCTUnwrap(pages.bundledFile("/assets/base-deadbeef01.css", in: root))
+            XCTAssertEqual(String(decoding: fingerprinted.data, as: UTF8.self), "/*base*/")
+            let internalAlias = try XCTUnwrap(pages.bundledFile("/assets/alias.css", in: root))
+            XCTAssertEqual(String(decoding: internalAlias.data, as: UTF8.self), "body{}")
+            let emptyFile = try XCTUnwrap(pages.bundledFile("/assets/empty.css", in: root))
+            XCTAssertTrue(emptyFile.data.isEmpty)
+
+            // Escaping symlinks (direct, directory, un-fingerprinted fallback, fingerprinted),
+            // dangling symlinks, and directories are all rejected.
+            XCTAssertNil(pages.bundledFile("/assets/escape.css", in: root))
+            XCTAssertNil(pages.bundledFile("/assets/outside/leak.css", in: root))
+            XCTAssertNil(pages.bundledFile("/assets/plain-escape-1a2b3c4d5e.css", in: root))
+            XCTAssertNil(pages.bundledFile("/assets/base-1a2b3c4d5e.css", in: root))
+            XCTAssertNil(pages.bundledFile("/assets/dangling.css", in: root))
+            XCTAssertNil(pages.bundledFile("/assets", in: root))
+        }
+    }
+
+    func testBundledFileRejectsFingerprintedDotfileFallbackBypass() throws {
+        let pagesDir = folder.appending(path: "Pages")
+        let assetsDir = pagesDir.appending(path: "assets")
+        try Data("SECRET=1".utf8).write(to: pagesDir.appending(path: ".env"))
+        try Data("ASSETS_SECRET=1".utf8).write(to: assetsDir.appending(path: ".env"))
+        try Data("ds-store".utf8).write(to: assetsDir.appending(path: ".DS_Store"))
+        try Data("/*hidden*/".utf8).write(to: pagesDir.appending(path: ".hidden.css"))
+        try Data("/*base*/".utf8).write(to: assetsDir.appending(path: "base.css"))
+        try Data("console.log(1)".utf8).write(to: pagesDir.appending(path: "app.js"))
+
+        XCTAssertNil(pages.bundledFile("/-12345678.env", in: pagesDir))
+        XCTAssertNil(pages.bundledFile("/assets/-12345678.env", in: pagesDir))
+        XCTAssertNil(pages.bundledFile("/assets/-12345678.DS_Store", in: pagesDir))
+        XCTAssertNil(pages.bundledFile("/.hidden-12345678.css", in: pagesDir))
+
+        let base = try XCTUnwrap(pages.bundledFile("/assets/base-1a2b3c4d5e.css", in: pagesDir))
+        XCTAssertEqual(String(decoding: base.data, as: UTF8.self), "/*base*/")
+        let appJS = try XCTUnwrap(pages.bundledFile("/app-1a2b3c4d5e.js", in: pagesDir))
+        XCTAssertEqual(String(decoding: appJS.data, as: UTF8.self), "console.log(1)")
+    }
+
+    func testLendRevokesLeaseTokenWhenTaskMissingFromRunningOrResponseInvalid() async throws {
+        let dbFile = folder.appending(path: "lend-revoke.sqlite3")
+        try Data("db".utf8).write(to: dbFile)
+        let thread = EngineThread()
+        let enginePages = CountingEnginePages()
+        let lender = DatabaseLender(run: thread.run, path: { dbFile.path }, open: { _ in enginePages }, idle: 5, most: 10)
+        defer {
+            lender.close()
+            thread.stop()
+            thread.wait()
+        }
+
+        let releaseFolder = folder.appending(path: "lend-revoke-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        let borrowPages = LocalPages(app: nil, server: server, bundled: nil, copies: folder.appending(path: "lend-revoke-copies"))
+        borrowPages.lender = lender
+        borrowPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: [], files: [:])), shares: true)
+
+        let web = WKWebView()
+        func makeBridgeRequest(_ path: String) -> URLRequest {
+            var request = URLRequest(url: URL(string: "instant-record://app/instant_record_database/\(path)")!)
+            request.httpMethod = "POST"
+            request.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+            return request
+        }
+
+        // Open once to learn the active database id.
+        let openedDone = expectation(description: "open database")
+        let openTask = MutableRequestSchemeTaskStub(makeBridgeRequest("open")) { openedDone.fulfill() }
+        borrowPages.webView(web, start: openTask)
+        await fulfillment(of: [openedDone], timeout: 5)
+        let databaseID = try XCTUnwrap(((try? JSONSerialization.jsonObject(with: openTask.body)) as? [String: Any])?["database"] as? String)
+
+        // 1. borrower.there stays true, but task is already absent from running when reply executes.
+        let missingTaskLeaseBegun = DispatchSemaphore(value: 0)
+        let missingTaskRolledBack = expectation(description: "lease revoked when task missing from running")
+        enginePages.onBegin { missingTaskLeaseBegun.signal() }
+        enginePages.onRollback { missingTaskRolledBack.fulfill() }
+
+        let missingTask = MutableRequestSchemeTaskStub(makeBridgeRequest("lease?database=\(databaseID)"))
+        borrowPages.webView(web, start: missingTask)
+        XCTAssertEqual(missingTaskLeaseBegun.wait(timeout: .now() + 5), .success)
+
+        // While the lease reply is still queued on main, remove `missingTask` from `running`
+        // via a non-own proxy request on the same task identity without touching the borrower.
+        var foreignProxy = URLRequest(url: URL(string: "instant-record://app/instant_record/sync")!)
+        foreignProxy.httpMethod = "POST"
+        missingTask.request = foreignProxy
+        borrowPages.webView(web, start: missingTask)
+
+        await fulfillment(of: [missingTaskRolledBack], timeout: 1.5)
+        await drainMainQueue()
+        XCTAssertEqual(enginePages.beginCount, 1)
+        XCTAssertEqual(enginePages.rollbackCount, 1)
+        XCTAssertTrue(missingTask.responses.isEmpty)
+
+        // 2. borrower.there is true and task is in running, but task.request.url is nil
+        //    so HTTPURLResponse cannot be constructed.
+        let nilURLLeaseBegun = DispatchSemaphore(value: 0)
+        let nilURLRolledBack = expectation(description: "lease revoked when HTTPURLResponse cannot be built")
+        enginePages.onBegin { nilURLLeaseBegun.signal() }
+        enginePages.onRollback { nilURLRolledBack.fulfill() }
+
+        let nilURLTask = MutableRequestSchemeTaskStub(makeBridgeRequest("lease?database=\(databaseID)"))
+        borrowPages.webView(web, start: nilURLTask)
+        XCTAssertEqual(nilURLLeaseBegun.wait(timeout: .now() + 5), .success)
+        nilURLTask.request.url = nil
+
+        await fulfillment(of: [nilURLRolledBack], timeout: 1.5)
+        await drainMainQueue()
+        XCTAssertEqual(enginePages.beginCount, 2)
+        XCTAssertEqual(enginePages.rollbackCount, 2)
+        XCTAssertTrue(nilURLTask.responses.isEmpty)
+
+        // 3. A legitimately delivered lease must NOT be revoked on delivery.
+        enginePages.onBegin(nil)
+        enginePages.onRollback(nil)
+        let deliveredDone = expectation(description: "valid lease delivered")
+        let validLeaseTask = MutableRequestSchemeTaskStub(makeBridgeRequest("lease?database=\(databaseID)")) { deliveredDone.fulfill() }
+        borrowPages.webView(web, start: validLeaseTask)
+        await fulfillment(of: [deliveredDone], timeout: 5)
+        let leaseJSON = try XCTUnwrap((try? JSONSerialization.jsonObject(with: validLeaseTask.body)) as? [String: Any])
+        let token = try XCTUnwrap(leaseJSON["token"] as? String)
+        XCTAssertEqual(enginePages.rollbackCount, 2, "delivered lease must remain active until ended")
+
+        let endedDone = expectation(description: "valid lease ended")
+        let endTask = MutableRequestSchemeTaskStub(makeBridgeRequest("end?token=\(token)")) { endedDone.fulfill() }
+        borrowPages.webView(web, start: endTask)
+        await fulfillment(of: [endedDone], timeout: 5)
+        XCTAssertEqual((endTask.responses.first as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(enginePages.rollbackCount, 3)
+    }
 }

@@ -179,8 +179,8 @@ extension AppHost {
         }
         let next = store(route)
         let generation = advanceReplaceGeneration()
-        thread.run {
-            guard self.isCurrentReplaceGeneration(generation) else { return }
+        thread.run { [weak self] in
+            guard let self, self.isCurrentReplaceGeneration(generation) else { return }
             let leaving = self.databaseState.store
             if leaving?.database == next.database || !self.engine.syncs {
                 let another = leaving?.database != next.database
@@ -195,13 +195,14 @@ extension AppHost {
                 return self.arrive(at: route, another: another, recovered: recovered, pagingStoreEpoch: pagingStoreEpoch)
             }
             let switched = OSAllocatedUnfairLock(initialState: false)
-            let change: @Sendable () -> Void = {
-                guard self.isCurrentReplaceGeneration(generation) else { return }
+            let change: @Sendable () -> Void = { [weak self] in
+                guard let self, self.isCurrentReplaceGeneration(generation) else { return }
                 guard switched.withLock({ done -> Bool in
                     guard !done else { return false }
                     done = true
                     return true
                 }) else { return }
+                self.cancelLeaveTimeout(for: generation)
                 self.lender.letGo()
                 if self.engine.open(database: next.database) {
                     let recovered = self.databaseState.unavailableMessage != nil
@@ -220,10 +221,13 @@ extension AppHost {
             }
             guard self.syncsWithServer, let leaving, self.pending() > 0 else { return change() }
             self.run(leaving) { _ in change() }
-            self.network.asyncAfter(deadline: .now() + self.leaveWithin) {
-                guard self.isCurrentReplaceGeneration(generation) else { return }
+            guard !switched.withLock({ $0 }) else { return }
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, self.isCurrentReplaceGeneration(generation) else { return }
                 self.thread.run(change)
             }
+            guard self.installLeaveTimeout(timeout, for: generation) else { return }
+            self.network.asyncAfter(deadline: .now() + self.leaveWithin, execute: timeout)
         }
     }
 

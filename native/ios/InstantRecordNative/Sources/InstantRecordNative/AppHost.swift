@@ -38,7 +38,10 @@ import Foundation
 ///   `replaceGeneration` (monotonic fence incremented on main in `start()` and
 ///   `replace(with:)` so superseded `replace(with:)` switches and delayed
 ///   `leaveWithin` flush callbacks become no-ops on `thread` before opening a
-///   stale database), and `storePublicationFence` (engine-thread committed
+///   stale database), `leaveTimeout` (active cancellable `DispatchWorkItem` for
+///   a pending `leaveWithin` fallback, cancelled outside `lock` when switching,
+///   when superseded by `start()`/`replace(with:)`, or in `deinit`), and
+///   `storePublicationFence` (engine-thread committed
 ///   publication fence so superseded `start()` and `arrive(at:)` main-thread
 ///   completions do not clobber the active store while preserving consistency
 ///   when a subsequent `replace(with:)` fails `engine.open` and carrying
@@ -159,6 +162,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     var storeEpoch: UInt64 = 0
     var nativeTasks: [UUID: NativeTaskEntry] = [:]
     var replaceGeneration: UInt64 = 0
+    var leaveTimeout: (generation: UInt64, item: DispatchWorkItem)?
     var storePublicationFence = StorePublicationFence()
     // Main-thread-only flag set while flushing a versioned off-main delta to `typed`.
     var flushingTypedToMain = false
@@ -216,11 +220,14 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         passing = []
         for waiter in pendingRefresh { waiter.resume() }
         for waiter in pendingPass { waiter.resume() }
-        let pendingNativeTasks = lock.withLock { () -> [Task<Void, Never>] in
+        let (pendingNativeTasks, pendingLeaveTimeout) = lock.withLock { () -> ([Task<Void, Never>], DispatchWorkItem?) in
             let tasks = nativeTasks.values.compactMap(\.task)
             nativeTasks = [:]
-            return tasks
+            let timeout = leaveTimeout?.item
+            leaveTimeout = nil
+            return (tasks, timeout)
         }
+        pendingLeaveTimeout?.cancel()
         for task in pendingNativeTasks { task.cancel() }
         if let lender {
             lender.close()

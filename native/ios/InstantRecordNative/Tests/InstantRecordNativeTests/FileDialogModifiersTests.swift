@@ -298,6 +298,117 @@ final class FileDialogModifiersTests: XCTestCase {
         XCTAssertEqual(cancelPayload, ["status": "cancelled", "count": "0", "files": "[]"])
     }
 
+    @MainActor
+    func testFileImporterHandleRunsFileIOOffCooperativePoolAndSkipsWhenPreCancelled() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("instant-record-importer-off-pool-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let first = dir.appendingPathComponent("first.txt")
+        let second = dir.appendingPathComponent("second.txt")
+        try "one".write(to: first, atomically: true, encoding: .utf8)
+        try "two".write(to: second, atomically: true, encoding: .utf8)
+
+        let spec = try XCTUnwrap(FileDialogModifiers.fileImporterSpec("$importing; plain-text; multiple; imported"))
+
+        // 1. Pre-cancelled handle skips reading any URL and never delivers.
+        let preCancelledVisited = LockedBox<[String]>([])
+        let preCancelledDelivered = LockedBox<Int>(0)
+        let preCancelledTask = spec.handle(
+            result: .success([first, second]),
+            onBeforeReadURL: { url in
+                preCancelledVisited.withValue { $0.append(url.lastPathComponent) }
+            },
+            perform: { _, _ in
+                preCancelledDelivered.withValue { $0 += 1 }
+            }
+        )
+        preCancelledTask.cancel()
+        await preCancelledTask.value
+        XCTAssertTrue(preCancelledVisited.withValue { $0.isEmpty }, "Pre-cancelled FileImporterSpec.handle must skip reading URLs")
+        XCTAssertEqual(preCancelledDelivered.withValue { $0 }, 0)
+
+        // 2. Active handle runs file I/O off the main thread and off Swift's cooperative pool,
+        //    and cancellation unblocks task completion immediately via OneShotWaiter without
+        //    waiting for a blocked GCD read to resume.
+        let gate = BackgroundHookGate()
+        defer { gate.resume() }
+        let executionContext = LockedBox<(onMain: Bool?, insideSwiftTask: Bool?)>((nil, nil))
+        let visited = LockedBox<[String]>([])
+        let delivered = LockedBox<[(String, [String: String])]>([])
+
+        let blockedTask = spec.handle(
+            result: .success([first, second]),
+            onBeforeReadURL: { url in
+                visited.withValue { $0.append(url.lastPathComponent) }
+                let onMain = Thread.isMainThread
+                let insideSwiftTask = withUnsafeCurrentTask { $0 != nil }
+                executionContext.withValue { $0 = (onMain, insideSwiftTask) }
+                if url == first {
+                    gate.pause()
+                }
+            },
+            perform: { action, payload in
+                delivered.withValue { $0.append((action, payload)) }
+            }
+        )
+        await gate.waitUntilEntered()
+
+        let observed = executionContext.withValue { $0 }
+        XCTAssertEqual(observed.onMain, false, "FileImporterSpec.handle must read URLs off the main thread")
+        XCTAssertEqual(observed.insideSwiftTask, false, "FileImporterSpec.handle must offload synchronous file I/O off Swift's cooperative pool")
+
+        let cooperativeProbe = await Task.detached { 42 }.value
+        XCTAssertEqual(cooperativeProbe, 42)
+
+        blockedTask.cancel()
+        let unblocked = AppHost.OneShotWaiter<Bool>()
+        let observer = Task {
+            await blockedTask.value
+            unblocked.resolve(true)
+        }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            unblocked.resolve(false)
+        }
+        let finishedWhilePaused = await unblocked.wait(cancellingWith: false)
+        timer.cancel()
+        gate.resume()
+        await observer.value
+
+        XCTAssertTrue(finishedWhilePaused, "Cancelling FileImporterSpec.handle must unblock immediately via OneShotWaiter while I/O is paused")
+        XCTAssertEqual(visited.withValue { $0 }, ["first.txt"], "Cancelled read must abort before reading subsequent URLs")
+        XCTAssertTrue(delivered.withValue { $0.isEmpty })
+
+        // 3. Normal uncancelled read still executes off main / off cooperative pool and delivers on MainActor.
+        let normalContext = LockedBox<(onMain: Bool?, insideSwiftTask: Bool?)>((nil, nil))
+        let normalDelivered = LockedBox<[(Bool, String, [String: String])]>([])
+        let normalTask = spec.handle(
+            result: .success([first, second]),
+            onBeforeReadURL: { _ in
+                normalContext.withValue {
+                    $0 = (Thread.isMainThread, withUnsafeCurrentTask { $0 != nil })
+                }
+            },
+            perform: { action, payload in
+                normalDelivered.withValue { $0.append((Thread.isMainThread, action, payload)) }
+            }
+        )
+        await normalTask.value
+        let normalObserved = normalContext.withValue { $0 }
+        XCTAssertEqual(normalObserved.onMain, false)
+        XCTAssertEqual(normalObserved.insideSwiftTask, false)
+        let normalResults = normalDelivered.withValue { $0 }
+        XCTAssertEqual(normalResults.count, 1)
+        XCTAssertEqual(normalResults.first?.0, true)
+        XCTAssertEqual(normalResults.first?.1, "imported")
+        XCTAssertEqual(normalResults.first?.2["status"], "ok")
+        XCTAssertEqual(normalResults.first?.2["name"], "first.txt")
+        XCTAssertEqual(normalResults.first?.2["text"], "one")
+        XCTAssertEqual(normalResults.first?.2["count"], "2")
+    }
+
     func testReadImportedURLsIfActiveAbortsBeforeAndBetweenURLsWhenCancelled() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("instant-record-importer-cancel-loop-\(UUID().uuidString)", isDirectory: true)

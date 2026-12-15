@@ -153,15 +153,15 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         let lender = lender
         let reply: @Sendable (DatabaseLender.Answer) -> Void = { [weak self] answer in
             DispatchQueue.main.async { [weak self] in
-                guard let self else {
-                    lender?.revoke(answer.token)
-                    return
+                var delivered = false
+                defer {
+                    if !delivered, let token = answer.token { lender?.revoke(token) }
                 }
-                // A page that left as it was given the database does not keep it.
-                if !borrower.there { lender?.revoke(answer.token) }
+                guard let self else { return }
                 self.active.removeBorrower(for: id, matching: borrower)
                 guard borrower.there, let task = self.running.removeValue(forKey: id), let url = task.request.url,
                       let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/octet-stream", "Content-Length": String(answer.body.count), "Cache-Control": "no-store"]) else { return }
+                delivered = true
                 task.didReceive(response)
                 task.didReceive(answer.body)
                 task.didFinish()
