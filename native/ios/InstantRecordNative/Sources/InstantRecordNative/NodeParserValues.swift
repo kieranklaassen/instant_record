@@ -62,11 +62,11 @@ extension NodeParser {
                 let hashLen = innerLen >= 2 ? innerLen - 2 : innerLen
                 let slot = Self.sliceHash(base: base, start: hashStart, length: hashLen) & Self.propsCacheMask
                 if !propsCache.isEmpty {
-                    let entry = propsCache[slot]
-                    if entry.offset >= 0 && entry.length == innerLen
-                        && Self.bytesEqual(base.advanced(by: innerStart), base.advanced(by: entry.offset), count: innerLen) {
+                    let entryOffset = propsCache[slot].offset
+                    if entryOffset >= 0 && propsCache[slot].length == innerLen
+                        && Self.bytesEqual(base.advanced(by: innerStart), base.advanced(by: entryOffset), count: innerLen) {
                         index = scan + 1
-                        return entry.value
+                        return propsCache[slot].value
                     }
                 }
                 let dict = try parseStringDict(intern: true)
@@ -83,11 +83,6 @@ extension NodeParser {
         return try parseStringDict(intern: true)
     }
 
-    @inline(__always)
-    private static func insertIfAbsent(_ dict: inout [String: String], key: String, value: String) {
-        { (_: inout String) in }(&dict[key, default: value])
-    }
-
     mutating func parseStringDict(intern: Bool = false, internKeys: Bool = false) throws -> [String: String] {
         let shouldInternKey = intern || internKeys
         if index < count, base[index] <= 0x20 { skipWhitespace() }
@@ -99,25 +94,70 @@ extension NodeParser {
             return [:]
         }
         guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
-        let firstKey = try parseStringRaw(intern: shouldInternKey)
+        let k1 = try parseStringRaw(intern: shouldInternKey)
         if index < count, base[index] <= 0x20 { skipWhitespace() }
         guard index < count, base[index] == 0x3A else { throw NodeDecodeError.invalidJSON } // ':'
         index += 1
         if index < count, base[index] <= 0x20 { skipWhitespace() }
         guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
-        let firstValue = try parseStringRaw(intern: intern)
+        let v1 = try parseStringRaw(intern: intern)
         if index < count, base[index] <= 0x20 { skipWhitespace() }
         guard index < count else { throw NodeDecodeError.invalidJSON }
-        let firstSep = base[index]
-        if firstSep == 0x7D { // '}'
+        let sep1 = base[index]
+        if sep1 == 0x7D { // '}'
             index += 1
-            return [firstKey: firstValue]
+            return [k1: v1]
         }
-        guard firstSep == 0x2C else { throw NodeDecodeError.invalidJSON } // ','
+        guard sep1 == 0x2C else { throw NodeDecodeError.invalidJSON } // ','
+        index += 1
+
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
+        let k2 = try parseStringRaw(intern: shouldInternKey)
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count, base[index] == 0x3A else { throw NodeDecodeError.invalidJSON }
+        index += 1
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
+        let v2 = try parseStringRaw(intern: intern)
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count else { throw NodeDecodeError.invalidJSON }
+        let sep2 = base[index]
+        if sep2 == 0x7D {
+            index += 1
+            return k2 == k1 ? [k1: v1] : [k1: v1, k2: v2]
+        }
+        guard sep2 == 0x2C else { throw NodeDecodeError.invalidJSON }
         index += 1
 
         var dict = Dictionary<String, String>(minimumCapacity: 4)
-        dict[firstKey] = firstValue
+        dict[k1] = v1
+        if k2 != k1 {
+            dict[k2] = v2
+        }
+
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
+        let k3 = try parseStringRaw(intern: shouldInternKey)
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count, base[index] == 0x3A else { throw NodeDecodeError.invalidJSON }
+        index += 1
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
+        let v3 = try parseStringRaw(intern: intern)
+        if k3 != k1 && k3 != k2 {
+            dict[k3] = v3
+        }
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count else { throw NodeDecodeError.invalidJSON }
+        let sep3 = base[index]
+        if sep3 == 0x7D {
+            index += 1
+            return dict
+        }
+        guard sep3 == 0x2C else { throw NodeDecodeError.invalidJSON }
+        index += 1
+
         while true {
             if index < count, base[index] <= 0x20 { skipWhitespace() }
             guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
@@ -128,7 +168,9 @@ extension NodeParser {
             if index < count, base[index] <= 0x20 { skipWhitespace() }
             guard index < count, base[index] == 0x22 else { throw NodeDecodeError.invalidJSON }
             let value = try parseStringRaw(intern: intern)
-            Self.insertIfAbsent(&dict, key: key, value: value)
+            if dict[key] == nil {
+                dict[key] = value
+            }
             if index < count, base[index] <= 0x20 { skipWhitespace() }
             guard index < count else { throw NodeDecodeError.invalidJSON }
             let sep = base[index]
@@ -144,7 +186,7 @@ extension NodeParser {
         }
     }
 
-    mutating func parseNodeArray() throws -> [Node] {
+    mutating func parseNodeArray(parentKind: String = "") throws -> [Node] {
         if index < count, base[index] <= 0x20 { skipWhitespace() }
         guard index < count, base[index] == 0x5B else { throw NodeDecodeError.invalidJSON } // '['
         index += 1
@@ -154,7 +196,13 @@ extension NodeParser {
             return []
         }
         var nodes: [Node] = []
-        nodes.reserveCapacity(4)
+        let initialCapacity: Int
+        if parentKind == "list" || parentKind == "section" || (depth == 1 && parentKind == "stack") {
+            initialCapacity = min(512, max(4, (count - index) >> 8))
+        } else {
+            initialCapacity = 4
+        }
+        nodes.reserveCapacity(initialCapacity)
         while true {
             nodes.append(try parseNode())
             if index < count, base[index] <= 0x20 { skipWhitespace() }

@@ -58,6 +58,32 @@ public struct Node: Decodable, Equatable, Sendable {
             return (l0.key == r0.key && l0.value == r0.value && l1.key == r1.key && l1.value == r1.value)
                 || (l0.key == r1.key && l0.value == r1.value && l1.key == r0.key && l1.value == r0.value)
         }
+        if count == 3 {
+            let li0 = lhs.startIndex
+            let li1 = lhs.index(after: li0)
+            let li2 = lhs.index(after: li1)
+            let ri0 = rhs.startIndex
+            let ri1 = rhs.index(after: ri0)
+            let ri2 = rhs.index(after: ri1)
+            let l0 = lhs[li0], l1 = lhs[li1], l2 = lhs[li2]
+            let r0 = rhs[ri0], r1 = rhs[ri1], r2 = rhs[ri2]
+            if l0.key == r0.key {
+                guard l0.value == r0.value else { return false }
+                return (l1.key == r1.key && l1.value == r1.value && l2.key == r2.key && l2.value == r2.value)
+                    || (l1.key == r2.key && l1.value == r2.value && l2.key == r1.key && l2.value == r1.value)
+            }
+            if l0.key == r1.key {
+                guard l0.value == r1.value else { return false }
+                return (l1.key == r0.key && l1.value == r0.value && l2.key == r2.key && l2.value == r2.value)
+                    || (l1.key == r2.key && l1.value == r2.value && l2.key == r0.key && l2.value == r0.value)
+            }
+            if l0.key == r2.key {
+                guard l0.value == r2.value else { return false }
+                return (l1.key == r0.key && l1.value == r0.value && l2.key == r1.key && l2.value == r1.value)
+                    || (l1.key == r1.key && l1.value == r1.value && l2.key == r0.key && l2.value == r0.value)
+            }
+            return false
+        }
         return lhs == rhs
     }
 
