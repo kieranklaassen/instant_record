@@ -93,6 +93,8 @@ private final class PageEngine: Engine {
 private final class StubURLProtocol: URLProtocol {
     enum Action {
         case respond(HTTPURLResponse, Data, URLCache.StoragePolicy)
+        case respondRaw(URLResponse, Data)
+        case finishWithoutResponse(Data)
         case deferred(@Sendable () -> (HTTPURLResponse, Data, URLCache.StoragePolicy), afterDeliver: (@Sendable () -> Void)? = nil)
         case redirect(URLRequest, HTTPURLResponse)
         case fail(Error)
@@ -138,6 +140,13 @@ private final class StubURLProtocol: URLProtocol {
         case let .respond(response, data, policy):
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: policy)
             client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        case let .respondRaw(response, data):
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
+            client?.urlProtocolDidFinishLoading(self)
+        case let .finishWithoutResponse(data):
+            if !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
             client?.urlProtocolDidFinishLoading(self)
         case let .deferred(produce, afterDeliver):
             nonisolated(unsafe) let proto = self
@@ -542,6 +551,7 @@ final class LocalPagesTests: XCTestCase {
                 done = true
             })
             completedStream = stream
+            stream.start()
             try await wait("stream finishes") { done }
         }
         XCTAssertEqual(status, 200)
@@ -587,6 +597,7 @@ final class LocalPagesTests: XCTestCase {
                 lateCallbacks += 1
             })
             cancelledStream = cancelled
+            cancelled.start()
             cancelled.cancel()
 
             cancelled.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: redirectResponse, newRequest: URLRequest(url: server.appending(path: "next"))) { cancelledRedirect = $0 }
@@ -2103,6 +2114,9 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertEqual(enginePages.beginCount, 2)
         XCTAssertEqual(enginePages.rollbackCount, 2)
         XCTAssertTrue(nilURLTask.responses.isEmpty)
+        XCTAssertEqual(nilURLTask.errors.count, 1, "lend must fail task when HTTPURLResponse cannot be constructed")
+        XCTAssertEqual((nilURLTask.errors.first as? URLError)?.code, .badURL)
+        XCTAssertEqual(nilURLTask.finishCount, 0)
 
         // 3. A legitimately delivered lease must NOT be revoked on delivery.
         enginePages.onBegin(nil)
@@ -2121,5 +2135,374 @@ final class LocalPagesTests: XCTestCase {
         await fulfillment(of: [endedDone], timeout: 5)
         XCTAssertEqual((endTask.responses.first as? HTTPURLResponse)?.statusCode, 200)
         XCTAssertEqual(enginePages.rollbackCount, 3)
+    }
+
+    func testProxyRejectsNonHTTPResponseMissingResponseAndCrossOriginRedirect() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let releaseFolder = folder.appending(path: "proxy-safety-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        let proxyPages = LocalPages(app: app, server: server, bundled: nil, copies: folder.appending(path: "proxy-safety-copies"), session: session)
+        proxyPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: [], files: [:])))
+        let web = WKWebView()
+
+        // 1. Non-HTTP URLResponse must cancel and fail with .badServerResponse (never didReceive(data) or didFinish()).
+        StubURLProtocol.useAction { request in
+            let nonHTTP = URLResponse(url: request.url!, mimeType: "text/plain", expectedContentLength: 4, textEncodingName: "utf-8")
+            return .respondRaw(nonHTTP, Data("body".utf8))
+        }
+        let nonHTTPDone = expectation(description: "non-HTTP proxy finished")
+        let nonHTTPTask = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/instant_record/records?case=non-http")!)) {
+            nonHTTPDone.fulfill()
+        }
+        proxyPages.webView(web, start: nonHTTPTask)
+        await fulfillment(of: [nonHTTPDone], timeout: 5)
+        await drainMainQueue()
+        XCTAssertTrue(nonHTTPTask.responses.isEmpty)
+        XCTAssertTrue(nonHTTPTask.body.isEmpty)
+        XCTAssertEqual(nonHTTPTask.finishCount, 0)
+        XCTAssertEqual(nonHTTPTask.errors.count, 1)
+        XCTAssertEqual((nonHTTPTask.errors.first as? URLError)?.code, .badServerResponse)
+        XCTAssertTrue(proxyPages.proxies.isEmpty)
+
+        // 2. Stream completing without a response must fail with .badServerResponse instead of calling didFinish().
+        StubURLProtocol.useAction { _ in .finishWithoutResponse(Data("stray".utf8)) }
+        let noResponseDone = expectation(description: "no-response proxy finished")
+        let noResponseTask = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/instant_record/records?case=no-response")!)) {
+            noResponseDone.fulfill()
+        }
+        proxyPages.webView(web, start: noResponseTask)
+        await fulfillment(of: [noResponseDone], timeout: 5)
+        await drainMainQueue()
+        XCTAssertTrue(noResponseTask.responses.isEmpty)
+        XCTAssertTrue(noResponseTask.body.isEmpty)
+        XCTAssertEqual(noResponseTask.finishCount, 0)
+        XCTAssertEqual(noResponseTask.errors.count, 1)
+        XCTAssertEqual((noResponseTask.errors.first as? URLError)?.code, .badServerResponse)
+        XCTAssertTrue(proxyPages.proxies.isEmpty)
+
+        // 3. Real cross-origin HTTP redirect (distinct loopback origin/port) must be blocked by
+        //    ServerStream.willPerformHTTPRedirection AND fail closed in LocalPages.proxy without
+        //    forwarding 302/Location or contacting the foreign server.
+        let foreignServer = try LoopbackHTTPServer(raw: true) { _, _ in
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nstolen"
+        }
+        defer { foreignServer.stop() }
+        let foreignTarget = foreignServer.url.appending(path: "steal").absoluteString
+        let originServer = try LoopbackHTTPServer(raw: true) { _, _ in
+            "HTTP/1.1 302 Found\r\nLocation: \(foreignTarget)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+        defer { originServer.stop() }
+
+        let loopbackPages = LocalPages(app: nil, server: originServer.url, bundled: nil, copies: folder.appending(path: "proxy-cross-copies"))
+        loopbackPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: [], files: [:])), shares: true)
+        let crossDone = expectation(description: "cross-origin redirect proxy finished")
+        let crossTask = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/instant_record/cross")!)) {
+            crossDone.fulfill()
+        }
+        loopbackPages.webView(web, start: crossTask)
+        await fulfillment(of: [crossDone], timeout: 5)
+        await drainMainQueue()
+        XCTAssertTrue(crossTask.responses.isEmpty, "blocked cross-origin redirect must not forward 302 or Location header")
+        XCTAssertTrue(crossTask.body.isEmpty)
+        XCTAssertEqual(crossTask.finishCount, 0)
+        XCTAssertEqual(crossTask.errors.count, 1)
+        XCTAssertEqual((crossTask.errors.first as? URLError)?.code, .noPermissionsToReadFile)
+        XCTAssertEqual(originServer.requestCount, 1)
+        XCTAssertEqual(foreignServer.requestCount, 0, "ServerStream must not follow cross-origin redirect to foreign host")
+        XCTAssertTrue(loopbackPages.proxies.isEmpty)
+
+        // 4. Same-origin redirects and non-redirect 304 responses still work normally.
+        StubURLProtocol.useAction { request in
+            let url = request.url!
+            if url.path == "/instant_record/not-modified" {
+                let response = HTTPURLResponse(url: url, statusCode: 304, httpVersion: "HTTP/1.1", headerFields: ["ETag": "\"v1\""])!
+                return .respond(response, Data(), .notAllowed)
+            }
+            if url.path == "/instant_record/same" {
+                let target = self.server.appending(path: "instant_record/final")
+                let redirect = HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": target.absoluteString])!
+                return .redirect(URLRequest(url: target), redirect)
+            }
+            return .respond(HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!, Data("same-origin-ok".utf8), .notAllowed)
+        }
+
+        let notModifiedDone = expectation(description: "304 proxy finished")
+        let notModifiedTask = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/instant_record/not-modified")!)) {
+            notModifiedDone.fulfill()
+        }
+        proxyPages.webView(web, start: notModifiedTask)
+        await fulfillment(of: [notModifiedDone], timeout: 5)
+        await drainMainQueue()
+        XCTAssertEqual((notModifiedTask.responses.first as? HTTPURLResponse)?.statusCode, 304)
+        XCTAssertEqual(notModifiedTask.finishCount, 1)
+        XCTAssertTrue(notModifiedTask.errors.isEmpty)
+        XCTAssertTrue(proxyPages.proxies.isEmpty)
+
+        let sameDone = expectation(description: "same-origin redirect proxy finished")
+        let sameTask = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/instant_record/same")!)) {
+            sameDone.fulfill()
+        }
+        proxyPages.webView(web, start: sameTask)
+        await fulfillment(of: [sameDone], timeout: 5)
+        await drainMainQueue()
+        XCTAssertEqual((sameTask.responses.first as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(String(decoding: sameTask.body, as: UTF8.self), "same-origin-ok")
+        XCTAssertEqual(sameTask.finishCount, 1)
+        XCTAssertTrue(sameTask.errors.isEmpty)
+        XCTAssertTrue(proxyPages.proxies.isEmpty)
+    }
+
+    func testServerStreamDefersStartUntilExplicitStartAndRejectsNonHTTPResponse() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        StubURLProtocol.use { request in
+            requests.withLock { $0 += 1 }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("ok".utf8))
+        }
+
+        // 1. Constructing a stream does not start network I/O until start() is called; duplicate start() is a no-op.
+        var doneCount = 0
+        weak var startedStream: ServerStream?
+        do {
+            let stream = ServerStream(URLRequest(url: server.appending(path: "sync")), server: server, configuration: configuration, answered: { _ in }, came: { _ in }, ended: { error in
+                XCTAssertNil(error)
+                doneCount += 1
+            })
+            startedStream = stream
+            await drainMainQueue()
+            XCTAssertEqual(requests.withLock { $0 }, 0, "ServerStream.init must not start network task before start()")
+
+            stream.start()
+            stream.start()
+            try await wait("explicitly started stream completes") { doneCount == 1 }
+        }
+        XCTAssertEqual(requests.withLock { $0 }, 1, "calling start() twice must not launch a second task")
+        try await wait("started stream deallocates") { startedStream == nil }
+
+        // 2. Cancelling before start() suppresses start() and deallocates without leaking a URLSession.
+        var cancelledCallbacks = 0
+        weak var preCancelledStream: ServerStream?
+        do {
+            let stream = ServerStream(URLRequest(url: server.appending(path: "sync")), server: server, configuration: configuration, answered: { _ in
+                cancelledCallbacks += 1
+            }, came: { _ in
+                cancelledCallbacks += 1
+            }, ended: { _ in
+                cancelledCallbacks += 1
+            })
+            preCancelledStream = stream
+            stream.cancel()
+            stream.start()
+        }
+        await drainMainQueue()
+        XCTAssertNil(preCancelledStream)
+        XCTAssertEqual(requests.withLock { $0 }, 1)
+        XCTAssertEqual(cancelledCallbacks, 0)
+
+        // 3. Direct non-HTTP URLResponse cancels with .cancel, fires ended(.badServerResponse) once, and suppresses came/ended.
+        let dummySession = URLSession(configuration: .ephemeral)
+        defer { dummySession.invalidateAndCancel() }
+        let dummyTask = dummySession.dataTask(with: server)
+        let nonHTTP = URLResponse(url: server, mimeType: "text/plain", expectedContentLength: 3, textEncodingName: "utf-8")
+
+        var answeredCalls = 0
+        var cameCalls = 0
+        var endedErrors: [Error?] = []
+        var disposition: URLSession.ResponseDisposition?
+        let stream = ServerStream(URLRequest(url: server), server: server, configuration: configuration, answered: { _ in
+            answeredCalls += 1
+        }, came: { _ in
+            cameCalls += 1
+        }, ended: { error in
+            endedErrors.append(error)
+        })
+        stream.urlSession(dummySession, dataTask: dummyTask, didReceive: nonHTTP) { disposition = $0 }
+        stream.urlSession(dummySession, dataTask: dummyTask, didReceive: Data("abc".utf8))
+        stream.urlSession(dummySession, task: dummyTask, didCompleteWithError: URLError(.cancelled))
+
+        XCTAssertEqual(disposition, .cancel)
+        XCTAssertEqual(answeredCalls, 0)
+        XCTAssertEqual(cameCalls, 0)
+        XCTAssertEqual(endedErrors.count, 1)
+        XCTAssertEqual((endedErrors.first as? URLError)?.code, .badServerResponse)
+    }
+
+    func testAssetDiskCacheFencesStaleEpochAndCancelledOperationsAcrossForget() async throws {
+        let copies = folder.appending(path: "disk-cache-copies")
+        let cachePages = LocalPages(app: app, server: server, bundled: nil, copies: copies)
+        let assetCache = cachePages.assetCache
+        let remote1 = server.appending(path: "assets/asset-1.js")
+        let file1 = assetCache.fileURL(for: remote1)
+
+        // 1. Write at current epoch succeeds and forget() clears synchronously.
+        let initialEpoch = assetCache.currentEpoch
+        await assetCache.write(Data("v1".utf8), for: remote1, epoch: initialEpoch)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file1.path))
+        let readV1 = await assetCache.read(for: remote1, epoch: initialEpoch)
+        XCTAssertEqual(readV1, Data("v1".utf8))
+
+        cachePages.forget()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path), "forget() must clear copies synchronously")
+
+        // 2. Stale-epoch write and read after forget() must be no-ops and never recreate copies.
+        await assetCache.write(Data("stale".utf8), for: remote1, epoch: initialEpoch)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path), "stale-epoch write must not recreate copies after forget()")
+        let staleRead = await assetCache.read(for: remote1, epoch: initialEpoch)
+        XCTAssertNil(staleRead)
+
+        // 3. Stale-epoch remove must not evict the next epoch's cached file.
+        let nextEpoch = assetCache.currentEpoch
+        await assetCache.write(Data("v2".utf8), for: remote1, epoch: nextEpoch)
+        await assetCache.remove(for: remote1, epoch: initialEpoch)
+        let readV2 = await assetCache.read(for: remote1, epoch: nextEpoch)
+        XCTAssertEqual(readV2, Data("v2".utf8), "stale-epoch remove must not evict next account's cached file")
+
+        // 4. Pre-cancelled task must not write to disk.
+        let cancelledRemote = server.appending(path: "assets/cancelled-asset.js")
+        let cancelledFile = assetCache.fileURL(for: cancelledRemote)
+        let alreadyCancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await assetCache.write(Data("nope".utf8), for: cancelledRemote, epoch: nextEpoch)
+        }
+        await alreadyCancelled.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelledFile.path), "cancelled write must not create cached file")
+
+        // 5. Task cancelled while queued behind an active AssetDiskCache.queue operation must
+        //    exercise withTaskCancellationHandler's onCancel and skip disk writes.
+        let queuedCancelRemote = server.appending(path: "assets/queued-cancelled.js")
+        let queuedCancelFile = assetCache.fileURL(for: queuedCancelRemote)
+        let queueEntered = DispatchSemaphore(value: 0)
+        let releaseQueue = DispatchSemaphore(value: 0)
+        let blockerTask = Task.detached(priority: .userInitiated) {
+            await assetCache.perform(epoch: nextEpoch, fallback: ()) {
+                queueEntered.signal()
+                _ = releaseQueue.wait(timeout: .now() + 5)
+            }
+        }
+        XCTAssertEqual(queueEntered.wait(timeout: .now() + 2), .success, "expected blocker to hold AssetDiskCache.queue")
+        let queuedWrite = Task.detached(priority: .userInitiated) {
+            await assetCache.write(Data("must-not-write".utf8), for: queuedCancelRemote, epoch: nextEpoch)
+        }
+        // Let queuedWrite enter withTaskCancellationHandler and enqueue on the blocked serial queue,
+        // then cancel it while blockerTask still holds the queue.
+        try? await Task.sleep(for: .milliseconds(25))
+        queuedWrite.cancel()
+        try? await Task.sleep(for: .milliseconds(10))
+        releaseQueue.signal()
+        await blockerTask.value
+        await queuedWrite.value
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queuedCancelFile.path), "queued write cancelled while waiting on serial queue must not write to disk")
+
+        // 6. Distinct LocalPages instances sharing the same canonical copies directory (e.g.
+        //    HybridSite.local and a background ReleaseTrial) share one AssetDiskCache so
+        //    forget() on one drains and fences concurrent writes from the other.
+        let trialPages = LocalPages(app: nil, server: server, bundled: nil, copies: copies.appending(path: "."))
+        XCTAssertTrue(cachePages.assetCache === trialPages.assetCache, "instances targeting the same canonical copies dir must share one AssetDiskCache")
+
+        let raceRemote = server.appending(path: "assets/race-asset.js")
+        let raceFile = trialPages.assetCache.fileURL(for: raceRemote)
+        let raceEpoch = trialPages.assetCache.currentEpoch
+        let trialCache = trialPages.assetCache
+        let payload = Data(repeating: 0x41, count: 64 * 1024)
+        let started = DispatchSemaphore(value: 0)
+        let inFlightWrites = (0..<8).map { index in
+            Task.detached(priority: .userInitiated) {
+                if index == 0 { started.signal() }
+                for _ in 0..<8 {
+                    await trialCache.write(payload, for: raceRemote, epoch: raceEpoch)
+                }
+            }
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        let deadline = Date().addingTimeInterval(2)
+        while !FileManager.default.fileExists(atPath: raceFile.path), Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: raceFile.path), "expected detached writer to enter disk I/O before forget()")
+        cachePages.forget()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path), "forget() must drain cross-instance in-flight writes and delete copies synchronously")
+        for task in inFlightWrites { await task.value }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path), "no pre-forget cross-instance write may land after forget() returns")
+        await trialCache.write(Data("late-trial".utf8), for: raceRemote, epoch: raceEpoch)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path), "late write from sibling instance at stale epoch must not recreate copies")
+    }
+
+    func testSiblingLocalPagesAssetFetchIsFencedByPrimaryForget() async throws {
+        let copies = folder.appending(path: "sibling-asset-copies")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let primaryPages = LocalPages(app: app, server: server, bundled: nil, copies: copies, session: session)
+        let trialPages = LocalPages(app: nil, server: server, bundled: nil, copies: copies, session: session)
+        XCTAssertTrue(primaryPages.assetCache === trialPages.assetCache)
+
+        // 1. In-flight HTTP 200 fetch on trialPages must be fenced when primaryPages.forget() runs
+        //    mid-request (trialPages.cacheEpoch never changes, only shared AssetDiskCache.currentEpoch does).
+        let fetchStarted = expectation(description: "sibling asset fetch started")
+        let releaseFetch = DispatchSemaphore(value: 0)
+        StubURLProtocol.useAction { request in
+            let url = request.url!
+            return .deferred({
+                fetchStarted.fulfill()
+                _ = releaseFetch.wait(timeout: .now() + 5)
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/css"])!
+                return (response, Data("account-a-secret".utf8), .notAllowed)
+            }, afterDeliver: nil)
+        }
+
+        let plainRequest = URLRequest(url: URL(string: "instant-record://app/assets/sibling.css")!)
+        let trialEpochBefore = trialPages.cacheEpoch
+        let trialFetch = Task { await trialPages.answer(plainRequest) }
+        await fulfillment(of: [fetchStarted], timeout: 5)
+
+        primaryPages.forget()
+        XCTAssertEqual(trialPages.cacheEpoch, trialEpochBefore, "primary forget() does not bump sibling localEpoch")
+        releaseFetch.signal()
+
+        let fencedAnswer = await trialFetch.value
+        XCTAssertEqual(fencedAnswer.status, 404, "sibling asset fetch must return 404 when primary forget() bumped shared diskEpoch")
+        XCTAssertTrue(fencedAnswer.body.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path), "fenced sibling fetch must not recreate copies after primary forget()")
+
+        // 2. Cached fingerprinted read on trialPages suspended behind AssetDiskCache.queue must
+        //    also be fenced when primaryPages.forget() runs before the read completes.
+        let fingerprintedURL = URL(string: "instant-record://app/assets/app-1a2b3c4d.css")!
+        let fingerprintedRemote = LocalPages.remote(fingerprintedURL, server: server)
+        await trialPages.assetCache.write(Data("cached-account-a".utf8), for: fingerprintedRemote, epoch: trialPages.assetCache.currentEpoch)
+
+        let queueEntered = DispatchSemaphore(value: 0)
+        let releaseQueue = DispatchSemaphore(value: 0)
+        let diskEpoch = trialPages.assetCache.currentEpoch
+        let sharedCache = trialPages.assetCache
+        let blocker = Task.detached(priority: .userInitiated) {
+            await sharedCache.perform(epoch: diskEpoch, fallback: ()) {
+                queueEntered.signal()
+                _ = releaseQueue.wait(timeout: .now() + 5)
+            }
+        }
+        XCTAssertEqual(queueEntered.wait(timeout: .now() + 2), .success)
+
+        let fingerprintedRequest = URLRequest(url: fingerprintedURL)
+        let cachedReadTask = Task { await trialPages.answer(fingerprintedRequest) }
+        try? await Task.sleep(for: .milliseconds(25))
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(25)) {
+            releaseQueue.signal()
+        }
+        primaryPages.forget()
+        await blocker.value
+
+        let fencedCachedAnswer = await cachedReadTask.value
+        XCTAssertEqual(fencedCachedAnswer.status, 404, "sibling fingerprinted cache read must be fenced by primary forget()")
+        XCTAssertTrue(fencedCachedAnswer.body.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path))
     }
 }

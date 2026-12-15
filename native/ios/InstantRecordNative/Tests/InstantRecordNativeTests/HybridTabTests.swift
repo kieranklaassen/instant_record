@@ -2050,7 +2050,7 @@ private final class SendableFlag: @unchecked Sendable {
 }
 
 /// Minimal concurrent loopback HTTP/1.1 test server on an ephemeral 127.0.0.1 port.
-private final class LoopbackHTTPServer: @unchecked Sendable {
+final class LoopbackHTTPServer: @unchecked Sendable {
     let port: UInt16
     var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
 
@@ -2059,16 +2059,19 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
     private var wakeWrite: Int32
     private let lock = NSLock()
     private let acceptGroup = DispatchGroup()
-    private let queue = DispatchQueue(label: "instant-record.hybrid-tab-loopback", attributes: .concurrent)
+    private let queue = DispatchQueue(label: "instant-record.test-loopback", attributes: .concurrent)
     private var paths: [String] = []
     private var hitsByPath: [String: Int] = [:]
     private var stopped = false
+    private let raw: Bool
     private let handler: @Sendable (String, Int) -> String?
 
     var requestedPaths: [String] { lock.withLock { paths } }
+    var requestCount: Int { lock.withLock { paths.count } }
     private var isStopped: Bool { lock.withLock { stopped } }
 
-    init(_ handler: @escaping @Sendable (String, Int) -> String?) throws {
+    init(raw: Bool = false, _ handler: @escaping @Sendable (String, Int) -> String?) throws {
+        self.raw = raw
         self.handler = handler
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw URLError(.cannotConnectToHost) }
@@ -2218,12 +2221,27 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
         }
 
         guard let body = handler(path, hit) else { return }
-        let bodyData = Data(body.utf8)
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        var payload = Array(header.utf8)
-        payload.append(contentsOf: bodyData)
-        _ = payload.withUnsafeBytes { bytes in
-            send(client, bytes.baseAddress, bytes.count, 0)
+        let response: String
+        if raw {
+            response = body
+        } else {
+            let bodyData = Data(body.utf8)
+            response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" + body
+        }
+        let payload = Array(response.utf8)
+        payload.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            var offset = 0
+            while offset < bytes.count {
+                let sent = send(client, base.advanced(by: offset), bytes.count - offset, 0)
+                if sent > 0 {
+                    offset += sent
+                } else if sent < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
         }
     }
 }
