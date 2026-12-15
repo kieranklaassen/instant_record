@@ -786,4 +786,179 @@ final class NodeTests: XCTestCase {
         XCTAssertEqual(Moment.written(dstBefore, in: frEpoch), expectedFR)
         XCTAssertNotEqual(expectedOther, expectedFR)
     }
+
+    /// Builds two equal 2-entry dictionaries whose internal iteration order is guaranteed to be reversed,
+    /// using pigeonhole hash-bucket collisions at initial capacity so the order-swapped fast-path branch
+    /// is exercised deterministically regardless of process hash seed.
+    private func makeReversedTwoEntryDicts() -> ([String: String], [String: String]) {
+        let candidates = (0..<32).map { "k\($0)" }
+        for i in 0..<candidates.count {
+            for j in (i + 1)..<candidates.count {
+                let a = candidates[i], b = candidates[j]
+                var lhs: [String: String] = [:]
+                lhs[a] = "v1"
+                lhs[b] = "v2"
+                var rhs: [String: String] = [:]
+                rhs[b] = "v2"
+                rhs[a] = "v1"
+                if lhs[lhs.startIndex].key != rhs[rhs.startIndex].key {
+                    return (lhs, rhs)
+                }
+            }
+        }
+        for cap in [4, 8, 16, 32, 64] {
+            var lhs = Dictionary<String, String>(minimumCapacity: 2)
+            lhs["a"] = "v1"
+            lhs["b"] = "v2"
+            var rhs = Dictionary<String, String>(minimumCapacity: cap)
+            rhs["b"] = "v2"
+            rhs["a"] = "v1"
+            if lhs[lhs.startIndex].key != rhs[rhs.startIndex].key {
+                return (lhs, rhs)
+            }
+        }
+        return (["a": "v1", "b": "v2"], ["b": "v2", "a": "v1"])
+    }
+
+    func testSameDictCoversZeroOneTwoAndThreePlusEntriesAndReversedOrder() {
+        XCTAssertTrue(Node.sameDict([:], [:]))
+        XCTAssertFalse(Node.sameDict([:], ["a": "1"]))
+        XCTAssertFalse(Node.sameDict(["a": "1"], [:]))
+
+        XCTAssertTrue(Node.sameDict(["a": "1"], ["a": "1"]))
+        XCTAssertFalse(Node.sameDict(["a": "1"], ["b": "1"]))
+        XCTAssertFalse(Node.sameDict(["a": "1"], ["a": "2"]))
+        XCTAssertFalse(Node.sameDict(["a": "1"], ["a": "1", "b": "2"]))
+
+        XCTAssertTrue(Node.sameDict(["a": "1", "b": "2"], ["a": "1", "b": "2"]))
+        XCTAssertFalse(Node.sameDict(["a": "1", "b": "2"], ["a": "1", "c": "2"]))
+        XCTAssertFalse(Node.sameDict(["a": "1", "b": "2"], ["c": "1", "b": "2"]))
+        XCTAssertFalse(Node.sameDict(["a": "1", "b": "2"], ["a": "1", "b": "9"]))
+        XCTAssertFalse(Node.sameDict(["a": "1", "b": "2"], ["a": "9", "b": "2"]))
+        XCTAssertFalse(Node.sameDict(["a": "1", "b": "2"], ["a": "2", "b": "1"]))
+        XCTAssertFalse(Node.sameDict(["a": "1", "b": "2"], ["a": "1", "b": "2", "c": "3"]))
+
+        let (revL, revR) = makeReversedTwoEntryDicts()
+        let revL0 = revL[revL.startIndex]
+        let revR1 = revR[revR.index(after: revR.startIndex)]
+        XCTAssertEqual(revL0.key, revR1.key, "expected reversed iteration order between 2-entry dictionaries")
+        XCTAssertTrue(Node.sameDict(revL, revR))
+        XCTAssertTrue(Node.sameDict(revR, revL))
+
+        var revRMutatedVal = revR
+        revRMutatedVal[revL0.key] = "different"
+        XCTAssertFalse(Node.sameDict(revL, revRMutatedVal))
+
+        var revRMutatedKey = revR
+        revRMutatedKey.removeValue(forKey: revL0.key)
+        revRMutatedKey["other"] = revL0.value
+        XCTAssertFalse(Node.sameDict(revL, revRMutatedKey))
+
+        let threeA = ["a": "1", "b": "2", "c": "3"]
+        let threeB = ["c": "3", "a": "1", "b": "2"]
+        XCTAssertTrue(Node.sameDict(threeA, threeB))
+        XCTAssertFalse(Node.sameDict(threeA, ["a": "1", "b": "2", "c": "4"]))
+        XCTAssertFalse(Node.sameDict(threeA, ["a": "1", "b": "2", "d": "3"]))
+        XCTAssertFalse(Node.sameDict(threeA, ["a": "1", "b": "2", "c": "3", "d": "4"]))
+    }
+
+    @MainActor
+    func testFastRowEqualityMatchesNodeEqualityAcrossDictSizesAndChildEdits() {
+        let host = host()
+        let context = RenderContext(route: host.root, host: host, first: false, idle: false, styled: "", renderTheme: .system)
+        let altContext = RenderContext(route: Route("other"), host: host, first: false, idle: false, styled: "", renderTheme: .system)
+        let (revL, revR) = makeReversedTwoEntryDicts()
+
+        func makeText(_ text: String, props: [String: String] = [:]) -> Node {
+            Node(kind: "text", id: "", text: text, action: "", params: [:], args: [:], props: props, children: [])
+        }
+
+        let twoChildA = Node(
+            kind: "row", id: "r1", text: "", action: "",
+            params: revL, args: ["x": "1"], props: ["link": "letter", "tone": "accent"],
+            children: [makeText("Title"), makeText("Body")]
+        )
+        let twoChildB = Node(
+            kind: "row", id: "r1", text: "", action: "",
+            params: revR, args: ["x": "1"], props: ["tone": "accent", "link": "letter"],
+            children: [makeText("Title"), makeText("Body")]
+        )
+        XCTAssertEqual(twoChildA, twoChildB)
+        XCTAssertEqual(FastTwoTextLinkedRowView(node: twoChildA, context: context), FastTwoTextLinkedRowView(node: twoChildB, context: context))
+        XCTAssertNotEqual(FastTwoTextLinkedRowView(node: twoChildA, context: context), FastTwoTextLinkedRowView(node: twoChildA, context: altContext))
+
+        let twoChildVariants: [Node] = [
+            Node(kind: "row", id: "r2", text: "", action: "", params: revL, args: ["x": "1"], props: twoChildA.props, children: twoChildA.children),
+            Node(kind: "stack", id: "r1", text: "", action: "", params: revL, args: ["x": "1"], props: twoChildA.props, children: twoChildA.children),
+            Node(kind: "row", id: "r1", text: "t", action: "", params: revL, args: ["x": "1"], props: twoChildA.props, children: twoChildA.children),
+            Node(kind: "row", id: "r1", text: "", action: "go", params: revL, args: ["x": "1"], props: twoChildA.props, children: twoChildA.children),
+            Node(kind: "row", id: "r1", text: "", action: "", params: ["k": "diff"], args: ["x": "1"], props: twoChildA.props, children: twoChildA.children),
+            Node(kind: "row", id: "r1", text: "", action: "", params: revL, args: ["x": "2"], props: twoChildA.props, children: twoChildA.children),
+            Node(kind: "row", id: "r1", text: "", action: "", params: revL, args: ["x": "1"], props: ["link": "other", "tone": "accent"], children: twoChildA.children),
+            Node(kind: "row", id: "r1", text: "", action: "", params: revL, args: ["x": "1"], props: twoChildA.props, children: [makeText("Changed"), makeText("Body")]),
+            Node(kind: "row", id: "r1", text: "", action: "", params: revL, args: ["x": "1"], props: twoChildA.props, children: [makeText("Title"), makeText("Changed")]),
+            Node(kind: "row", id: "r1", text: "", action: "", params: revL, args: ["x": "1"], props: twoChildA.props, children: [makeText("Title")]),
+        ]
+        for variant in twoChildVariants {
+            XCTAssertNotEqual(twoChildA, variant)
+            XCTAssertNotEqual(
+                FastTwoTextLinkedRowView(node: twoChildA, context: context),
+                FastTwoTextLinkedRowView(node: variant, context: context)
+            )
+        }
+        let oneChildA = Node(kind: "row", id: "r1", text: "", action: "", params: revL, args: [:], props: [:], children: [makeText("Only")])
+        let oneChildB = Node(kind: "row", id: "r1", text: "", action: "", params: revR, args: [:], props: [:], children: [makeText("Only")])
+        XCTAssertEqual(FastTwoTextLinkedRowView(node: oneChildA, context: context), FastTwoTextLinkedRowView(node: oneChildB, context: context))
+
+        let header = Node(kind: "stack", id: "", text: "", action: "", params: [:], args: [:], props: ["axis": "horizontal"], children: [
+            makeText("Sam"),
+            Node(kind: "spacer", id: "", text: "", action: "", params: [:], args: [:], props: [:], children: []),
+            Node(kind: "date", id: "", text: "2026-11-19T06:21:00Z", action: "", params: [:], args: [:], props: [:], children: []),
+        ])
+        let swipe = Node(kind: "swipe", id: "", text: "Archive", action: "archive", params: [:], args: ["id": "m1"], props: ["image": "archive"], children: [])
+        let fourChildA = Node(
+            kind: "row", id: "m1", text: "", action: "",
+            params: revL, args: ["a": "1", "b": "2", "c": "3"], props: ["link": "thread", "with": "padding 10\ncorner 12"],
+            children: [header, makeText("Subject"), makeText("Preview"), swipe]
+        )
+        let fourChildB = Node(
+            kind: "row", id: "m1", text: "", action: "",
+            params: revR, args: ["c": "3", "a": "1", "b": "2"], props: ["with": "padding 10\ncorner 12", "link": "thread"],
+            children: [header, makeText("Subject"), makeText("Preview"), swipe]
+        )
+        XCTAssertEqual(fourChildA, fourChildB)
+        XCTAssertEqual(FastInboxRowView(node: fourChildA, context: context), FastInboxRowView(node: fourChildB, context: context))
+        XCTAssertEqual(FastBareDateInboxRowView(node: fourChildA, context: context), FastBareDateInboxRowView(node: fourChildB, context: context))
+        XCTAssertEqual(FastStyledInboxRowView(node: fourChildA, context: context), FastStyledInboxRowView(node: fourChildB, context: context))
+        XCTAssertEqual(FastStyledPaddedInboxRowView(node: fourChildA, context: context), FastStyledPaddedInboxRowView(node: fourChildB, context: context))
+        XCTAssertEqual(FastStyledNoBgInboxRowView(node: fourChildA, context: context), FastStyledNoBgInboxRowView(node: fourChildB, context: context))
+        XCTAssertNotEqual(FastInboxRowView(node: fourChildA, context: context), FastInboxRowView(node: fourChildA, context: altContext))
+
+        let altHeader = Node(kind: "stack", id: "", text: "", action: "", params: [:], args: [:], props: ["axis": "horizontal"], children: [
+            makeText("Rae"),
+            header.children[1],
+            header.children[2],
+        ])
+        let altSwipe = Node(kind: "swipe", id: "", text: "Delete", action: "delete", params: [:], args: ["id": "m1"], props: ["image": "trash"], children: [])
+        let fourChildVariants: [Node] = [
+            Node(kind: "row", id: "m2", text: "", action: "", params: revL, args: fourChildA.args, props: fourChildA.props, children: fourChildA.children),
+            Node(kind: "stack", id: "m1", text: "", action: "", params: revL, args: fourChildA.args, props: fourChildA.props, children: fourChildA.children),
+            Node(kind: "row", id: "m1", text: "x", action: "", params: revL, args: fourChildA.args, props: fourChildA.props, children: fourChildA.children),
+            Node(kind: "row", id: "m1", text: "", action: "act", params: revL, args: fourChildA.args, props: fourChildA.props, children: fourChildA.children),
+            Node(kind: "row", id: "m1", text: "", action: "", params: ["other": "1"], args: fourChildA.args, props: fourChildA.props, children: fourChildA.children),
+            Node(kind: "row", id: "m1", text: "", action: "", params: revL, args: ["a": "1", "b": "2", "c": "9"], props: fourChildA.props, children: fourChildA.children),
+            Node(kind: "row", id: "m1", text: "", action: "", params: revL, args: fourChildA.args, props: ["link": "other", "with": "padding 10\ncorner 12"], children: fourChildA.children),
+            Node(kind: "row", id: "m1", text: "", action: "", params: revL, args: fourChildA.args, props: fourChildA.props, children: [altHeader, makeText("Subject"), makeText("Preview"), swipe]),
+            Node(kind: "row", id: "m1", text: "", action: "", params: revL, args: fourChildA.args, props: fourChildA.props, children: [header, makeText("Changed"), makeText("Preview"), swipe]),
+            Node(kind: "row", id: "m1", text: "", action: "", params: revL, args: fourChildA.args, props: fourChildA.props, children: [header, makeText("Subject"), makeText("Changed"), swipe]),
+            Node(kind: "row", id: "m1", text: "", action: "", params: revL, args: fourChildA.args, props: fourChildA.props, children: [header, makeText("Subject"), makeText("Preview"), altSwipe]),
+            Node(kind: "row", id: "m1", text: "", action: "", params: revL, args: fourChildA.args, props: fourChildA.props, children: [header, makeText("Subject")]),
+        ]
+        for variant in fourChildVariants {
+            XCTAssertNotEqual(fourChildA, variant)
+            XCTAssertNotEqual(FastInboxRowView(node: fourChildA, context: context), FastInboxRowView(node: variant, context: context))
+            XCTAssertNotEqual(FastStyledInboxRowView(node: fourChildA, context: context), FastStyledInboxRowView(node: variant, context: context))
+        }
+        XCTAssertEqual(FastInboxRowView(node: oneChildA, context: context), FastInboxRowView(node: oneChildB, context: context))
+    }
 }
