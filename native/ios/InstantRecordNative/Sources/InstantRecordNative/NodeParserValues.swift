@@ -186,7 +186,7 @@ extension NodeParser {
         }
     }
 
-    mutating func parseNodeArray(parentKind: String = "") throws -> [Node] {
+    mutating func parseNodeArray() throws -> [Node] {
         if index < count, base[index] <= 0x20 { skipWhitespace() }
         guard index < count, base[index] == 0x5B else { throw NodeDecodeError.invalidJSON } // '['
         index += 1
@@ -195,14 +195,20 @@ extension NodeParser {
             index += 1
             return []
         }
-        var nodes: [Node] = []
-        let initialCapacity: Int
-        if parentKind == "list" || parentKind == "section" || (depth == 1 && parentKind == "stack") {
-            initialCapacity = min(512, max(4, (count - index) >> 8))
-        } else {
-            initialCapacity = 4
+        let first = try parseNode()
+        if index < count, base[index] <= 0x20 { skipWhitespace() }
+        guard index < count else { throw NodeDecodeError.invalidJSON }
+        let firstSep = base[index]
+        if firstSep == 0x5D { // ']'
+            index += 1
+            return [first]
         }
-        nodes.reserveCapacity(initialCapacity)
+        guard firstSep == 0x2C else { throw NodeDecodeError.invalidJSON } // ','
+        index += 1
+
+        var nodes: [Node] = []
+        nodes.reserveCapacity(4)
+        nodes.append(first)
         while true {
             nodes.append(try parseNode())
             if index < count, base[index] <= 0x20 { skipWhitespace() }
