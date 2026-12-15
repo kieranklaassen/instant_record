@@ -25,7 +25,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     private(set) var shares = false
     /// Lends that database to the release's pages, and to those of one before.
     var lender: DatabaseLender?
-    private(set) var proxies: [ObjectIdentifier: ServerStream] = [:]
+    var proxies: [ObjectIdentifier: ServerStream] { active.proxies }
     let server: URL
     let bundled: URL?
     let copies: URL
@@ -34,7 +34,8 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     private(set) var cacheEpoch = 0
     private var routesEpoch = 0
     private var running: [ObjectIdentifier: WKURLSchemeTask] = [:]
-    private var borrowing: [ObjectIdentifier: Borrower] = [:]
+    private let active = CancellationBag()
+    var schemeTasks: [ObjectIdentifier: (token: UUID, task: Task<Void, Never>)] { active.schemeTasks }
     private(set) var routes: [LocalRoute] = []
     /// Where a page is sent that this app does not draw.
     nonisolated static let elsewhere = "X-Instant-Record-Location"
@@ -60,6 +61,10 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         self.copies = copies
         self.session = session ?? Self.defaultAssetSession
         lender = app?.lender
+    }
+
+    deinit {
+        active.cancelAll()
     }
 
     /// The same address on the device, for one of the server's.
@@ -101,11 +106,12 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         if release != nil, let url = task.request.url, url.host == "app", url.path == mount || url.path.hasPrefix(mount + "/") { return proxy(task, id) }
         let epoch = cacheEpoch
         let database = documents.object(forKey: webView) as String?
-        Task {
-            guard self.cacheEpoch == epoch, self.running[id] != nil else { return }
+        trackSchemeTask(id) { [weak self] token in
+            guard let self, !Task.isCancelled, self.cacheEpoch == epoch, self.running[id] === task else { return }
             let answer = await self.answer(task.request, of: database)
-            // A task that was stopped must not be answered.
-            guard self.running.removeValue(forKey: id) != nil else { return }
+            // A task that was stopped or cancelled must not be answered.
+            guard !Task.isCancelled, self.active.schemeTaskToken(for: id) == token, self.running[id] === task else { return }
+            self.running.removeValue(forKey: id)
             guard self.cacheEpoch == epoch else {
                 task.didFailWithError(URLError(.cancelled))
                 return
@@ -124,20 +130,36 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
         let id = ObjectIdentifier(task)
         running.removeValue(forKey: id)
-        borrowing.removeValue(forKey: id)?.leave()
-        proxies.removeValue(forKey: id)?.cancel()
+        active.cancel(id)
+    }
+
+    private func trackSchemeTask(_ id: ObjectIdentifier, _ work: @escaping @MainActor (UUID) async -> Void) {
+        let token = UUID()
+        let task = Task { [weak self] in
+            defer { self?.finishSchemeTask(id, token: token) }
+            await work(token)
+        }
+        active.setSchemeTask(token: token, task: task, for: id)?.cancel()
+    }
+
+    private func finishSchemeTask(_ id: ObjectIdentifier, token: UUID) {
+        active.finishSchemeTask(id, token: token)
     }
 
     // Pages of the database, for a worker of this app's own pages alone.
     private func lend(_ task: WKURLSchemeTask, _ id: ObjectIdentifier, to webView: WKWebView) {
         let borrower = Borrower()
-        borrowing[id] = borrower
+        active.setBorrower(borrower, for: id)
         let lender = lender
-        let reply: @Sendable (DatabaseLender.Answer) -> Void = { answer in
-            DispatchQueue.main.async {
+        let reply: @Sendable (DatabaseLender.Answer) -> Void = { [weak self] answer in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else {
+                    lender?.revoke(answer.token)
+                    return
+                }
                 // A page that left as it was given the database does not keep it.
                 if !borrower.there { lender?.revoke(answer.token) }
-                if self.borrowing[id] === borrower { self.borrowing[id] = nil }
+                self.active.removeBorrower(for: id, matching: borrower)
                 guard borrower.there, let task = self.running.removeValue(forKey: id), let url = task.request.url,
                       let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/octet-stream", "Content-Length": String(answer.body.count), "Cache-Control": "no-store"]) else { return }
                 task.didReceive(response)
@@ -148,11 +170,12 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         guard task.request.httpMethod == "POST", Self.own(task.request), let url = task.request.url, let route = DatabaseLender.route(for: url) else { return reply(.init(status: 403)) }
         guard let lender, shares || route != "open" else { return reply(route == "open" ? .json(["shared": false]) : .init(status: 404)) }
         if route == "sync" {
-            Task {
-                guard borrower.there else { return }
+            let app = self.app
+            trackSchemeTask(id) { _ in
+                guard !Task.isCancelled, borrower.there else { return }
                 // A release on trial has nobody to send to.
-                let said = await self.app?.passed() ?? ["pending": 0, "offline": true, "failed": false]
-                guard borrower.there else { return }
+                let said = await app?.passed() ?? ["pending": 0, "offline": true, "failed": false]
+                guard !Task.isCancelled, borrower.there else { return }
                 reply(.json(said))
             }
             return
@@ -191,7 +214,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         request.timeoutInterval = 60
         prepare(&request)
         app?.accountHeaders.forEach { request.setValue($1, forHTTPHeaderField: $0) }
-        proxies[id] = ServerStream(request, server: server, configuration: session.configuration, answered: { [weak self] http in
+        let stream = ServerStream(request, server: server, configuration: session.configuration, answered: { [weak self] http in
             guard let self, let task = self.running[id] else { return }
             let headers = Self.proxyResponseHeaders(http.allHeaderFields)
             if let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers) { task.didReceive(answer) }
@@ -199,10 +222,11 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
             if let self, let task = self.running[id] { task.didReceive(data) }
         }, ended: { [weak self] error in
             guard let self else { return }
-            self.proxies[id] = nil
+            self.active.removeProxy(for: id)
             guard let task = self.running.removeValue(forKey: id) else { return }
             if let error { task.didFailWithError(error) } else { task.didFinish() }
         })
+        active.setProxy(stream, for: id)?.cancel()
     }
 
     /// Draw pages with a release from the next one on.
@@ -241,25 +265,25 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         routesEpoch &+= 1
         cookies = [:]
         try? FileManager.default.removeItem(at: copies)
-        let activeProxies = proxies
-        proxies = [:]
-        let activeBorrowers = borrowing
-        borrowing = [:]
+        let (activeProxies, activeBorrowers, activeSchemeTasks) = active.drainAll()
+        var activeTasks = running
+        running = [:]
         var toFail: [(WKURLSchemeTask, Error)] = []
         for (id, stream) in activeProxies {
             stream.cancel()
-            if let task = running.removeValue(forKey: id) {
+            if let task = activeTasks.removeValue(forKey: id) {
                 toFail.append((task, URLError(.userAuthenticationRequired)))
             }
         }
         for (id, borrower) in activeBorrowers {
             borrower.leave()
-            if let task = running.removeValue(forKey: id) {
+            if let task = activeTasks.removeValue(forKey: id) {
                 toFail.append((task, URLError(.cancelled)))
             }
         }
-        let activeTasks = running
-        running = [:]
+        for entry in activeSchemeTasks.values {
+            entry.task.cancel()
+        }
         for task in activeTasks.values {
             toFail.append((task, URLError(.cancelled)))
         }
@@ -298,6 +322,10 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         plain(url, 503, "Another account was opened.", head: head)
     }
 
+    private func cancelled(_ url: URL?, head: Bool = false) -> Answer {
+        plain(url, 499, "Cancelled.", head: head)
+    }
+
     // To an address this app does not draw: the page script of a Turbo visit
     // reads the header, and a plain navigation runs the line.
     func away(to target: URL, at url: URL, head: Bool = false) -> Answer {
@@ -316,6 +344,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         let requestMethod = (request.httpMethod ?? "GET").uppercased()
         let head = requestMethod == "HEAD"
         let readOnly = requestMethod == "GET" || head
+        guard !Task.isCancelled else { return cancelled(request.url, head: head) }
         guard let url = request.url, url.host == "app" else { return plain(request.url, 400, "Not this app's.", head: head) }
         guard Self.own(request) else { return plain(url, 403, "A write comes from this app's own pages.", head: head) }
         // A form still open on a page the library drew is the library's to take.
@@ -330,6 +359,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         if routes.isEmpty {
             await learn()
             guard cacheEpoch == epoch else { return forgotten(url, head: head) }
+            guard !Task.isCancelled else { return cancelled(url, head: head) }
         }
 
         let sent = request.body
@@ -343,6 +373,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         } else {
             let fetched = await fetchRoutes()
             guard cacheEpoch == epoch else { return forgotten(url, head: head) }
+            guard !Task.isCancelled else { return cancelled(url, head: head) }
             activeRoutes = LocalRoute.all(fetched ?? "")
         }
         let drawn = Self.matches(url, method: method, in: activeRoutes)
@@ -351,6 +382,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         if !drawn, method == "POST", app != nil, let form = WriteForm(path: url.path, mount: mount, body: text) {
             let problem = await takeForm(form, of: database)
             guard cacheEpoch == epoch else { return forgotten(url, head: head) }
+            guard !Task.isCancelled else { return cancelled(url, head: head) }
             if let problem {
                 if turbo { return Answer(url: url, status: 422, headers: ["Content-Type": "text/vnd.turbo-stream.html; charset=utf-8"], body: Data(form.failureStream(problem).utf8)) }
                 return Answer(url: url, status: 422, headers: ["Content-Type": "text/html; charset=utf-8"], body: Data(form.failure(problem).utf8))
@@ -367,8 +399,10 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         }
         // A redirect is followed here: a web view follows none of a scheme's.
         for _ in 0..<5 {
+            guard !Task.isCancelled else { return cancelled(at, head: head) }
             let said = await fetchPage(HTTPText.request(method: method, path: Self.path(at), headers: request.allHTTPHeaderFields ?? [:], body: body, host: Self.root.host!, cookies: cookies), of: readOnly ? nil : database)
             guard cacheEpoch == epoch else { return forgotten(at, head: head) }
+            guard !Task.isCancelled else { return cancelled(at, head: head) }
             guard let said else { return plain(at, 500, "The app could not draw this page.", head: head) }
             keep(said.cookies)
             guard [301, 302, 303, 307, 308].contains(said.status), let to = said.headers["location"].flatMap({ URL(string: $0, relativeTo: at)?.absoluteURL }) else {
@@ -434,4 +468,80 @@ private final class Borrower: @unchecked Sendable {
     private var left = false
     var there: Bool { lock.withLock { !left } }
     func leave() { lock.withLock { left = true } }
+}
+
+/// Lock-backed registry of cancellable work owned by `LocalPages` so `deinit`
+/// can cancel in-flight tasks, borrowers, and proxy streams without violating
+/// `@MainActor` isolation or invoking `WKURLSchemeTask` callbacks.
+private final class CancellationBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedProxies: [ObjectIdentifier: ServerStream] = [:]
+    private var storedBorrowing: [ObjectIdentifier: Borrower] = [:]
+    private var storedSchemeTasks: [ObjectIdentifier: (token: UUID, task: Task<Void, Never>)] = [:]
+
+    var proxies: [ObjectIdentifier: ServerStream] { lock.withLock { storedProxies } }
+    var schemeTasks: [ObjectIdentifier: (token: UUID, task: Task<Void, Never>)] { lock.withLock { storedSchemeTasks } }
+
+    func schemeTaskToken(for id: ObjectIdentifier) -> UUID? {
+        lock.withLock { storedSchemeTasks[id]?.token }
+    }
+
+    func setSchemeTask(token: UUID, task: Task<Void, Never>, for id: ObjectIdentifier) -> Task<Void, Never>? {
+        lock.withLock { storedSchemeTasks.updateValue((token: token, task: task), forKey: id)?.task }
+    }
+
+    func finishSchemeTask(_ id: ObjectIdentifier, token: UUID) {
+        lock.withLock {
+            if storedSchemeTasks[id]?.token == token {
+                storedSchemeTasks.removeValue(forKey: id)
+            }
+        }
+    }
+
+    func setBorrower(_ borrower: Borrower, for id: ObjectIdentifier) {
+        let previous = lock.withLock { storedBorrowing.updateValue(borrower, forKey: id) }
+        previous?.leave()
+    }
+
+    func removeBorrower(for id: ObjectIdentifier, matching borrower: Borrower) {
+        lock.withLock {
+            if storedBorrowing[id] === borrower {
+                storedBorrowing.removeValue(forKey: id)
+            }
+        }
+    }
+
+    func setProxy(_ stream: ServerStream, for id: ObjectIdentifier) -> ServerStream? {
+        lock.withLock { storedProxies.updateValue(stream, forKey: id) }
+    }
+
+    func removeProxy(for id: ObjectIdentifier) {
+        lock.withLock { storedProxies[id] = nil }
+    }
+
+    func cancel(_ id: ObjectIdentifier) {
+        let (borrower, stream, entry): (Borrower?, ServerStream?, (token: UUID, task: Task<Void, Never>)?) = lock.withLock {
+            (storedBorrowing.removeValue(forKey: id), storedProxies.removeValue(forKey: id), storedSchemeTasks.removeValue(forKey: id))
+        }
+        borrower?.leave()
+        stream?.cancel()
+        entry?.task.cancel()
+    }
+
+    func drainAll() -> ([ObjectIdentifier: ServerStream], [ObjectIdentifier: Borrower], [ObjectIdentifier: (token: UUID, task: Task<Void, Never>)]) {
+        lock.withLock {
+            let drained = (storedProxies, storedBorrowing, storedSchemeTasks)
+            storedProxies = [:]
+            storedBorrowing = [:]
+            storedSchemeTasks = [:]
+            return drained
+        }
+    }
+
+    func cancelAll() {
+        let (proxies, borrowers, schemeTasks) = drainAll()
+        for stream in proxies.values { stream.cancel() }
+        for borrower in borrowers.values { borrower.leave() }
+        for entry in schemeTasks.values { entry.task.cancel() }
+    }
 }

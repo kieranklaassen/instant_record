@@ -10,6 +10,7 @@ extension LocalPages {
 
     // A release is a site: its files, and for a page the shell that draws it.
     func answer(_ url: URL, from release: (folder: URL, list: Releases.List), head: Bool = false) async -> Answer {
+        guard !Task.isCancelled else { return Answer(url: url, status: 404, headers: [:], body: Data()) }
         if let file = bundledFile(url.path, in: release.folder) { return file.answer(for: url, head: head) }
         // A page of the one before, still on show, asks for its own.
         if let file = bundledFile(url.path, in: before) ?? bundledFile(url.path, in: bundled) { return file.answer(for: url, head: head) }
@@ -36,6 +37,7 @@ extension LocalPages {
     }
 
     func asset(_ url: URL, head: Bool = false) async -> Answer {
+        guard !Task.isCancelled else { return Answer(url: url, status: 404, headers: [:], body: Data()) }
         let remote = Self.remote(url, server: server)
         let copy = copies.appending(path: SHA256.hash(data: Data(remote.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined())
         let fingerprinted = url.path.range(of: #"-[0-9a-f]{8,}\.\w+$"#, options: .regularExpression) != nil
@@ -46,7 +48,7 @@ extension LocalPages {
         let redirect = SameOriginRedirect(server: server)
         let epoch = cacheEpoch
         let fetched = try? await session.data(for: request, delegate: redirect)
-        guard epoch == cacheEpoch else { return Answer(url: url, status: 404, headers: [:], body: Data()) }
+        guard !Task.isCancelled, epoch == cacheEpoch else { return Answer(url: url, status: 404, headers: [:], body: Data()) }
         if let (data, response) = fetched, let http = response as? HTTPURLResponse {
             if http.statusCode == 200 {
                 try? FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
