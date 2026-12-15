@@ -3753,6 +3753,392 @@ final class FileStoreTests: XCTestCase {
         }
     }
 
+    func testRangeDownloadRejectsUnexpected2xxStatusesWithoutCorruptingPartial() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+
+        // Case 1: Unexpected 2xx statuses (201, 202, 204) on the first Range GET are rejected.
+        for (status, body) in [(201, Data("xxxx".utf8)), (202, Data("xxxx".utf8)), (204, Data())] {
+            let client = ScriptedFileHTTPClient { request in
+                let url = request.url!
+                if request.httpMethod == "HEAD" {
+                    let http = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": String(payload.count),
+                        ]
+                    )!
+                    return (Data(), http)
+                }
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: status,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/octet-stream"]
+                )!
+                return (body, http)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("unexpected-\(status)"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+
+            do {
+                _ = try await store.download(type: "Clip", id: "one")
+                XCTFail("Expected httpError(\(status)) for Range GET returning \(status)")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .httpError(status: status, message: nil))
+            }
+            let cached = try await store.get(type: "Clip", id: "one")
+            XCTAssertNil(cached, "Status \(status) must not complete the file")
+        }
+
+        // Case 2: Unexpected 2xx status on a later chunk leaves prior partial progress intact and resumable.
+        let injectedStatus = LockedBox<Int?>(201)
+        let getRanges = LockedBox<[String]>([])
+        let client = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            let range = request.value(forHTTPHeaderField: "Range") ?? ""
+            getRanges.withLock { $0.append(range) }
+            if range == "bytes=4-7", let badStatus = injectedStatus.get() {
+                let badBody = badStatus == 204 ? Data() : Data("XXXX".utf8)
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: badStatus,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/octet-stream"]
+                )!
+                return (badBody, http)
+            }
+            return rangeResponse(url: url, request: request, payload: payload)
+        }
+        let store = try FileStore(
+            directory: root.appendingPathComponent("unexpected-mid"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: client
+        )
+
+        for badStatus in [201, 204] {
+            injectedStatus.set(badStatus)
+            do {
+                _ = try await store.download(type: "Clip", id: "mid")
+                XCTFail("Expected httpError(\(badStatus)) on second chunk")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .httpError(status: badStatus, message: nil))
+            }
+            let cached = try await store.get(type: "Clip", id: "mid")
+            XCTAssertNil(cached)
+            let partialURL = store.root.appendingPathComponent("type-Clip/mid/partial")
+            XCTAssertEqual(try Data(contentsOf: partialURL), Data("0123".utf8))
+        }
+
+        injectedStatus.set(nil)
+        getRanges.set([])
+        let completed = try await store.open(type: "Clip", id: "mid")
+        XCTAssertEqual(completed, payload)
+        XCTAssertEqual(getRanges.get(), ["bytes=4-7", "bytes=8-11", "bytes=12-15"])
+    }
+
+    func testRangeDownloadValidates206ContentRangeHeader() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+        let badHeaders: [(label: String, header: String?)] = [
+            ("missing", nil),
+            ("wrong-start", "bytes 0-3/16"),
+            ("wrong-end", "bytes 4-6/16"),
+            ("changed-total", "bytes 4-7/20"),
+            ("unknown-total", "bytes 4-7/*"),
+            ("wrong-unit", "items 4-7/16"),
+            ("range-syntax", "bytes=4-7/16"),
+            ("missing-total", "bytes 4-7"),
+            ("plus-sign", "bytes +4-7/16"),
+            ("inverted-bounds", "bytes 7-4/16"),
+            ("end-out-of-bounds", "bytes 4-16/16"),
+            ("extra-slash", "bytes 4-7/16/1"),
+            ("extra-space", "bytes  4-7/16"),
+            ("empty", ""),
+        ]
+
+        let injectedHeader = LockedBox<(active: Bool, value: String?, body: Data)>((false, nil, Data()))
+        let client = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(payload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            if request.value(forHTTPHeaderField: "Range") == "bytes=4-7" {
+                let config = injectedHeader.get()
+                if config.active {
+                    var headers: [String: String] = [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(config.body.count),
+                    ]
+                    if let value = config.value {
+                        headers["Content-Range"] = value
+                    }
+                    let http = HTTPURLResponse(
+                        url: url,
+                        statusCode: 206,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: headers
+                    )!
+                    return (config.body, http)
+                }
+            }
+            return rangeResponse(url: url, request: request, payload: payload)
+        }
+        let store = try FileStore(
+            directory: root.appendingPathComponent("content-range"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: client
+        )
+        let partialURL = store.root.appendingPathComponent("type-Clip/ranged/partial")
+
+        for testCase in badHeaders {
+            injectedHeader.set((true, testCase.header, Data("BAD!".utf8)))
+            do {
+                _ = try await store.download(type: "Clip", id: "ranged")
+                XCTFail("Expected 206 Content-Range rejection for \(testCase.label)")
+            } catch let error as FileStoreError {
+                guard case let .httpError(status, message) = error else {
+                    return XCTFail("Expected httpError(206) for \(testCase.label), got \(error)")
+                }
+                XCTAssertEqual(status, 206, testCase.label)
+                XCTAssertNotNil(message, testCase.label)
+            }
+            let cached = try await store.get(type: "Clip", id: "ranged")
+            XCTAssertNil(cached, testCase.label)
+            XCTAssertEqual(try Data(contentsOf: partialURL), Data("0123".utf8), testCase.label)
+        }
+
+        // Valid Content-Range with wrong body length still throws unexpectedPieceSize.
+        injectedHeader.set((true, "bytes 4-7/16", Data("45".utf8)))
+        do {
+            _ = try await store.download(type: "Clip", id: "ranged")
+            XCTFail("Expected unexpectedPieceSize when 206 Content-Range matches but body is short")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .unexpectedPieceSize(expected: 4, actual: 2))
+        }
+        XCTAssertEqual(try Data(contentsOf: partialURL), Data("0123".utf8))
+
+        // Case-insensitive RFC unit ("BYTES 4-7/16") is accepted and resumes cleanly to completion.
+        injectedHeader.set((true, "BYTES 4-7/16", Data("4567".utf8)))
+        let finished = try await store.open(type: "Clip", id: "ranged")
+        XCTAssertEqual(finished, payload)
+    }
+
+    func testResumingPartialDownloadPreservesPartialOnNoRoomAndOpenStillFallsBack() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+        let server = FakeFilesServer(chunkSize: 4)
+        server.hold(type: "Clip", id: "part", data: payload)
+        server.hold(type: "Clip", id: "brand-new", data: payload)
+
+        // Download first 8 bytes (HEAD + 2 GETs), then cut off.
+        let initialStore = try makeStore(server: server, chunkSize: 16, budget: 30)
+        server.failAfter = 3
+        do {
+            _ = try await initialStore.download(type: "Clip", id: "part")
+            XCTFail("Expected network failure after 2 chunks")
+        } catch {
+            // Expected URLError.notConnectedToInternet
+        }
+        let partialURL = initialStore.root.appendingPathComponent("type-Clip/part/partial")
+        XCTAssertEqual(try Data(contentsOf: partialURL), Data("01234567".utf8))
+
+        // Keep an unsent 10-byte file so a tighter 20-byte budget has no room for the 16-byte partial (10 + 16 > 20).
+        try await initialStore.attach(type: "Clip", id: "unsent", data: Data("abcdefghij".utf8))
+
+        server.failAfter = .max
+        server.clearRequests()
+        let tightStore = try makeStore(server: server, chunkSize: 16, budget: 20)
+
+        // Resuming download throws noRoom(needed: 8) and preserves the partial bytes and metadata on disk.
+        do {
+            _ = try await tightStore.download(type: "Clip", id: "part")
+            XCTFail("Expected noRoom when resuming partial under tight budget")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .noRoom(needed: 8))
+        }
+        let preservedStat = await tightStore.stat(type: "Clip", id: "part")
+        XCTAssertEqual(preservedStat?.local, false)
+        XCTAssertEqual(preservedStat?.size, 16)
+        XCTAssertEqual(try Data(contentsOf: partialURL), Data("01234567".utf8))
+
+        // open() still falls back to uncached whole fetch under tight budget without wiping the existing partial.
+        let opened = try await tightStore.open(type: "Clip", id: "part")
+        XCTAssertEqual(opened, payload)
+        let statAfterOpen = await tightStore.stat(type: "Clip", id: "part")
+        XCTAssertEqual(statAfterOpen?.local, false)
+        XCTAssertEqual(try Data(contentsOf: partialURL), Data("01234567".utf8))
+
+        // Once room frees up, resuming downloads only the remaining 8 bytes without re-fetching HEAD or 0-7.
+        await tightStore.remove(type: "Clip", id: "unsent")
+        server.clearRequests()
+        let resumedURL = try await tightStore.download(type: "Clip", id: "part")
+        XCTAssertEqual(try Data(contentsOf: resumedURL), payload)
+        XCTAssertTrue(server.asked("HEAD").isEmpty)
+        XCTAssertEqual(server.asked("GET").compactMap(\.range), ["bytes=8-11", "bytes=12-15"])
+
+        // Brand-new over-budget download still cleans up and leaves no record folder behind.
+        _ = try await tightStore.pin(type: "Clip", id: "part")
+        do {
+            _ = try await tightStore.download(type: "Clip", id: "brand-new")
+            XCTFail("Expected noRoom for brand-new over-budget download")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .noRoom(needed: 16))
+        }
+        let brandNewStat = await tightStore.stat(type: "Clip", id: "brand-new")
+        XCTAssertNil(brandNewStat)
+        let brandNewFolder = tightStore.root.appendingPathComponent("type-Clip/brand-new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: brandNewFolder.path))
+    }
+
+    func testDownloadTaskUsesWeakSelfAndCleansUpOnCancellationAndDeinit() async throws {
+        let payload = Data("0123456789abcdef".utf8)
+
+        // Part 1: A cancelled download whose HTTP request is still suspended must not retain FileStore.
+        do {
+            let slowGate = AsyncGate()
+            let client = ScriptedFileHTTPClient { request in
+                let url = request.url!
+                if request.httpMethod == "HEAD" {
+                    let http = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": String(payload.count),
+                        ]
+                    )!
+                    return (Data(), http)
+                }
+                await slowGate.enterAndWait()
+                return rangeResponse(url: url, request: request, payload: payload)
+            }
+            var store: FileStore? = try FileStore(
+                directory: root.appendingPathComponent("download-weak-self"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+            weak let weakStore = store
+
+            do {
+                let targetStore = store!
+                let caller = Task { try await targetStore.download(type: "Clip", id: "slow") }
+                await slowGate.waitUntilEntered()
+                caller.cancel()
+                do {
+                    _ = try await caller.value
+                    XCTFail("Expected CancellationError")
+                } catch is CancellationError {
+                    // Expected
+                }
+            }
+
+            store = nil
+            XCTAssertNil(weakStore, "In-flight download task must not strongly retain FileStore after caller cancellation")
+            await slowGate.release()
+        }
+
+        // Part 2: Shared download cancels underlying HTTP only when the last waiter cancels, then leaves clean state.
+        do {
+            let getGate = CancellableGate()
+            let client = ScriptedFileHTTPClient { request in
+                let url = request.url!
+                if request.httpMethod == "HEAD" {
+                    let http = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": String(payload.count),
+                        ]
+                    )!
+                    return (Data(), http)
+                }
+                try await getGate.enterAndWait()
+                return rangeResponse(url: url, request: request, payload: payload)
+            }
+            var store: FileStore? = try FileStore(
+                directory: root.appendingPathComponent("download-cancel-cleanup"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+            weak let weakStore = store
+
+            do {
+                let targetStore = store!
+                let first = Task { try await targetStore.download(type: "Clip", id: "shared") }
+                let second = Task { try await targetStore.download(type: "Clip", id: "shared") }
+                await getGate.waitUntilEntered()
+                while await targetStore.downloads["Clip/shared"]?.waiters.count != 2 {
+                    await Task.yield()
+                }
+
+                first.cancel()
+                do {
+                    _ = try await first.value
+                    XCTFail("Expected CancellationError for first waiter")
+                } catch is CancellationError {
+                    // Expected
+                }
+                let cancelledAfterFirst = await getGate.isCancelled
+                XCTAssertFalse(cancelledAfterFirst)
+
+                second.cancel()
+                do {
+                    _ = try await second.value
+                    XCTFail("Expected CancellationError for second waiter")
+                } catch is CancellationError {
+                    // Expected
+                }
+                await getGate.waitUntilCancelled()
+
+                while await hasPendingDownloadState(in: targetStore) {
+                    await Task.yield()
+                }
+            }
+
+            store = nil
+            XCTAssertNil(weakStore)
+        }
+    }
+
+    private func hasPendingDownloadState(in store: FileStore) async -> Bool {
+        let hasActive = await !store.downloads.isEmpty
+        let hasInvalidated = await !store.invalidatedDownloadTokens.isEmpty
+        return hasActive || hasInvalidated
+    }
+
     private func hasPendingUploadState(in store: FileStore) async -> Bool {
         let syncActive = await store.activeSync != nil
         let uploadActive = await store.activeUpload != nil
