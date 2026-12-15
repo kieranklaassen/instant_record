@@ -5491,4 +5491,230 @@ final class AppHostTests: XCTestCase {
         XCTAssertTrue(deinitTimeout.isCancelled, "AppHost.deinit must cancel an installed, uncompleted leaveTimeout")
         XCTAssertFalse(timeoutFired.on)
     }
+
+    @MainActor
+    func testPerformNativeTaskRefreshesStandaloneWidgetsAndSkipsWidgetAndSyncOnFailure() async {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "widgets-native-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let localEngine = FakeEngine()
+        localEngine.syncs = false
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/native-standalone-widgets.sqlite3", endpoint: self.support) },
+            follows: false,
+            syncs: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.widgets = Widgets(
+            snapshots: WidgetSnapshots(folder: folder),
+            scheme: "com.example.shop",
+            kinds: ["stock": [.small]],
+            opens: [],
+            wait: 60
+        ) { _ in }
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("echo") { args in
+            ["said": args["word"] ?? ""]
+        }
+        host.capabilities = capabilities
+
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+        host.drawWidgets()
+        await drain(host)
+        localEngine.calls = []
+        XCTAssertFalse(localClock.waiting)
+
+        let okTask = host.performNativeTask("native:echo", args: ["word": "hi"], on: mailbox)
+        await okTask.value
+        await drain(host)
+        host.drawWidgets()
+        await drain(host)
+        XCTAssertTrue(
+            localEngine.calls.contains("render stock_widget family=small"),
+            "standalone performNativeTask must trigger widget redraw on success; calls: \(localEngine.calls)"
+        )
+        XCTAssertTrue(localClock.waiting)
+        localClock.fire()
+        await drain(host)
+
+        localEngine.calls = []
+        localEngine.raises = ["action"]
+        let failTask = host.performNativeTask("native:echo", args: ["word": "boom"], on: mailbox)
+        await failTask.value
+        await drain(host)
+        host.drawWidgets()
+        await drain(host)
+        XCTAssertFalse(
+            localEngine.calls.contains("render stock_widget family=small"),
+            "failed performNativeTask must not trigger widget redraw; calls: \(localEngine.calls)"
+        )
+        XCTAssertFalse(localClock.waiting, "failed performNativeTask must not call schedule.request()")
+        XCTAssertEqual(localEngine.error(), host.status.error)
+    }
+
+    func testFailedPerformDoesNotScheduleSyncOrRefreshStandaloneWidgets() {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "widgets-perform-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let localEngine = FakeEngine()
+        localEngine.syncs = false
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/perform-failed.sqlite3", endpoint: self.support) },
+            follows: false,
+            syncs: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.widgets = Widgets(
+            snapshots: WidgetSnapshots(folder: folder),
+            scheme: "com.example.shop",
+            kinds: ["stock": [.small]],
+            opens: [],
+            wait: 60
+        ) { _ in }
+
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        host.drawWidgets()
+        host.settle()
+        localEngine.calls = []
+        XCTAssertFalse(localClock.waiting)
+
+        host.typed[mailbox] = ["body": "Draft"]
+        localEngine.raises = ["action"]
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+        host.drawWidgets()
+        host.settle()
+
+        XCTAssertFalse(localClock.waiting, "failed perform must not call schedule.request()")
+        XCTAssertFalse(localEngine.calls.contains("render stock_widget family=small"))
+        XCTAssertEqual(["body": "Draft"], host.typed[mailbox])
+        XCTAssertEqual(localEngine.error(), host.status.error)
+    }
+
+    @MainActor
+    func testChangeWriteAndTakeSkipSyncOnFailureAndChangeWriteDeliversCallbackWhenThreadStopped() async throws {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/change-write-hardening.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+        XCTAssertFalse(localClock.waiting)
+
+        localEngine.noticesResponses["write_amend"] = "{\"ok\":false,\"error\":\"Title can't be blank\"}"
+        let refusedProblem: String? = await withCheckedContinuation { cont in
+            host.changeWrite(.amend, type: "Note", id: "n-1", overrides: ["title": ""]) { problem in
+                cont.resume(returning: problem)
+            }
+        }
+        await drain(host)
+        XCTAssertEqual("Title can't be blank", refusedProblem)
+        XCTAssertEqual("Title can't be blank", host.status.error)
+        XCTAssertFalse(localClock.waiting, "refused changeWrite must not call schedule.request()")
+
+        localEngine.raises = ["notices"]
+        let raisedProblem: String? = await withCheckedContinuation { cont in
+            host.changeWrite(.retry, type: "Note", id: "n-1") { problem in
+                cont.resume(returning: problem)
+            }
+        }
+        await drain(host)
+        XCTAssertEqual(localEngine.error(), raisedProblem)
+        XCTAssertFalse(localClock.waiting, "failed changeWrite must not call schedule.request()")
+        localEngine.raises = []
+
+        let form = try XCTUnwrap(WriteForm(
+            path: "/ir/sync_notices/writes/amend",
+            mount: "/ir",
+            body: "record_type=Note&record_id=n-1&overrides[title]="
+        ))
+        let takeProblem = await host.take(form)
+        await drain(host)
+        XCTAssertEqual("Title can't be blank", takeProblem)
+        XCTAssertFalse(localClock.waiting, "refused take(_:of:) must not call schedule.request()")
+
+        host.thread.stop()
+        host.thread.wait()
+        let stoppedDone = expectation(description: "changeWrite done callback invoked when engine thread is stopped")
+        let stoppedOutcome = OSAllocatedUnfairLock<(problem: String?, isMain: Bool)>(initialState: (nil, false))
+        DispatchQueue.global().async {
+            host.changeWrite(.retry, type: "Note", id: "n-1") { problem in
+                let isMain = Thread.isMainThread
+                stoppedOutcome.withLock { $0 = (problem, isMain) }
+                stoppedDone.fulfill()
+            }
+        }
+        await fulfillment(of: [stoppedDone], timeout: 2)
+        let outcome = stoppedOutcome.withLock { $0 }
+        XCTAssertEqual("The app is no longer running.", outcome.problem)
+        XCTAssertTrue(outcome.isMain, "changeWrite done callback must run on the main thread when engine thread is stopped")
+        XCTAssertFalse(localClock.waiting)
+    }
+
+    func testResolveNoticeErrorPathUpdatesNoticesAndErrorWithoutSchedulingSync() {
+        let sampleNotice = """
+        {"id":"n-1","mutation_id":"m-1","kind":"conflict","record_type":"MailEntry","record_id":"e-1","operation":"update","reason":"Conflict","attempted_changes":{},"server_attributes":{},"server_version":2}
+        """
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/resolve-notice-error.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        XCTAssertFalse(localClock.waiting)
+
+        localEngine.noticesResponses["retry"] = "{\"ok\":false,\"error\":\"Notice already resolved\",\"notices\":[\(sampleNotice)]}"
+        host.retryNotice("n-1")
+        host.settle()
+        XCTAssertEqual(["n-1"], host.notices.map(\.id))
+        XCTAssertEqual("Notice already resolved", host.status.error)
+        XCTAssertFalse(localClock.waiting, "failed retryNotice must not call schedule.request()")
+
+        localEngine.noticesResponses["fork"] = "{\"ok\":false,\"error\":\"Cannot fork notice\",\"notices\":[]}"
+        host.forkNotice("n-1")
+        host.settle()
+        XCTAssertTrue(host.notices.isEmpty)
+        XCTAssertEqual("Cannot fork notice", host.status.error)
+        XCTAssertFalse(localClock.waiting, "failed forkNotice must not call schedule.request()")
+
+        localEngine.raises = ["notices"]
+        host.retryNotice("n-1")
+        host.settle()
+        XCTAssertEqual(localEngine.error(), host.status.error)
+        XCTAssertFalse(localClock.waiting, "engine-failed retryNotice must not call schedule.request()")
+    }
 }
