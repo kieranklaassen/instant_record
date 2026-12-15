@@ -7,14 +7,22 @@
 module InstantRecord
   module Native
     class Node
+      # A method Node defines with `def` needs a `def` line here: an attr line
+      # does not type it, and the compilers then infer the method's type,
+      # which for a hash can be one of anything (test/native_node_sig_test.rb).
       attr_reader kind: String
-      attr_reader props: Hash[String, String]
-      attr_reader children: Array[untyped]
       attr_accessor id: String
       attr_accessor text: String
       attr_accessor action: String
-      attr_accessor link_params: Hash[String, String]
-      attr_accessor args: Hash[String, String]
+      attr_writer link_params: Hash[String, String]
+      attr_writer args: Hash[String, String]
+      def props: () -> Hash[String, String]
+      def link_params: () -> Hash[String, String]
+      def args: () -> Hash[String, String]
+      def children: () -> Array[untyped]
+      def materialize_props: () -> Hash[String, String]
+      def format_style: (String name, String value) -> String
+      def append_style: (String had, String name, String value) -> String
       def self.strings: () -> Hash[String, String]
       def self.empty_strings: () -> Hash[String, String]
       def styled: (String name, ?String value) -> InstantRecord::Native::Node
