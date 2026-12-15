@@ -1351,4 +1351,113 @@ final class HybridHostTests: XCTestCase {
             XCTAssertNil(host.currentReleaseTask)
         }
     }
+
+    func testOverlappingFrontCallsKeepCurrentReleaseTaskPinnedUntilCompletion() async throws {
+        final class ReleaseFetchGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fetches = 0
+            private var enteredWaiter = AppHost.OneShotWaiter<Void>()
+            private var releaseWaiter = AppHost.OneShotWaiter<Void>()
+
+            var fetchCount: Int { lock.withLock { fetches } }
+
+            func waitUntilEntered() async {
+                let waiter = lock.withLock { enteredWaiter }
+                await withCheckedContinuation { waiter.attach($0) }
+            }
+
+            func open() {
+                let waiter = lock.withLock { releaseWaiter }
+                waiter.resolve(())
+            }
+
+            func rearm() {
+                lock.withLock {
+                    enteredWaiter = AppHost.OneShotWaiter<Void>()
+                    releaseWaiter = AppHost.OneShotWaiter<Void>()
+                }
+            }
+
+            func fetch(_ url: URL) async throws -> Data {
+                let path = url.path.replacingOccurrences(of: "/r/", with: "")
+                guard path == "release.json" else { throw Releases.Trouble.unreachable }
+                let (entered, release): (AppHost.OneShotWaiter<Void>, AppHost.OneShotWaiter<Void>) = lock.withLock {
+                    fetches += 1
+                    return (enteredWaiter, releaseWaiter)
+                }
+                entered.resolve(())
+                await withCheckedContinuation { release.attach($0) }
+                throw Releases.Trouble.unreachable
+            }
+        }
+
+        let key = Curve25519.Signing.PrivateKey()
+        let folder = FileManager.default.temporaryDirectory.appending(path: "hybrid-host-overlap-release-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+
+        let gate = ReleaseFetchGate()
+        defer { gate.open() }
+        let releases = try XCTUnwrap(Releases(
+            source: URL(string: "https://app.test/r")!,
+            key: key.publicKey.rawRepresentation.base64EncodedString(),
+            built: 0,
+            folder: folder,
+            fetch: { try await gate.fetch($0) }
+        ))
+
+        let host = HybridHost(
+            site: makeSite(),
+            releases: releases,
+            app: nil,
+            screens: [],
+            views: Screens(),
+            defaults: makeDefaults(),
+            exchange: { _ in "0\n" }
+        )
+        await host.site.readyTask?.value
+
+        // Synchronous back-to-back front() calls before the first task starts on MainActor
+        // must keep currentReleaseTask pinned to the first task.
+        host.front()
+        let firstTask = try XCTUnwrap(host.currentReleaseTask)
+        host.front()
+        XCTAssertEqual(host.currentReleaseTask, firstTask, "synchronous overlapping front() must not overwrite currentReleaseTask")
+
+        await gate.waitUntilEntered()
+        XCTAssertEqual(gate.fetchCount, 1)
+        XCTAssertEqual(host.currentReleaseTask, firstTask)
+
+        // Overlapping front() while the first release check is suspended must not overwrite
+        // or prematurely clear currentReleaseTask.
+        host.front()
+        for task in host.activeFrontTasks() {
+            await task.value
+        }
+        await Task.yield()
+        XCTAssertEqual(host.currentReleaseTask, firstTask, "overlapping front() during suspended release check must keep currentReleaseTask pinned to the first task")
+        XCTAssertEqual(gate.fetchCount, 1)
+
+        // Completing the first release task clears currentReleaseTask.
+        gate.open()
+        await firstTask.value
+        XCTAssertNil(host.currentReleaseTask, "currentReleaseTask must clear once the first release task finishes")
+        XCTAssertEqual(gate.fetchCount, 1)
+
+        // A later front() after completion starts a new release task cleanly.
+        gate.rearm()
+        host.front()
+        let secondTask = try XCTUnwrap(host.currentReleaseTask)
+        XCTAssertNotEqual(secondTask, firstTask)
+        await gate.waitUntilEntered()
+        XCTAssertEqual(gate.fetchCount, 2)
+        XCTAssertEqual(host.currentReleaseTask, secondTask)
+
+        gate.open()
+        await secondTask.value
+        for task in host.activeFrontTasks() {
+            await task.value
+        }
+        XCTAssertNil(host.currentReleaseTask)
+        XCTAssertEqual(host.activeFrontTaskCount, 0)
+    }
 }

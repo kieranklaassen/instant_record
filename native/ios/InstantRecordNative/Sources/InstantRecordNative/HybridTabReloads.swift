@@ -37,12 +37,19 @@ extension HybridTab {
     /// now is left as it is, with what is typed, which is put back in one
     /// that can.
     func redrawn() {
+        redrawnSlot.cancel()
         guard hasCommittedScheme(LocalPages.scheme), failure == nil, let url = web.url, let local = site.local, local.release == nil else { return }
         let generation = navigationGeneration
         tellRoutes()
-        Task { [weak self] in
-            guard await local.answer(URLRequest(url: url)).status < 500,
+        let slot = redrawnSlot
+        let token = UUID()
+        let task = Task { [weak self] in
+            defer { slot.clear(matching: token) }
+            guard !Task.isCancelled else { return }
+            let answer = await local.answer(URLRequest(url: url))
+            guard !Task.isCancelled, answer.status < 500,
                   let self, self.isCommitted, self.navigationGeneration == generation, self.web.url == url else { return }
+            slot.clear(matching: token)
             self.run("""
             \(Self.selectDirtyScript)
             const at = location.href
@@ -73,6 +80,7 @@ extension HybridTab {
             } else if (!said.length && !focused) location.reload()
             """)
         }
+        slot.replace(with: task, token: token)?.cancel()
     }
     #endif
 
