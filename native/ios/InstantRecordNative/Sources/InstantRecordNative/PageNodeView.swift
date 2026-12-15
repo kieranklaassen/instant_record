@@ -103,7 +103,7 @@ private struct BottomBarView: View {
                 let one = under[$0.index]
                 NodeBodyView(node: one, context: childContext)
                     .padding(.vertical, fields.isEmpty || one.kind == "field" ? 0 : 8)
-                    .layoutPriority(one.kind == "field" ? 0 : 1)
+                    .layoutPriority(one.kind == "button" ? 1 : 0)
             }
         }
         .padding(.horizontal)
