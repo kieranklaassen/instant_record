@@ -24,7 +24,7 @@ module InstantRecord
         LIMIT = 64 * 1024 * 1024
         HEADERS_LIMIT = 64 * 1024
         LINE_LIMIT = 8192
-        REQUEST_LINE = /\A([A-Z]+) (\S+) HTTP\/1\.[01]\z/
+        REQUEST_LINE = /\A([A-Z]+) (\S+) HTTP\/(1\.[01])\z/
         HEADER_NAME = /\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
         CONTENT_LENGTH = /\A[0-9]+\z/
         # A phone that does not answer is one with no network.
@@ -46,7 +46,7 @@ module InstantRecord
         # What was asked for, and the queues its two sides meet at.
         Call = Struct.new(:id, :said, :heard, :number, :gone)
 
-        attr_reader :key, :offline
+        attr_reader :key
 
         # `call` runs an entry and yields each request for the network.
         # `drawn` is told of a redraw by its number.
@@ -104,14 +104,22 @@ module InstantRecord
         # Tell every app that listens.
         def tell(news)
           message = JSON.generate(news)
-          @lock.synchronize { @listeners.dup }.each { |queue| deliver(queue, message) }
+          @lock.synchronize { @listeners.each { |queue| deliver(queue, message) } }
+          nil
         end
 
         def listening = @lock.synchronize { @listeners.size }
 
+        def offline = @lock.synchronize { @offline }
+
         def offline=(on)
-          @offline = on ? true : false
-          tell("type" => "offline", "on" => @offline)
+          value = on ? true : false
+          message = JSON.generate("type" => "offline", "on" => value)
+          @lock.synchronize do
+            @offline = value
+            @listeners.each { |queue| deliver(queue, message) }
+          end
+          value
         end
 
         private

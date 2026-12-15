@@ -1106,6 +1106,195 @@ class NativeDevTest < ActiveSupport::TestCase
     unstarted&.stop
   end
 
+  test "server linearizes SSE hello and offline events under concurrent offline switches" do
+    server = Dev::Server.new(call: ->(_input, _network, &answer) { answer.call("ok" => true) })
+    # Deterministically flip offline right after the SSE response headers are written
+    # (after subscription registration, before the hello event is serialized).
+    tcp = server.instance_variable_get(:@socket)
+    flipped = false
+    tcp.define_singleton_method(:accept) do
+      peer = super()
+      unless flipped
+        flipped = true
+        peer.define_singleton_method(:write) do |data|
+          written = super(data)
+          if data.start_with?("HTTP/1.1 200 OK")
+            server.offline = true
+          end
+          written
+        end
+      end
+      peer
+    end
+    server.start
+    uri = URI(server.url)
+    event_request = "GET /events HTTP/1.1\r\nHost: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\n#{Dev::KEY_HEADER}: #{server.key}\r\n\r\n"
+
+    socket = TCPSocket.new(uri.host, uri.port)
+    socket.write(event_request)
+    events = read_sse_events(socket, count: 2)
+    assert_equal({ "type" => "hello", "offline" => false }, events[0])
+    assert_equal({ "type" => "offline", "on" => true }, events[1])
+    socket.close
+    socket = nil
+    server.stop
+
+    # Stress concurrent alternating offline flips against newly connecting SSE clients
+    # on a fresh server so the closed probe socket above cannot race with `server.listening`.
+    server = Dev::Server.new(call: ->(_input, _network, &answer) { answer.call("ok" => true) })
+    server.start
+    uri = URI(server.url)
+    event_request = "GET /events HTTP/1.1\r\nHost: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\n#{Dev::KEY_HEADER}: #{server.key}\r\n\r\n"
+    flips_done = Queue.new
+    flipper = Thread.new do
+      100.times { |i| server.offline = i.even? }
+      flips_done << true
+    end
+
+    clients = 12.times.map do
+      Thread.new do
+        client = TCPSocket.new(uri.host, uri.port)
+        client.write(event_request)
+        read_sse_events(client, until_type: "done")
+      ensure
+        client&.close
+      end
+    end
+
+    assert flips_done.pop(timeout: 5)
+    flipper.join
+    final_offline = server.offline
+    Timeout.timeout(2) { Thread.pass until server.listening == clients.size }
+    server.tell("type" => "done")
+
+    clients.each do |thread|
+      stream = Timeout.timeout(5) { thread.value }
+      hello = stream.first
+      assert_equal "hello", hello["type"]
+      state = hello["offline"]
+      assert_includes [true, false], state
+      stream[1..].each do |event|
+        next unless event["type"] == "offline"
+
+        refute_equal state, event["on"], "expected strictly alternating offline transition in #{stream.inspect}"
+        state = event["on"]
+      end
+      assert_equal final_offline, state
+    end
+  ensure
+    socket&.close
+    server&.stop
+    flipper&.join(2)
+    clients&.each { |thread| thread.join(2) }
+  end
+
+  test "server honors HTTP/1.0 default close, HTTP/1.0 keep-alive, and HTTP/1.1 Connection: close" do
+    calls = 0
+    server = Dev::Server.new(call: ->(_input, _network, &answer) { calls += 1; answer.call("ok" => true, "n" => calls) })
+    server.start
+    uri = URI(server.url)
+    auth = "Host: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\n#{Dev::KEY_HEADER}: #{server.key}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+
+    # HTTP/1.1 with Connection: close closes cleanly with Connection: close header.
+    reply_11_close = raw_exchange(uri, "POST /call HTTP/1.1\r\n#{auth}Connection: close\r\n\r\n{}", close_write: false)
+    assert_match(/\AHTTP\/1\.1 200 OK\r\n/, reply_11_close)
+    assert_includes reply_11_close, "Connection: close\r\n"
+    assert_equal({ "ok" => true, "n" => 1 }, JSON.parse(reply_11_close.split("\r\n\r\n", 2).last))
+
+    # Multi-token case-insensitive Connection header with close closes even when keep-alive is also listed.
+    reply_multi = raw_exchange(uri, "POST /call HTTP/1.1\r\n#{auth}Connection: Keep-Alive, CLOSE\r\n\r\n{}", close_write: false)
+    assert_includes reply_multi, "Connection: close\r\n"
+    assert_equal({ "ok" => true, "n" => 2 }, JSON.parse(reply_multi.split("\r\n\r\n", 2).last))
+
+    # Error responses (404 / 400) also honor Connection: close.
+    reply_404 = raw_exchange(uri, "POST /missing HTTP/1.1\r\n#{auth}Connection: close\r\n\r\n{}", close_write: false)
+    assert_match(/\AHTTP\/1\.1 404 Not Found\r\n/, reply_404)
+    assert_includes reply_404, "Connection: close\r\n"
+
+    reply_400 = raw_exchange(uri, "POST /call HTTP/1.1\r\n#{auth}Connection: close\r\n\r\n{{", close_write: false)
+    assert_match(/\AHTTP\/1\.1 400 Bad Request\r\n/, reply_400)
+    assert_includes reply_400, "Connection: close\r\n"
+
+    # HTTP/1.0 without Connection: keep-alive closes by default.
+    reply_10_default = raw_exchange(uri, "POST /call HTTP/1.0\r\n#{auth}\r\n{}", close_write: false)
+    assert_match(/\AHTTP\/1\.1 200 OK\r\n/, reply_10_default)
+    assert_includes reply_10_default, "Connection: close\r\n"
+    assert_equal({ "ok" => true, "n" => 3 }, JSON.parse(reply_10_default.split("\r\n\r\n", 2).last))
+
+    # HTTP/1.0 with Connection: Keep-Alive stays open for a second request, then closes on a plain HTTP/1.0 request.
+    socket_10 = TCPSocket.new(uri.host, uri.port)
+    socket_10.write("POST /call HTTP/1.0\r\n#{auth}Connection: Keep-Alive\r\n\r\n{}")
+    head1, body1 = read_http_response(socket_10)
+    assert_match(/\AHTTP\/1\.1 200 OK\r\n/, head1)
+    refute_includes head1, "Connection: close\r\n"
+    assert_equal({ "ok" => true, "n" => 4 }, JSON.parse(body1))
+
+    socket_10.write("POST /call HTTP/1.0\r\n#{auth}\r\n{}")
+    head2, body2 = read_http_response(socket_10)
+    assert_includes head2, "Connection: close\r\n"
+    assert_equal({ "ok" => true, "n" => 5 }, JSON.parse(body2))
+    assert_nil Timeout.timeout(2) { socket_10.gets }
+
+    # HTTP/1.1 without Connection: close remains persistent across requests until Connection: close.
+    socket_11 = TCPSocket.new(uri.host, uri.port)
+    socket_11.write("POST /call HTTP/1.1\r\n#{auth}\r\n{}")
+    head3, body3 = read_http_response(socket_11)
+    refute_includes head3, "Connection: close\r\n"
+    assert_equal({ "ok" => true, "n" => 6 }, JSON.parse(body3))
+
+    socket_11.write("POST /call HTTP/1.1\r\n#{auth}Connection: close\r\n\r\n{}")
+    head4, body4 = read_http_response(socket_11)
+    assert_includes head4, "Connection: close\r\n"
+    assert_equal({ "ok" => true, "n" => 7 }, JSON.parse(body4))
+    assert_nil Timeout.timeout(2) { socket_11.gets }
+  ensure
+    socket_10&.close
+    socket_11&.close
+    server&.stop
+  end
+
+  test "server isolates drawn callback exceptions and keeps the connection healthy" do
+    seen = []
+    server = Dev::Server.new(
+      call: ->(_input, _network, &answer) { answer.call("ok" => true) },
+      drawn: ->(redraw) do
+        raise "drawn boom #{redraw}" if redraw == 7
+
+        seen << redraw
+      end
+    )
+    server.start
+    uri = URI(server.url)
+    base_headers = "Host: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\n#{Dev::KEY_HEADER}: #{server.key}\r\nContent-Type: application/json\r\n"
+
+    socket = TCPSocket.new(uri.host, uri.port)
+    bad_body = JSON.generate("redraw" => 7)
+    socket.write("POST /drawn HTTP/1.1\r\n#{base_headers}Content-Length: #{bad_body.bytesize}\r\n\r\n#{bad_body}")
+    head1, body1 = read_http_response(socket)
+    assert_match(/\AHTTP\/1\.1 200 OK\r\n/, head1)
+    assert_equal({ "ok" => false, "error" => "RuntimeError: drawn boom 7" }, JSON.parse(body1))
+
+    # Non-coercible redraw value is also rescued cleanly on the same persistent connection.
+    malformed_body = JSON.generate("redraw" => { "nested" => true })
+    socket.write("POST /drawn HTTP/1.1\r\n#{base_headers}Content-Length: #{malformed_body.bytesize}\r\n\r\n#{malformed_body}")
+    head2, body2 = read_http_response(socket)
+    assert_match(/\AHTTP\/1\.1 200 OK\r\n/, head2)
+    parsed2 = JSON.parse(body2)
+    assert_equal false, parsed2["ok"]
+    assert_match(/\ANoMethodError:/, parsed2["error"])
+
+    # Subsequent valid /drawn request on the same keep-alive socket succeeds.
+    good_body = JSON.generate("redraw" => 8)
+    socket.write("POST /drawn HTTP/1.1\r\n#{base_headers}Content-Length: #{good_body.bytesize}\r\n\r\n#{good_body}")
+    head3, body3 = read_http_response(socket)
+    assert_match(/\AHTTP\/1\.1 200 OK\r\n/, head3)
+    assert_equal({}, JSON.parse(body3))
+    assert_equal [8], seen
+  ensure
+    socket&.close
+    server&.stop
+  end
+
   test "parity names each place two trees differ" do
     tree = ->(text, *children) { { "kind" => "stack", "text" => text, "props" => { "a" => "1" }, "children" => children } }
     leaf = { "kind" => "text", "text" => "x", "props" => {}, "children" => [] }
@@ -1300,5 +1489,36 @@ class NativeDevTest < ActiveSupport::TestCase
     Timeout.timeout(timeout) { socket.read }
   ensure
     socket&.close
+  end
+
+  def read_http_response(socket, timeout: 2)
+    Timeout.timeout(timeout) do
+      head = +""
+      while (line = socket.gets("\n"))
+        head << line
+        break if line == "\r\n" || line == "\n"
+      end
+      length = head[/^Content-Length:\s*(\d+)\r?\n/i, 1].to_i
+      body = length.positive? ? socket.read(length) : ""
+      [head, body]
+    end
+  end
+
+  def read_sse_events(socket, count: nil, until_type: nil, timeout: 5)
+    Timeout.timeout(timeout) do
+      while (line = socket.gets("\n"))
+        break if line == "\r\n" || line == "\n"
+      end
+      events = []
+      while (line = socket.gets("\n"))
+        next unless line.start_with?("data: ")
+
+        event = JSON.parse(line.delete_prefix("data: "))
+        events << event
+        break if count && events.size >= count
+        break if until_type && event["type"] == until_type
+      end
+      events
+    end
   end
 end
