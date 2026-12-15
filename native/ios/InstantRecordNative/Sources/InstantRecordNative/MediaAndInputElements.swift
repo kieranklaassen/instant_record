@@ -2,6 +2,98 @@ import CoreImage.CIFilterBuiltins
 import PhotosUI
 import SwiftUI
 
+/// Thread-safe single-slot cancellation handle whose `deinit` cancels any live
+/// work without touching `@MainActor`-isolated state.
+private final class CancellationSlot: @unchecked Sendable {
+    private enum State {
+        case idle
+        case pending
+        case active(@Sendable () -> Void, cancelOnDeinit: Bool)
+    }
+
+    private let lock = NSLock()
+    private var generation = 0
+    private var state: State = .idle
+
+    deinit {
+        let stop = lock.withLock { () -> (@Sendable () -> Void)? in
+            let current = state
+            generation += 1
+            state = .idle
+            if case let .active(stop, true) = current { return stop }
+            return nil
+        }
+        stop?()
+    }
+
+    @discardableResult
+    func begin() -> Int {
+        let (previous, next) = lock.withLock { transitionLocked(to: .pending) }
+        previous?()
+        return next
+    }
+
+    @discardableResult
+    func cancel() -> Bool {
+        let (previous, hadWork) = lock.withLock { () -> ((@Sendable () -> Void)?, Bool) in
+            let wasBusy: Bool
+            if case .idle = state { wasBusy = false } else { wasBusy = true }
+            let (old, _) = transitionLocked(to: .idle)
+            return (old, wasBusy)
+        }
+        previous?()
+        return hadWork
+    }
+
+    func store(_ stop: @escaping @Sendable () -> Void, for expected: Int, cancelOnDeinit: Bool = true) {
+        let shouldCancel = lock.withLock { () -> Bool in
+            guard generation == expected else { return true }
+            guard case .pending = state else { return false }
+            state = .active(stop, cancelOnDeinit: cancelOnDeinit)
+            return false
+        }
+        if shouldCancel { stop() }
+    }
+
+    @discardableResult
+    func finish(ifGeneration expected: Int) -> Bool {
+        lock.withLock {
+            guard generation == expected else { return false }
+            if case .idle = state { return false }
+            state = .idle
+            return true
+        }
+    }
+
+    func isCurrent(_ expected: Int) -> Bool {
+        lock.withLock {
+            guard generation == expected else { return false }
+            if case .idle = state { return false }
+            return true
+        }
+    }
+
+    @MainActor
+    func start(cancelOnDeinit: Bool = true, _ work: @escaping @MainActor (Int) async -> Void) -> Task<Void, Never> {
+        let slot = begin()
+        let task = Task { @MainActor [weak self] in
+            defer { _ = self?.finish(ifGeneration: slot) }
+            guard !Task.isCancelled else { return }
+            await work(slot)
+        }
+        store({ task.cancel() }, for: slot, cancelOnDeinit: cancelOnDeinit)
+        return task
+    }
+
+    private func transitionLocked(to nextState: State) -> ((@Sendable () -> Void)?, Int) {
+        let old: (@Sendable () -> Void)?
+        if case let .active(stop, _) = state { old = stop } else { old = nil }
+        generation += 1
+        state = nextState
+        return (old, generation)
+    }
+}
+
 struct Days: View {
     let name: String
     let value: String
@@ -46,41 +138,138 @@ struct Reorder: View {
         }
     }
 
+    @MainActor
+    final class Controller: ObservableObject {
+        typealias Schedule = (_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> @Sendable () -> Void
+
+        @Published private(set) var pending = Pending()
+        private let schedule: Schedule
+        private let active = CancellationSlot()
+        private var visibleRows: Set<String> = []
+
+        init(schedule: @escaping Schedule = Controller.mainQueueSchedule) {
+            self.schedule = schedule
+        }
+
+        func displayed(given: [String]) -> [String] {
+            pending.displayed(given: given)
+        }
+
+        @discardableResult
+        func move(given: [String], from: IndexSet, to: Int) -> [String] {
+            let slot = active.begin()
+            let moved = pending.move(given: given, from: from, to: to)
+            // Ruby's order is the one that counts, also when it said no.
+            let stop = schedule(1) { [weak self] in
+                guard let self, self.active.finish(ifGeneration: slot) else { return }
+                self.pending.expire(moved.generation)
+            }
+            active.store(stop, for: slot)
+            return moved.order
+        }
+
+        func rowAppeared(_ id: String) {
+            visibleRows.insert(id)
+        }
+
+        func rowDisappeared(_ id: String) {
+            guard visibleRows.remove(id) != nil else { return }
+            if visibleRows.isEmpty {
+                cancel()
+            }
+        }
+
+        func sync(given: [String]? = nil) {
+            if let given {
+                visibleRows.formIntersection(given)
+            }
+            active.cancel()
+            if !pending.order.isEmpty {
+                pending.sync()
+            }
+        }
+
+        func cancel() {
+            sync()
+        }
+
+        nonisolated static func mainQueueSchedule(
+            _ delay: TimeInterval,
+            _ action: @escaping @MainActor @Sendable () -> Void
+        ) -> @Sendable () -> Void {
+            let task = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled else { return }
+                action()
+            }
+            return { task.cancel() }
+        }
+    }
+
     let node: Node
     let route: Route
     @ObservedObject var host: AppHost
-    @State private var pending = Pending()
+    @StateObject private var controller = Controller()
 
     var body: some View {
         let rows = Dictionary(node.children.map { ($0.id, $0) }) { first, _ in first }
         let given = node.children.map(\.id)
-        ForEach(pending.displayed(given: given), id: \.self) { id in
-            if let row = rows[id] { NodeView(node: row, route: route, host: host) }
-        }
-        .onMove { from, to in
-            let moved = pending.move(given: given, from: from, to: to)
-            host.perform(node.action, args: node.args.merging(["order": moved.order.joined(separator: ",")]) { _, new in new }, on: route)
-            // Ruby's order is the one that counts, also when it said no.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                pending.expire(moved.generation)
+        ForEach(controller.displayed(given: given), id: \.self) { id in
+            if let row = rows[id] {
+                NodeView(node: row, route: route, host: host)
+                    .onAppear { controller.rowAppeared(id) }
+                    .onDisappear { controller.rowDisappeared(id) }
             }
         }
-        .onChange(of: given) { pending.sync() }
+        .onMove { from, to in
+            let order = controller.move(given: given, from: from, to: to)
+            host.perform(node.action, args: node.args.merging(["order": order.joined(separator: ",")]) { _, new in new }, on: route)
+        }
+        .onChange(of: given) { _, next in controller.sync(given: next) }
     }
 }
 
 /// One photo, as a small JPEG in base64, which is what a value can hold. A
 /// large file is sync_file's.
 struct Photo: View {
+    @MainActor
+    final class Loader: ObservableObject {
+        typealias Load = @MainActor () async throws -> Data?
+
+        private let active = CancellationSlot()
+
+        @discardableResult
+        func select(_ load: Load?, put: @escaping @MainActor (String) -> Void) -> Task<Void, Never>? {
+            guard let load else {
+                active.cancel()
+                return nil
+            }
+            return active.start { [weak self] slot in
+                let data = try? await load()
+                guard let self, self.active.isCurrent(slot), !Task.isCancelled else { return }
+                guard let data, let small = Picture.small(data), self.active.isCurrent(slot), !Task.isCancelled else { return }
+                put(small.base64EncodedString())
+            }
+        }
+
+        @discardableResult
+        func cancel() -> Bool {
+            active.cancel()
+        }
+    }
+
     let label: String
     let put: (String) -> Void
     @State private var chosen: PhotosPickerItem?
+    @StateObject private var loader = Loader()
     var body: some View {
         PhotosPicker(selection: $chosen, matching: .images) { Label(label, systemImage: "photo.on.rectangle") }
             .onChange(of: chosen) { _, item in
-                Task {
-                    guard let data = try? await item?.loadTransferable(type: Data.self), let small = Picture.small(data) else { return }
-                    put(small.base64EncodedString())
+                loader.select(item.map { selected in { try await selected.loadTransferable(type: Data.self) } }, put: put)
+            }
+            .onDisappear {
+                if loader.cancel() {
+                    chosen = nil
                 }
             }
     }
@@ -148,6 +337,11 @@ struct AudioBar: View {
             if mine == generation { playing = next }
         }
 
+        mutating func cancelPlay() {
+            generation += 1
+            playing = false
+        }
+
         @MainActor
         static func run(_ command: Command) async -> Bool {
             switch command {
@@ -165,18 +359,56 @@ struct AudioBar: View {
         }
     }
 
+    @MainActor
+    final class Runner: ObservableObject {
+        private enum ActiveCommand {
+            case play
+            case stop
+        }
+
+        @Published private(set) var playback = Playback()
+        private let active = CancellationSlot()
+        private var activeCommand: ActiveCommand?
+
+        var playing: Bool { playback.playing }
+
+        @discardableResult
+        func tap(url raw: String, server: URL?, capabilities: Capabilities?) -> Task<Void, Never>? {
+            guard let step = playback.tap(url: raw, server: server, capabilities: capabilities) else {
+                activeCommand = nil
+                active.cancel()
+                return nil
+            }
+            let kind: ActiveCommand = switch step.command {
+            case .play: .play
+            case .stop: .stop
+            }
+            activeCommand = kind
+            return active.start(cancelOnDeinit: kind == .play) { [weak self] slot in
+                let next = await Playback.run(step.command)
+                guard let self, self.active.isCurrent(slot), !Task.isCancelled else { return }
+                self.activeCommand = nil
+                self.playback.finish(step.generation, playing: next)
+            }
+        }
+
+        func cancel() {
+            guard activeCommand == .play else { return }
+            activeCommand = nil
+            active.cancel()
+            playback.cancelPlay()
+        }
+    }
+
     let node: Node
     let host: AppHost
-    @State private var playback = Playback()
+    @StateObject private var runner = Runner()
 
     var body: some View {
         Button {
-            guard let step = playback.tap(url: node.prop("url"), server: host.site?.server, capabilities: host.capabilities) else { return }
-            Task {
-                let next = await Playback.run(step.command)
-                playback.finish(step.generation, playing: next)
-            }
-        } label: { Label(node.text, systemImage: playback.playing ? "stop.circle.fill" : "play.circle.fill").font(.title3) }
+            runner.tap(url: node.prop("url"), server: host.site?.server, capabilities: host.capabilities)
+        } label: { Label(node.text, systemImage: runner.playing ? "stop.circle.fill" : "play.circle.fill").font(.title3) }
+        .onDisappear { runner.cancel() }
     }
 }
 

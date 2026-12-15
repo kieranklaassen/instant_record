@@ -187,6 +187,238 @@ final class MoreElementsTests: XCTestCase {
         XCTAssertEqual(pending.order, fourth.order)
     }
 
+    @MainActor
+    func testReorderControllerCancelsPreviousExpiryOnSecondMoveSyncCancelAndDeinit() {
+        let given = ["a", "b", "c"]
+        let scheduler = ManualReorderScheduler()
+        let controller = Reorder.Controller(schedule: scheduler.schedule)
+
+        // First move schedules an expiry callback.
+        let firstOrder = controller.move(given: given, from: IndexSet(integer: 2), to: 0)
+        XCTAssertEqual(firstOrder, ["c", "a", "b"])
+        XCTAssertEqual(controller.displayed(given: given), ["c", "a", "b"])
+        XCTAssertEqual(scheduler.entries.count, 1)
+        XCTAssertEqual(scheduler.entries[0].delay, 1)
+        XCTAssertFalse(scheduler.entries[0].cancelled)
+
+        // Second move cancels the first expiry work item and guards against stale firing.
+        let secondOrder = controller.move(given: given, from: IndexSet(integer: 0), to: 2)
+        XCTAssertEqual(secondOrder, ["a", "c", "b"])
+        XCTAssertEqual(scheduler.entries.count, 2)
+        XCTAssertTrue(scheduler.entries[0].cancelled, "Second move must cancel the previous expiry timer")
+        XCTAssertFalse(scheduler.entries[1].cancelled)
+
+        scheduler.entries[0].action()
+        XCTAssertEqual(controller.displayed(given: given), ["a", "c", "b"], "Stale first expiry callback must not clear the second move")
+
+        scheduler.entries[1].action()
+        XCTAssertTrue(controller.pending.order.isEmpty)
+        XCTAssertEqual(controller.displayed(given: given), given)
+
+        // External given sync cancels an active expiry timer and clears pending state.
+        _ = controller.move(given: given, from: IndexSet(integer: 0), to: 3)
+        XCTAssertEqual(scheduler.entries.count, 3)
+        XCTAssertFalse(scheduler.entries[2].cancelled)
+        controller.sync()
+        XCTAssertTrue(scheduler.entries[2].cancelled, "Syncing given must cancel the active expiry timer")
+        XCTAssertTrue(controller.pending.order.isEmpty)
+
+        // Disappear/cancel cancels an active expiry timer and ignores stale callbacks.
+        let fourthOrder = controller.move(given: given, from: IndexSet(integer: 1), to: 0)
+        XCTAssertEqual(scheduler.entries.count, 4)
+        scheduler.entries[2].action()
+        XCTAssertEqual(controller.displayed(given: given), fourthOrder)
+
+        controller.cancel()
+        XCTAssertTrue(scheduler.entries[3].cancelled, "Disappear/cancel must cancel the active expiry timer")
+        XCTAssertTrue(controller.pending.order.isEmpty)
+        scheduler.entries[3].action()
+        XCTAssertTrue(controller.pending.order.isEmpty)
+
+        // Deallocation cancels any lingering expiry timer.
+        var scoped: Reorder.Controller? = Reorder.Controller(schedule: scheduler.schedule)
+        _ = scoped?.move(given: given, from: IndexSet(integer: 2), to: 0)
+        XCTAssertEqual(scheduler.entries.count, 5)
+        XCTAssertFalse(scheduler.entries[4].cancelled)
+        scoped = nil
+        XCTAssertTrue(scheduler.entries[4].cancelled, "Deinit must cancel any pending expiry timer")
+        scheduler.entries[4].action()
+    }
+
+    @MainActor
+    func testReorderControllerRowVisibilityCancelsOnlyWhenLastVisibleRowDisappears() {
+        let given = ["a", "b", "c"]
+        let scheduler = ManualReorderScheduler()
+        let controller = Reorder.Controller(schedule: scheduler.schedule)
+
+        controller.rowAppeared("a")
+        controller.rowAppeared("b")
+        // Duplicate appear callback is idempotent.
+        controller.rowAppeared("a")
+
+        _ = controller.move(given: given, from: IndexSet(integer: 2), to: 0)
+        XCTAssertEqual(controller.displayed(given: given), ["c", "a", "b"])
+        XCTAssertFalse(scheduler.entries[0].cancelled)
+
+        // Scrolling one row offscreen must NOT cancel the optimistic reorder.
+        controller.rowDisappeared("a")
+        XCTAssertFalse(scheduler.entries[0].cancelled, "Single row scrolling offscreen must not cancel pending reorder")
+        XCTAssertEqual(controller.displayed(given: given), ["c", "a", "b"])
+
+        // Duplicate/unknown rowDisappeared must be ignored while another row remains visible.
+        controller.rowDisappeared("a")
+        controller.rowDisappeared("unknown")
+        XCTAssertFalse(scheduler.entries[0].cancelled)
+        XCTAssertEqual(controller.displayed(given: given), ["c", "a", "b"])
+
+        // When the last visible row disappears (screen/tab disappear), pending reorder is cancelled.
+        controller.rowDisappeared("b")
+        XCTAssertTrue(scheduler.entries[0].cancelled, "Last visible row disappearing must cancel expiry timer")
+        XCTAssertTrue(controller.pending.order.isEmpty)
+        XCTAssertEqual(controller.displayed(given: given), given)
+
+        // sync(given:) prunes removed row IDs from visibleRows even if SwiftUI omits onDisappear.
+        controller.rowAppeared("a")
+        controller.rowAppeared("b")
+        controller.rowAppeared("c")
+        controller.sync(given: ["a", "b"])
+        _ = controller.move(given: ["a", "b"], from: IndexSet(integer: 1), to: 0)
+        controller.rowDisappeared("a")
+        XCTAssertFalse(scheduler.entries[1].cancelled)
+        controller.rowDisappeared("b")
+        XCTAssertTrue(scheduler.entries[1].cancelled, "Pruned removed row must not keep visibleRows non-empty")
+        // Late onDisappear for already-pruned row is a harmless no-op.
+        controller.rowDisappeared("c")
+        XCTAssertTrue(controller.pending.order.isEmpty)
+    }
+
+    @MainActor
+    func testReorderControllerMainQueueScheduleFiresAndCancelsOnMainActor() async {
+        let firedGate = AsyncGate<Void>()
+        var firedOnMain = false
+        _ = Reorder.Controller.mainQueueSchedule(0) {
+            firedOnMain = Thread.isMainThread
+            firedGate.resume(returning: ())
+        }
+        try? await firedGate.wait()
+        XCTAssertTrue(firedOnMain, "mainQueueSchedule action must execute on the main actor")
+
+        var cancelledActionFired = false
+        let stopImmediate = Reorder.Controller.mainQueueSchedule(0) {
+            cancelledActionFired = true
+        }
+        stopImmediate()
+        let stopLong = Reorder.Controller.mainQueueSchedule(60) {
+            cancelledActionFired = true
+        }
+        stopLong()
+
+        let barrier = AsyncGate<Void>()
+        _ = Reorder.Controller.mainQueueSchedule(0) {
+            barrier.resume(returning: ())
+        }
+        try? await barrier.wait()
+        XCTAssertFalse(cancelledActionFired, "Cancelled mainQueueSchedule tasks must not invoke their actions")
+    }
+
+    // MARK: - Photo.Loader
+
+    @MainActor
+    func testPhotoLoaderCancelsSupersededLoadAndIgnoresOutOfOrderCompletion() async throws {
+        let pngA = try makePNG(width: 240, height: 120)
+        let pngB = try makePNG(width: 120, height: 240)
+        let expectedA = try XCTUnwrap(Picture.small(pngA)).base64EncodedString()
+        let expectedB = try XCTUnwrap(Picture.small(pngB)).base64EncodedString()
+        XCTAssertNotEqual(expectedA, expectedB)
+
+        let loader = Photo.Loader()
+        let gateA = AsyncGate<Data?>()
+        var delivered: [String] = []
+
+        let taskA = loader.select({ try await gateA.wait() }, put: { delivered.append($0) })
+        await gateA.waitUntilStarted()
+
+        let taskB = loader.select({ pngB }, put: { delivered.append($0) })
+        XCTAssertTrue(gateA.wasCancelled, "Selecting Photo B must cancel the in-flight Photo A load")
+
+        await taskB?.value
+        XCTAssertEqual(delivered, [expectedB])
+
+        // Non-cooperative Photo A finishes after Photo B: must not overwrite Photo B.
+        gateA.resume(returning: pngA)
+        await taskA?.value
+        XCTAssertEqual(delivered, [expectedB])
+    }
+
+    @MainActor
+    func testPhotoLoaderNilSelectionCancelAndDeinitStopNonCooperativeDelivery() async throws {
+        let png = try makePNG(width: 160, height: 120)
+        var delivered: [String] = []
+
+        // Nil selection cancels in-flight load.
+        let loader = Photo.Loader()
+        let nilGate = AsyncGate<Data?>()
+        let nilTask = loader.select({ try await nilGate.wait() }, put: { delivered.append($0) })
+        await nilGate.waitUntilStarted()
+
+        XCTAssertNil(loader.select(nil, put: { delivered.append($0) }))
+        XCTAssertTrue(nilGate.wasCancelled, "Nil selection must cancel the in-flight load")
+        nilGate.resume(returning: png)
+        await nilTask?.value
+        XCTAssertTrue(delivered.isEmpty)
+
+        // Cancel returns false when idle, and true only when pending or active work was cancelled.
+        XCTAssertFalse(loader.cancel(), "Cancel must return false when loader is idle")
+
+        // Disappear/cancel stops delivery even when the loader ignores cancellation.
+        let cancelGate = AsyncGate<Data?>()
+        let cancelTask = loader.select({ try await cancelGate.wait() }, put: { delivered.append($0) })
+        await cancelGate.waitUntilStarted()
+
+        XCTAssertTrue(loader.cancel(), "Cancel must return true when cancelling an active load")
+        XCTAssertFalse(loader.cancel(), "Second cancel on already-cancelled loader must return false")
+        XCTAssertTrue(cancelGate.wasCancelled, "Disappear/cancel must cancel the in-flight load")
+        cancelGate.resume(returning: png)
+        await cancelTask?.value
+        XCTAssertTrue(delivered.isEmpty)
+
+        // Completed load leaves loader idle so a subsequent disappear cancel returns false.
+        let completedTask = loader.select({ png }, put: { delivered.append($0) })
+        await completedTask?.value
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertFalse(loader.cancel(), "Cancel must return false after a load has already finished")
+        delivered.removeAll()
+
+        // Deinit cancels any in-flight load and prevents delivery.
+        var scoped: Photo.Loader? = Photo.Loader()
+        let deinitGate = AsyncGate<Data?>()
+        let deinitTask = scoped?.select({ try await deinitGate.wait() }, put: { delivered.append($0) })
+        await deinitGate.waitUntilStarted()
+
+        scoped = nil
+        XCTAssertTrue(deinitGate.wasCancelled, "Deinit must cancel the in-flight load")
+        deinitGate.resume(returning: png)
+        await deinitTask?.value
+        XCTAssertTrue(delivered.isEmpty)
+    }
+
+    @MainActor
+    func testPhotoLoaderSkipsPutForNilEmptyInvalidAndThrowingData() async throws {
+        let validPNG = try makePNG(width: 80, height: 80)
+        let expected = try XCTUnwrap(Picture.small(validPNG)).base64EncodedString()
+        let loader = Photo.Loader()
+        var delivered: [String] = []
+
+        await loader.select({ nil }, put: { delivered.append($0) })?.value
+        await loader.select({ Data() }, put: { delivered.append($0) })?.value
+        await loader.select({ Data("not an image".utf8) }, put: { delivered.append($0) })?.value
+        await loader.select({ throw Capabilities.Failure("load failed") }, put: { delivered.append($0) })?.value
+        XCTAssertTrue(delivered.isEmpty)
+
+        await loader.select({ validPNG }, put: { delivered.append($0) })?.value
+        XCTAssertEqual(delivered, [expected])
+    }
+
     // MARK: - AudioBar
 
     @MainActor
@@ -285,6 +517,252 @@ final class MoreElementsTests: XCTestCase {
         XCTAssertGreaterThan(playback.generation, staleGeneration)
         playback.finish(staleGeneration, playing: true)
         XCTAssertFalse(playback.playing, "Stale completion must not flip playing back to true after invalid-URL tap")
+    }
+
+    @MainActor
+    func testAudioBarRunnerRapidTapCancelsFirstTaskAndAppliesOnlyLatestCompletion() async {
+        let server = URL(string: "https://example.invalid")!
+        let capabilities = Capabilities(standard: false)
+        let firstPlayGate = AsyncGate<Void>()
+        let stopGate = AsyncGate<Void>()
+        var playCalls = 0
+        var stopCalls = 0
+
+        capabilities.add("audio.play") { _ in
+            playCalls += 1
+            try await firstPlayGate.wait()
+            return [:]
+        }
+        capabilities.add("audio.stop") { _ in
+            stopCalls += 1
+            try await stopGate.wait()
+            return [:]
+        }
+
+        let runner = AudioBar.Runner()
+        let playTask = runner.tap(url: "/clips/a.mp3", server: server, capabilities: capabilities)
+        await firstPlayGate.waitUntilStarted()
+        XCTAssertTrue(runner.playing)
+        XCTAssertEqual(playCalls, 1)
+
+        // Rapid second tap cancels the in-flight play task before running stop.
+        let stopTask = runner.tap(url: "/clips/a.mp3", server: server, capabilities: capabilities)
+        XCTAssertTrue(firstPlayGate.wasCancelled, "Rapid second tap must cancel the superseded play task")
+        XCTAssertFalse(runner.playing)
+
+        await stopGate.waitUntilStarted()
+        stopGate.resume(returning: ())
+        await stopTask?.value
+        XCTAssertEqual(stopCalls, 1)
+        XCTAssertFalse(runner.playing)
+
+        // Non-cooperative first play finishes after stop: must not flip playing back to true.
+        firstPlayGate.resume(returning: ())
+        await playTask?.value
+        XCTAssertFalse(runner.playing)
+
+        // A tap that becomes invalid (e.g. nil capabilities) while a play task is in-flight also cancels it.
+        let secondPlayGate = AsyncGate<Void>()
+        capabilities.add("audio.play") { _ in
+            try await secondPlayGate.wait()
+            return [:]
+        }
+        let supersededTask = runner.tap(url: "/clips/b.mp3", server: server, capabilities: capabilities)
+        await secondPlayGate.waitUntilStarted()
+        XCTAssertTrue(runner.playing)
+
+        XCTAssertNil(runner.tap(url: "/clips/b.mp3", server: server, capabilities: nil))
+        XCTAssertTrue(secondPlayGate.wasCancelled, "Nil-capabilities tap must cancel the superseded play task")
+        XCTAssertFalse(runner.playing)
+
+        secondPlayGate.resume(returning: ())
+        await supersededTask?.value
+        XCTAssertFalse(runner.playing)
+    }
+
+    @MainActor
+    func testAudioBarRunnerCommitsSuccessfulPlayStopAndRevertsOnFailingPlay() async {
+        let server = URL(string: "https://example.invalid")!
+        let capabilities = Capabilities(standard: false)
+        var calls: [String] = []
+        capabilities.add("audio.play") { _ in
+            calls.append("play")
+            return [:]
+        }
+        capabilities.add("audio.stop") { _ in
+            calls.append("stop")
+            return [:]
+        }
+
+        let runner = AudioBar.Runner()
+        let playTask = runner.tap(url: "/clips/ok.mp3", server: server, capabilities: capabilities)
+        XCTAssertTrue(runner.playing)
+        await playTask?.value
+        XCTAssertTrue(runner.playing, "Uncancelled succeeding audio.play must keep runner.playing true")
+
+        let stopTask = runner.tap(url: "/clips/ok.mp3", server: server, capabilities: capabilities)
+        XCTAssertFalse(runner.playing)
+        await stopTask?.value
+        XCTAssertFalse(runner.playing, "Uncancelled audio.stop must keep runner.playing false")
+        XCTAssertEqual(calls, ["play", "stop"])
+
+        // Uncancelled failing audio.play starts optimistic playing = true then flips back to false via playback.finish.
+        let failingCapabilities = Capabilities(standard: false)
+        failingCapabilities.add("audio.play") { _ in
+            throw Capabilities.Failure("broken")
+        }
+        let failTask = runner.tap(url: "/clips/broken.mp3", server: server, capabilities: failingCapabilities)
+        XCTAssertTrue(runner.playing, "tap must set playing optimistically before audio.play settles")
+        await failTask?.value
+        XCTAssertFalse(runner.playing, "Failing audio.play must flip runner.playing back to false via playback.finish")
+    }
+
+    @MainActor
+    func testAudioBarRunnerCancelAndDeinitCancelInFlightTaskWithoutApplyingStaleState() async {
+        let server = URL(string: "https://example.invalid")!
+        let capabilities = Capabilities(standard: false)
+        let playGate = AsyncGate<Void>()
+        let stopGate = AsyncGate<Void>()
+        var playCalls = 0
+        var stopCalls = 0
+
+        capabilities.add("audio.play") { _ in
+            playCalls += 1
+            try await playGate.wait()
+            return [:]
+        }
+        capabilities.add("audio.stop") { _ in
+            stopCalls += 1
+            try await stopGate.wait()
+            return [:]
+        }
+
+        // Cancel/disappear while play is in-flight cancels the task and reconciles playing back to false.
+        let runner = AudioBar.Runner()
+        let playTask = runner.tap(url: "/clips/a.mp3", server: server, capabilities: capabilities)
+        await playGate.waitUntilStarted()
+        XCTAssertTrue(runner.playing)
+        XCTAssertEqual(playCalls, 1)
+
+        runner.cancel()
+        XCTAssertTrue(playGate.wasCancelled, "Disappear/cancel must cancel an in-flight play task")
+        XCTAssertFalse(runner.playing, "Cancelling an in-flight play must reset playing back to false")
+        playGate.resume(returning: ())
+        await playTask?.value
+        XCTAssertFalse(runner.playing, "Non-cooperative cancelled play must not flip playing back to true")
+
+        // Subsequent tap starts playback again (sending audio.play), and cancel while idle leaves playing true.
+        let instantCapabilities = Capabilities(standard: false)
+        var instantPlayCalls = 0
+        instantCapabilities.add("audio.play") { _ in
+            instantPlayCalls += 1
+            return [:]
+        }
+        instantCapabilities.add("audio.stop") { _ in
+            stopCalls += 1
+            try await stopGate.wait()
+            return [:]
+        }
+        let resumedPlay = runner.tap(url: "/clips/a.mp3", server: server, capabilities: instantCapabilities)
+        await resumedPlay?.value
+        XCTAssertEqual(instantPlayCalls, 1)
+        XCTAssertTrue(runner.playing)
+        runner.cancel()
+        XCTAssertTrue(runner.playing, "Disappear after play already settled must keep playing true")
+
+        // Cancel/disappear while stop is queued or in-flight must NOT abort audio.stop.
+        let stopTask = runner.tap(url: "/clips/a.mp3", server: server, capabilities: instantCapabilities)
+        XCTAssertFalse(runner.playing)
+        runner.cancel()
+        await stopGate.waitUntilStarted()
+        XCTAssertFalse(stopGate.wasCancelled, "Disappear/cancel must not abort a pending audio.stop")
+        stopGate.resume(returning: ())
+        await stopTask?.value
+        XCTAssertEqual(stopCalls, 1)
+        XCTAssertFalse(runner.playing)
+
+        // Two synchronous taps cancel the first task before it even invokes audio.play.
+        var queuedPlayCalls = 0
+        var queuedStopCalls = 0
+        let queuedCapabilities = Capabilities(standard: false)
+        queuedCapabilities.add("audio.play") { _ in
+            queuedPlayCalls += 1
+            return [:]
+        }
+        queuedCapabilities.add("audio.stop") { _ in
+            queuedStopCalls += 1
+            return [:]
+        }
+        let queuedRunner = AudioBar.Runner()
+        let firstQueued = queuedRunner.tap(url: "/clips/q.mp3", server: server, capabilities: queuedCapabilities)
+        let secondQueued = queuedRunner.tap(url: "/clips/q.mp3", server: server, capabilities: queuedCapabilities)
+        await firstQueued?.value
+        await secondQueued?.value
+        XCTAssertEqual(queuedPlayCalls, 0, "Superseded queued task must exit before invoking audio.play")
+        XCTAssertEqual(queuedStopCalls, 1)
+        XCTAssertFalse(queuedRunner.playing)
+
+        // Deinit cancels any in-flight play capability task.
+        let deinitGate = AsyncGate<Void>()
+        let deinitCapabilities = Capabilities(standard: false)
+        deinitCapabilities.add("audio.play") { _ in
+            try await deinitGate.wait()
+            return [:]
+        }
+        var scoped: AudioBar.Runner? = AudioBar.Runner()
+        let deinitTask = scoped?.tap(url: "/clips/d.mp3", server: server, capabilities: deinitCapabilities)
+        await deinitGate.waitUntilStarted()
+
+        scoped = nil
+        XCTAssertTrue(deinitGate.wasCancelled, "Deinit must cancel an in-flight audio capability task")
+        deinitGate.resume(returning: ())
+        await deinitTask?.value
+
+        // Deinit must NOT cancel a queued audio.stop task (e.g. view pops right after tapping Stop).
+        var queuedDeinitStopCalls = 0
+        let queuedDeinitStopGate = AsyncGate<Void>()
+        let queuedDeinitStopCapabilities = Capabilities(standard: false)
+        queuedDeinitStopCapabilities.add("audio.play") { _ in [:] }
+        queuedDeinitStopCapabilities.add("audio.stop") { _ in
+            queuedDeinitStopCalls += 1
+            try await queuedDeinitStopGate.wait()
+            return [:]
+        }
+        var queuedStopRunner: AudioBar.Runner? = AudioBar.Runner()
+        let initialPlay = queuedStopRunner?.tap(url: "/clips/s1.mp3", server: server, capabilities: queuedDeinitStopCapabilities)
+        await initialPlay?.value
+        XCTAssertEqual(queuedStopRunner?.playing, true)
+
+        let queuedStopTask = queuedStopRunner?.tap(url: "/clips/s1.mp3", server: server, capabilities: queuedDeinitStopCapabilities)
+        queuedStopRunner?.cancel()
+        queuedStopRunner = nil
+        await queuedDeinitStopGate.waitUntilStarted()
+        XCTAssertFalse(queuedDeinitStopGate.wasCancelled, "Deinit while audio.stop is queued must not cancel audio.stop")
+        queuedDeinitStopGate.resume(returning: ())
+        await queuedStopTask?.value
+        XCTAssertEqual(queuedDeinitStopCalls, 1)
+
+        // Deinit must NOT cancel an already in-flight audio.stop task either.
+        var inFlightDeinitStopCalls = 0
+        let inFlightDeinitStopGate = AsyncGate<Void>()
+        let inFlightDeinitStopCapabilities = Capabilities(standard: false)
+        inFlightDeinitStopCapabilities.add("audio.play") { _ in [:] }
+        inFlightDeinitStopCapabilities.add("audio.stop") { _ in
+            inFlightDeinitStopCalls += 1
+            try await inFlightDeinitStopGate.wait()
+            return [:]
+        }
+        var inFlightStopRunner: AudioBar.Runner? = AudioBar.Runner()
+        let initialPlay2 = inFlightStopRunner?.tap(url: "/clips/s2.mp3", server: server, capabilities: inFlightDeinitStopCapabilities)
+        await initialPlay2?.value
+        let inFlightStopTask = inFlightStopRunner?.tap(url: "/clips/s2.mp3", server: server, capabilities: inFlightDeinitStopCapabilities)
+        await inFlightDeinitStopGate.waitUntilStarted()
+        inFlightStopRunner?.cancel()
+        inFlightStopRunner = nil
+        XCTAssertFalse(inFlightDeinitStopGate.wasCancelled, "Deinit while audio.stop is in-flight must not cancel audio.stop")
+        inFlightDeinitStopGate.resume(returning: ())
+        await inFlightStopTask?.value
+        XCTAssertEqual(inFlightDeinitStopCalls, 1)
     }
 
     // MARK: - Rating, Skeleton & Gradient Helpers
@@ -2166,5 +2644,96 @@ final class MoreElementsTests: XCTestCase {
         CGImageDestinationAddImage(destination, image, nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         return out as Data
+    }
+
+    private final class AsyncGate<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var started = false
+        private var cancelled = false
+        private var startWaiters: [CheckedContinuation<Void, Never>] = []
+        private var valueContinuation: CheckedContinuation<Result<Value, Error>, Never>?
+        private var pendingResult: Result<Value, Error>?
+
+        var wasCancelled: Bool { lock.withLock { cancelled } }
+
+        func waitUntilStarted() async {
+            await withCheckedContinuation { continuation in
+                let alreadyStarted = lock.withLock { () -> Bool in
+                    if started { return true }
+                    startWaiters.append(continuation)
+                    return false
+                }
+                if alreadyStarted { continuation.resume() }
+            }
+        }
+
+        func wait() async throws -> Value {
+            let result: Result<Value, Error> = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let (immediate, waiters): (Result<Value, Error>?, [CheckedContinuation<Void, Never>]) = lock.withLock {
+                        started = true
+                        let ready = startWaiters
+                        startWaiters = []
+                        if let result = pendingResult {
+                            pendingResult = nil
+                            return (result, ready)
+                        }
+                        valueContinuation = continuation
+                        return (nil, ready)
+                    }
+                    for waiter in waiters { waiter.resume() }
+                    if let immediate { continuation.resume(returning: immediate) }
+                }
+            } onCancel: {
+                lock.withLock { cancelled = true }
+            }
+            return try result.get()
+        }
+
+        func resume(returning value: Value) {
+            resume(with: .success(value))
+        }
+
+        func resume(throwing error: Error) {
+            resume(with: .failure(error))
+        }
+
+        private func resume(with result: Result<Value, Error>) {
+            let continuation = lock.withLock { () -> CheckedContinuation<Result<Value, Error>, Never>? in
+                if let existing = valueContinuation {
+                    valueContinuation = nil
+                    return existing
+                }
+                pendingResult = result
+                return nil
+            }
+            continuation?.resume(returning: result)
+        }
+    }
+
+    @MainActor
+    private final class ManualReorderScheduler {
+        final class Entry: @unchecked Sendable {
+            let delay: TimeInterval
+            let action: @MainActor @Sendable () -> Void
+            private let lock = NSLock()
+            private var isCancelled = false
+
+            init(delay: TimeInterval, action: @escaping @MainActor @Sendable () -> Void) {
+                self.delay = delay
+                self.action = action
+            }
+
+            var cancelled: Bool { lock.withLock { isCancelled } }
+            func cancel() { lock.withLock { isCancelled = true } }
+        }
+
+        private(set) var entries: [Entry] = []
+
+        func schedule(_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> @Sendable () -> Void {
+            let entry = Entry(delay: delay, action: action)
+            entries.append(entry)
+            return { entry.cancel() }
+        }
     }
 }
