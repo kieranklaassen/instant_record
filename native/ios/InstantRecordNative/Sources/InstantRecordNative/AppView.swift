@@ -70,6 +70,7 @@ public struct AppView: View {
             replace: { target in
                 if !host.path.isEmpty, host.path[host.path.count - 1] != target {
                     host.path[host.path.count - 1] = target
+                    Opens.tellReplaced()
                 }
             },
             canReplace: { !host.path.isEmpty }

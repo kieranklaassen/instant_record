@@ -187,6 +187,7 @@ private struct TabStack: View {
                 guard !token.path.isEmpty, token.path[token.path.count - 1] != target else { return }
                 token.path[token.path.count - 1] = target
                 token.record(token.path, on: host, openingRoute: target.isScreen ? target : nil)
+                Opens.tellReplaced()
             },
             canReplace: { !token.path.isEmpty }
         ))

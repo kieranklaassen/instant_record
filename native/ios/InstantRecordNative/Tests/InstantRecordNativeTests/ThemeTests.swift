@@ -180,4 +180,18 @@ final class ThemeTests: XCTestCase {
         matching.uiFont = "Interface"
         XCTAssertEqual(custom, matching)
     }
+
+    #if canImport(UIKit)
+    /// The largest letters make a title in the bar as large as the bar has room for.
+    @MainActor
+    func testABarTitleGrowsOnceWithTheReadersLetters() throws {
+        let usual = UITraitCollection(preferredContentSizeCategory: .large)
+        let largest = UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge)
+        for (style, size, most) in [(UIFont.TextStyle.largeTitle, CGFloat(34), CGFloat(48)), (.headline, 17, 23)] {
+            XCTAssertEqual(size, try XCTUnwrap(Theme.barFace("Georgia-Bold", style, compatibleWith: usual)).pointSize, accuracy: 0.5)
+            XCTAssertEqual(most, try XCTUnwrap(Theme.barFace("Georgia-Bold", style, compatibleWith: largest)).pointSize, accuracy: 0.5)
+        }
+        XCTAssertNil(Theme.barFace("NoSuchFace", .headline))
+    }
+    #endif
 }
