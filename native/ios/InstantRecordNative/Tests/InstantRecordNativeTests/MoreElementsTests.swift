@@ -2004,6 +2004,51 @@ final class MoreElementsTests: XCTestCase {
     }
 
     @MainActor
+    func testDrawingCanvasResolvesPrebuiltPathsAndPaint() throws {
+        let spec = try XCTUnwrap(PathSpec.parse("M 2 4 L 18 4 L 10 20 Z"))
+        let canvas = DrawingCanvas(node: node("canvas"), theme: .system)
+        let resolved = canvas.resolve([
+            .rect(CGRect(x: 4, y: 6, width: 30, height: 20), cornerRadius: 0, fill: "red", stroke: "", lineWidth: ""),
+            .rect(CGRect(x: 4, y: 6, width: 30, height: 20), cornerRadius: 99, fill: "red", stroke: "blue", lineWidth: "3"),
+            .oval(CGRect(x: 10, y: 12, width: 24, height: 18), fill: "", stroke: "", lineWidth: ""),
+            .line(from: CGPoint(x: 1, y: 2), to: CGPoint(x: 20, y: 14), color: "   ", lineWidth: 2.5),
+            .path(spec, fill: "", stroke: "", lineWidth: "4"),
+            .rect(CGRect(x: 0, y: 0, width: 10, height: 10), cornerRadius: 0, fill: "bogus", stroke: "", lineWidth: ""),
+            .oval(CGRect(x: 0, y: 0, width: 10, height: 10), fill: "", stroke: "blue", lineWidth: "0"),
+            .line(from: CGPoint(x: 0, y: 0), to: CGPoint(x: 10, y: 10), color: "bogus", lineWidth: 2),
+            .path(spec, fill: "", stroke: "bogus", lineWidth: "2"),
+        ])
+
+        XCTAssertEqual(resolved.count, 5)
+
+        XCTAssertEqual(resolved[0].path, Path(CGRect(x: 4, y: 6, width: 30, height: 20)))
+        XCTAssertEqual(resolved[0].fill, .red)
+        XCTAssertNil(resolved[0].stroke)
+
+        XCTAssertEqual(resolved[1].path, Path(roundedRect: CGRect(x: 4, y: 6, width: 30, height: 20), cornerRadius: 10))
+        XCTAssertEqual(resolved[1].fill, .red)
+        XCTAssertEqual(resolved[1].stroke, .blue)
+        XCTAssertEqual(resolved[1].strokeStyle, StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+
+        XCTAssertEqual(resolved[2].path, Path(ellipseIn: CGRect(x: 10, y: 12, width: 24, height: 18)))
+        XCTAssertEqual(resolved[2].fill, Theme.system.tint)
+        XCTAssertNil(resolved[2].stroke)
+
+        var expectedLine = Path()
+        expectedLine.move(to: CGPoint(x: 1, y: 2))
+        expectedLine.addLine(to: CGPoint(x: 20, y: 14))
+        XCTAssertEqual(resolved[3].path, expectedLine)
+        XCTAssertNil(resolved[3].fill)
+        XCTAssertEqual(resolved[3].stroke, Theme.system.tint)
+        XCTAssertEqual(resolved[3].strokeStyle, StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+
+        XCTAssertEqual(resolved[4].path, spec.makePath())
+        XCTAssertNil(resolved[4].fill)
+        XCTAssertEqual(resolved[4].stroke, Theme.system.tint)
+        XCTAssertEqual(resolved[4].strokeStyle, StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+    }
+
+    @MainActor
     func testInspectorAndFullScreenCoverHelpersAndModalRouteState() {
         XCTAssertEqual(InspectorView.presentedKey("inspecting"), "inspecting")
         XCTAssertEqual(InspectorView.presentedKey("  inspecting  "), "inspecting")
