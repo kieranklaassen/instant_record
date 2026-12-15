@@ -23,9 +23,10 @@ extension AppHost {
             let performed = self.act(action, args, mergedValues, on: route)
             if performed, !self.engine.syncs { self.widgetsChanged() }
             self.draw()
+            guard performed else { return }
             // What was typed is forgotten once it has been handed over, unless
             // more was typed since.
-            let clearTyped = performed && !fieldValues.isEmpty
+            let clearTyped = !fieldValues.isEmpty
             DispatchQueue.main.async {
                 guard self.isCurrentSyncEpoch(epoch) else { return }
                 if clearTyped, self.typed[route] == fieldValues { self.typed[route] = nil }
@@ -96,9 +97,10 @@ extension AppHost {
                         actWaiter.resolve(false)
                         return
                     }
-                    host.act(action, args, answer, on: route)
+                    let performed = host.act(action, args, answer, on: route)
+                    if performed, !host.engine.syncs { host.widgetsChanged() }
                     host.draw()
-                    actWaiter.resolve(true)
+                    actWaiter.resolve(performed)
                 }
             }()
             let acted = actEnqueued ? await actWaiter.wait(cancellingWith: false) : false
@@ -170,13 +172,18 @@ extension AppHost {
     /// `done` is told on the main thread what was wrong, or nil.
     public func changeWrite(_ action: WriteAction, type: String, id: String, mutation: String = "", overrides: [String: String] = [:], done: ((String?) -> Void)? = nil) {
         let onDone = done.map(MainThreadBox.init)
-        thread.run {
+        let enqueued = thread.run {
             let epoch = self.currentSyncEpoch()
-            let available = self.databaseState.unavailableMessage == nil
             let problem = self.change(action, type: type, id: id, mutation: mutation, overrides: overrides)
+            let shouldSync = problem == nil && action.sends
             DispatchQueue.main.async {
-                if available && action.sends && self.isCurrentSyncEpoch(epoch) { self.schedule.request() }
+                if shouldSync && self.isCurrentSyncEpoch(epoch) { self.schedule.request() }
                 onDone?.takeOnMain()?(problem)
+            }
+        }
+        if !enqueued, let onDone {
+            DispatchQueue.main.async {
+                onDone.takeOnMain()?("The app is no longer running.")
             }
         }
     }
@@ -191,7 +198,7 @@ extension AppHost {
             }
             if self.left(database) { return ("Another account was opened.", false, epoch) }
             let problem = self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides)
-            return (problem, form.action.sends, epoch)
+            return (problem, problem == nil && form.action.sends, epoch)
         }
         if outcome.shouldSync {
             await MainActor.run {
@@ -240,7 +247,8 @@ extension AppHost {
                 self.report()
                 return
             }
-            if let response = Self.notices(raw) {
+            let response = Self.notices(raw)
+            if let response {
                 DispatchQueue.main.async {
                     guard self.isCurrentSyncEpoch(epoch) else { return }
                     if let list = response.notices { self.notices = list }
@@ -248,7 +256,7 @@ extension AppHost {
                 }
             }
             self.draw()
-            if action == "retry" || action == "fork" {
+            if (action == "retry" || action == "fork"), response?.ok == true {
                 DispatchQueue.main.async {
                     guard self.isCurrentSyncEpoch(epoch) else { return }
                     self.schedule.request()
