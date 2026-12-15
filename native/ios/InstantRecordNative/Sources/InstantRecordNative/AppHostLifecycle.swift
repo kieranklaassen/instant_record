@@ -122,6 +122,7 @@ extension AppHost {
         advanceSyncEpoch()
         resetPagingOnMain()
         typed = [:]
+        MainActor.assumeIsolated { Code.clearCache() }
         follow()
         schedule.request()
     }
@@ -285,6 +286,9 @@ extension AppHost {
     private func applyStoreSwitchOnMain(_ applied: StorePublication, pending: Int) {
         if let pagingStoreEpoch = applied.pagingStoreEpoch {
             finishPagingStoreSwitchOnMain(to: pagingStoreEpoch)
+        }
+        if applied.another || applied.storeReset {
+            MainActor.assumeIsolated { Code.clearCache() }
         }
         if applied.storeReset {
             status.pending = pending

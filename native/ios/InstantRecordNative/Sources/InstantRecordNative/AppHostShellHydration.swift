@@ -96,6 +96,7 @@ extension AppHost {
                     self.widgetsChanged()
                     DispatchQueue.main.async {
                         guard self.isCurrentSyncEpoch(syncEpoch) else { return }
+                        MainActor.assumeIsolated { Code.clearCache() }
                         self.replaced?()
                     }
                     // Hydrated and drawn; schedule an immediate catch-up pass from the shell's cursor.
