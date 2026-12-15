@@ -246,18 +246,26 @@ final class StreamClient: @unchecked Sendable {
                 if Task.isCancelled { return }
                 guard let session = sessionBox.activeSession() else { return }
                 if Task.isCancelled { return }
-                let (bytes, response) = try await session.bytes(for: request)
-                if Task.isCancelled { return }
-                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                    throw URLError(.badServerResponse)
-                }
-                var decoder = FrameDecoder(maxFrameBytes: maxFrameBytes)
-                for try await byte in bytes {
+                do {
+                    let (bytes, response) = try await session.bytes(for: request)
+                    let streamTask = bytes.task
+                    defer { streamTask.cancel() }
                     if Task.isCancelled { return }
-                    if let event = try decoder.append(byte) {
-                        wait = 5
-                        await feed(event, store, epoch)
-                        if Task.isCancelled { return }
+                    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                        throw URLError(.badServerResponse)
+                    }
+                    try await withTaskCancellationHandler {
+                        var decoder = FrameDecoder(maxFrameBytes: maxFrameBytes)
+                        for try await byte in bytes {
+                            if Task.isCancelled { return }
+                            if let event = try decoder.append(byte) {
+                                wait = 5
+                                await feed(event, store, epoch)
+                                if Task.isCancelled { return }
+                            }
+                        }
+                    } onCancel: {
+                        streamTask.cancel()
                     }
                 }
                 if Task.isCancelled { return }
