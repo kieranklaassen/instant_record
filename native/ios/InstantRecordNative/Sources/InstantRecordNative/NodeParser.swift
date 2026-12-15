@@ -141,7 +141,7 @@ struct NodeParser {
                 props = try parseCachedPropsDict()
                 seen |= 1 << 6
             case .children:
-                children = try parseNodeArray(parentKind: kind)
+                children = try parseNodeArray()
                 seen |= 1 << 7
             case .unknown:
                 try skipValue()
@@ -302,7 +302,7 @@ struct NodeParser {
             index += 2
             children = []
         } else {
-            children = try parseNodeArray(parentKind: kind)
+            children = try parseNodeArray()
         }
 
         if index < count, base[index] == 0x7D {

@@ -1123,4 +1123,92 @@ final class NodeTests: XCTestCase {
             }
         }
     }
+
+    func testParseNodeArrayCapacityAndEdgeCases() throws {
+        func makeRow(_ i: Int) -> String {
+            "{\"kind\":\"row\",\"id\":\"m\(i)\",\"text\":\"\",\"action\":\"\",\"params\":{\"member\":\"maya\",\"inbox\":\"support\",\"thread\":\"m\(i)\"},\"args\":{},\"props\":{\"link\":\"thread\"},\"children\":[{\"kind\":\"text\",\"id\":\"\",\"text\":\"Message \(i)\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{\"style\":\"headline\",\"lines\":\"1\"},\"children\":[]}]}"
+        }
+
+        // 1. Sectioned list (2 sections with 250 rows each) must keep a small wrapper capacity.
+        let firstHalf = (0..<250).map(makeRow).joined(separator: ",")
+        let secondHalf = (250..<500).map(makeRow).joined(separator: ",")
+        let sectionedListJSON = "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"navigation\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"list\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{\"refresh\":\"true\"},\"children\":[{\"kind\":\"section\",\"id\":\"s0\",\"text\":\"Unread\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(firstHalf)]},{\"kind\":\"section\",\"id\":\"s1\",\"text\":\"Earlier\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(secondHalf)]}]}]}]}"
+        let sectionedScreen = try Node(json: sectionedListJSON)
+        XCTAssertEqual(sectionedScreen, try JSONDecoder().decode(Node.self, from: Data(sectionedListJSON.utf8)))
+        let sectionedNav = sectionedScreen.children[0]
+        let sectionedList = sectionedNav.children[0]
+        XCTAssertLessThanOrEqual(sectionedScreen.children.capacity, 4, "single-child screen must not over-allocate")
+        XCTAssertLessThanOrEqual(sectionedNav.children.capacity, 4, "single-child navigation must not over-allocate")
+        XCTAssertEqual(sectionedList.children.count, 2)
+        XCTAssertLessThanOrEqual(sectionedList.children.capacity, 16, "sectioned list wrapper must not reserve large capacity")
+        XCTAssertEqual(sectionedList.children[0].children.count, 250)
+        XCTAssertEqual(sectionedList.children[1].children.count, 250)
+        XCTAssertLessThanOrEqual(sectionedList.children[0].children.capacity, 512)
+        XCTAssertLessThanOrEqual(sectionedList.children[1].children.capacity, 512)
+
+        // 2. Multi-section list with tiny leading sections (1 and 3 rows) before a large 250-row section,
+        // plus a leading swift summary child, must not over-allocate the list or the tiny sections.
+        let oneRow = makeRow(0)
+        let threeRows = (1...3).map(makeRow).joined(separator: ",")
+        let manyRows = (4..<254).map(makeRow).joined(separator: ",")
+        let multiSectionJSON = "{\"kind\":\"list\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"swift\",\"id\":\"\",\"text\":\"Summary\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]},{\"kind\":\"section\",\"id\":\"s0\",\"text\":\"Pinned\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(oneRow)]},{\"kind\":\"section\",\"id\":\"s1\",\"text\":\"Recent\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(threeRows)]},{\"kind\":\"section\",\"id\":\"s2\",\"text\":\"Archive\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(manyRows)]}]}"
+        let multiSectionList = try Node(json: multiSectionJSON)
+        XCTAssertEqual(multiSectionList, try JSONDecoder().decode(Node.self, from: Data(multiSectionJSON.utf8)))
+        XCTAssertEqual(multiSectionList.children.count, 4)
+        XCTAssertLessThanOrEqual(multiSectionList.children.capacity, 16, "list wrapping summary and sections must not over-allocate")
+        XCTAssertEqual(multiSectionList.children[1].children.count, 1)
+        XCTAssertLessThanOrEqual(multiSectionList.children[1].children.capacity, 4, "1-row section before large section must not over-allocate")
+        XCTAssertEqual(multiSectionList.children[2].children.count, 3)
+        XCTAssertLessThanOrEqual(multiSectionList.children[2].children.capacity, 8, "3-row section before large section must not over-allocate")
+        XCTAssertEqual(multiSectionList.children[3].children.count, 250)
+        XCTAssertLessThanOrEqual(multiSectionList.children[3].children.capacity, 512)
+
+        // 3. Flat multi-row list, section, and root stack parse accurately with JSONDecoder parity.
+        for containerKind in ["list", "section", "stack"] {
+            let flatJSON = "{\"kind\":\"\(containerKind)\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(firstHalf)]}"
+            let parsed = try Node(json: flatJSON)
+            XCTAssertEqual(parsed, try JSONDecoder().decode(Node.self, from: Data(flatJSON.utf8)))
+            XCTAssertEqual(parsed.children.count, 250)
+            XCTAssertLessThanOrEqual(parsed.children.capacity, 512)
+        }
+
+        // 4. Nested lists/sections, empty array, whitespace empty array, and 1-child array edge cases.
+        let emptyWhitespaceJSON = #"{"kind":"list","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[   ]}"#
+        let emptyList = try Node(json: emptyWhitespaceJSON)
+        XCTAssertEqual(emptyList, try JSONDecoder().decode(Node.self, from: Data(emptyWhitespaceJSON.utf8)))
+        XCTAssertEqual(emptyList.children.count, 0)
+        XCTAssertEqual(emptyList.children.capacity, 0)
+
+        let singleChildSpacedJSON = "{\"kind\":\"section\",\"id\":\"only\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[ \(oneRow) ]}"
+        let singleSection = try Node(json: singleChildSpacedJSON)
+        XCTAssertEqual(singleSection, try JSONDecoder().decode(Node.self, from: Data(singleChildSpacedJSON.utf8)))
+        XCTAssertEqual(singleSection.children.count, 1)
+        XCTAssertLessThanOrEqual(singleSection.children.capacity, 2)
+
+        let nestedListSectionJSON = "{\"kind\":\"list\",\"id\":\"outer\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"section\",\"id\":\"outer-s\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"list\",\"id\":\"inner\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"section\",\"id\":\"inner-s\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(threeRows)]}]}]}]}"
+        let nestedList = try Node(json: nestedListSectionJSON)
+        XCTAssertEqual(nestedList, try JSONDecoder().decode(Node.self, from: Data(nestedListSectionJSON.utf8)))
+        XCTAssertLessThanOrEqual(nestedList.children.capacity, 2)
+        XCTAssertLessThanOrEqual(nestedList.children[0].children.capacity, 2)
+        XCTAssertLessThanOrEqual(nestedList.children[0].children[0].children.capacity, 2)
+        XCTAssertEqual(nestedList.children[0].children[0].children[0].children.count, 3)
+        XCTAssertLessThanOrEqual(nestedList.children[0].children[0].children[0].children.capacity, 8)
+
+        // 5. Malformed children arrays (empty, 1-child, and 2-child separator/termination errors).
+        let leaf = #"{"kind":"text","id":"","text":"a","action":"","params":{},"args":{},"props":{},"children":[]}"#
+        let malformedArrays = [
+            "[",
+            "[,]",
+            "[\(leaf)",
+            "[\(leaf),]",
+            "[\(leaf) \(leaf)]",
+            "[\(leaf),\(leaf)",
+            "[\(leaf),\(leaf),]",
+            "[\(leaf),\(leaf) \(leaf)]",
+        ]
+        for badArray in malformedArrays {
+            let payload = "{\"kind\":\"list\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":\(badArray)}"
+            XCTAssertThrowsError(try Node(json: payload), "Expected parse error for malformed children array: \(badArray)")
+        }
+    }
 }
