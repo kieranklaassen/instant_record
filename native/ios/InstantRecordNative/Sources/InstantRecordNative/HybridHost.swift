@@ -160,7 +160,7 @@ public final class HybridHost: ObservableObject {
         // Release checks use WeakBox<HybridHost> so deinit is not delayed, and
         // are not cancelled on deinit while ReleaseStages/ReleaseTrial remain
         // non-cancellable.
-        guard releases != nil else { return }
+        guard releases != nil, !releasing, activeReleaseTask == nil else { return }
         let hostBox = WeakBox(self)
         let id = UUID()
         let releaseTask = Task { @MainActor in

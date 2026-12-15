@@ -32,8 +32,12 @@ public final class HybridTab: NSObject, ObservableObject {
     var committedURL: URL?
     var provisionalNavigation: WKNavigation?
     private(set) var navigationGeneration: UInt64 = 0
-    private let pendingNavigationSlot = PendingNavigationSlot()
+    private let pendingNavigationSlot = HybridTabTaskSlot()
     var pendingNavigation: Task<Void, Never>? { pendingNavigationSlot.current }
+    #if DEBUG
+    let redrawnSlot = HybridTabTaskSlot()
+    var redrawnTask: Task<Void, Never>? { redrawnSlot.current }
+    #endif
     private var watching: [NSKeyValueObservation] = []
     private let watchID = UUID()
     let forms = NSHashTable<WKBackForwardListItem>.weakObjects()
@@ -77,6 +81,9 @@ public final class HybridTab: NSObject, ObservableObject {
 
     deinit {
         pendingNavigationSlot.cancel()
+        #if DEBUG
+        redrawnSlot.cancel()
+        #endif
         let site = site, id = watchID
         Task { @MainActor in site.unwatch(id) }
     }
@@ -116,6 +123,9 @@ public final class HybridTab: NSObject, ObservableObject {
     func beginNavigation(stopLoading: Bool = false) -> UInt64 {
         navigationGeneration &+= 1
         pendingNavigationSlot.cancel()
+        #if DEBUG
+        redrawnSlot.cancel()
+        #endif
         if stopLoading, web.isLoading { web.stopLoading() }
         return navigationGeneration
     }
@@ -307,7 +317,7 @@ private extension URL {
     func atServer(_ server: URL) -> URL { scheme == LocalPages.scheme ? LocalPages.remote(self, server: server) : self }
 }
 
-private final class PendingNavigationSlot: @unchecked Sendable {
+final class HybridTabTaskSlot: @unchecked Sendable {
     private let lock = NSLock()
     private var entry: (token: UUID, task: Task<Void, Never>)?
 
@@ -320,7 +330,7 @@ private final class PendingNavigationSlot: @unchecked Sendable {
         lock.withLock {
             let previous = entry?.task
             entry = task.map { (token: token, task: $0) }
-            return previous
+            return previous == task ? nil : previous
         }
     }
 
