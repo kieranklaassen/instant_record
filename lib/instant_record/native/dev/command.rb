@@ -10,6 +10,7 @@ module InstantRecord
       # answers, and the development engine beside it. Both end with it.
       class Command
         ENGINE = 'require "./config/application"; require "instant_record/native/dev/boot"; InstantRecord::Native::Dev::Boot.run'.freeze
+        SIGNALS = %w[INT TERM HUP].freeze
 
         # Ask the running engine to simulate no network, or to stop doing so.
         def self.switch(root, offline:)
@@ -40,13 +41,18 @@ module InstantRecord
           @engine = engine || [RbConfig.ruby, "-e", ENGINE]
           @children = {}
           @offline = false
+          @previous_traps = nil
+          @keys_thread = nil
+          @stopping = false
         end
 
         def run
           raise ArgumentError, "The development engine already runs for this app." if Dev.running(@root)
 
+          @stopping = false
           @out.sync = true if @out.respond_to?(:sync=)
-          %w[TERM HUP].each { |name| trap(name) { raise Interrupt } }
+          @previous_traps = {}
+          SIGNALS.each { |name| @previous_traps[name] = trap(name) { raise Interrupt } }
           if answers?
             @out.puts "[native] Using the Rails server on port #{@port}."
           else
@@ -83,20 +89,32 @@ module InstantRecord
         end
 
         def stop
-          deadline = Time.now + 5
+          @stopping = true
+          saved_traps = @previous_traps
+          @previous_traps = nil
+          stop_traps = {}
+          return if @children.empty?
+
+          deadline = monotonic + 5
           # Asked again, it does not wait.
-          %w[INT TERM HUP].each { |name| trap(name) { deadline = Time.now - 1 } }
+          SIGNALS.each { |name| stop_traps[name] = trap(name) { deadline = monotonic - 1 } }
           @children.each_key { |pid| signal("TERM", pid) }
           until @children.empty?
             @children.delete_if { |pid, _| ended?(pid) }
             break if @children.empty?
 
-            @children.each_key { |pid| signal("KILL", pid) } if Time.now > deadline
+            @children.each_key { |pid| signal("KILL", pid) } if monotonic > deadline
             sleep 0.05
           end
         ensure
-          %w[INT TERM HUP].each { |name| trap(name, "DEFAULT") }
+          begin
+            stop_keys
+          ensure
+            stop_traps.merge(saved_traps || {}).each { |name, handler| trap(name, handler) }
+          end
         end
+
+        def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
         def ended?(pid)
           !Process.wait(pid, Process::WNOHANG).nil?
@@ -112,14 +130,45 @@ module InstantRecord
         end
 
         def keys
-          Thread.new do
-            while (line = @input.gets)
+          @keys_thread = Thread.new do
+            while (line = next_key_line)
               next unless line.strip == "o"
 
               reply = self.class.switch(@root, offline: !@offline)
               @offline = reply["offline"] if reply
               @out.puts "[native] #{reply ? (@offline ? "Offline: the app has no network." : "Online.") : "The engine is not ready."}"
             end
+          rescue IOError, SystemCallError
+            nil
+          end
+        end
+
+        def next_key_line
+          return nil if @stopping
+
+          if @input.is_a?(IO)
+            until @stopping
+              return nil if @input.closed?
+              begin
+                break if IO.select([@input], nil, nil, 0.1)
+              rescue Errno::EINTR
+                next
+              end
+            end
+            return nil if @stopping
+          end
+          @input.gets
+        end
+
+        def stop_keys
+          thread = @keys_thread
+          @keys_thread = nil
+          return unless thread
+          return if thread.equal?(Thread.current)
+
+          unless thread.join(0.25)
+            thread.kill
+            thread.join(0.5)
           end
         end
 

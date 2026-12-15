@@ -104,7 +104,7 @@ struct MoreElementView: View {
         case "skeleton": VStack(alignment: .leading) { ForEach(0..<Self.skeletonLines(node.prop("lines")), id: \.self) { _ in Text("Loading this line of text") } }.redacted(reason: .placeholder)
         case "signature": Signature(put: put).frame(height: side("height") ?? 160)
         case "copy":
-            Button { Task { _ = try? await host.capabilities?.call("clipboard.write", ["text": node.prop("value")]) } } label: { Label(node.text, systemImage: "doc.on.doc") }
+            Button { host.performClipboardWrite(node.prop("value")) } label: { Label(node.text, systemImage: "doc.on.doc") }
         case "glass": glass
         case "edit":
             #if os(iOS)

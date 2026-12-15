@@ -1054,4 +1054,39 @@ final class DevelopmentTests: XCTestCase {
         deinitFindRelease.signal()
         XCTAssertEqual(deinitFindReturned.wait(timeout: .now() + 3), .success, "blocked find(server) closure must finish cleanly")
     }
+
+    func testHeardRedrawDoesNotRetainAppHostAcrossDispatchHopsOrAckTimer() {
+        // 1. Releasing AppHost while heard(.redraw(_))'s outer main-queue hop is queued must not retain AppHost.
+        let outerEngine = engine()
+        weak var weakOuterHost: AppHost?
+        do {
+            let transient = host(outerEngine)
+            weakOuterHost = transient
+            outerEngine.heard(.redraw(4))
+        }
+        XCTAssertNil(weakOuterHost, "heard(_:) outer main-queue hop must not retain AppHost")
+
+        // 2. Releasing AppHost while the delayed 1/30s redraw ack timer is armed must not retain AppHost
+        //    and must not send a late /drawn acknowledgement after deallocation.
+        let ackEngine = engine()
+        weak var weakAckHost: AppHost?
+        do {
+            let transient = host(ackEngine)
+            weakAckHost = transient
+            let redrawn = expectation(description: "redraw reached inner main-queue completion")
+            transient.redrawn = { redrawn.fulfill() }
+            ackEngine.heard(.redraw(5))
+            wait(for: [redrawn], timeout: 2)
+            transient.thread.wait()
+            XCTAssertEqual(sent("/drawn"), 0, "redraw ack timer should still be pending when AppHost is released")
+        }
+        XCTAssertNil(weakAckHost, "heard(_:) redraw ack timer must not retain AppHost")
+
+        let timerElapsed = expectation(description: "delayed redraw ack timer window elapsed")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            timerElapsed.fulfill()
+        }
+        wait(for: [timerElapsed], timeout: 2)
+        XCTAssertEqual(sent("/drawn"), 0, "deallocated AppHost must not send a late /drawn acknowledgement")
+    }
 }

@@ -350,18 +350,13 @@ public final class HybridHost: ObservableObject {
     ) async -> (config: HybridConfig, body: Data)? {
         guard !Task.isCancelled else { return nil }
         let waiter = AppHost.OneShotWaiter<UncheckedTransfer<(config: HybridConfig, body: Data)?>>()
-        let detached = Task.detached {
+        // `fetchRaw()` calls synchronous blocking `Transport.exchange`, so keep
+        // it off Swift's cooperative thread pool.
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard !waiter.isCancelled else { return }
             waiter.resolve(UncheckedTransfer(value: storeBox.value.fetchRaw()))
         }
-        let result = await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                waiter.attach(continuation)
-            }
-        } onCancel: {
-            detached.cancel()
-            waiter.resolve(UncheckedTransfer(value: nil), cancelling: true)
-        }
-        return result.value
+        return await waiter.wait(cancellingWith: UncheckedTransfer(value: nil)).value
     }
 
     #if DEBUG

@@ -3431,15 +3431,16 @@ final class AppHostTests: XCTestCase {
             clock: localClock,
             reachability: localNetwork
         )
-        var resumeCapability: (([String: Any]) -> Void)?
+        var resumeCapability: (([String: String]) -> Void)?
         var capabilityEntered: CheckedContinuation<Void, Never>?
         let capabilities = Capabilities(standard: false)
         capabilities.add("prompt.pick") { _ in
-            await withCheckedContinuation { continuation in
+            let picked: [String: String] = await withCheckedContinuation { continuation in
                 resumeCapability = { continuation.resume(returning: $0) }
                 capabilityEntered?.resume()
                 capabilityEntered = nil
             }
+            return picked
         }
         host.capabilities = capabilities
         host.start()
@@ -5127,5 +5128,126 @@ final class AppHostTests: XCTestCase {
         let postStopTask = host.performNativeTask("native:echo", args: ["word": "post-stop"], on: mailbox)
         await postStopTask.value
         XCTAssertEqual(host.activeNativeTaskCount, 0)
+    }
+
+    func testInitSanitizesInvalidLeaveWithinAndPreservesValidValues() {
+        for invalid in [TimeInterval.nan, -.infinity, .infinity, -0.01, -5] {
+            let candidate = AppHost(
+                engine: FakeEngine(),
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/leave-invalid.sqlite3", endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                leaveWithin: invalid,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            XCTAssertEqual(candidate.leaveWithin, 1, "expected leaveWithin \(invalid) to fall back to 1")
+        }
+
+        for valid in [0.0, 0.25, 3.5] {
+            let candidate = AppHost(
+                engine: FakeEngine(),
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/leave-valid.sqlite3", endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                leaveWithin: valid,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            XCTAssertEqual(candidate.leaveWithin, valid, "expected valid leaveWithin \(valid) to be preserved")
+        }
+    }
+
+    @MainActor
+    func testPerformClipboardWriteTracksTaskReleasesHostCancelsOnDeinitAndSurvivesAskerChanged() async {
+        // 1. Writes text through capabilities, prunes completed task, and survives same-store askerChanged().
+        let copiedLock = NSLock()
+        var copiedTexts: [String] = []
+        let gate = NativeCapabilityGate()
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("clipboard.write") { args in
+            let text = args["text"] ?? ""
+            copiedLock.withLock { copiedTexts.append(text) }
+            if text == "wait-asker" {
+                return try await gate.awaitResult(throwOnCancel: true)
+            }
+            return [:]
+        }
+
+        let host = AppHost(
+            engine: FakeEngine(),
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/clipboard-write.sqlite3", endpoint: self.support) },
+            follows: false,
+            syncs: false,
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+
+        let quickTask = host.performClipboardWrite("hello")
+        await quickTask.value
+        XCTAssertEqual(copiedLock.withLock { copiedTexts }, ["hello"])
+        XCTAssertEqual(host.activeNativeTaskCount, 0, "completed clipboard write task must be removed from nativeTasks")
+
+        let askerTask = host.performClipboardWrite("wait-asker")
+        await gate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        host.askerChanged()
+        host.settle()
+        XCTAssertFalse(gate.onCancelFired, "same-store askerChanged() must not cancel in-flight clipboard write")
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        gate.release([:])
+        await askerTask.value
+        XCTAssertFalse(gate.sawTaskCancelled)
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        // 2. Nil capabilities exits cleanly without leaving stale entries in nativeTasks.
+        host.capabilities = nil
+        let nilCapTask = host.performClipboardWrite("ignored")
+        await nilCapTask.value
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        // 3. AppHost.deinit releases promptly and cancels a suspended clipboard.write capability.
+        let deinitGate = NativeCapabilityGate()
+        let deinitCapabilities = Capabilities(standard: false)
+        deinitCapabilities.add("clipboard.write") { _ in
+            try await deinitGate.awaitResult(throwOnCancel: true)
+        }
+
+        weak var weakHost: AppHost?
+        let deinitTask: Task<Void, Never>
+        do {
+            let transient = AppHost(
+                engine: FakeEngine(),
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/clipboard-deinit.sqlite3", endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = transient
+            transient.capabilities = deinitCapabilities
+            deinitTask = transient.performClipboardWrite("secret")
+            await deinitGate.waitUntilEntered()
+            XCTAssertEqual(transient.activeNativeTaskCount, 1)
+        }
+
+        XCTAssertNil(weakHost, "suspended clipboard.write task must not retain AppHost")
+        await deinitGate.waitUntilCancelled()
+        await deinitTask.value
+        XCTAssertTrue(deinitGate.onCancelFired, "AppHost.deinit must cancel in-flight clipboard.write task")
+        XCTAssertTrue(deinitGate.sawTaskCancelled, "in-flight clipboard.write capability must observe Task.isCancelled on AppHost.deinit")
     }
 }

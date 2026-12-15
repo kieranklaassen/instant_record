@@ -128,7 +128,11 @@ public final class HybridSite {
     private(set) var accountGeneration: UInt64 = 0
     private var localGeneration: UInt64 = 0
     private var openingRelease: OpeningRelease?
-    var seeingTask: Task<Void, Never>?
+    private var storedSeeing: (token: UUID, task: Task<Void, Never>)?
+    var seeingTask: Task<Void, Never>? {
+        get { storedSeeing?.task }
+        set { storedSeeing = newValue.map { (UUID(), $0) } }
+    }
     var opening: Releases? {
         didSet {
             if opening !== oldValue { openingRelease = nil }
@@ -231,11 +235,18 @@ public final class HybridSite {
             return
         }
         opening = nil
-        let previous = seeingTask
-        seeingTask = Task {
+        let previous = storedSeeing?.task
+        let token = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer {
+                if self?.storedSeeing?.token == token {
+                    self?.storedSeeing = nil
+                }
+            }
             await previous?.value
             await releases.wasSeen()
         }
+        storedSeeing = (token, task)
     }
 
     /// The app's own library is as new as the release: send what waits in

@@ -3629,6 +3629,130 @@ final class FileStoreTests: XCTestCase {
         }
     }
 
+    func testTouchIntervalSanitizesInvalidValuesAndPreservesZeroAndPositiveFiniteValues() async throws {
+        let invalidIntervals: [(String, TimeInterval)] = [
+            ("negative", -1),
+            ("small-negative", -0.001),
+            ("nan", .nan),
+            ("pos-inf", .infinity),
+            ("neg-inf", -.infinity),
+        ]
+
+        for (label, interval) in invalidIntervals {
+            let clock = TestClock(1_700_000_000)
+            let store = try makeStore(name: "touch-\(label)", touchInterval: interval, clock: clock)
+            let initial = clock.now()
+            try await store.attach(type: "Clip", id: "one", data: Data("hello".utf8))
+
+            clock.advance(by: FileStore.defaultTouchInterval / 2)
+            _ = await store.fileURL(forType: "Clip", id: "one")
+            let midStat = await store.stat(type: "Clip", id: "one")
+            XCTAssertEqual(midStat?.usedAt, initial, "\(label) should fall back to defaultTouchInterval and not touch early")
+
+            clock.advance(by: FileStore.defaultTouchInterval / 2 + 1)
+            let afterDefault = clock.now()
+            _ = await store.fileURL(forType: "Clip", id: "one")
+            let lateStat = await store.stat(type: "Clip", id: "one")
+            XCTAssertEqual(lateStat?.usedAt, afterDefault, "\(label) should fall back to defaultTouchInterval and touch after 60s")
+        }
+
+        // Zero is preserved: any forward clock advance touches usedAt.
+        do {
+            let clock = TestClock(1_700_000_000)
+            let store = try makeStore(name: "touch-zero", touchInterval: 0, clock: clock)
+            try await store.attach(type: "Clip", id: "zero", data: Data("hello".utf8))
+
+            clock.advance(by: 0.5)
+            let expected = clock.now()
+            _ = await store.fileURL(forType: "Clip", id: "zero")
+            let stat = await store.stat(type: "Clip", id: "zero")
+            XCTAssertEqual(stat?.usedAt, expected)
+        }
+
+        // Positive finite interval is preserved.
+        do {
+            let clock = TestClock(1_700_000_000)
+            let store = try makeStore(name: "touch-positive", touchInterval: 10, clock: clock)
+            let initial = clock.now()
+            try await store.attach(type: "Clip", id: "pos", data: Data("hello".utf8))
+
+            clock.advance(by: 5)
+            _ = await store.fileURL(forType: "Clip", id: "pos")
+            let earlyStat = await store.stat(type: "Clip", id: "pos")
+            XCTAssertEqual(earlyStat?.usedAt, initial)
+
+            clock.advance(by: 6)
+            let expected = clock.now()
+            _ = await store.fileURL(forType: "Clip", id: "pos")
+            let lateStat = await store.stat(type: "Clip", id: "pos")
+            XCTAssertEqual(lateStat?.usedAt, expected)
+        }
+    }
+
+    func testUploadStopsCleanlyWhenLocalContentIsTruncated() async throws {
+        // Case 1: Content truncated shorter than the first chunk before upload starts.
+        do {
+            let server = FakeFilesServer(records: ["Clip/short-first"])
+            let store = try makeStore(server: server, chunkSize: 8, name: "short-first")
+            let attached = try await store.attach(
+                type: "Clip",
+                id: "short-first",
+                data: Data("0123456789abcdef".utf8)
+            )
+            try Data("01234".utf8).write(to: attached.localURL, options: .atomic)
+
+            do {
+                _ = try await store.readSlice(from: attached.localURL, offset: 0, length: 8)
+                XCTFail("Expected unexpectedPieceSize for truncated local content")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .unexpectedPieceSize(expected: 8, actual: 5))
+            }
+
+            let result = await store.sync()
+            XCTAssertEqual(result, FileSyncResult(sent: 0, waiting: 1))
+            XCTAssertTrue(server.asked("PUT").isEmpty, "Must not send truncated chunk PUT to server")
+            XCTAssertNil(server.fileData(for: "Clip/short-first"))
+        }
+
+        // Case 2: Content truncated mid-upload so the next chunk offset is past EOF (0 bytes available).
+        do {
+            let server = FakeFilesServer(records: ["Clip/short-mid"])
+            let client = AfterReplyClient(server: server)
+            let store = try FileStore(
+                directory: root,
+                endpoint: "http://rails.test/instant_record",
+                name: "short-mid",
+                chunkSize: 8,
+                client: client,
+                touchInterval: 0
+            )
+            let attached = try await store.attach(
+                type: "Clip",
+                id: "short-mid",
+                data: Data("0123456789abcdef".utf8)
+            )
+            let contentURL = attached.localURL
+            let truncated = LockedFlag()
+            client.onReply = { request in
+                if request.httpMethod == "PUT", truncated.testAndSet() {
+                    try Data("0123".utf8).write(to: contentURL, options: .atomic)
+                }
+            }
+
+            let result = await store.sync()
+            XCTAssertEqual(result, FileSyncResult(sent: 0, waiting: 1))
+            XCTAssertEqual(server.asked("PUT").count, 1, "Must stop immediately after short read instead of spinning with empty PUTs")
+            XCTAssertNil(server.fileData(for: "Clip/short-mid"))
+
+            do {
+                _ = try await store.readSlice(from: contentURL, offset: 8, length: 8)
+                XCTFail("Expected unexpectedPieceSize when offset is past EOF")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .unexpectedPieceSize(expected: 8, actual: 0))
+            }
+        }
+    }
+
     private func hasPendingUploadState(in store: FileStore) async -> Bool {
         let syncActive = await store.activeSync != nil
         let uploadActive = await store.activeUpload != nil

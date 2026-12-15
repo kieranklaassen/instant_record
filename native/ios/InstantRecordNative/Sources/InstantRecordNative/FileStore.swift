@@ -103,7 +103,7 @@ public actor FileStore {
         self.budget = budget
         self.autoSync = autoSync
         self.client = client ?? TransportFileHTTPClient(transport: transport)
-        self.touchInterval = touchInterval
+        self.touchInterval = touchInterval.isFinite && touchInterval >= 0 ? touchInterval : Self.defaultTouchInterval
         self.now = now
     }
 

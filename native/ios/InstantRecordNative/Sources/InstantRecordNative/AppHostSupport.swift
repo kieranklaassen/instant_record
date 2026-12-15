@@ -109,7 +109,8 @@ extension AppHost {
 
     // Files were saved, or the developer turned the network off or on.
     func heard(_ news: DevelopmentEngine.News) {
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
             switch news {
             case .offline(let on):
                 // The engine's answer to a boot may have said so already.
@@ -124,14 +125,18 @@ extension AppHost {
                 // What a tap or a pass met with may be what was just put right.
                 self.dismissError()
                 self.pageTrouble = nil
-                self.thread.run {
+                self.thread.run { [weak self] in
+                    guard let self else { return }
                     self.draw()
                     self.widgetsChanged()
                     // What was drawn is published on the main queue by now,
                     // and is on the screen a frame or two later.
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
                         if self.screenTrouble == nil { self.redrawn?() }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 30) { (self.engine as? DevelopmentEngine)?.drew(number) }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 30) { [weak self] in
+                            (self?.engine as? DevelopmentEngine)?.drew(number)
+                        }
                     }
                 }
                 // Other models may sync now.
