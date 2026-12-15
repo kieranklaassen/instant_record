@@ -39,10 +39,6 @@ extension DatabaseLender {
         }
     }
 
-    static func validRead(first: Int, count: Int) -> Bool {
-        (1...Int(UInt32.max)).contains(first) && (1...256).contains(count) && first <= Int(UInt32.max) - count + 1
-    }
-
     /// False when it is nothing of the lender's.
     func answer(_ url: URL, body: Data, from client: ClientHandle?, wanted: @escaping @Sendable () -> Bool, _ reply: @escaping Reply) -> Bool {
         guard let route = Self.route(for: url) else { return false }
