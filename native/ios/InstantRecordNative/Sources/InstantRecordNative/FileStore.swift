@@ -109,9 +109,18 @@ public actor FileStore {
 
     deinit {
         activeSync?.task.cancel()
+        if let activeSync, !activeSync.waiters.isEmpty {
+            let result = FileSyncResult(sent: activeSync.sent, waiting: 0)
+            for continuation in activeSync.waiters.values {
+                continuation.resume(returning: result)
+            }
+        }
         activeUpload?.task.cancel()
         for active in downloads.values {
             active.task.cancel()
+            for waiter in active.waiters.values {
+                waiter.continuation.resume(throwing: CancellationError())
+            }
         }
     }
 
