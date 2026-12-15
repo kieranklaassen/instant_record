@@ -327,7 +327,17 @@ extension FileStore {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         try handle.seek(toOffset: UInt64(offset))
-        return try handle.read(upToCount: length) ?? Data()
+        var piece = try handle.read(upToCount: length) ?? Data()
+        while piece.count < length {
+            guard let chunk = try handle.read(upToCount: length - piece.count), !chunk.isEmpty else {
+                break
+            }
+            piece.append(chunk)
+        }
+        guard piece.count == length else {
+            throw FileStoreError.unexpectedPieceSize(expected: length, actual: piece.count)
+        }
+        return piece
     }
 
     // MARK: - Encoding & Validation
