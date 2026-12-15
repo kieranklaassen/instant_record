@@ -137,6 +137,22 @@ final class DemosUITests: SimulatorTests {
         eventually("it still looks for older ones") { !self.row("more").exists }
     }
 
+    /// Someone who has read further up and then sends a message is taken down
+    /// to it. #random, which no other test reads, so its pages stay as seeded.
+    func testAMessageSentFromFurtherUpIsBroughtIntoView() {
+        launch("chat", titled: "Chat")
+        XCTAssertTrue(text("#random").waitForExistence(timeout: 20))
+        text("#random").tap()
+        let newest = text(containing: "Randomness, but on a grid.")
+        XCTAssertTrue(newest.waitForExistence(timeout: 10), "it did not open at its newest message")
+        for _ in 0..<4 where newest.exists && newest.isHittable { app.swipeDown() }
+        XCTAssertFalse(newest.exists && newest.isHittable, "the newest message is still on screen")
+
+        write("Level, but on a grid", in: "body", then: "Send")
+        let mine = text("Level, but on a grid")
+        eventually("what was sent is not on screen") { mine.exists && mine.isHittable }
+    }
+
     /// The page above #history's newest fifty is all replies, which show in
     /// no list: the spinner stays in view, and asks for the page after it.
     func testAPageOfRepliesAloneIsFollowedByTheNextPage() {
@@ -271,7 +287,10 @@ final class DemosUITests: SimulatorTests {
         for (demo, title, control) in [("todo", "Todo", "Add"), ("chat", "Chat", "#general"), ("assistant", "Assistant", "New chat"), ("auth", "Auth", "Ada, admin")] {
             visit(demo, titled: title)
             let element = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", control)).firstMatch
-            XCTAssertTrue(element.waitForExistence(timeout: 20), "\(title): \(control)")
+            // A control below the screen is not made until it is scrolled to:
+            // at this size Auth's "Ada, admin" is three screens down.
+            if !element.waitForExistence(timeout: 20) { reveal(element) }
+            XCTAssertTrue(element.exists, "\(title): \(control)")
             reveal(element)
             ask("shot \(demo)-largest")
             back()
