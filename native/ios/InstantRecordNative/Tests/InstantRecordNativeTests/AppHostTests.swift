@@ -3431,15 +3431,16 @@ final class AppHostTests: XCTestCase {
             clock: localClock,
             reachability: localNetwork
         )
-        var resumeCapability: (([String: Any]) -> Void)?
+        var resumeCapability: (([String: String]) -> Void)?
         var capabilityEntered: CheckedContinuation<Void, Never>?
         let capabilities = Capabilities(standard: false)
         capabilities.add("prompt.pick") { _ in
-            await withCheckedContinuation { continuation in
+            let picked: [String: String] = await withCheckedContinuation { continuation in
                 resumeCapability = { continuation.resume(returning: $0) }
                 capabilityEntered?.resume()
                 capabilityEntered = nil
             }
+            return picked
         }
         host.capabilities = capabilities
         host.start()

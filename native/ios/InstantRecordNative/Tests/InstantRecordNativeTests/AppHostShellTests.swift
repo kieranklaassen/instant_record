@@ -53,6 +53,7 @@ final class AppHostShellTests: XCTestCase {
 
     // An async test holds the main queue, where the host puts its notices,
     // until it waits.
+    @MainActor
     private func mainQueue() async {
         await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
     }
