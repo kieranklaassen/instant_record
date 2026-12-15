@@ -221,7 +221,14 @@ extension AppHost {
                 }
             }
             guard self.syncsWithServer, let leaving, self.pending() > 0 else { return change() }
-            self.run(leaving) { _ in change() }
+            self.run(leaving) { [weak self] _ in
+                guard let self else { return }
+                guard Thread.current === self.thread else {
+                    self.cancelLeaveTimeout(for: generation)
+                    return
+                }
+                change()
+            }
             guard !switched.withLock({ $0 }) else { return }
             let timeout = DispatchWorkItem { [weak self] in
                 guard let self, self.isCurrentReplaceGeneration(generation) else { return }

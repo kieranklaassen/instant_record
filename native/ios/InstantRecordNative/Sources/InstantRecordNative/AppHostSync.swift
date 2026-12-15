@@ -61,7 +61,7 @@ extension AppHost {
         let pagingToken = currentPagingToken()
         passing += refreshing
         refreshing = []
-        thread.run {
+        let enqueued = thread.run {
             let syncEpoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
                 return self.ended(Outcome(ok: true, error: message), pagingToken: pagingToken, syncEpoch: syncEpoch)
@@ -89,6 +89,9 @@ extension AppHost {
                 }
             }
         }
+        if !enqueued {
+            ended(Outcome(stale: true), pagingToken: pagingToken, syncEpoch: currentSyncEpoch())
+        }
     }
 
     /// One sync pass for `store`: ask the app what it will want, fetch that
@@ -96,7 +99,8 @@ extension AppHost {
     /// When a brand-new database needs a bootstrap and carries a schema
     /// fingerprint, try hydrating from a prebuilt SQLite shell via `ir_open`
     /// first, falling back seamlessly to `/bootstrap` on any miss or error.
-    /// `then` runs on this thread when the pass has ended.
+    /// `then` runs on this thread when the pass has ended, or on `network` with
+    /// a stale outcome if the engine thread stopped before the reply returned.
     func run(_ store: Store, allowShell: Bool = true, syncEpoch: UInt64? = nil, then: @escaping @Sendable (Outcome) -> Void) {
         let syncEpoch = syncEpoch ?? currentSyncEpoch()
         guard isCurrentSync(store: store, epoch: syncEpoch) else {
@@ -152,7 +156,7 @@ extension AppHost {
             }
             let fetchedReplies = replies
             let fetchedOutcome = outcome
-            self.thread.run {
+            let enqueued = self.thread.run {
                 // The database may have been changed for another while the
                 // answers were fetched. They are not this one's.
                 guard self.isCurrentSync(store: store, epoch: syncEpoch) else {
@@ -174,6 +178,9 @@ extension AppHost {
                 outcome.outdated = (self.unanswered && !outcome.offline) || reset
                 outcome.ok = synced != nil && !outcome.offline && outcome.error == nil
                 then(outcome)
+            }
+            if !enqueued {
+                then(Outcome(stale: true))
             }
         }
     }

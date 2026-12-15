@@ -21,37 +21,42 @@ extension AppHost {
             }
             self.run(store, allowShell: false, syncEpoch: syncEpoch, then: then)
         }
+        let fallbackToBootstrap: @Sendable () -> Void = {
+            if !self.thread.run(bootstrap) {
+                then(Outcome(stale: true))
+            }
+        }
         network.async {
             // Whose shell it is follows from the account's headers.
             guard HTTPHeader.isAddress(grantAddress) else {
-                self.thread.run(bootstrap)
+                fallbackToBootstrap()
                 return
             }
             let grantAnswer = Self.withHeaders(grantRequest, store.headers).map(self.exchange) ?? Transport.offline
             let grantReply = Reply(grantAnswer)
             if grantReply.status == 0 {
-                self.thread.run {
+                let enqueued = self.thread.run {
                     guard self.isCurrentSync(store: store, epoch: syncEpoch) else {
                         return then(Outcome(stale: true))
                     }
                     then(Outcome(offline: true))
                 }
+                if !enqueued { then(Outcome(stale: true)) }
                 return
             }
             guard grantReply.status == 200,
                   let grant = Self.object(grantReply.body),
                   let filePath = grant["path"] as? String,
-                  filePath.hasPrefix("/shell/file"),
+                  Self.isValidShellGrantPath(filePath, endpoint: store.endpoint),
                   let cursor = grant["cursor"] as? Int,
                   cursor >= 0,
-                  HTTPHeader.isAddress(store.endpoint + filePath),
                   let downloadAddress = store.headers.isEmpty ? store.endpoint + filePath : Self.withHeaders(store.endpoint + filePath + "\n", store.headers),
                   let fetched = self.download(downloadAddress),
                   fetched.status == 200,
                   fetched.data.count >= Self.sqliteHeader.count,
                   fetched.data.prefix(Self.sqliteHeader.count) == Self.sqliteHeader
             else {
-                self.thread.run(bootstrap)
+                fallbackToBootstrap()
                 return
             }
             let expectedIdentity = grant["identity"] as? String ?? ""
@@ -62,10 +67,10 @@ extension AppHost {
                 try fetched.data.write(to: stagedURL, options: .atomic)
             } catch {
                 Self.removeSQLiteFiles(atPath: staged)
-                self.thread.run(bootstrap)
+                fallbackToBootstrap()
                 return
             }
-            self.thread.run {
+            let enqueued = self.thread.run {
                 let giveUp = {
                     Self.removeSQLiteFiles(atPath: staged)
                     bootstrap()
@@ -108,7 +113,37 @@ extension AppHost {
                     self.enterUnavailable(message, retainingStagedShell: staged, then: then)
                 }
             }
+            if !enqueued {
+                Self.removeSQLiteFiles(atPath: staged)
+                then(Outcome(stale: true))
+            }
         }
+    }
+
+    private static func isValidShellGrantPath(_ filePath: String, endpoint: String) -> Bool {
+        guard !filePath.contains("#"),
+              HTTPHeader.isAddress(filePath)
+        else { return false }
+
+        let pathPart = filePath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0]
+        guard pathPart == "/shell/file" || pathPart.hasPrefix("/shell/file/") else { return false }
+        guard !pathPart.contains("\\"),
+              !pathPart.split(separator: "/", omittingEmptySubsequences: false).contains("..")
+        else { return false }
+        guard let decodedPath = String(pathPart).removingPercentEncoding,
+              !decodedPath.contains("\\"),
+              !decodedPath.split(separator: "/", omittingEmptySubsequences: false).contains("..")
+        else { return false }
+
+        let address = endpoint + filePath
+        guard HTTPHeader.isAddress(address),
+              let endpointURL = URL(string: endpoint),
+              let downloadURL = URL(string: address),
+              downloadURL.fragment == nil,
+              Origin.matches(downloadURL, endpointURL)
+        else { return false }
+
+        return true
     }
 
     private func promoteShell(staged: String, to target: String) -> ShellPromotion {

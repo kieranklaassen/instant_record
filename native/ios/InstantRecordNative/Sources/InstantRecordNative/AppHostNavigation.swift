@@ -52,7 +52,7 @@ extension AppHost {
                 self.report(message)
                 return
             }
-            self.act("open", args, [:], on: route)
+            guard self.act("open", args, [:], on: route) else { return }
             // Opening may write, as marking a message read does.
             DispatchQueue.main.async {
                 guard self.isCurrentSyncEpoch(epoch) else { return }
