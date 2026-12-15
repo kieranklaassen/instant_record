@@ -111,7 +111,12 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
 
     deinit { replaceListener() }
 
-    func replaceListener(_ make: ((UInt64) -> Task<Void, Never>)? = nil) {
+    var currentListener: Task<Void, Never>? {
+        lock.withLock { listener }
+    }
+
+    @discardableResult
+    func replaceListener(_ make: ((UInt64) -> Task<Void, Never>)? = nil) -> Task<Void, Never>? {
         let previous: Task<Void, Never>? = lock.withLock {
             listenGeneration &+= 1
             let old = listener
@@ -119,6 +124,7 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
             return old
         }
         previous?.cancel()
+        return previous
     }
 
     var link: Link? {

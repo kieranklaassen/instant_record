@@ -1,9 +1,55 @@
+import os
 import SwiftUI
 #if os(iOS)
 import UIKit
 #endif
 import XCTest
 @testable import InstantRecordNative
+
+@MainActor
+private final class ManualGestureScheduler {
+    final class Entry: @unchecked Sendable {
+        let delay: TimeInterval
+        let action: @MainActor @Sendable () -> Void
+        private let cancelledLock = OSAllocatedUnfairLock(initialState: false)
+
+        var cancelled: Bool {
+            cancelledLock.withLock { $0 }
+        }
+
+        init(delay: TimeInterval, action: @escaping @MainActor @Sendable () -> Void) {
+            self.delay = delay
+            self.action = action
+        }
+
+        func cancel() {
+            cancelledLock.withLock { $0 = true }
+        }
+    }
+
+    private(set) var entries: [Entry] = []
+
+    func schedule(_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> @Sendable () -> Void {
+        let entry = Entry(delay: delay, action: action)
+        entries.append(entry)
+        return { entry.cancel() }
+    }
+}
+
+@MainActor
+private final class ManualAfterwardsQueue {
+    private(set) var pending: [() -> Void] = []
+
+    func enqueue(_ callback: @escaping () -> Void) {
+        pending.append(callback)
+    }
+
+    func flushNext() {
+        guard !pending.isEmpty else { return }
+        let next = pending.removeFirst()
+        next()
+    }
+}
 
 final class GestureTests: XCTestCase {
     private func touch(_ kind: String, _ props: [String: String] = [:], action: String = "archive_mail", label: String = "") -> Node {
@@ -473,4 +519,267 @@ final class GestureTests: XCTestCase {
         XCTAssertEqual(box.appearCount, 1)
     }
     #endif
+
+    @MainActor
+    func testDraggedControllerCancelsFallbackOnReplacementRestDisappearDeinitAndLateAfterwards() {
+        let scheduler = ManualGestureScheduler()
+        let afterwards = ManualAfterwardsQueue()
+        let controller = Dragged.Controller(schedule: scheduler.schedule)
+
+        // 1. Normal swipe leave schedules fallback after `afterwards` and rests when it fires.
+        let first = controller.beginLeave()
+        controller.setLeaving(to: CGSize(width: 700, height: 0))
+        XCTAssertTrue(controller.leaving)
+        XCTAssertFalse(controller.told)
+        controller.completeLeave(first, after: afterwards.enqueue, reducedMotion: true)
+        XCTAssertTrue(controller.told)
+        XCTAssertEqual(afterwards.pending.count, 1)
+        XCTAssertTrue(scheduler.entries.isEmpty, "timer must not be scheduled until afterwards runs")
+
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 1)
+        XCTAssertEqual(scheduler.entries[0].delay, Dragged.Controller.fallbackDelay)
+        XCTAssertFalse(scheduler.entries[0].cancelled)
+
+        scheduler.entries[0].action()
+        XCTAssertFalse(controller.leaving)
+        XCTAssertEqual(controller.way, .zero)
+
+        // 2. A second swipe cancels an active fallback timer and ignores its stale callback.
+        let second = controller.beginLeave()
+        controller.setLeaving(to: CGSize(width: -700, height: 0))
+        controller.completeLeave(second, after: afterwards.enqueue, reducedMotion: false)
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 2)
+        XCTAssertFalse(scheduler.entries[1].cancelled)
+
+        let third = controller.beginLeave()
+        controller.setLeaving(to: CGSize(width: 700, height: 0))
+        XCTAssertTrue(scheduler.entries[1].cancelled, "new swipe must cancel previous fallback timer")
+        scheduler.entries[1].action()
+        XCTAssertTrue(controller.leaving, "stale fallback callback must not rest the newer swipe")
+
+        // 3. Starting a new swipe while `afterwards` is still pending suppresses the late `afterwards`.
+        controller.completeLeave(third, after: afterwards.enqueue, reducedMotion: true)
+        XCTAssertEqual(afterwards.pending.count, 1)
+        let fourth = controller.beginLeave()
+        controller.setLeaving(to: CGSize(width: 0, height: -700))
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 2, "superseded afterwards must not schedule a fallback timer")
+
+        // 4. Duplicate `afterwards` callback for the same ticket schedules at most one timer.
+        var duplicateAfterwards: (() -> Void)?
+        controller.completeLeave(fourth, after: { callback in duplicateAfterwards = callback }, reducedMotion: true)
+        duplicateAfterwards?()
+        duplicateAfterwards?()
+        XCTAssertEqual(scheduler.entries.count, 3)
+
+        // 5. rest() cancels active timer and suppresses pending afterwards.
+        controller.rest(reducedMotion: true)
+        XCTAssertTrue(scheduler.entries[2].cancelled, "rest() must cancel active fallback timer")
+        XCTAssertFalse(controller.leaving)
+        XCTAssertEqual(controller.way, .zero)
+
+        let fifth = controller.beginLeave()
+        controller.setLeaving(to: CGSize(width: 700, height: 0))
+        controller.completeLeave(fifth, after: afterwards.enqueue, reducedMotion: true)
+        controller.rest(reducedMotion: true)
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 3, "rest() must suppress late afterwards")
+
+        // 6. Card replacement cancels active timer and suppresses pending afterwards.
+        let sixth = controller.beginLeave()
+        controller.setLeaving(to: CGSize(width: 700, height: 0))
+        controller.completeLeave(sixth, after: afterwards.enqueue, reducedMotion: true)
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 4)
+        controller.acceptReplacement()
+        XCTAssertTrue(scheduler.entries[3].cancelled, "card replacement must cancel active fallback timer")
+        XCTAssertFalse(controller.leaving)
+
+        let seventh = controller.beginLeave()
+        controller.setLeaving(to: CGSize(width: 700, height: 0))
+        controller.completeLeave(seventh, after: afterwards.enqueue, reducedMotion: true)
+        controller.acceptReplacement()
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 4, "card replacement must suppress late afterwards")
+
+        // 7. onDisappear / cancel() cancels active timers, suppresses late afterwards, and ignores late animation completions.
+        let eighth = controller.beginLeave()
+        controller.setLeaving(to: CGSize(width: 700, height: 0))
+        controller.completeLeave(eighth, after: afterwards.enqueue, reducedMotion: true)
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 5)
+        controller.cancel()
+        XCTAssertTrue(scheduler.entries[4].cancelled, "cancel() must cancel active fallback timer")
+        XCTAssertFalse(controller.leaving)
+        scheduler.entries[4].action()
+        XCTAssertFalse(controller.leaving)
+
+        let ninth = controller.beginLeave()
+        controller.setLeaving(to: CGSize(width: 700, height: 0))
+        controller.completeLeave(ninth, after: afterwards.enqueue, reducedMotion: true)
+        controller.cancel()
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 5, "cancel() must suppress late afterwards")
+
+        let tenth = controller.beginLeave()
+        controller.setLeaving(to: CGSize(width: 700, height: 0))
+        controller.cancel()
+        controller.completeLeave(tenth, after: afterwards.enqueue, reducedMotion: true)
+        XCTAssertTrue(afterwards.pending.isEmpty, "completeLeave after cancel() must not enqueue afterwards")
+        XCTAssertEqual(scheduler.entries.count, 5)
+
+        // 8. deinit cancels active timer and prevents late afterwards from scheduling a timer.
+        var scopedActive: Dragged.Controller? = Dragged.Controller(schedule: scheduler.schedule)
+        let scopedActiveTicket = scopedActive!.beginLeave()
+        scopedActive!.setLeaving(to: CGSize(width: 700, height: 0))
+        scopedActive!.completeLeave(scopedActiveTicket, after: afterwards.enqueue, reducedMotion: true)
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 6)
+        XCTAssertFalse(scheduler.entries[5].cancelled)
+        scopedActive = nil
+        XCTAssertTrue(scheduler.entries[5].cancelled, "deinit must cancel active fallback timer")
+        scheduler.entries[5].action()
+
+        var scopedPending: Dragged.Controller? = Dragged.Controller(schedule: scheduler.schedule)
+        let scopedPendingTicket = scopedPending!.beginLeave()
+        scopedPending!.setLeaving(to: CGSize(width: 700, height: 0))
+        scopedPending!.completeLeave(scopedPendingTicket, after: afterwards.enqueue, reducedMotion: true)
+        scopedPending = nil
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 6, "late afterwards after deinit must not schedule a fallback timer")
+    }
+
+    @MainActor
+    func testDragOrderControllerCancelsFallbackOnReplacementDragSyncDisappearDeinitAndDoesNotRetainHost() {
+        let given = ["a", "b", "c"]
+        let scheduler = ManualGestureScheduler()
+        let afterwards = ManualAfterwardsQueue()
+        let controller = DragOrder.Controller(schedule: scheduler.schedule)
+
+        // 1. Normal reorder schedules fallback after `afterwards` and clears optimistic order on expiry.
+        controller.beginDrag("c", shown: given)
+        controller.updateOrder(["c", "a", "b"])
+        controller.endDrag(kept: true)
+        XCTAssertNil(controller.held)
+        XCTAssertEqual(controller.shown(given: given), ["c", "a", "b"])
+        controller.scheduleFallback(after: afterwards.enqueue, reducedMotion: true)
+        XCTAssertEqual(afterwards.pending.count, 1)
+        XCTAssertTrue(scheduler.entries.isEmpty)
+
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 1)
+        XCTAssertEqual(scheduler.entries[0].delay, DragOrder.Controller.fallbackDelay)
+        XCTAssertFalse(scheduler.entries[0].cancelled)
+
+        scheduler.entries[0].action()
+        XCTAssertTrue(controller.order.isEmpty)
+        XCTAssertEqual(controller.shown(given: given), given)
+
+        // 2. Superseding reorder cancels active timer and ignores stale callback.
+        controller.updateOrder(["b", "a", "c"])
+        controller.scheduleFallback(after: afterwards.enqueue, reducedMotion: false)
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 2)
+        XCTAssertFalse(scheduler.entries[1].cancelled)
+
+        controller.updateOrder(["b", "c", "a"])
+        controller.scheduleFallback(after: afterwards.enqueue, reducedMotion: true)
+        XCTAssertTrue(scheduler.entries[1].cancelled, "new reorder must cancel previous fallback timer")
+        scheduler.entries[1].action()
+        XCTAssertEqual(controller.shown(given: given), ["b", "c", "a"], "stale callback must not clear newer order")
+
+        // 3. Starting a new drag suppresses pending `afterwards` and cancels any active timer.
+        controller.beginDrag("b", shown: controller.shown(given: given))
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 2, "starting a drag must suppress late afterwards")
+        controller.endDrag(kept: true)
+        controller.scheduleFallback(after: afterwards.enqueue, reducedMotion: true)
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 3)
+        controller.beginDrag("a", shown: controller.shown(given: given))
+        XCTAssertTrue(scheduler.entries[2].cancelled, "starting a drag must cancel active fallback timer")
+        controller.endDrag(kept: false)
+        XCTAssertTrue(controller.order.isEmpty)
+
+        // 4. syncGiven() cancels active timer and suppresses late afterwards.
+        controller.updateOrder(["c", "a", "b"])
+        controller.scheduleFallback(after: afterwards.enqueue, reducedMotion: true)
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 4)
+        controller.syncGiven()
+        XCTAssertTrue(scheduler.entries[3].cancelled, "syncGiven() must cancel active fallback timer")
+        XCTAssertTrue(controller.order.isEmpty)
+
+        controller.updateOrder(["c", "a", "b"])
+        controller.scheduleFallback(after: afterwards.enqueue, reducedMotion: true)
+        controller.syncGiven()
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 4, "syncGiven() must suppress late afterwards")
+
+        // 5. onDisappear / cancel() cancels active timer and suppresses late afterwards.
+        controller.updateOrder(["c", "b", "a"])
+        controller.scheduleFallback(after: afterwards.enqueue, reducedMotion: true)
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 5)
+        controller.cancel()
+        XCTAssertTrue(scheduler.entries[4].cancelled, "cancel() must cancel active fallback timer")
+        XCTAssertNil(controller.held)
+        XCTAssertTrue(controller.order.isEmpty)
+        scheduler.entries[4].action()
+        XCTAssertTrue(controller.order.isEmpty)
+
+        controller.updateOrder(["c", "b", "a"])
+        controller.scheduleFallback(after: afterwards.enqueue, reducedMotion: true)
+        controller.cancel()
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 5, "cancel() must suppress late afterwards")
+
+        // 6. deinit cancels active timer and suppresses late afterwards.
+        var scopedActive: DragOrder.Controller? = DragOrder.Controller(schedule: scheduler.schedule)
+        scopedActive!.updateOrder(["b", "a", "c"])
+        scopedActive!.scheduleFallback(after: afterwards.enqueue, reducedMotion: true)
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 6)
+        XCTAssertFalse(scheduler.entries[5].cancelled)
+        scopedActive = nil
+        XCTAssertTrue(scheduler.entries[5].cancelled, "deinit must cancel active fallback timer")
+        scheduler.entries[5].action()
+
+        var scopedPending: DragOrder.Controller? = DragOrder.Controller(schedule: scheduler.schedule)
+        scopedPending!.updateOrder(["b", "a", "c"])
+        scopedPending!.scheduleFallback(after: afterwards.enqueue, reducedMotion: true)
+        scopedPending = nil
+        afterwards.flushNext()
+        XCTAssertEqual(scheduler.entries.count, 6, "late afterwards after deinit must not schedule a fallback timer")
+
+        // 7. Pending fallback timer does not retain AppHost past teardown.
+        weak var weakOrderHost: AppHost?
+        let retainedOrderController = DragOrder.Controller(schedule: scheduler.schedule)
+        do {
+            let host = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "", endpoint: "") },
+                               exchange: { _ in "200\n" }, clock: ManualClock(), reachability: ManualReachability())
+            weakOrderHost = host
+            retainedOrderController.updateOrder(["c", "a", "b"])
+            retainedOrderController.scheduleFallback(after: host.afterwards, reducedMotion: true)
+            host.settle()
+        }
+        XCTAssertEqual(scheduler.entries.count, 7)
+        XCTAssertNil(weakOrderHost, "pending DragOrder fallback timer must not retain AppHost")
+
+        weak var weakSwipeHost: AppHost?
+        let retainedSwipeController = Dragged.Controller(schedule: scheduler.schedule)
+        do {
+            let host = AppHost(engine: FakeEngine(), root: Route("mailbox"), store: { _ in AppHost.Store(database: "", endpoint: "") },
+                               exchange: { _ in "200\n" }, clock: ManualClock(), reachability: ManualReachability())
+            weakSwipeHost = host
+            let ticket = retainedSwipeController.beginLeave()
+            retainedSwipeController.setLeaving(to: CGSize(width: 700, height: 0))
+            retainedSwipeController.completeLeave(ticket, after: host.afterwards, reducedMotion: true)
+            host.settle()
+        }
+        XCTAssertEqual(scheduler.entries.count, 8)
+        XCTAssertNil(weakSwipeHost, "pending Dragged fallback timer must not retain AppHost")
+    }
 }

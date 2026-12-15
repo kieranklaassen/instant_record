@@ -3,16 +3,110 @@ import SwiftUI
 /// Follows one finger. Let go beyond a threshold, it performs: a card has
 /// left by then, and anything else springs back.
 struct Dragged: ViewModifier {
+    @MainActor
+    final class Controller: ObservableObject {
+        typealias Schedule = Reorder.Controller.Schedule
+
+        struct Ticket: Equatable {
+            let flight: Int
+            let slot: Int
+        }
+
+        static let fallbackDelay: TimeInterval = 1.5
+
+        @Published private(set) var way = CGSize.zero
+        @Published private(set) var leaving = false
+        // Which swipe it is leaving by, and whether Ruby has been told of it.
+        private(set) var flight = 0
+        private(set) var told = false
+
+        private let schedule: Schedule
+        private let active = CancellationSlot()
+        private var awaitingAfterwardsSlot: Int?
+
+        init(schedule: @escaping Schedule = Reorder.Controller.mainQueueSchedule) {
+            self.schedule = schedule
+        }
+
+        deinit {
+            active.cancel()
+        }
+
+        func move(to next: CGSize) {
+            guard !leaving else { return }
+            way = next
+        }
+
+        func rest(reducedMotion: Bool) {
+            cancelFallback()
+            flight += 1
+            told = false
+            withAnimation(reducedMotion ? nil : .spring(duration: 0.4, bounce: 0.25)) {
+                way = .zero
+                leaving = false
+            }
+        }
+
+        func acceptReplacement() {
+            cancel()
+        }
+
+        func beginLeave() -> Ticket {
+            let slot = active.begin()
+            awaitingAfterwardsSlot = nil
+            flight += 1
+            told = false
+            return Ticket(flight: flight, slot: slot)
+        }
+
+        func setLeaving(to target: CGSize) {
+            leaving = true
+            way = target
+        }
+
+        func completeLeave(
+            _ ticket: Ticket,
+            after afterwards: (@escaping () -> Void) -> Void,
+            reducedMotion: Bool
+        ) {
+            guard leaving, ticket.flight == flight, active.isCurrent(ticket.slot) else { return }
+            told = true
+            awaitingAfterwardsSlot = ticket.slot
+            afterwards { [weak self] in
+                guard let self,
+                      self.awaitingAfterwardsSlot == ticket.slot,
+                      self.active.isCurrent(ticket.slot) else { return }
+                self.awaitingAfterwardsSlot = nil
+                let stop = self.schedule(Self.fallbackDelay) { [weak self] in
+                    guard let self, self.active.finish(ifGeneration: ticket.slot) else { return }
+                    if self.leaving, ticket.flight == self.flight {
+                        self.rest(reducedMotion: reducedMotion)
+                    }
+                }
+                self.active.store(stop, for: ticket.slot)
+            }
+        }
+
+        func cancel() {
+            cancelFallback()
+            flight += 1
+            told = false
+            leaving = false
+            way = .zero
+        }
+
+        private func cancelFallback() {
+            awaitingAfterwardsSlot = nil
+            active.cancel()
+        }
+    }
+
     let node: Node
     let swipes: [Node]
     let drag: Node?
     let perform: (Node, [String: String]) -> Void
     let afterwards: (@escaping () -> Void) -> Void
-    @State private var way = CGSize.zero
-    @State private var leaving = false
-    // Which swipe it is leaving by, and whether Ruby has been told of it.
-    @State private var flight = 0
-    @State private var told = false
+    @StateObject private var controller = Controller()
     @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduced
 
@@ -31,40 +125,37 @@ struct Dragged: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .rotationEffect(.degrees(drag == nil && across && !reduced ? Double(way.width) / 22 : 0))
+            .rotationEffect(.degrees(drag == nil && across && !reduced ? Double(controller.way.width) / 22 : 0))
             // `way` is the finger's, and an offset is mirrored right to left.
-            .offset(reduced && leaving ? .zero : CGSize(width: rightToLeft ? -way.width : way.width, height: way.height))
-            .opacity(leaving ? 0 : 1)
+            .offset(reduced && controller.leaving ? .zero : CGSize(width: rightToLeft ? -controller.way.width : controller.way.width, height: controller.way.height))
+            .opacity(controller.leaving ? 0 : 1)
             .onChange(of: node) { was, now in
                 // Another card in the same place, and not a word changed on
                 // the one that leaves.
-                guard leaving, Self.another(was, now, told: told) else { return }
-                leaving = false
-                way = .zero
+                guard controller.leaving, Self.another(was, now, told: controller.told) else { return }
+                controller.acceptReplacement()
             }
+            .onDisappear { controller.cancel() }
             .modifier(Pan(across: across, down: down, highPriority: highPriority, moved: moved, ended: ended, cancelled: rest))
     }
 
     // It gives little towards an edge that it cannot leave by.
     private func moved(_ to: CGSize) {
-        guard !leaving else { return }
+        guard !controller.leaving else { return }
         func give(_ amount: Double, _ less: String, _ more: String) -> Double {
             let free = drag != nil || swipes.contains { $0.prop("edge") == (amount < 0 ? less : more) }
             return free ? amount : amount / 4
         }
-        way = CGSize(width: across ? give(to.width, rightToLeft ? "trailing" : "leading", rightToLeft ? "leading" : "trailing") : 0,
-                     height: down ? give(to.height, "top", "bottom") : 0)
+        controller.move(to: CGSize(width: across ? give(to.width, rightToLeft ? "trailing" : "leading", rightToLeft ? "leading" : "trailing") : 0,
+                                   height: down ? give(to.height, "top", "bottom") : 0))
     }
 
     private func rest() {
-        withAnimation(reduced ? nil : .spring(duration: 0.4, bounce: 0.25)) {
-            way = .zero
-            leaving = false
-        }
+        controller.rest(reducedMotion: reduced)
     }
 
     private func ended(_ at: CGSize, _ thrown: CGSize) {
-        guard !leaving else { return }
+        guard !controller.leaving else { return }
         if let swipe = Touch.swipe(swipes, way: at, thrown: thrown, rightToLeft: rightToLeft) { return leave(swipe, at) }
         if let drag, let values = Touch.drag(drag, way: at, rightToLeft: rightToLeft) { perform(drag, values) }
         rest()
@@ -73,22 +164,19 @@ struct Dragged: ViewModifier {
     private func leave(_ swipe: Node, _ at: CGSize) {
         let edge = swipe.prop("edge")
         let far = 700.0
-        flight += 1
-        told = false
-        let mine = flight
+        let target = switch edge {
+        case "leading": CGSize(width: rightToLeft ? far : -far, height: at.height)
+        case "trailing": CGSize(width: rightToLeft ? -far : far, height: at.height)
+        case "top": CGSize(width: at.width, height: -far)
+        default: CGSize(width: at.width, height: far)
+        }
+        let ticket = controller.beginLeave()
         withAnimation(reduced ? nil : .easeOut(duration: 0.25)) {
-            leaving = true
-            way = switch edge {
-            case "leading": CGSize(width: rightToLeft ? far : -far, height: at.height)
-            case "trailing": CGSize(width: rightToLeft ? -far : far, height: at.height)
-            case "top": CGSize(width: at.width, height: -far)
-            default: CGSize(width: at.width, height: far)
-            }
+            controller.setLeaving(to: target)
         } completion: {
             perform(swipe, ["edge": edge])
-            if mine == flight { told = true }
             // It is back when Ruby kept it.
-            afterwards { DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { if leaving, mine == flight { rest() } } }
+            controller.completeLeave(ticket, after: afterwards, reducedMotion: reduced)
         }
     }
 }
