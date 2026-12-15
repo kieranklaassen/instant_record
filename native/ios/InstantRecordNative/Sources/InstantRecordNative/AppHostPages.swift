@@ -107,7 +107,7 @@ extension AppHost {
                 let page = String(request.prefix { !$0.isNewline })
                 if WriteForm.shown(in: text) { self.pagesUnsettled[page] = 5 } else { self.pagesUnsettled[page] = nil }
             }
-            return (text, trouble, !reading, epoch)
+            return (text, trouble, !reading && text != nil, epoch)
         }
         #if DEBUG
         let trouble = outcome.trouble

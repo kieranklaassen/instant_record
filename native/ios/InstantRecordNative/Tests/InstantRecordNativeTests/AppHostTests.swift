@@ -3801,6 +3801,8 @@ final class AppHostTests: XCTestCase {
             }
 
             let requestHook = HookBox()
+            let requestFails = Flag()
+            requestFails.on = true
             let localClock = ManualClock()
             let localNetwork = ManualReachability()
             let devEngine = DevelopmentEngine(
@@ -3832,7 +3834,10 @@ final class AppHostTests: XCTestCase {
                     }
                     if entry == "request" {
                         requestHook.run()
-                        return reply(["ok": false, "error": "Stale page crash"])
+                        if requestFails.on {
+                            return reply(["ok": false, "error": "Stale page crash"])
+                        }
+                        return reply(["ok": true, "out": "200\n\n<p>ok</p>", "notice": "", "error": ""])
                     }
                     return reply(["ok": true, "out": "", "notice": "", "error": ""])
                 },
@@ -3860,10 +3865,23 @@ final class AppHostTests: XCTestCase {
             XCTAssertFalse(localClock.waiting, "stale page(_:of:) must not call schedule.request()")
 
             requestHook.set(nil)
-            let freshReply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=fresh")
-            XCTAssertNil(freshReply)
+            let freshFailedReply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=fresh-fail")
+            XCTAssertNil(freshFailedReply)
             XCTAssertEqual("Stale page crash", host.pageTrouble, "current-epoch page(_:of:) must update pageTrouble")
-            XCTAssertTrue(localClock.waiting, "current-epoch write page(_:of:) must call schedule.request()")
+            XCTAssertFalse(localClock.waiting, "failed write page(_:of:) must not call schedule.request()")
+
+            requestFails.on = false
+            requestHook.set { host.advanceSyncEpoch() }
+            let staleSuccessReply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=stale-ok")
+            XCTAssertEqual(200, staleSuccessReply?.status)
+            XCTAssertEqual("Stale page crash", host.pageTrouble, "stale successful page(_:of:) must not clear pageTrouble")
+            XCTAssertFalse(localClock.waiting, "stale successful write page(_:of:) must not call schedule.request()")
+
+            requestHook.set(nil)
+            let freshSuccessReply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=fresh-ok")
+            XCTAssertEqual(200, freshSuccessReply?.status)
+            XCTAssertNil(host.pageTrouble, "current-epoch successful page(_:of:) must clear pageTrouble")
+            XCTAssertTrue(localClock.waiting, "current-epoch successful write page(_:of:) must call schedule.request()")
         }
 
         // 2. take(_:of:) fences schedule.request() against stale syncEpoch.
@@ -5716,5 +5734,227 @@ final class AppHostTests: XCTestCase {
         host.settle()
         XCTAssertEqual(localEngine.error(), host.status.error)
         XCTAssertFalse(localClock.waiting, "engine-failed retryNotice must not call schedule.request()")
+    }
+
+    @MainActor
+    func testStoppedEngineThreadDuringPassAndRunDoesNotHangRefreshOrStickSchedule() async {
+        // Case 1: EngineThread is already stopped when pass() runs.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/stopped-pass.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+
+            host.thread.stop()
+            host.thread.wait()
+
+            let pull = Task { await host.refresh() }
+            defer { pull.cancel() }
+            for _ in 0..<200 where !localClock.waiting { try? await Task.sleep(nanoseconds: 5_000_000) }
+            XCTAssertTrue(localClock.waiting)
+            localClock.fire()
+
+            let returned = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { await pull.value; return true }
+                group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+                let first = await group.next() ?? false
+                if !first { pull.cancel() }
+                group.cancelAll()
+                return first
+            }
+            XCTAssertTrue(returned, "refresh() must not hang when pass() hits a stopped EngineThread")
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+
+            // SyncSchedule must not remain stuck in running == true; a new sync() must plan normally.
+            host.sync()
+            XCTAssertTrue(localClock.waiting, "SyncSchedule must not stay stuck running after pass() fails to enqueue")
+            localClock.fire()
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+        }
+
+        // Case 2: EngineThread stops while run(...) is in flight on network.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let hold = Flag()
+            let exchangeEntered = DispatchSemaphore(value: 0)
+            let releaseExchange = DispatchSemaphore(value: 0)
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/stopped-run.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in
+                    if hold.on {
+                        exchangeEntered.signal()
+                        releaseExchange.wait()
+                    }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+
+            hold.on = true
+            let pull = Task { await host.refresh() }
+            defer { pull.cancel() }
+            for _ in 0..<200 where !localClock.waiting { try? await Task.sleep(nanoseconds: 5_000_000) }
+            XCTAssertTrue(localClock.waiting)
+            localClock.fire()
+
+            XCTAssertEqual(exchangeEntered.wait(timeout: .now() + 2), .success)
+            host.thread.stop()
+            host.thread.wait()
+            hold.on = false
+            releaseExchange.signal()
+
+            let returned = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { await pull.value; return true }
+                group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+                let first = await group.next() ?? false
+                if !first { pull.cancel() }
+                group.cancelAll()
+                return first
+            }
+            XCTAssertTrue(returned, "refresh() must not hang when EngineThread stops during run()")
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+
+            host.sync()
+            XCTAssertTrue(localClock.waiting, "SyncSchedule must not stay stuck running after run() fails to enqueue")
+        }
+
+        // Case 3: EngineThread stops while replace(with:) leave flush is in flight on network;
+        // stale completion must not call engine.open off EngineThread and must cancel leaveTimeout.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let hold = Flag()
+            let flushEntered = DispatchSemaphore(value: 0)
+            let releaseFlush = DispatchSemaphore(value: 0)
+            let openedOffEngineThread = Flag()
+            let hostBox = OSAllocatedUnfairLock<AppHost?>(initialState: nil)
+            localEngine.onOpen = { _ in
+                if let host = hostBox.withLock({ $0 }), Thread.current !== host.thread {
+                    openedOffEngineThread.on = true
+                }
+                return true
+            }
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/stopped-leave-\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                follows: false,
+                leaveWithin: 30,
+                exchange: { request in
+                    if hold.on, request.contains("/mutations") {
+                        flushEntered.signal()
+                        releaseFlush.wait()
+                    }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            hostBox.withLock { $0 = host }
+            defer { hostBox.withLock { $0 = nil } }
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+
+            host.perform("archive", args: ["id": "m2"], on: mailbox)
+            await drain(host)
+            hold.on = true
+            host.replace(with: billing)
+            XCTAssertEqual(flushEntered.wait(timeout: .now() + 2), .success)
+
+            host.thread.stop()
+            host.thread.wait()
+            hold.on = false
+            releaseFlush.signal()
+            host.network.sync(flags: .barrier) {}
+
+            XCTAssertFalse(openedOffEngineThread.on, "replace(with:) must never invoke engine.open off EngineThread when run() falls back to network")
+            XCTAssertNil(host.lock.withLock { host.leaveTimeout }, "leaveTimeout must be cancelled when run() completes off EngineThread")
+        }
+    }
+
+    @MainActor
+    func testFailedPagePostAndTellOpenedSkipSyncWhileSuccessfulCallsScheduleSync() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/page-open-sync-gating.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+        XCTAssertFalse(localClock.waiting)
+
+        // Failed POST in page(_:of:) must report the error and skip schedule.request().
+        localEngine.raises = ["request"]
+        let failedPage = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=fail")
+        await drain(host)
+        XCTAssertNil(failedPage)
+        XCTAssertEqual(localEngine.error(), host.status.error)
+        XCTAssertFalse(localClock.waiting, "failed POST in page(_:of:) must not schedule a sync pass")
+
+        // Successful POST in page(_:of:) must still schedule a sync pass.
+        localEngine.raises = []
+        localEngine.pageBody = "<p>created</p>"
+        host.dismissError()
+        let succeededPage = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=ok")
+        await drain(host)
+        XCTAssertEqual(200, succeededPage?.status)
+        XCTAssertTrue(localClock.waiting, "successful POST in page(_:of:) must schedule a sync pass")
+        localClock.fire()
+        await drain(host)
+        XCTAssertFalse(localClock.waiting)
+
+        // Failed "open" action in tellOpened(_:) must report the error and skip schedule.request().
+        localEngine.raises = ["action"]
+        host.path.append(thread)
+        await drain(host)
+        XCTAssertEqual(localEngine.error(), host.status.error)
+        XCTAssertFalse(localClock.waiting, "failed open action in tellOpened(_:) must not schedule a sync pass")
+
+        // Successful "open" action in tellOpened(_:) must still schedule a sync pass.
+        host.path = []
+        await drain(host)
+        localEngine.raises = []
+        host.dismissError()
+        host.path.append(thread)
+        await drain(host)
+        XCTAssertTrue(localClock.waiting, "successful open action in tellOpened(_:) must schedule a sync pass")
     }
 }

@@ -1058,6 +1058,242 @@ final class AppHostShellTests: XCTestCase {
             XCTAssertEqual(1, replacedCalls, "current-epoch promoted shell must fire replaced?()")
         }
     }
+
+    func testStoppedEngineThreadDuringShellHydrationCleansStagedFileAndResolvesStale() throws {
+        // Case 1: EngineThread stops while shell download is in flight; staged temp file must be removed and `then` invoked with stale.
+        do {
+            let target = dbPath("support-stopped-download")
+            try writeFile(target, text: "orig-db")
+
+            let engine = SpyEngine()
+            engine.shellFingerprint = fingerprint
+            engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: [])
+
+            let downloadEntered = DispatchSemaphore(value: 0)
+            let releaseDownload = DispatchSemaphore(value: 0)
+            let completionCalled = DispatchSemaphore(value: 0)
+            let receivedOutcome = LockedBox<AppHost.Outcome?>(nil)
+            let clock = ManualClock()
+            let fp = fingerprint
+            let shellData = sqliteBytes
+
+            let host = AppHost(
+                engine: engine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: target, endpoint: "http://example.test/maya-support") },
+                follows: false,
+                exchange: { request in
+                    request.contains("/shell?fingerprint=\(fp)")
+                        ? "200\n{\"cursor\":42,\"identity\":\"id-ada\",\"path\":\"/shell/file?token=signed\"}"
+                        : "200\n"
+                },
+                download: { _ in
+                    downloadEntered.signal()
+                    releaseDownload.wait()
+                    return (200, shellData)
+                },
+                clock: clock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            host.settle()
+
+            let store = AppHost.Store(database: target, endpoint: "http://example.test/maya-support")
+            host.thread.run {
+                let epoch = host.currentSyncEpoch()
+                host.hydrateFromShell(store, fingerprint: fp, syncEpoch: epoch) { outcome in
+                    receivedOutcome.value = outcome
+                    completionCalled.signal()
+                }
+            }
+
+            XCTAssertEqual(downloadEntered.wait(timeout: .now() + 2), .success)
+            host.thread.stop()
+            host.thread.wait()
+            releaseDownload.signal()
+
+            XCTAssertEqual(
+                completionCalled.wait(timeout: .now() + 2),
+                .success,
+                "hydrateFromShell must invoke completion when EngineThread stops after download"
+            )
+            XCTAssertEqual(receivedOutcome.value?.stale, true)
+            XCTAssertEqual(shellLeftovers(), [], "staged shell temp file must be deleted when EngineThread stops before promotion")
+        }
+
+        // Case 2: EngineThread stops while shell grant returns offline (status 0) or fallback (204).
+        for grantResponse in [Transport.offline, "204\n"] {
+            let target = dbPath("support-stopped-grant-\(grantResponse.hasPrefix("0") ? "offline" : "fallback")")
+            try writeFile(target, text: "orig-db")
+
+            let engine = SpyEngine()
+            engine.shellFingerprint = fingerprint
+            engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: [])
+
+            let grantEntered = DispatchSemaphore(value: 0)
+            let releaseGrant = DispatchSemaphore(value: 0)
+            let completionCalled = DispatchSemaphore(value: 0)
+            let receivedOutcome = LockedBox<AppHost.Outcome?>(nil)
+            let clock = ManualClock()
+            let fp = fingerprint
+
+            let host = AppHost(
+                engine: engine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: target, endpoint: "http://example.test/maya-support") },
+                follows: false,
+                exchange: { _ in
+                    grantEntered.signal()
+                    releaseGrant.wait()
+                    return grantResponse
+                },
+                download: { _ in nil },
+                clock: clock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            host.settle()
+
+            let store = AppHost.Store(database: target, endpoint: "http://example.test/maya-support")
+            host.thread.run {
+                let epoch = host.currentSyncEpoch()
+                host.hydrateFromShell(store, fingerprint: fp, syncEpoch: epoch) { outcome in
+                    receivedOutcome.value = outcome
+                    completionCalled.signal()
+                }
+            }
+
+            XCTAssertEqual(grantEntered.wait(timeout: .now() + 2), .success)
+            host.thread.stop()
+            host.thread.wait()
+            releaseGrant.signal()
+
+            XCTAssertEqual(
+                completionCalled.wait(timeout: .now() + 2),
+                .success,
+                "hydrateFromShell must invoke completion when EngineThread stops during grant response \(grantResponse.debugDescription)"
+            )
+            XCTAssertEqual(receivedOutcome.value?.stale, true)
+        }
+    }
+
+    func testShellGrantRejectsMaliciousOrAmbiguousPathsAndFallsBackToBootstrap() throws {
+        let rejectedCases: [(endpoint: String, path: String)] = [
+            ("http://example.test/maya-support", "/shell/file_other"),
+            ("http://example.test/maya-support", "/shell/file_other?token=signed"),
+            ("http://example.test/maya-support", "/shell/file/../secret"),
+            ("http://example.test/maya-support", "/shell/file/.."),
+            ("http://example.test/maya-support", "/shell/file/a/../b"),
+            ("http://example.test/maya-support", "/shell/file/%2e%2e/secret"),
+            ("http://example.test/maya-support", "/shell/file#frag"),
+            ("http://example.test/maya-support", "/shell/file?token=signed#frag"),
+            ("http://example.test/maya-support", "https://evil.test/shell/file?token=signed"),
+            ("http://example.test/maya-support", "//evil.test/shell/file?token=signed"),
+            ("ftp://example.test/maya-support", "/shell/file?token=signed"),
+        ]
+
+        for (index, testCase) in rejectedCases.enumerated() {
+            let target = dbPath("support-bad-grant-\(index)")
+            try writeFile(target, text: "orig-db")
+
+            let engine = SpyEngine()
+            engine.shellFingerprint = fingerprint
+            engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: [])
+
+            let clock = ManualClock()
+            let fetched = LockedArray<String>()
+            let downloads = LockedArray<String>()
+            let fp = fingerprint
+            let shellData = sqliteBytes
+
+            let host = AppHost(
+                engine: engine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: target, endpoint: testCase.endpoint) },
+                follows: false,
+                exchange: { request in
+                    let line = String(request.prefix { $0 != "\n" })
+                    fetched.append(line)
+                    if line.contains("/shell?fingerprint=\(fp)") {
+                        return "200\n{\"cursor\":42,\"identity\":\"id-ada\",\"path\":\"\(testCase.path)\"}"
+                    }
+                    return "200\n"
+                },
+                download: { address in
+                    downloads.append(address)
+                    return (200, shellData)
+                },
+                clock: clock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            pass(host, clock: clock)
+
+            XCTAssertEqual(
+                downloads.values,
+                [],
+                "rejected grant path \(testCase.path) for endpoint \(testCase.endpoint) must never call download"
+            )
+            XCTAssertTrue(
+                fetched.values.contains { $0.contains("/bootstrap") },
+                "rejected grant path \(testCase.path) for endpoint \(testCase.endpoint) must fall back to /bootstrap"
+            )
+        }
+
+        // Legitimate /shell/file, /shell/file?..., and /shell/file/... paths remain valid.
+        for (index, validPath) in ["/shell/file", "/shell/file?token=signed", "/shell/file/v1/bundle.sqlite3?token=signed"].enumerated() {
+            let target = dbPath("support-valid-grant-\(index)")
+            try writeFile(target, text: "orig-db")
+
+            let engine = SpyEngine()
+            engine.shellFingerprint = fingerprint
+            engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: [])
+            engine.onUse = { path, _ in
+                if path.contains(".shell.") || path == target {
+                    engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-ok"])
+                }
+                return .ok
+            }
+
+            let clock = ManualClock()
+            let fetched = LockedArray<String>()
+            let downloads = LockedArray<String>()
+            let fp = fingerprint
+            let shellData = sqliteBytes
+
+            let host = AppHost(
+                engine: engine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: target, endpoint: "http://example.test/maya-support") },
+                follows: false,
+                exchange: { request in
+                    let line = String(request.prefix { $0 != "\n" })
+                    fetched.append(line)
+                    if line.contains("/shell?fingerprint=\(fp)") {
+                        return "200\n{\"cursor\":42,\"identity\":\"id-ada\",\"path\":\"\(validPath)\"}"
+                    }
+                    return "200\n"
+                },
+                download: { address in
+                    downloads.append(address)
+                    return (200, shellData)
+                },
+                clock: clock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            pass(host, clock: clock)
+
+            XCTAssertEqual(
+                downloads.values,
+                ["http://example.test/maya-support" + validPath],
+                "valid grant path \(validPath) must download and promote"
+            )
+            XCTAssertFalse(fetched.values.contains { $0.contains("/bootstrap") })
+            XCTAssertEqual(host.screens[mailbox]?.children.map(\.id), ["shell-ok"])
+            XCTAssertEqual(shellLeftovers(), [])
+        }
+    }
 }
 
 // MARK: - Test Doubles
