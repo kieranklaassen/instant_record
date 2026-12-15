@@ -165,8 +165,8 @@ public struct Transport {
         guard let call = request(exchange) else { return Transport.offline }
         let answer = ResultBox(Transport.offline)
         let done = DispatchSemaphore(value: 0)
-        session.dataTask(with: call) { data, response, _ in
-            if let response = response as? HTTPURLResponse, let data {
+        session.dataTask(with: call) { data, response, error in
+            if error == nil, let response = response as? HTTPURLResponse, let data {
                 answer.set("\(response.statusCode)\n" + String(decoding: data, as: UTF8.self))
             }
             done.signal()
@@ -187,8 +187,8 @@ public struct Transport {
         call.cachePolicy = .reloadIgnoringLocalCacheData
         let result = ResultBox<(status: Int, data: Data)?>(nil)
         let done = DispatchSemaphore(value: 0)
-        session.dataTask(with: call) { data, response, _ in
-            if let response = response as? HTTPURLResponse, let data {
+        session.dataTask(with: call) { data, response, error in
+            if error == nil, let response = response as? HTTPURLResponse, let data {
                 result.set((response.statusCode, data))
             }
             done.signal()

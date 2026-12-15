@@ -1574,6 +1574,236 @@ final class StreamClientTests: XCTestCase {
         XCTAssertEqual(1, invalidationCount.current)
     }
 
+    func testStopCancelsUnderlyingTaskImmediatelyOnOpenIdleStream() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/idle-stop.sqlite3", endpoint: "http://\(host)/instant_record")
+        let opened = expectation(description: "open idle stream sent 200 response")
+        let taskCancelled = expectation(description: "underlying task cancelled on stop while stream is idle")
+        let sleepCalls = Locked(0)
+        let delivered = Locked<[String]>([])
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            stub.whenStopped { taskCancelled.fulfill() }
+            stub.sendResponse(statusCode: 200)
+            opened.fulfill()
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+            },
+            session: makeSession(),
+            sleep: { _ in
+                sleepCalls.withLock { $0 += 1 }
+                try await Self.waitForCancellation()
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [opened], timeout: 5)
+
+        client.stop()
+        await fulfillment(of: [taskCancelled], timeout: 5)
+
+        XCTAssertEqual(0, sleepCalls.current, "stopped stream must exit without sleeping or backing off")
+        XCTAssertTrue(delivered.current.isEmpty)
+    }
+
+    func testStopCancelsUnderlyingTaskImmediatelyWhileSuspendedInFeed() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/feed-cancel.sqlite3", endpoint: "http://\(host)/instant_record")
+        let feedEntered = expectation(description: "feed entered while stream remains open")
+        let taskCancelled = expectation(description: "underlying task cancelled immediately before feed returns")
+        let releaseFeed = AsyncGate()
+        let sleepCalls = Locked(0)
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            stub.whenStopped { taskCancelled.fulfill() }
+            stub.sendResponse(statusCode: 200)
+            stub.send("id: 1\ndata: {\"live\":true}\n\n")
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { _, _ in
+                feedEntered.fulfill()
+                await releaseFeed.wait()
+            },
+            session: makeSession(),
+            sleep: { _ in
+                sleepCalls.withLock { $0 += 1 }
+                try await Self.waitForCancellation()
+            }
+        )
+        defer {
+            releaseFeed.open()
+            client.stop()
+        }
+
+        client.start()
+        await fulfillment(of: [feedEntered], timeout: 5)
+
+        client.stop()
+        await fulfillment(of: [taskCancelled], timeout: 5)
+        releaseFeed.open()
+
+        XCTAssertEqual(0, sleepCalls.current)
+    }
+
+    func testNon2xxResponseCancelsUnderlyingTaskImmediatelyBeforeBackoff() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/non2xx-cancel.sqlite3", endpoint: "http://\(host)/instant_record")
+        let attempts = Locked(0)
+        let sleeps = Locked<[UInt64]>([])
+        let delivered = Locked<[String]>([])
+        let firstCancelled = expectation(description: "first non-2xx response task cancelled immediately")
+        let firstBackoffEntered = expectation(description: "first backoff sleep entered")
+        let secondCancelled = expectation(description: "second non-2xx response task cancelled immediately")
+        let secondBackoffEntered = expectation(description: "second backoff sleep entered")
+        let recovered = expectation(description: "reconnected and delivered valid event after non-2xx backoff")
+        let firstBackoffGate = AsyncGate()
+        let secondBackoffGate = AsyncGate()
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            let attempt = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            switch attempt {
+            case 1:
+                stub.whenStopped { firstCancelled.fulfill() }
+                stub.sendResponse(statusCode: 503)
+            case 2:
+                stub.whenStopped { secondCancelled.fulfill() }
+                stub.sendResponse(statusCode: 500)
+            default:
+                stub.sendResponse(statusCode: 200)
+                stub.send("id: 3\ndata: {\"recovered\":true}\n\n")
+                stub.finish()
+            }
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+            },
+            session: makeSession(),
+            sleep: { nanoseconds in
+                let count = sleeps.withLock { list -> Int in
+                    list.append(nanoseconds)
+                    return list.count
+                }
+                switch count {
+                case 1:
+                    firstBackoffEntered.fulfill()
+                    await firstBackoffGate.wait()
+                case 2:
+                    secondBackoffEntered.fulfill()
+                    await secondBackoffGate.wait()
+                default:
+                    recovered.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer {
+            firstBackoffGate.open()
+            secondBackoffGate.open()
+            client.stop()
+        }
+
+        client.start()
+        await fulfillment(of: [firstBackoffEntered, firstCancelled], timeout: 5)
+        firstBackoffGate.open()
+
+        await fulfillment(of: [secondBackoffEntered, secondCancelled], timeout: 5)
+        secondBackoffGate.open()
+
+        await fulfillment(of: [recovered], timeout: 5)
+        client.stop()
+
+        XCTAssertEqual(["id: 3\ndata: {\"recovered\":true}\n\n"], delivered.current)
+        XCTAssertEqual([5 * Self.second, 10 * Self.second, 1 * Self.second], sleeps.current)
+    }
+
+    func testOversizedFrameCancelsUnderlyingTaskImmediatelyBeforeBackoff() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/oversized-cancel.sqlite3", endpoint: "http://\(host)/instant_record")
+        let attempts = Locked(0)
+        let sleeps = Locked<[UInt64]>([])
+        let delivered = Locked<[String]>([])
+        let oversizedCancelled = expectation(description: "oversized stream task cancelled immediately before backoff ends")
+        let backoffEntered = expectation(description: "backoff sleep entered after frameTooLarge")
+        let recovered = expectation(description: "recovered after reconnect with valid event")
+        let backoffGate = AsyncGate()
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            let attempt = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            stub.sendResponse(statusCode: 200)
+            if attempt == 1 {
+                stub.whenStopped { oversizedCancelled.fulfill() }
+                stub.send("id: 1\ndata: \(String(repeating: "x", count: 80))\n\n")
+            } else {
+                stub.send("id: 2\ndata: {\"ok\":true}\n\n")
+                stub.finish()
+            }
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+            },
+            session: makeSession(),
+            maxFrameBytes: 64,
+            sleep: { nanoseconds in
+                let count = sleeps.withLock { list -> Int in
+                    list.append(nanoseconds)
+                    return list.count
+                }
+                if count == 1 {
+                    backoffEntered.fulfill()
+                    await backoffGate.wait()
+                } else {
+                    recovered.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer {
+            backoffGate.open()
+            client.stop()
+        }
+
+        client.start()
+        await fulfillment(of: [backoffEntered, oversizedCancelled], timeout: 5)
+        backoffGate.open()
+
+        await fulfillment(of: [recovered], timeout: 5)
+        client.stop()
+
+        XCTAssertEqual(["id: 2\ndata: {\"ok\":true}\n\n"], delivered.current)
+        XCTAssertEqual([5 * Self.second, 1 * Self.second], sleeps.current)
+    }
+
     // MARK: - Helpers
 
     private func decodeAll(_ bytes: [UInt8], with decoder: inout StreamClient.FrameDecoder) throws -> [String] {
@@ -1623,6 +1853,37 @@ private final class Locked<Value>: @unchecked Sendable {
 
     var current: Value {
         lock.withLock { value }
+    }
+}
+
+private final class AsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let shouldResume: Bool = lock.withLock {
+                if isOpen { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if shouldResume {
+                continuation.resume()
+            }
+        }
+    }
+
+    func open() {
+        let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+            isOpen = true
+            let pending = waiters
+            waiters.removeAll()
+            return pending
+        }
+        for continuation in toResume {
+            continuation.resume()
+        }
     }
 }
 

@@ -655,6 +655,62 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual(["raced-during-invalidate"], spy.invalidatedTags)
         XCTAssertEqual([createdID.current!], spy.invalidatedIDs)
     }
+
+    func testExchangeReturnsOfflineWhenErrorFollowsPartialResponse() {
+        let host = "transport-exchange-partial-error-\(UUID().uuidString.lowercased()).invalid"
+        defer { TransportStubURLProtocol.unregister(host: host) }
+
+        TransportStubURLProtocol.registerAction(host: host) { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch request.url?.path {
+            case "/truncated":
+                return .failAfterResponse(response, Data("{\"partial\":true".utf8), URLError(.networkConnectionLost))
+            case "/cancelled":
+                return .failAfterResponse(response, Data("{\"partial\":true".utf8), URLError(.cancelled))
+            default:
+                return .finish(response, Data("{\"ok\":true}".utf8))
+            }
+        }
+
+        let transport = Transport(sessionFactory: { configuration in
+            configuration.protocolClasses = [TransportStubURLProtocol.self]
+            return URLSession(configuration: configuration)
+        })
+
+        XCTAssertEqual(Transport.offline, transport.exchange("GET http://\(host)/truncated\n"))
+        XCTAssertEqual(Transport.offline, transport.exchange("GET http://\(host)/cancelled\n"))
+        XCTAssertEqual("200\n{\"ok\":true}", transport.exchange("GET http://\(host)/ok\n"))
+    }
+
+    func testDownloadReturnsNilWhenErrorFollowsPartialResponse() {
+        let host = "transport-download-partial-error-\(UUID().uuidString.lowercased()).invalid"
+        defer { TransportStubURLProtocol.unregister(host: host) }
+
+        let partialBytes = Data([0x53, 0x51, 0x4C, 0x69])
+        let fullBytes = Data([0x01, 0x02, 0x03, 0x04])
+        TransportStubURLProtocol.registerAction(host: host) { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            switch request.url?.path {
+            case "/truncated.sqlite":
+                return .failAfterResponse(response, partialBytes, URLError(.networkConnectionLost))
+            case "/cancelled.sqlite":
+                return .failAfterResponse(response, partialBytes, URLError(.cancelled))
+            default:
+                return .finish(response, fullBytes)
+            }
+        }
+
+        let transport = Transport(sessionFactory: { configuration in
+            configuration.protocolClasses = [TransportStubURLProtocol.self]
+            return URLSession(configuration: configuration)
+        })
+
+        XCTAssertNil(transport.download("http://\(host)/truncated.sqlite"))
+        XCTAssertNil(transport.download("http://\(host)/cancelled.sqlite"))
+        let downloaded = transport.download("http://\(host)/ok.sqlite")
+        XCTAssertEqual(200, downloaded?.status)
+        XCTAssertEqual(fullBytes, downloaded?.data)
+    }
 }
 
 private final class TransportLocked<Value>: @unchecked Sendable {
@@ -781,9 +837,9 @@ private final class TransportSessionInvalidationSpy: NSObject, URLSessionDelegat
 
 private final class TransportStubRegistry: @unchecked Sendable {
     private let lock = NSLock()
-    private var handlers: [String: TransportStubURLProtocol.Handler] = [:]
+    private var handlers: [String: TransportStubURLProtocol.ActionHandler] = [:]
 
-    func register(host: String, handler: @escaping TransportStubURLProtocol.Handler) {
+    func register(host: String, handler: @escaping TransportStubURLProtocol.ActionHandler) {
         lock.withLock { handlers[host] = handler }
     }
 
@@ -791,17 +847,30 @@ private final class TransportStubRegistry: @unchecked Sendable {
         _ = lock.withLock { handlers.removeValue(forKey: host) }
     }
 
-    func handler(for host: String) -> TransportStubURLProtocol.Handler? {
+    func handler(for host: String) -> TransportStubURLProtocol.ActionHandler? {
         lock.withLock { handlers[host] }
     }
 }
 
 private final class TransportStubURLProtocol: URLProtocol {
+    enum Action: Sendable {
+        case finish(URLResponse, Data)
+        case failAfterResponse(URLResponse, Data, Error)
+    }
+
     typealias Handler = @Sendable (URLRequest) -> (URLResponse, Data)
+    typealias ActionHandler = @Sendable (URLRequest) -> Action
 
     private static let registry = TransportStubRegistry()
 
     static func register(host: String, handler: @escaping Handler) {
+        registerAction(host: host) { request in
+            let (response, data) = handler(request)
+            return .finish(response, data)
+        }
+    }
+
+    static func registerAction(host: String, handler: @escaping ActionHandler) {
         registry.register(host: host, handler: handler)
     }
 
@@ -823,10 +892,16 @@ private final class TransportStubURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
             return
         }
-        let (response, data) = handler(request)
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
+        switch handler(request) {
+        case .finish(let response, let data):
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        case .failAfterResponse(let response, let data, let error):
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocol(self, didFailWithError: error)
+        }
     }
 
     override func stopLoading() {}
