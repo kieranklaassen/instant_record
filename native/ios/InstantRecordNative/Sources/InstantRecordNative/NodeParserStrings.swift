@@ -26,35 +26,16 @@ extension NodeParser {
 
     @inline(__always)
     static func bytesEqual(_ a: UnsafePointer<UInt8>, _ b: UnsafePointer<UInt8>, count: Int) -> Bool {
-        var i = 0
-        while i + 8 <= count {
-            if UnsafeRawPointer(a.advanced(by: i)).loadUnaligned(as: UInt64.self)
-                != UnsafeRawPointer(b.advanced(by: i)).loadUnaligned(as: UInt64.self) {
-                return false
-            }
-            i += 8
-        }
-        if i < count {
-            if count >= 8 {
-                let tail = count - 8
-                return UnsafeRawPointer(a.advanced(by: tail)).loadUnaligned(as: UInt64.self)
-                    == UnsafeRawPointer(b.advanced(by: tail)).loadUnaligned(as: UInt64.self)
-            }
-            while i < count {
-                if a[i] != b[i] { return false }
-                i += 1
-            }
-        }
-        return true
+        count == 0 || memcmp(a, b, count) == 0
     }
 
     @inline(__always)
-    private func lookupCached(start: Int, length: Int) -> (slot: Int, hit: String?) {
+    private mutating func lookupCached(start: Int, length: Int) -> (slot: Int, hit: String?) {
         let slot = Self.sliceHash(base: base, start: start, length: length) & Self.cacheMask
         if !stringCache.isEmpty {
-            let entry = stringCache[slot]
-            if entry.offset >= 0 && entry.length == length && Self.bytesEqual(base.advanced(by: start), base.advanced(by: entry.offset), count: length) {
-                return (slot, entry.value)
+            let entryOffset = stringCache[slot].offset
+            if entryOffset >= 0 && stringCache[slot].length == length && Self.bytesEqual(base.advanced(by: start), base.advanced(by: entryOffset), count: length) {
+                return (slot, stringCache[slot].value)
             }
         }
         return (slot, nil)
@@ -211,6 +192,7 @@ extension NodeParser {
                 if base[start + 1] == 0x61 && base[start + 2] == 0x62 && base[start + 3] == 0x65 && base[start + 4] == 0x6C { return "label" }
             case 0x69:
                 if base[start + 1] == 0x6D && base[start + 2] == 0x61 && base[start + 3] == 0x67 && base[start + 4] == 0x65 { return "image" }
+                if base[start + 1] == 0x6E && base[start + 2] == 0x62 && base[start + 3] == 0x6F && base[start + 4] == 0x78 { return "inbox" }
             case 0x74:
                 if base[start + 1] == 0x69 && base[start + 2] == 0x74 && base[start + 3] == 0x6C && base[start + 4] == 0x65 { return "title" }
             case 0x66:
@@ -235,10 +217,19 @@ extension NodeParser {
                 if base[start + 1] == 0x6F && base[start + 2] == 0x74 && base[start + 3] == 0x74 && base[start + 4] == 0x6F && base[start + 5] == 0x6D { return "bottom" }
             case 0x72:
                 if base[start + 1] == 0x65 && base[start + 2] == 0x63 && base[start + 3] == 0x6F && base[start + 4] == 0x72 && base[start + 5] == 0x64 { return "record" }
+            case 0x6D:
+                if base[start + 1] == 0x65 && base[start + 2] == 0x6D && base[start + 3] == 0x62 && base[start + 4] == 0x65 && base[start + 5] == 0x72 { return "member" }
+            case 0x74:
+                if base[start + 1] == 0x68 && base[start + 2] == 0x72 && base[start + 3] == 0x65 && base[start + 4] == 0x61 && base[start + 5] == 0x64 { return "thread" }
+            case 0x6C:
+                if base[start + 1] == 0x65 && base[start + 2] == 0x74 && base[start + 3] == 0x74 && base[start + 4] == 0x65 && base[start + 5] == 0x72 { return "letter" }
             default: break
             }
         case 7:
             switch base[start] {
+            case 0x61:
+                if base[start + 1] == 0x72 && base[start + 2] == 0x63 && base[start + 3] == 0x68
+                    && base[start + 4] == 0x69 && base[start + 5] == 0x76 && base[start + 6] == 0x65 { return "archive" }
             case 0x63:
                 if base[start + 1] == 0x61 && base[start + 2] == 0x70 && base[start + 3] == 0x74
                     && base[start + 4] == 0x69 && base[start + 5] == 0x6F && base[start + 6] == 0x6E { return "caption" }

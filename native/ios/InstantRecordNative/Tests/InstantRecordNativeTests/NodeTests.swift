@@ -961,4 +961,166 @@ final class NodeTests: XCTestCase {
         }
         XCTAssertEqual(FastInboxRowView(node: oneChildA, context: context), FastInboxRowView(node: oneChildB, context: context))
     }
+
+    /// Collects six equal 3-entry dictionaries covering all six distinct `Array(dict.keys)`
+    /// iteration orders. Swift seeds each Dictionary storage buffer with its heap address, so
+    /// retaining newly allocated buffers until all 6 orders appear deterministically exercises
+    /// every permutation branch of `Node.sameDict` regardless of process hash seed.
+    private func makeAllSixThreeEntryDictPermutations() -> ([String: String], [[String: String]]) {
+        let entries: [(String, String)] = [("member", "maya"), ("inbox", "support"), ("thread", "m42")]
+        var byOrder: [[String]: [String: String]] = [:]
+        var keepAlive: [[String: String]] = []
+        keepAlive.reserveCapacity(64)
+        for attempt in 0..<512 where byOrder.count < 6 {
+            var dict = Dictionary<String, String>(minimumCapacity: 3 + (attempt & 3))
+            let start = attempt % 3
+            for offset in 0..<3 {
+                let (k, v) = entries[(start + offset) % 3]
+                dict[k] = v
+            }
+            let order = Array(dict.keys)
+            if byOrder[order] == nil {
+                byOrder[order] = dict
+            } else {
+                keepAlive.append(dict)
+            }
+        }
+        let dicts = Array(byOrder.values)
+        return (dicts[0], dicts)
+    }
+
+    func testNodeSameDictThreeEntryFastPathCoversPermutationsAndMismatches() {
+        let (base, permutations) = makeAllSixThreeEntryDictPermutations()
+        XCTAssertEqual(Set(permutations.map { Array($0.keys) }).count, 6, "expected all 6 distinct 3-entry Dictionary iteration orders")
+        let baseKeys = Array(base.keys)
+
+        for candidate in permutations {
+            XCTAssertTrue(Node.sameDict(base, candidate))
+            XCTAssertTrue(Node.sameDict(candidate, base))
+
+            // Value mismatch on each of the 3 keys across every permutation branch.
+            for key in baseKeys {
+                var mutatedVal = candidate
+                mutatedVal[key] = "mutated"
+                XCTAssertFalse(Node.sameDict(base, mutatedVal))
+                XCTAssertFalse(Node.sameDict(mutatedVal, base))
+            }
+
+            // Key mismatch on each of the 3 keys across every permutation branch.
+            for key in baseKeys {
+                var mutatedKey = candidate
+                let val = mutatedKey.removeValue(forKey: key)!
+                mutatedKey["other_key"] = val
+                XCTAssertFalse(Node.sameDict(base, mutatedKey))
+                XCTAssertFalse(Node.sameDict(mutatedKey, base))
+            }
+        }
+
+        // Count mismatch.
+        var twoEntry = base
+        twoEntry.removeValue(forKey: baseKeys[2])
+        var fourEntry = base
+        fourEntry["extra"] = "1"
+        XCTAssertFalse(Node.sameDict(base, twoEntry))
+        XCTAssertFalse(Node.sameDict(base, fourEntry))
+
+        // Empty-key and unicode 3-entry parity.
+        let unicodeA = ["": "v0", "café": "1", "🔑": "2"]
+        let unicodeB = ["🔑": "2", "": "v0", "café": "1"]
+        let unicodeC = ["🔑": "2", "": "v0", "café": "9"]
+        XCTAssertTrue(Node.sameDict(unicodeA, unicodeB))
+        XCTAssertFalse(Node.sameDict(unicodeA, unicodeC))
+    }
+
+    func testNodeParserUnrolledDictsCanonicalActionParamsAndLargeRootArrayParity() throws {
+        // 1-, 2-, 3-, and 4-entry dicts plus first-wins duplicate keys at every position.
+        let duplicatePayloads: [(String, [String: String])] = [
+            (#"{"a":"1","a":"2"}"#, ["a": "1"]),
+            (#"{"a":"1","a":"2","b":"3"}"#, ["a": "1", "b": "3"]),
+            (#"{"a":"1","b":"2","a":"3"}"#, ["a": "1", "b": "2"]),
+            (#"{"a":"1","b":"2","b":"3"}"#, ["a": "1", "b": "2"]),
+            (#"{"a":"1","a":"2","a":"3"}"#, ["a": "1"]),
+            (#"{"a":"1","b":"2","c":"3","b":"4"}"#, ["a": "1", "b": "2", "c": "3"]),
+            (#"{"a":"1","a":"2","c":"3","d":"4"}"#, ["a": "1", "c": "3", "d": "4"]),
+            (#"{"member":"maya","inbox":"support","thread":"m9"}"#, ["member": "maya", "inbox": "support", "thread": "m9"]),
+            (#"{"member":"maya","inbox":"support","thread":"m9","letter":"archive"}"#, ["member": "maya", "inbox": "support", "thread": "m9", "letter": "archive"]),
+        ]
+        for (dictJSON, expected) in duplicatePayloads {
+            // Exercise canonical ,"action":"","params":...,"args":{} fast path.
+            let paramsJSON = "{\"kind\":\"row\",\"id\":\"r1\",\"text\":\"\",\"action\":\"\",\"params\":\(dictJSON),\"args\":{},\"props\":{\"link\":\"letter\"},\"children\":[]}"
+            let decodedParams = try Node(json: paramsJSON)
+            XCTAssertEqual(decodedParams.params, expected, "Failed params parity for \(dictJSON)")
+            XCTAssertEqual(decodedParams.args, [:])
+            XCTAssertEqual(decodedParams.props, ["link": "letter"])
+
+            // Exercise canonical ,"action":"","params":{},"args":... path.
+            let argsJSON = "{\"kind\":\"row\",\"id\":\"r2\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":\(dictJSON),\"props\":{},\"children\":[]}"
+            let decodedArgs = try Node(json: argsJSON)
+            XCTAssertEqual(decodedArgs.params, [:])
+            XCTAssertEqual(decodedArgs.args, expected, "Failed args parity for \(dictJSON)")
+
+            // Exercise non-empty action (interned "archive") + non-empty params + args.
+            let actionJSON = "{\"kind\":\"swipe\",\"id\":\"s1\",\"text\":\"Archive\",\"action\":\"archive\",\"params\":\(dictJSON),\"args\":{\"id\":\"m9\"},\"props\":\(dictJSON),\"children\":[]}"
+            let decodedAction = try Node(json: actionJSON)
+            XCTAssertEqual(decodedAction.action, "archive")
+            XCTAssertEqual(decodedAction.params, expected)
+            XCTAssertEqual(decodedAction.props, expected)
+            XCTAssertEqual(decodedAction.args, ["id": "m9"])
+
+            // Whitespace around ,"args": must cleanly rewind to the general parser without failing.
+            let spacedJSON = "{\"kind\":\"row\",\"id\":\"r3\",\"text\":\"\",\"action\":\"\",\"params\":\(dictJSON), \"args\": {},\"props\":{},\"children\":[]}"
+            let decodedSpaced = try Node(json: spacedJSON)
+            XCTAssertEqual(decodedSpaced.params, expected)
+            XCTAssertEqual(decodedSpaced.args, [:])
+        }
+
+        // Malformed 2nd, 3rd, and 4th dict entries must throw.
+        let malformedDicts = [
+            #"{"a":"1",}"#,
+            #"{"a":"1","b":2}"#,
+            #"{"a":"1","b":"2",}"#,
+            #"{"a":"1","b":"2","c":3}"#,
+            #"{"a":"1","b":"2","c":"3",}"#,
+            #"{"a":"1","b":"2","c":"3","d":4}"#,
+            #"{"a":"1","b""2"}"#,
+            #"{"a":"1","b":"2","c""3"}"#,
+            #"{"a":"1","b":"2","c":"3""#,
+        ]
+        for bad in malformedDicts {
+            let json = "{\"kind\":\"row\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":\(bad),\"args\":{},\"props\":{},\"children\":[]}"
+            XCTAssertThrowsError(try Node(json: json), "Expected parse error for malformed dict \(bad)")
+        }
+
+        // Depth-1 large stack and nested screen->navigation->list->section preallocation parity against JSONDecoder.
+        let childrenJSON = (0..<150).map { i in
+            "{\"kind\":\"row\",\"id\":\"m\(i)\",\"text\":\"\",\"action\":\"\",\"params\":{\"member\":\"maya\",\"inbox\":\"support\",\"thread\":\"m\(i)\"},\"args\":{},\"props\":{\"link\":\"letter\"},\"children\":[]}"
+        }.joined(separator: ",")
+        let largeJSON = "{\"kind\":\"stack\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(childrenJSON)]}"
+        let parsedLarge = try Node(json: largeJSON)
+        let decoderLarge = try JSONDecoder().decode(Node.self, from: Data(largeJSON.utf8))
+        XCTAssertEqual(parsedLarge, decoderLarge)
+        XCTAssertEqual(parsedLarge.children.count, 150)
+
+        let nestedScreenJSON = "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"navigation\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"list\",\"id\":\"\",\"text\":\"\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[{\"kind\":\"section\",\"id\":\"s0\",\"text\":\"Inbox\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(childrenJSON)]}]}]}]}"
+        let parsedScreen = try Node(json: nestedScreenJSON)
+        let decoderScreen = try JSONDecoder().decode(Node.self, from: Data(nestedScreenJSON.utf8))
+        XCTAssertEqual(parsedScreen, decoderScreen)
+        XCTAssertLessThanOrEqual(parsedScreen.children.capacity, 8, "screen root with 1 child must not over-allocate array capacity")
+        XCTAssertLessThanOrEqual(parsedScreen.children[0].children.capacity, 8, "navigation wrapper with 1 child must not over-allocate array capacity")
+
+        // NodeParser.bytesEqual direct edge cases (empty, equal, prefix match, tail diff).
+        let a = Array("{\"link\":\"thread\"}".utf8)
+        let b = Array("{\"link\":\"thread\"}".utf8)
+        let c = Array("{\"link\":\"threaX\"}".utf8)
+        a.withUnsafeBufferPointer { ab in
+            b.withUnsafeBufferPointer { bb in
+                c.withUnsafeBufferPointer { cb in
+                    XCTAssertTrue(NodeParser.bytesEqual(ab.baseAddress!, cb.baseAddress!, count: 0))
+                    XCTAssertTrue(NodeParser.bytesEqual(ab.baseAddress!, bb.baseAddress!, count: a.count))
+                    XCTAssertTrue(NodeParser.bytesEqual(ab.baseAddress!, cb.baseAddress!, count: a.count - 3))
+                    XCTAssertFalse(NodeParser.bytesEqual(ab.baseAddress!, cb.baseAddress!, count: a.count))
+                }
+            }
+        }
+    }
 }
