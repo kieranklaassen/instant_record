@@ -1581,6 +1581,101 @@ final class HybridTabTests: XCTestCase {
             committedInFlightTab.signals?.navbar?.title == "Next B" && committedInFlightTab.failure == nil
         }
     }
+
+    // MARK: - Task teardown and cancellation
+
+    func testDeinitCancelsPendingNavigationAwaitingSettledPromptly() async throws {
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        await harness.site.learnTask?.value
+
+        let gate = makeGate()
+        defer { gate.open() }
+        harness.site.hold(until: gate.task)
+
+        weak var weakTab: HybridTab?
+        let pending: Task<Void, Never>
+        do {
+            let tab = HybridTab(site: harness.site, path: "/orders")
+            weakTab = tab
+            tab.load()
+            pending = try XCTUnwrap(tab.pendingNavigation)
+            await Task.yield()
+        }
+
+        XCTAssertNil(weakTab, "HybridTab must deallocate immediately while pendingNavigation awaits site.settled()")
+        XCTAssertTrue(pending.isCancelled, "HybridTab.deinit must cancel pendingNavigation synchronously")
+        await pending.value
+        XCTAssertFalse(gate.task.isCancelled, "cancelling one tab must not cancel the site's shared ready task")
+        XCTAssertTrue(engine.requestedPaths.isEmpty, "cancelled pendingNavigation must not request a page")
+    }
+
+    func testDeinitCancelsPendingNavigationAwaitingLocalLearnPromptly() async throws {
+        let engine = LocalTestEngine()
+        engine.returnNilRoutesOnce()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        await harness.site.learnTask?.value
+        XCTAssertTrue(harness.site.local?.routes.isEmpty == true)
+
+        let routesGate = DispatchSemaphore(value: 0)
+        var released = false
+        defer { if !released { routesGate.signal() } }
+        let routesEntered = AppHost.OneShotWaiter<Void>()
+        engine.blockRoutes(on: routesGate, entered: routesEntered)
+
+        weak var weakTab: HybridTab?
+        let pending: Task<Void, Never>
+        do {
+            let tab = HybridTab(site: harness.site, path: "/orders")
+            weakTab = tab
+            tab.visit("/first")
+            pending = try XCTUnwrap(tab.pendingNavigation)
+            await withCheckedContinuation { routesEntered.attach($0) }
+        }
+
+        XCTAssertNil(weakTab, "HybridTab must deallocate immediately while pendingNavigation awaits local.learn()")
+        XCTAssertTrue(pending.isCancelled, "HybridTab.deinit must cancel pendingNavigation while local.learn() is in flight")
+        released = true
+        routesGate.signal()
+        await pending.value
+
+        XCTAssertTrue(harness.site.local?.routes.isEmpty == true, "cancelled local.learn() must not populate routes")
+        XCTAssertTrue(engine.requestedPaths.isEmpty, "cancelled pendingNavigation must not navigate after learn()")
+    }
+
+    func testBeginNavigationAndSupersededVisitCancelPreviousPendingNavigationPromptly() async throws {
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        await harness.site.learnTask?.value
+
+        let gate = makeGate()
+        defer { gate.open() }
+        harness.site.hold(until: gate.task)
+
+        let tab = HybridTab(site: harness.site, path: "/orders")
+        tab.visit("/first")
+        let firstTask = try XCTUnwrap(tab.pendingNavigation)
+        await Task.yield()
+
+        tab.beginNavigation()
+        XCTAssertTrue(firstTask.isCancelled)
+        XCTAssertNil(tab.pendingNavigation)
+        await firstTask.value
+
+        tab.visit("/first")
+        let secondTask = try XCTUnwrap(tab.pendingNavigation)
+        await Task.yield()
+
+        tab.visit("/second")
+        let thirdTask = try XCTUnwrap(tab.pendingNavigation)
+        XCTAssertTrue(secondTask.isCancelled)
+        XCTAssertFalse(thirdTask.isCancelled)
+        await secondTask.value
+        XCTAssertNotNil(tab.pendingNavigation)
+    }
 }
 
 private final class SendableFlag: @unchecked Sendable {
@@ -1824,16 +1919,25 @@ private final class AsyncGate {
     }
 }
 
-private final class LocalTestEngine: Engine {
+private final class LocalTestEngine: Engine, @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [String] = []
+    private var nilRoutesOnce = false
     private var routesGate: DispatchSemaphore?
+    private var routesEntered: AppHost.OneShotWaiter<Void>?
     private var blocks: [String: (semaphore: DispatchSemaphore, firstBody: String?, subsequentBody: String?, hitCount: Int)] = [:]
 
     var requestedPaths: [String] { lock.withLock { requests } }
 
-    func blockRoutes(on semaphore: DispatchSemaphore) {
-        lock.withLock { routesGate = semaphore }
+    func returnNilRoutesOnce() {
+        lock.withLock { nilRoutesOnce = true }
+    }
+
+    func blockRoutes(on semaphore: DispatchSemaphore, entered: AppHost.OneShotWaiter<Void>? = nil) {
+        lock.withLock {
+            routesGate = semaphore
+            routesEntered = entered
+        }
     }
 
     func blockPath(_ path: String, on semaphore: DispatchSemaphore, firstBody: String? = nil, subsequentBody: String? = nil) {
@@ -1848,11 +1952,19 @@ private final class LocalTestEngine: Engine {
 
     func call(_ entry: String, _ input: String) -> String? {
         if entry == "routes" {
-            let gate = lock.withLock { () -> DispatchSemaphore? in
+            let (returnNil, gate, entered): (Bool, DispatchSemaphore?, AppHost.OneShotWaiter<Void>?) = lock.withLock {
+                if nilRoutesOnce {
+                    nilRoutesOnce = false
+                    return (true, nil, nil)
+                }
                 let pending = routesGate
+                let waiter = routesEntered
                 routesGate = nil
-                return pending
+                routesEntered = nil
+                return (false, pending, waiter)
             }
+            if returnNil { return nil }
+            entered?.resolve(())
             gate?.wait()
             return [
                 "GET /orders",

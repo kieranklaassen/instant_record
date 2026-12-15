@@ -30,6 +30,10 @@ public final class HybridSite {
         self.outside = outside
     }
 
+    deinit {
+        tasks.cancelAll()
+    }
+
     func watchSwitch(on app: AppHost?) {
         if let previous = switchApp, previous !== app {
             previous.switched = nil
@@ -72,26 +76,36 @@ public final class HybridSite {
         app.shared = { [weak self] writer in self?.tabs.forEach { if $0.tab?.web !== writer { $0.tab?.recordsChanged() } } }
     }
 
-    private var learnTask: Task<Void, Never>?
+    private let tasks = SiteTasks()
+    var learnTask: Task<Void, Never>? { tasks.learnTask }
+    var readyTask: Task<Void, Never>? { tasks.readyTask }
+
+    private func isCurrentLocal(_ expectedLocal: LocalPages?) -> Bool {
+        guard let expectedLocal else { return false }
+        return local === expectedLocal
+    }
 
     private func scheduleLearn(
         waitForSettled: Bool = false,
         then after: @escaping @MainActor (HybridSite) -> Void
     ) {
-        let previous = learnTask
+        let tasks = self.tasks
+        let previous = tasks.learnTask
         let expectedLocal = local
-        previous?.cancel()
-        learnTask = Task { @MainActor [weak self, weak expectedLocal] in
+        let token = UUID()
+        let task = Task { @MainActor [weak self, weak expectedLocal] in
+            defer { tasks.clearLearn(matching: token) }
             await previous?.value
-            guard !Task.isCancelled, let self, let expectedLocal, self.local === expectedLocal else { return }
+            guard !Task.isCancelled, self?.isCurrentLocal(expectedLocal) == true else { return }
             if waitForSettled {
-                await self.settled()
-                guard !Task.isCancelled, self.local === expectedLocal else { return }
+                await Self.awaitSettled(self?.tasks.readyTask)
+                guard !Task.isCancelled, self?.isCurrentLocal(expectedLocal) == true else { return }
             }
-            await expectedLocal.learn()
-            guard !Task.isCancelled, self.local === expectedLocal else { return }
+            await expectedLocal?.learn()
+            guard !Task.isCancelled, let self, let expectedLocal, self.local === expectedLocal else { return }
             after(self)
         }
+        tasks.replaceLearn(task, token: token)?.cancel()
     }
 
     private struct Epoch {
@@ -114,7 +128,7 @@ public final class HybridSite {
     private(set) var accountGeneration: UInt64 = 0
     private var localGeneration: UInt64 = 0
     private var openingRelease: OpeningRelease?
-    private var seeingTask: Task<Void, Never>?
+    var seeingTask: Task<Void, Never>?
     var opening: Releases? {
         didSet {
             if opening !== oldValue { openingRelease = nil }
@@ -157,19 +171,20 @@ public final class HybridSite {
 
     /// The release in use at launch, watched until a page of it has opened.
     func start(with releases: Releases) async {
+        guard !Task.isCancelled else { return }
         let epoch = captureEpoch()
         if switched, let current = await releases.current(), !(await releases.sharers().contains(current.list.number)) {
             return
         }
-        guard isCurrent(epoch), let release = await releases.start() else { return }
-        guard isCurrent(epoch) else {
+        guard !Task.isCancelled, isCurrent(epoch), let release = await releases.start() else { return }
+        guard !Task.isCancelled, isCurrent(epoch) else {
             await releases.left()
             return
         }
         // One goes on as it was taken into use: with the phone's database, or
         // with one of its own, in which writes may wait.
         let isSharer = await releases.sharers().contains(release.list.number)
-        guard isCurrent(epoch) else {
+        guard !Task.isCancelled, isCurrent(epoch) else {
             await releases.left()
             return
         }
@@ -179,7 +194,7 @@ public final class HybridSite {
                 return
             }
             let previous = await releases.previous()
-            guard !switched, isCurrent(epoch) else {
+            guard !Task.isCancelled, !switched, isCurrent(epoch) else {
                 await releases.left()
                 return
             }
@@ -188,16 +203,16 @@ public final class HybridSite {
         }
         // Nothing of it is in a database of its own, so the library may take over at once.
         let caughtUp = await releases.caughtUp()
-        guard isCurrent(epoch) else {
+        guard !Task.isCancelled, isCurrent(epoch) else {
             await releases.left()
             return
         }
         if caughtUp { return await releases.retire() }
         // Its schema is no longer the library's, which has its records and draws.
         let shares = await Self.appShares(WeakAppBox(app), release.list)
-        guard isCurrent(epoch), shares else { return await releases.left() }
+        guard !Task.isCancelled, isCurrent(epoch), shares else { return await releases.left() }
         let previous = await releases.previous()
-        guard isCurrent(epoch) else { return await releases.left() }
+        guard !Task.isCancelled, isCurrent(epoch) else { return await releases.left() }
         activateOpening(release, before: previous, shares: true, releases: releases, epoch: epoch)
     }
 
@@ -226,19 +241,20 @@ public final class HybridSite {
     /// The app's own library is as new as the release: send what waits in
     /// the release, and draw with the library from the next launch.
     func retire(_ releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void) async {
+        guard !Task.isCancelled else { return }
         let epoch = captureEpoch()
         let expectedLocal = self.local
         guard let release = await releases.current(), await releases.caughtUp() else { return }
-        guard isCurrent(epoch) else { return }
+        guard !Task.isCancelled, isCurrent(epoch) else { return }
         // One with no database of its own has nothing to send.
         let isSharer = await releases.sharers().contains(release.list.number)
-        guard isCurrent(epoch) else { return }
+        guard !Task.isCancelled, isCurrent(epoch) else { return }
         if isSharer, expectedLocal?.release == nil || expectedLocal?.shares == true {
             await releases.retire()
             if localGeneration == epoch.localGeneration, let currentLocal = self.local, currentLocal === expectedLocal,
                currentLocal.shares, currentLocal.release?.list.number == release.list.number {
                 turn(to: nil)
-                if accountGeneration != epoch.accountGeneration {
+                if !Task.isCancelled, accountGeneration != epoch.accountGeneration {
                     scheduleLearn { site in
                         site.tellRoutes()
                     }
@@ -246,17 +262,35 @@ public final class HybridSite {
             }
             return
         }
-        guard !switched, isCurrent(epoch) else { return }
+        guard !Task.isCancelled, !switched, isCurrent(epoch) else { return }
         let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: data)
         let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
-        if await trial.drained(path: path), !switched, isCurrent(epoch) {
+        if await trial.drained(path: path), !Task.isCancelled, !switched, isCurrent(epoch) {
             await releases.retire()
         }
     }
 
-    private var ready: Task<Void, Never>?
-    func hold(until task: Task<Void, Never>) { ready = task }
-    func settled() async { await ready?.value }
+    func hold(until task: Task<Void, Never>) {
+        tasks.replaceReady(task)?.cancel()
+    }
+
+    func settled() async {
+        await tasks.readyTask?.value
+    }
+
+    func awaitSettled() async {
+        await Self.awaitSettled(tasks.readyTask)
+    }
+
+    private nonisolated static func awaitSettled(_ ready: Task<Void, Never>?) async {
+        guard !Task.isCancelled, let ready else { return }
+        let waiter = AppHost.OneShotWaiter<Void>()
+        Task {
+            await ready.value
+            waiter.resolve(())
+        }
+        await waiter.wait(cancellingWith: ())
+    }
 
     /// Look for a newer release, try it, and use it from the next page on.
     /// Writes of the library's that still wait to sync would be left behind
@@ -264,24 +298,25 @@ public final class HybridSite {
     @discardableResult
     func update(from releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void, waiting: @escaping () -> Int, synced: Bool = true) async -> Result<Int, Error> {
         guard let expectedLocal = local, !taking else { return .failure(Releases.Trouble.old) }
+        guard !Task.isCancelled else { return .failure(Releases.Trouble.untried) }
         let epoch = captureEpoch()
         taking = true
         defer { taking = false }
         do {
             let release = try await releases.take()
-            guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
+            guard !Task.isCancelled, isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
             let shares = await Self.appShares(WeakAppBox(app), release.list)
-            guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
+            guard !Task.isCancelled, isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
             // It would open on an empty database of its own.
             let first = !shares && (expectedLocal.release == nil || expectedLocal.shares)
             let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
             let copy = shares ? await Self.appTrial(WeakAppBox(app)) : nil
             defer { copy?.done() }
-            guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
+            guard !Task.isCancelled, isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
             guard !shares || copy != nil else { return .failure(Releases.Trouble.untried) }
             let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: first ? data : .nonPersistent(), lender: copy?.lender)
             let outcome = await trial.run(path: path, synced: synced && first)
-            guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
+            guard !Task.isCancelled, isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
             switch outcome {
             case .opened: break
             case .untried: return .failure(Releases.Trouble.untried)
@@ -298,15 +333,16 @@ public final class HybridSite {
                 return await ReleaseTrial(release: own, server: server, mount: mount, prepare: prepare, data: data).drained(path: path)
             }
             guard await drained() else { return .failure(Releases.Trouble.untried) }
-            guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
+            guard !Task.isCancelled, isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
             // Written down first: the app may be put away before all is sent.
             if let own {
                 await releases.drain(own.list.number)
-                guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
+                guard !Task.isCancelled, isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
             }
             // Clear opening and drain any in-flight saw() task before committing the new
             // release so an older launch release's wasSeen() cannot mark the new release
             // seen and disable its neverOpened rollback guard.
+            guard !Task.isCancelled, isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
             let clearedOpening: (releases: Releases, meta: OpeningRelease?)?
             if self.opening === releases {
                 clearedOpening = (releases, openingRelease)
@@ -314,24 +350,30 @@ public final class HybridSite {
             } else {
                 clearedOpening = nil
             }
-            if let pendingSeeing = seeingTask {
-                await pendingSeeing.value
-                guard isCurrent(epoch) else { return .failure(Releases.Trouble.untried) }
-            }
-            do {
-                try await releases.use(release.list.number, shares: shares)
-            } catch {
+            func restoreOpeningIfNeeded() {
                 if let clearedOpening, self.opening == nil, isCurrent(epoch),
                    let active = local?.release,
                    clearedOpening.meta == nil || clearedOpening.meta?.number == active.list.number {
                     opening = clearedOpening.releases
                     openingRelease = clearedOpening.meta
                 }
+            }
+            if let pendingSeeing = seeingTask {
+                await pendingSeeing.value
+                guard !Task.isCancelled, isCurrent(epoch) else {
+                    restoreOpeningIfNeeded()
+                    return .failure(Releases.Trouble.untried)
+                }
+            }
+            do {
+                try await releases.use(release.list.number, shares: shares)
+            } catch {
+                restoreOpeningIfNeeded()
                 throw error
             }
             if self.opening === releases { opening = nil }
             let previous = await releases.previous()
-            guard isCurrent(epoch) else {
+            guard !Task.isCancelled, isCurrent(epoch) else {
                 if self.opening === releases { opening = nil }
                 return .failure(Releases.Trouble.untried)
             }
@@ -341,7 +383,7 @@ public final class HybridSite {
                 // Its pages would go on writing where nobody looks any more,
                 // and what one wrote until now is sent.
                 tabs.forEach { $0.tab?.databaseReplaced() }
-                if await drained(), isCurrent(epoch) { await releases.drained() }
+                if !Task.isCancelled, await drained(), !Task.isCancelled, isCurrent(epoch) { await releases.drained() }
             }
             return .success(release.list.number)
         } catch { return .failure(error) }
@@ -427,4 +469,48 @@ private final class WeakAppBox: @unchecked Sendable {
 private struct TrialCopy: @unchecked Sendable {
     let lender: DatabaseLender
     let done: () -> Void
+}
+
+private final class SiteTasks: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedLearn: (token: UUID, task: Task<Void, Never>)?
+    private var storedReady: Task<Void, Never>?
+
+    var learnTask: Task<Void, Never>? { lock.withLock { storedLearn?.task } }
+    var readyTask: Task<Void, Never>? { lock.withLock { storedReady } }
+
+    func replaceLearn(_ task: Task<Void, Never>, token: UUID) -> Task<Void, Never>? {
+        lock.withLock {
+            let previous = storedLearn?.task
+            storedLearn = (token: token, task: task)
+            return previous == task ? nil : previous
+        }
+    }
+
+    func clearLearn(matching token: UUID) {
+        lock.withLock {
+            if storedLearn?.token == token {
+                storedLearn = nil
+            }
+        }
+    }
+
+    func replaceReady(_ task: Task<Void, Never>) -> Task<Void, Never>? {
+        lock.withLock {
+            let previous = storedReady
+            storedReady = task
+            return previous == task ? nil : previous
+        }
+    }
+
+    func cancelAll() {
+        let (learn, ready): (Task<Void, Never>?, Task<Void, Never>?) = lock.withLock {
+            let active = (storedLearn?.task, storedReady)
+            storedLearn = nil
+            storedReady = nil
+            return active
+        }
+        learn?.cancel()
+        ready?.cancel()
+    }
 }
