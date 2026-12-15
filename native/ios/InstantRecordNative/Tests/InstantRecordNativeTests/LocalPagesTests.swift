@@ -2009,6 +2009,27 @@ final class LocalPagesTests: XCTestCase {
         }
     }
 
+    func testBundledFileRejectsFingerprintedDotfileFallbackBypass() throws {
+        let pagesDir = folder.appending(path: "Pages")
+        let assetsDir = pagesDir.appending(path: "assets")
+        try Data("SECRET=1".utf8).write(to: pagesDir.appending(path: ".env"))
+        try Data("ASSETS_SECRET=1".utf8).write(to: assetsDir.appending(path: ".env"))
+        try Data("ds-store".utf8).write(to: assetsDir.appending(path: ".DS_Store"))
+        try Data("/*hidden*/".utf8).write(to: pagesDir.appending(path: ".hidden.css"))
+        try Data("/*base*/".utf8).write(to: assetsDir.appending(path: "base.css"))
+        try Data("console.log(1)".utf8).write(to: pagesDir.appending(path: "app.js"))
+
+        XCTAssertNil(pages.bundledFile("/-12345678.env", in: pagesDir))
+        XCTAssertNil(pages.bundledFile("/assets/-12345678.env", in: pagesDir))
+        XCTAssertNil(pages.bundledFile("/assets/-12345678.DS_Store", in: pagesDir))
+        XCTAssertNil(pages.bundledFile("/.hidden-12345678.css", in: pagesDir))
+
+        let base = try XCTUnwrap(pages.bundledFile("/assets/base-1a2b3c4d5e.css", in: pagesDir))
+        XCTAssertEqual(String(decoding: base.data, as: UTF8.self), "/*base*/")
+        let appJS = try XCTUnwrap(pages.bundledFile("/app-1a2b3c4d5e.js", in: pagesDir))
+        XCTAssertEqual(String(decoding: appJS.data, as: UTF8.self), "console.log(1)")
+    }
+
     func testLendRevokesLeaseTokenWhenTaskMissingFromRunningOrResponseInvalid() async throws {
         let dbFile = folder.appending(path: "lend-revoke.sqlite3")
         try Data("db".utf8).write(to: dbFile)
