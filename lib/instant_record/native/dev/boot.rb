@@ -306,7 +306,7 @@ module InstantRecord
 
         def call(input, network, &answer)
           id, entry = input["session"].to_s, input["entry"].to_s
-          @runner.run do
+          enqueued = @runner.run do
             said = @app.executor.wrap { @runtime.call(id, entry, input["input"].to_s, &network) }
             # It is printed, so it is one line of plain words.
             say "#{input["label"].to_s.gsub(/[^[:print:]]/, "")[0, 80]} connected." if entry == "boot" && said.ok
@@ -316,6 +316,7 @@ module InstantRecord
             answer.call({ "ok" => false, "error" => "#{error.class}: #{error.message}" })
             raise
           end
+          answer.call(Server::STOPPED) unless enqueued
         end
 
         def saved(paths)
