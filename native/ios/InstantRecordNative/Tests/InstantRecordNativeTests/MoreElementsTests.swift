@@ -84,6 +84,44 @@ final class MoreElementsTests: XCTestCase {
         XCTAssertGreaterThan(second?.width ?? 0, 0)
     }
 
+    @MainActor
+    func testCodeImageCachesRepeatedInputsSeparatesDistinctAndBoundsEviction() throws {
+        XCTAssertNil(Code.image(""))
+
+        let first = try XCTUnwrap(Code.image("qr-cache-hit-alpha"))
+        let repeated = try XCTUnwrap(Code.image("qr-cache-hit-alpha"))
+        let distinct = try XCTUnwrap(Code.image("qr-cache-hit-beta"))
+        XCTAssertTrue(first === repeated, "Repeated Code.image calls must return the cached CGImage instance")
+        XCTAssertFalse(first === distinct, "Distinct QR inputs must return distinct CGImage instances")
+
+        // Fill all cache slots deterministically so cache contents are known regardless of test order.
+        let limit = Code.cacheLimit
+        var filled: [CGImage] = []
+        filled.reserveCapacity(limit)
+        for index in 0..<limit {
+            filled.append(try XCTUnwrap(Code.image("qr-evict-\(index)")))
+        }
+
+        // Touch entry 0 so it becomes most-recently-used; entry 1 is now the least-recently-used entry.
+        XCTAssertTrue(try XCTUnwrap(Code.image("qr-evict-0")) === filled[0], "Entry 0 must still be cached before overflow")
+
+        // Adding one more entry evicts the LRU entry (entry 1) while preserving entry 0.
+        let overflow = try XCTUnwrap(Code.image("qr-evict-overflow"))
+        XCTAssertTrue(try XCTUnwrap(Code.image("qr-evict-overflow")) === overflow)
+        XCTAssertTrue(try XCTUnwrap(Code.image("qr-evict-0")) === filled[0], "Recently-used entry 0 must survive LRU eviction")
+        let reloaded1 = try XCTUnwrap(Code.image("qr-evict-1"))
+        XCTAssertFalse(reloaded1 === filled[1], "Least-recently-used entry 1 must have been evicted at cacheLimit")
+
+        // Reloading entry 1 re-cached it and evicted entry 2, leaving entry 3 as the LRU entry.
+        // Oversized inputs render without being cached and without evicting existing cache entries.
+        let largeInput = String(repeating: "A", count: Code.maxCachedTextBytes + 64)
+        let largeFirst = try XCTUnwrap(Code.image(largeInput))
+        let largeSecond = try XCTUnwrap(Code.image(largeInput))
+        XCTAssertGreaterThan(largeFirst.width, 0)
+        XCTAssertFalse(largeFirst === largeSecond, "Inputs exceeding maxCachedTextBytes must not be cached")
+        XCTAssertTrue(try XCTUnwrap(Code.image("qr-evict-3")) === filled[3], "Uncached oversized inputs must not evict cached entries")
+    }
+
     // MARK: - Signature
 
     func testSignatureStrokesSeparatesConsecutiveStrokesAndIgnoresNonFinitePoints() {
@@ -417,6 +455,101 @@ final class MoreElementsTests: XCTestCase {
 
         await loader.select({ validPNG }, put: { delivered.append($0) })?.value
         XCTAssertEqual(delivered, [expected])
+    }
+
+    @MainActor
+    func testPhotoLoaderEncodesOffMainThreadAndDeliversOnMainActor() async throws {
+        let validPNG = try makePNG(width: 160, height: 120)
+        let expected = try XCTUnwrap(Picture.small(validPNG)).base64EncodedString()
+        let encodedOnMain = LockedBox<Bool?>(nil)
+        var putOnMain: Bool?
+        var delivered: [String] = []
+
+        let loader = Photo.Loader { data in
+            encodedOnMain.set(Self.isMainThreadNow())
+            return Photo.Loader.encodePhoto(data)
+        }
+
+        await loader.select({ validPNG }, put: { value in
+            putOnMain = Self.isMainThreadNow()
+            delivered.append(value)
+        })?.value
+
+        XCTAssertEqual(encodedOnMain.get(), false, "Photo thumbnailing and base64 encoding must run off the main thread")
+        XCTAssertEqual(putOnMain, true, "Photo.Loader must deliver the encoded value on the main actor")
+        XCTAssertEqual(delivered, [expected])
+    }
+
+    @MainActor
+    func testPhotoLoaderCancelsSupersededCancelledAndDeallocatedWorkDuringEncoding() async throws {
+        let pngA = try makePNG(width: 240, height: 120)
+        let pngB = try makePNG(width: 120, height: 240)
+        let expectedB = try XCTUnwrap(Picture.small(pngB)).base64EncodedString()
+        var delivered: [String] = []
+
+        // 1. Explicit cancel during off-main encoding cancels the encoding task and prevents delivery.
+        let cancelGate = AsyncGate<Void>()
+        let cancelEncodeOnMain = LockedBox<Bool?>(nil)
+        let cancelledEncodeResult = LockedBox<String?>("unset")
+        let cancelLoader = Photo.Loader { data in
+            cancelEncodeOnMain.set(Self.isMainThreadNow())
+            try? await cancelGate.wait()
+            let result = Photo.Loader.encodePhoto(data)
+            cancelledEncodeResult.set(result)
+            return result
+        }
+        let cancelTask = cancelLoader.select({ pngA }, put: { delivered.append($0) })
+        await cancelGate.waitUntilStarted()
+        XCTAssertEqual(cancelEncodeOnMain.get(), false, "Encoding must run off the main thread")
+
+        XCTAssertTrue(cancelLoader.cancel(), "Cancel must report active work while encoding is in flight")
+        await cancelGate.waitUntilCancelled()
+        XCTAssertTrue(cancelGate.wasCancelled, "Cancelling during encoding must cancel the background encode task")
+        cancelGate.resume(returning: ())
+        await cancelTask?.value
+        XCTAssertNil(cancelledEncodeResult.get(), "Photo.Loader.encodePhoto must bail out when Task.isCancelled is true")
+        XCTAssertTrue(delivered.isEmpty)
+
+        // 2. Selecting a newer photo while encoding Photo A cancels Photo A and ignores non-cooperative completion.
+        let encodeGateA = AsyncGate<Void>()
+        let firstCall = LockedBox<Bool>(true)
+        let supersedeLoader = Photo.Loader { data in
+            let isFirst = firstCall.exchange(false)
+            if isFirst {
+                try? await encodeGateA.wait()
+                return "stale-photo-a"
+            }
+            return Photo.Loader.encodePhoto(data)
+        }
+        let taskA = supersedeLoader.select({ pngA }, put: { delivered.append($0) })
+        await encodeGateA.waitUntilStarted()
+
+        let taskB = supersedeLoader.select({ pngB }, put: { delivered.append($0) })
+        await encodeGateA.waitUntilCancelled()
+        XCTAssertTrue(encodeGateA.wasCancelled, "Selecting Photo B during Photo A encoding must cancel Photo A")
+        await taskB?.value
+        XCTAssertEqual(delivered, [expectedB])
+
+        encodeGateA.resume(returning: ())
+        await taskA?.value
+        XCTAssertEqual(delivered, [expectedB], "Non-cooperative superseded encoding must not overwrite Photo B")
+        delivered.removeAll()
+
+        // 3. Deallocating Photo.Loader while encoding cancels the background task and prevents delivery.
+        let deinitGate = AsyncGate<Void>()
+        var scoped: Photo.Loader? = Photo.Loader { _ in
+            try? await deinitGate.wait()
+            return "stale-after-deinit"
+        }
+        let deinitTask = scoped?.select({ pngA }, put: { delivered.append($0) })
+        await deinitGate.waitUntilStarted()
+
+        scoped = nil
+        await deinitGate.waitUntilCancelled()
+        XCTAssertTrue(deinitGate.wasCancelled, "Deallocating Photo.Loader during encoding must cancel the background task")
+        deinitGate.resume(returning: ())
+        await deinitTask?.value
+        XCTAssertTrue(delivered.isEmpty, "Deallocated Photo.Loader must never call put after encoding finishes")
     }
 
     // MARK: - AudioBar
@@ -2646,11 +2779,41 @@ final class MoreElementsTests: XCTestCase {
         return out as Data
     }
 
+    private nonisolated static func isMainThreadNow() -> Bool {
+        Thread.isMainThread
+    }
+
+    private final class LockedBox<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+
+        init(_ initial: Value) {
+            self.value = initial
+        }
+
+        func get() -> Value {
+            lock.withLock { value }
+        }
+
+        func set(_ next: Value) {
+            lock.withLock { value = next }
+        }
+
+        func exchange(_ next: Value) -> Value {
+            lock.withLock {
+                let previous = value
+                value = next
+                return previous
+            }
+        }
+    }
+
     private final class AsyncGate<Value: Sendable>: @unchecked Sendable {
         private let lock = NSLock()
         private var started = false
         private var cancelled = false
         private var startWaiters: [CheckedContinuation<Void, Never>] = []
+        private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
         private var valueContinuation: CheckedContinuation<Result<Value, Error>, Never>?
         private var pendingResult: Result<Value, Error>?
 
@@ -2664,6 +2827,17 @@ final class MoreElementsTests: XCTestCase {
                     return false
                 }
                 if alreadyStarted { continuation.resume() }
+            }
+        }
+
+        func waitUntilCancelled() async {
+            await withCheckedContinuation { continuation in
+                let alreadyCancelled = lock.withLock { () -> Bool in
+                    if cancelled { return true }
+                    cancelWaiters.append(continuation)
+                    return false
+                }
+                if alreadyCancelled { continuation.resume() }
             }
         }
 
@@ -2685,7 +2859,13 @@ final class MoreElementsTests: XCTestCase {
                     if let immediate { continuation.resume(returning: immediate) }
                 }
             } onCancel: {
-                lock.withLock { cancelled = true }
+                let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    cancelled = true
+                    let ready = cancelWaiters
+                    cancelWaiters = []
+                    return ready
+                }
+                for waiter in waiters { waiter.resume() }
             }
             return try result.get()
         }
