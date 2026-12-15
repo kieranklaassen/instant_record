@@ -1330,4 +1330,62 @@ final class HybridSiteTests: XCTestCase {
         }
         XCTAssertTrue(site.opening === releases, "cancelled update() must restore opening when isCurrent(epoch) still holds")
     }
+
+    func testSawClearsSeeingTaskOnCompletionAndDoesNotClearNewerSeeingTask() async throws {
+        // Part 1: Completed saw() task clears seeingTask and does not retain Releases.
+        let store = ReleaseFixtureStore()
+        try store.publish(2, html: "<body><p>two</p></body>")
+        let folder = makeReleaseFolder()
+
+        let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+        site.draw(with: nil, pages: LocalPages(app: nil, server: server, bundled: nil))
+
+        weak var weakReleases: Releases?
+        let firstSaw: Task<Void, Never>
+        do {
+            let releases = try makeReleases(store: store, folder: folder)
+            weakReleases = releases
+            _ = try await releases.take()
+            try await releases.use(2, shares: false)
+            await site.start(with: releases)
+            site.saw()
+            firstSaw = try XCTUnwrap(site.seeingTask)
+        }
+
+        await firstSaw.value
+        XCTAssertNil(site.seeingTask, "completed saw() must clear seeingTask")
+        XCTAssertNil(weakReleases, "clearing seeingTask on completion must release captured Releases actor")
+
+        // Part 2: An older saw() completing must not clear a newer seeingTask.
+        let folder2 = makeReleaseFolder()
+        let releases2 = try makeReleases(store: store, folder: folder2)
+        _ = try await releases2.take()
+        try await releases2.use(2, shares: false)
+        await site.start(with: releases2)
+
+        let blockerGate = AppHost.OneShotWaiter<Void>()
+        let blocker = Task<Void, Never> {
+            await withCheckedContinuation { blockerGate.attach($0) }
+        }
+        defer { blockerGate.resolve(()) }
+        site.seeingTask = blocker
+
+        site.saw()
+        let olderSaw = try XCTUnwrap(site.seeingTask)
+
+        let newerGate = AppHost.OneShotWaiter<Void>()
+        let newerBlocker = Task<Void, Never> {
+            await withCheckedContinuation { newerGate.attach($0) }
+        }
+        defer { newerGate.resolve(()) }
+        site.seeingTask = newerBlocker
+
+        blockerGate.resolve(())
+        await olderSaw.value
+
+        XCTAssertEqual(site.seeingTask, newerBlocker, "completing older saw() must not clear a newer seeingTask")
+        newerGate.resolve(())
+        await newerBlocker.value
+        site.seeingTask = nil
+    }
 }

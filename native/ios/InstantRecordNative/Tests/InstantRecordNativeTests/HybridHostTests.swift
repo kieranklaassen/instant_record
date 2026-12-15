@@ -1460,4 +1460,113 @@ final class HybridHostTests: XCTestCase {
         XCTAssertNil(host.currentReleaseTask)
         XCTAssertEqual(host.activeFrontTaskCount, 0)
     }
+
+    func testFetchRawRunsOffCooperativePoolAndSkipsExchangeWhenPreCancelled() async {
+        // Part 1: Pre-cancelled refresh skips exchange completely.
+        let preCancelLock = NSLock()
+        var preCancelCalls = 0
+        let preCancelHost = HybridHost(
+            site: makeSite(),
+            app: nil,
+            screens: [],
+            views: Screens(),
+            defaults: makeDefaults(),
+            exchange: { _ in
+                preCancelLock.withLock { preCancelCalls += 1 }
+                return "0\n"
+            }
+        )
+        let preCancelledTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await preCancelHost.refresh()
+        }
+        await preCancelledTask.value
+        XCTAssertEqual(preCancelLock.withLock { preCancelCalls }, 0, "pre-cancelled refresh must not invoke blocking exchange")
+
+        // Part 2: Blocking exchanges in fetchRaw must run off Swift's cooperative thread pool
+        // so concurrent blocking refreshes do not starve unrelated Swift Tasks.
+        final class PoolSaturationGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private let target: Int
+            private var enteredCount = 0
+            private var sawMainThread = false
+            private let allEntered = AppHost.OneShotWaiter<Void>()
+            private let release = DispatchSemaphore(value: 0)
+
+            init(target: Int) {
+                self.target = target
+            }
+
+            var ranOnMainThread: Bool { lock.withLock { sawMainThread } }
+
+            func waitForAllEntered() async {
+                await withCheckedContinuation { allEntered.attach($0) }
+            }
+
+            func releaseAll() {
+                for _ in 0..<target {
+                    release.signal()
+                }
+            }
+
+            func exchange(_: String) -> String {
+                let isMain = Thread.isMainThread
+                let reachedTarget = lock.withLock { () -> Bool in
+                    if isMain { sawMainThread = true }
+                    enteredCount += 1
+                    return enteredCount == target
+                }
+                if reachedTarget {
+                    allEntered.resolve(())
+                }
+                release.wait()
+                return "0\n"
+            }
+        }
+
+        let saturateCount = min(32, max(1, ProcessInfo.processInfo.activeProcessorCount))
+        let gate = PoolSaturationGate(target: saturateCount)
+        var hosts: [HybridHost] = []
+        hosts.reserveCapacity(saturateCount)
+        for _ in 0..<saturateCount {
+            hosts.append(HybridHost(
+                site: makeSite(),
+                app: nil,
+                screens: [],
+                views: Screens(),
+                defaults: makeDefaults(),
+                exchange: { gate.exchange($0) }
+            ))
+        }
+
+        let refreshTasks = hosts.map { host in
+            Task { await host.refresh() }
+        }
+        var released = false
+        defer {
+            if !released {
+                gate.releaseAll()
+            }
+        }
+
+        await gate.waitForAllEntered()
+
+        let probeWaiter = AppHost.OneShotWaiter<Bool>()
+        Task.detached {
+            probeWaiter.resolve(true)
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+            probeWaiter.resolve(false)
+        }
+        let cooperativePoolAvailable = await withCheckedContinuation { probeWaiter.attach($0) }
+
+        released = true
+        gate.releaseAll()
+        for task in refreshTasks {
+            await task.value
+        }
+
+        XCTAssertFalse(gate.ranOnMainThread, "fetchRaw exchange must run off the main thread")
+        XCTAssertTrue(cooperativePoolAvailable, "blocking HybridHost.fetchRaw exchanges must not block Swift's cooperative thread pool")
+    }
 }

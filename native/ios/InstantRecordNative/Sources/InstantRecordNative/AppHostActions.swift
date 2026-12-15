@@ -126,6 +126,18 @@ extension AppHost {
     }
 
     @discardableResult
+    func performClipboardWrite(_ text: String) -> Task<Void, Never> {
+        let id = reserveNativeTask()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.finishNativeTask(id) }
+            guard !Task.isCancelled, let capabilities = self?.capabilities else { return }
+            _ = try? await capabilities.call("clipboard.write", ["text": text])
+        }
+        attachNativeTask(task, id: id)
+        return task
+    }
+
+    @discardableResult
     func act(_ action: String, _ args: [String: String], _ values: [String: String], on route: Route) -> Bool {
         if case .unavailable(let message) = databaseState {
             report(message)
