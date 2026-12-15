@@ -247,15 +247,15 @@ struct MixedListChildrenView: View {
             }
         case .linkedHeaderTwoBodySwipeRows:
             let slice = KeyedSlice(nodes: nodes, lowerBound: partition.runStart, upperBound: partition.runEnd)
-            if FastListNode.allSplitHeadersUnboundedTail(nodes, range: partition.runStart..<partition.runEnd, context: context) {
+            if context.lineLimit == nil && partition.allSplitHeadersUnbounded {
                 ForEach(slice) { FastBareDateInboxRowView(node: nodes[$0.index], context: context).equatable() }
             } else {
                 ForEach(slice) { FastInboxRowView(node: nodes[$0.index], context: context).equatable() }
             }
         case .styledCardHeaderTwoBodySwipeRows:
             let slice = KeyedSlice(nodes: nodes, lowerBound: partition.runStart, upperBound: partition.runEnd)
-            if FastListNode.allSplitHeadersUnboundedTail(nodes, range: partition.runStart..<partition.runEnd, context: context) {
-                switch FastListNode.styledCardSurfaceKind(nodes, range: partition.runStart..<partition.runEnd, theme: context.theme) {
+            if context.lineLimit == nil && partition.allSplitHeadersUnbounded {
+                switch partition.styledSurface {
                 case .noBackground:
                     ForEach(slice) { FastStyledNoBgInboxRowView(node: nodes[$0.index], context: context).equatable() }
                 case .paddedBackground:
@@ -292,14 +292,14 @@ struct ListChildrenView: View {
             case .linkedTwoTextRows:
                 ForEach(indices) { FastTwoTextLinkedRowView(node: nodes[$0.index], context: context).equatable() }
             case .linkedHeaderTwoBodySwipeRows:
-                if FastListNode.allSplitHeadersUnboundedTail(nodes, range: 0..<nodes.count, context: context) {
+                if context.lineLimit == nil && partition.allSplitHeadersUnbounded {
                     ForEach(indices) { FastBareDateInboxRowView(node: nodes[$0.index], context: context).equatable() }
                 } else {
                     ForEach(indices) { FastInboxRowView(node: nodes[$0.index], context: context).equatable() }
                 }
             case .styledCardHeaderTwoBodySwipeRows:
-                if FastListNode.allSplitHeadersUnboundedTail(nodes, range: 0..<nodes.count, context: context) {
-                    switch FastListNode.styledCardSurfaceKind(nodes, range: 0..<nodes.count, theme: context.theme) {
+                if context.lineLimit == nil && partition.allSplitHeadersUnbounded {
+                    switch partition.styledSurface {
                     case .noBackground:
                         ForEach(indices) { FastStyledNoBgInboxRowView(node: nodes[$0.index], context: context).equatable() }
                     case .paddedBackground:
@@ -377,7 +377,7 @@ enum StackNodeView {
                         ForEach(indices) { FastTwoTextLinkedRowView(node: children[$0.index], context: context).equatable() }
                     }
                 case .linkedHeaderTwoBodySwipeRows:
-                    if FastListNode.allSplitHeadersUnboundedTail(children, range: 0..<children.count, context: context) {
+                    if context.lineLimit == nil && partition.allSplitHeadersUnbounded {
                         VStack(alignment: .leading, spacing: 3) {
                             ForEach(indices) { FastBareDateInboxRowView(node: children[$0.index], context: context).equatable() }
                         }
@@ -387,8 +387,8 @@ enum StackNodeView {
                         }
                     }
                 case .styledCardHeaderTwoBodySwipeRows:
-                    if FastListNode.allSplitHeadersUnboundedTail(children, range: 0..<children.count, context: context) {
-                        switch FastListNode.styledCardSurfaceKind(children, range: 0..<children.count, theme: context.theme) {
+                    if context.lineLimit == nil && partition.allSplitHeadersUnbounded {
+                        switch partition.styledSurface {
                         case .noBackground:
                             VStack(alignment: .leading, spacing: 3) {
                                 ForEach(indices) { FastStyledNoBgInboxRowView(node: children[$0.index], context: context).equatable() }

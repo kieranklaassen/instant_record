@@ -38,6 +38,29 @@ public struct Node: Decodable, Equatable, Sendable {
         public var id: String { key }
     }
 
+    @inline(__always)
+    static func sameDict(_ lhs: [String: String], _ rhs: [String: String]) -> Bool {
+        let count = lhs.count
+        guard count == rhs.count else { return false }
+        if count == 0 { return true }
+        if count == 1 {
+            let l = lhs[lhs.startIndex]
+            let r = rhs[rhs.startIndex]
+            return l.key == r.key && l.value == r.value
+        }
+        if count == 2 {
+            let li0 = lhs.startIndex
+            let li1 = lhs.index(after: li0)
+            let ri0 = rhs.startIndex
+            let ri1 = rhs.index(after: ri0)
+            let l0 = lhs[li0], l1 = lhs[li1]
+            let r0 = rhs[ri0], r1 = rhs[ri1]
+            return (l0.key == r0.key && l0.value == r0.value && l1.key == r1.key && l1.value == r1.value)
+                || (l0.key == r1.key && l0.value == r1.value && l1.key == r0.key && l1.value == r0.value)
+        }
+        return lhs == rhs
+    }
+
     public static func == (lhs: Node, rhs: Node) -> Bool {
         guard lhs.text == rhs.text,
               lhs.kind == rhs.kind,
@@ -50,9 +73,9 @@ public struct Node: Decodable, Equatable, Sendable {
             return false
         }
         if !lhs.children.isEmpty && lhs.children != rhs.children { return false }
-        if !lhs.props.isEmpty && lhs.props != rhs.props { return false }
-        if !lhs.params.isEmpty && lhs.params != rhs.params { return false }
-        if !lhs.args.isEmpty && lhs.args != rhs.args { return false }
+        if !sameDict(lhs.props, rhs.props) { return false }
+        if !sameDict(lhs.params, rhs.params) { return false }
+        if !sameDict(lhs.args, rhs.args) { return false }
         return true
     }
 }

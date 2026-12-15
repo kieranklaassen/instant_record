@@ -40,33 +40,6 @@ struct EquatableSplitHeaderView: View, Equatable {
     }
 }
 
-private struct EquatableBareTailSplitHeaderView: View, Equatable {
-    let header: Node
-    let context: RenderContext
-
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        RenderContext.same(lhs.context, rhs.context) && lhs.header == rhs.header
-    }
-
-    @ViewBuilder var body: some View {
-        let h = header.children
-        if h.count == 4 {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                FastLeaf.spokenTintedImage(h[0], context: context)
-                FastLeaf.textOrDate(h[1], context: context)
-                Spacer(minLength: 8)
-                FastLeaf.bareTextOrDate(h[3], context: context)
-            }
-        } else {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                FastLeaf.textOrDate(h[0], context: context)
-                Spacer(minLength: 8)
-                FastLeaf.bareTextOrDate(h[2], context: context)
-            }
-        }
-    }
-}
-
 struct EquatablePillSplitHeaderView: View, Equatable {
     let header: Node
     let context: RenderContext
@@ -107,9 +80,9 @@ private nonisolated func sameTwoChildRow(_ lhsNode: Node, _ rhsNode: Node) -> Bo
             && lhsNode.kind == rhsNode.kind
             && lhsNode.text == rhsNode.text
             && lhsNode.action == rhsNode.action
-            && lhsNode.props == rhsNode.props
-            && lhsNode.params == rhsNode.params
-            && lhsNode.args == rhsNode.args
+            && Node.sameDict(lhsNode.props, rhsNode.props)
+            && Node.sameDict(lhsNode.params, rhsNode.params)
+            && Node.sameDict(lhsNode.args, rhsNode.args)
     }
     return lhsNode == rhsNode
 }
@@ -185,9 +158,9 @@ private nonisolated func sameFourChildRow(_ lhsNode: Node, _ rhsNode: Node) -> B
             && lhsNode.kind == rhsNode.kind
             && lhsNode.text == rhsNode.text
             && lhsNode.action == rhsNode.action
-            && lhsNode.props == rhsNode.props
-            && lhsNode.params == rhsNode.params
-            && lhsNode.args == rhsNode.args
+            && Node.sameDict(lhsNode.props, rhsNode.props)
+            && Node.sameDict(lhsNode.params, rhsNode.params)
+            && Node.sameDict(lhsNode.args, rhsNode.args)
     }
     return lhsNode == rhsNode
 }
@@ -202,9 +175,18 @@ struct FastInboxRowView: View, Equatable {
 
     var body: some View {
         let c = node.children
+        let h = c[0].children
+        let hasIcon = h.count == 4
         NavigationLink(value: Route(node.props["link"] ?? "", node.params)) {
             VStack(alignment: .leading, spacing: 3) {
-                EquatableSplitHeaderView(header: c[0], context: context).equatable()
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if hasIcon {
+                        FastLeaf.tintedImage(h[0], context: context)
+                    }
+                    FastLeaf.textOrDate(h[hasIcon ? 1 : 0], context: context)
+                    Spacer(minLength: 8)
+                    FastLeaf.textOrDate(h[hasIcon ? 3 : 2], context: context)
+                }
                 FastLeaf.textOrDate(c[1], context: context)
                 FastLeaf.textOrDate(c[2], context: context)
             }
@@ -227,9 +209,18 @@ struct FastBareDateInboxRowView: View, Equatable {
 
     var body: some View {
         let c = node.children
+        let h = c[0].children
+        let hasIcon = h.count == 4
         NavigationLink(value: Route(node.props["link"] ?? "", node.params)) {
             VStack(alignment: .leading, spacing: 3) {
-                EquatableBareTailSplitHeaderView(header: c[0], context: context).equatable()
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if hasIcon {
+                        FastLeaf.spokenTintedImage(h[0], context: context)
+                    }
+                    FastLeaf.textOrDate(h[hasIcon ? 1 : 0], context: context)
+                    Spacer(minLength: 8)
+                    FastLeaf.bareTextOrDate(h[hasIcon ? 3 : 2], context: context)
+                }
                 FastLeaf.textOrDate(c[1], context: context)
                 FastLeaf.textOrDate(c[2], context: context)
             }
@@ -253,25 +244,19 @@ struct FastStyledInboxRowView: View, Equatable {
     var body: some View {
         let c = node.children
         let h = c[0].children
+        let hasIcon = h.count == 5
         let boxSpec = ParsedStyle.of(node.props["with"] ?? "").boxSpec!
         let bg = boxSpec.backgroundToken.flatMap { Modified.color($0, theme: context.theme) } ?? .clear
         NavigationLink(value: Route(node.props["link"] ?? "", node.params)) {
             VStack(alignment: .leading, spacing: 3) {
-                if h.count == 5 {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if hasIcon {
                         FastLeaf.tintedImage(h[0], context: context)
-                        FastLeaf.textOrDate(h[1], context: context)
-                        Spacer(minLength: 8)
-                        FastLeaf.pillText(h[3], context: context)
-                        FastLeaf.textOrDate(h[4], context: context)
                     }
-                } else {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        FastLeaf.textOrDate(h[0], context: context)
-                        Spacer(minLength: 8)
-                        FastLeaf.pillText(h[2], context: context)
-                        FastLeaf.textOrDate(h[3], context: context)
-                    }
+                    FastLeaf.textOrDate(h[hasIcon ? 1 : 0], context: context)
+                    Spacer(minLength: 8)
+                    FastLeaf.pillText(h[hasIcon ? 3 : 2], context: context)
+                    FastLeaf.textOrDate(h[hasIcon ? 4 : 3], context: context)
                 }
                 FastLeaf.textOrDate(c[1], context: context)
                 FastLeaf.textOrOpacity(c[2], context: context)
@@ -301,25 +286,19 @@ struct FastStyledPaddedInboxRowView: View, Equatable {
     var body: some View {
         let c = node.children
         let h = c[0].children
+        let hasIcon = h.count == 5
         let boxSpec = ParsedStyle.of(node.props["with"] ?? "").boxSpec!
         let bg = boxSpec.backgroundToken.flatMap { Modified.color($0, theme: context.theme) } ?? .clear
         NavigationLink(value: Route(node.props["link"] ?? "", node.params)) {
             VStack(alignment: .leading, spacing: 3) {
-                if h.count == 5 {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if hasIcon {
                         FastLeaf.spokenTintedImage(h[0], context: context)
-                        FastLeaf.textOrDate(h[1], context: context)
-                        Spacer(minLength: 8)
-                        FastLeaf.barePillText(h[3], context: context)
-                        FastLeaf.bareTextOrDate(h[4], context: context)
                     }
-                } else {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        FastLeaf.textOrDate(h[0], context: context)
-                        Spacer(minLength: 8)
-                        FastLeaf.barePillText(h[2], context: context)
-                        FastLeaf.bareTextOrDate(h[3], context: context)
-                    }
+                    FastLeaf.textOrDate(h[hasIcon ? 1 : 0], context: context)
+                    Spacer(minLength: 8)
+                    FastLeaf.barePillText(h[hasIcon ? 3 : 2], context: context)
+                    FastLeaf.bareTextOrDate(h[hasIcon ? 4 : 3], context: context)
                 }
                 FastLeaf.textOrDate(c[1], context: context)
                 FastLeaf.textOrOpacity(c[2], context: context)
@@ -348,24 +327,18 @@ struct FastStyledNoBgInboxRowView: View, Equatable {
     var body: some View {
         let c = node.children
         let h = c[0].children
+        let hasIcon = h.count == 5
         let boxSpec = ParsedStyle.of(node.props["with"] ?? "").boxSpec!
         NavigationLink(value: Route(node.props["link"] ?? "", node.params)) {
             VStack(alignment: .leading, spacing: 3) {
-                if h.count == 5 {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if hasIcon {
                         FastLeaf.spokenTintedImage(h[0], context: context)
-                        FastLeaf.textOrDate(h[1], context: context)
-                        Spacer(minLength: 8)
-                        FastLeaf.barePillText(h[3], context: context)
-                        FastLeaf.bareTextOrDate(h[4], context: context)
                     }
-                } else {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        FastLeaf.textOrDate(h[0], context: context)
-                        Spacer(minLength: 8)
-                        FastLeaf.barePillText(h[2], context: context)
-                        FastLeaf.bareTextOrDate(h[3], context: context)
-                    }
+                    FastLeaf.textOrDate(h[hasIcon ? 1 : 0], context: context)
+                    Spacer(minLength: 8)
+                    FastLeaf.barePillText(h[hasIcon ? 3 : 2], context: context)
+                    FastLeaf.bareTextOrDate(h[hasIcon ? 4 : 3], context: context)
                 }
                 FastLeaf.textOrDate(c[1], context: context)
                 FastLeaf.textOrOpacity(c[2], context: context)
