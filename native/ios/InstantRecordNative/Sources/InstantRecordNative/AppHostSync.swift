@@ -126,18 +126,73 @@ extension AppHost {
     }
 
     func advanceStoreEpoch() {
-        lock.withLock { storeEpoch &+= 1 }
+        let superseded: [Task<Void, Never>] = lock.withLock {
+            storeEpoch &+= 1
+            return drainSupersededNativeTasksLocked()
+        }
+        for task in superseded { task.cancel() }
     }
 
     func advanceStoreTransitionEpochs() {
-        lock.withLock {
+        let superseded: [Task<Void, Never>] = lock.withLock {
             storeEpoch &+= 1
             syncEpoch &+= 1
+            return drainSupersededNativeTasksLocked()
         }
+        for task in superseded { task.cancel() }
     }
 
     func isCurrentStoreEpoch(_ epoch: UInt64) -> Bool {
         lock.withLock { storeEpoch == epoch }
+    }
+
+    var activeNativeTaskCount: Int {
+        lock.withLock { nativeTasks.count }
+    }
+
+    func reserveNativeTask() -> UUID {
+        lock.withLock {
+            let id = UUID()
+            nativeTasks[id] = NativeTaskEntry(task: nil, storeEpoch: nil)
+            return id
+        }
+    }
+
+    func attachNativeTask(_ task: Task<Void, Never>, id: UUID) {
+        let shouldCancel = lock.withLock { () -> Bool in
+            guard var entry = nativeTasks[id] else { return true }
+            entry.task = task
+            nativeTasks[id] = entry
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    func bindNativeTaskStoreEpoch(_ id: UUID) -> UInt64? {
+        lock.withLock {
+            guard var entry = nativeTasks[id] else { return nil }
+            entry.storeEpoch = storeEpoch
+            nativeTasks[id] = entry
+            return storeEpoch
+        }
+    }
+
+    func finishNativeTask(_ id: UUID) {
+        lock.withLock {
+            _ = nativeTasks.removeValue(forKey: id)
+        }
+    }
+
+    private func drainSupersededNativeTasksLocked() -> [Task<Void, Never>] {
+        guard !nativeTasks.isEmpty else { return [] }
+        let staleIDs = nativeTasks.compactMap { id, entry -> UUID? in
+            guard let boundEpoch = entry.storeEpoch, boundEpoch != storeEpoch else { return nil }
+            return id
+        }
+        guard !staleIDs.isEmpty else { return [] }
+        return staleIDs.compactMap { nativeTasks.removeValue(forKey: $0)?.task }
     }
 
     func commitStorePublication(
