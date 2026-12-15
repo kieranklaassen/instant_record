@@ -86,12 +86,14 @@ enum FileDialogModifiers {
         return resolved
     }
 
+    @discardableResult
     private nonisolated static func deliverOnMainActor(
         action: String,
         payload: [String: String],
         perform: @escaping @MainActor @Sendable (String, [String: String]) -> Void
-    ) {
+    ) -> Task<Void, Never> {
         Task { @MainActor in
+            guard !Task.isCancelled else { return }
             perform(action, payload)
         }
     }
@@ -108,30 +110,43 @@ enum FileDialogModifiers {
             contentTypes.map(\.utType)
         }
 
+        @discardableResult
         nonisolated func handle(
             result: Result<[URL], any Error>,
             maxInlineTextBytes: Int = FileDialogModifiers.maxInlineTextBytes,
+            onBeforeReadURL: (@Sendable (URL) -> Void)? = nil,
             perform: @escaping @MainActor @Sendable (String, [String: String]) -> Void
-        ) {
+        ) -> Task<Void, Never> {
             let action = self.action
             switch result {
             case .failure(let error):
-                FileDialogModifiers.deliverOnMainActor(
+                return FileDialogModifiers.deliverOnMainActor(
                     action: action,
                     payload: FileDialogModifiers.importErrorPayload(error),
                     perform: perform
                 )
             case .success(let urls):
-                Task.detached(priority: .userInitiated) {
-                    let payload = FileDialogModifiers.readImportedURLs(urls, maxInlineTextBytes: maxInlineTextBytes)
-                    await perform(action, payload)
+                return Task.detached(priority: .userInitiated) {
+                    guard !Task.isCancelled else { return }
+                    guard let payload = FileDialogModifiers.readImportedURLsIfActive(
+                        urls,
+                        maxInlineTextBytes: maxInlineTextBytes,
+                        onBeforeReadURL: onBeforeReadURL
+                    ) else {
+                        return
+                    }
+                    await MainActor.run {
+                        guard !Task.isCancelled else { return }
+                        perform(action, payload)
+                    }
                 }
             }
         }
 
+        @discardableResult
         nonisolated func handleCancellation(
             perform: @escaping @MainActor @Sendable (String, [String: String]) -> Void
-        ) {
+        ) -> Task<Void, Never> {
             FileDialogModifiers.deliverOnMainActor(
                 action: action,
                 payload: FileDialogModifiers.cancelledImportPayload,
@@ -161,10 +176,11 @@ enum FileDialogModifiers {
         let defaultFilename: String?
         let action: String
 
+        @discardableResult
         nonisolated func handle(
             result: Result<URL, any Error>,
             perform: @escaping @MainActor @Sendable (String, [String: String]) -> Void
-        ) {
+        ) -> Task<Void, Never> {
             FileDialogModifiers.deliverOnMainActor(
                 action: action,
                 payload: FileDialogModifiers.urlActionResultPayload(result),
@@ -172,9 +188,10 @@ enum FileDialogModifiers {
             )
         }
 
+        @discardableResult
         nonisolated func handleCancellation(
             perform: @escaping @MainActor @Sendable (String, [String: String]) -> Void
-        ) {
+        ) -> Task<Void, Never> {
             FileDialogModifiers.deliverOnMainActor(
                 action: action,
                 payload: FileDialogModifiers.cancelledURLActionPayload,
@@ -218,10 +235,11 @@ enum FileDialogModifiers {
             }
         }
 
+        @discardableResult
         nonisolated func handle(
             result: Result<URL, any Error>,
             perform: @escaping @MainActor @Sendable (String, [String: String]) -> Void
-        ) {
+        ) -> Task<Void, Never> {
             FileDialogModifiers.deliverOnMainActor(
                 action: action,
                 payload: FileDialogModifiers.urlActionResultPayload(result),
@@ -229,9 +247,10 @@ enum FileDialogModifiers {
             )
         }
 
+        @discardableResult
         nonisolated func handleCancellation(
             perform: @escaping @MainActor @Sendable (String, [String: String]) -> Void
-        ) {
+        ) -> Task<Void, Never> {
             FileDialogModifiers.deliverOnMainActor(
                 action: action,
                 payload: FileDialogModifiers.cancelledURLActionPayload,
