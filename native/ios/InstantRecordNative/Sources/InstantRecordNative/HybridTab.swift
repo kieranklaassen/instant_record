@@ -130,10 +130,16 @@ public final class HybridTab: NSObject, ObservableObject {
         return navigationGeneration
     }
 
+    private func resolve(_ href: String) -> URL? {
+        let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return URL(string: trimmed, relativeTo: web.url ?? server)?.absoluteURL
+    }
+
     /// Go to an address, written as a page would write it: a native place
     /// when the address is one's, and a page otherwise.
     public func visit(_ href: String, replace: Bool = false) {
-        guard let url = URL(string: href, relativeTo: web.url ?? server)?.absoluteURL else { return }
+        guard let url = resolve(href) else { return }
         if let place = site.place(at: url) {
             if place.sheet {
                 if sheet != place.route { sheet = place.route }
@@ -154,7 +160,7 @@ public final class HybridTab: NSObject, ObservableObject {
     }
 
     func go(_ href: String, replace: Bool = false) {
-        guard let url = URL(string: href, relativeTo: web.url ?? server)?.absoluteURL else { return }
+        guard let url = resolve(href) else { return }
         switch decide(url) {
         case .outside: site.outside(url)
         case .refuse: break
