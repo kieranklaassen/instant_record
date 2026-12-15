@@ -185,6 +185,98 @@ final class DropAndDialogModifiersTests: XCTestCase {
         }
     }
 
+    private final class AsyncSignal: @unchecked Sendable {
+        private let lock = NSLock()
+        private var signaled = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func signal() {
+            let ready = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                signaled = true
+                let list = waiters
+                waiters = []
+                return list
+            }
+            for waiter in ready { waiter.resume() }
+        }
+
+        func wait() async {
+            await withCheckedContinuation { continuation in
+                let alreadySignaled = lock.withLock { () -> Bool in
+                    if signaled { return true }
+                    waiters.append(continuation)
+                    return false
+                }
+                if alreadySignaled { continuation.resume() }
+            }
+        }
+    }
+
+    private final class ControllableTextProvider: @unchecked Sendable {
+        let provider = NSItemProvider()
+        let started = AsyncSignal()
+        let cancelled = AsyncSignal()
+        private let lock = NSLock()
+        private var storedProgress: Progress?
+        private var cancelHandlerInvoked = false
+        private var completionHandler: ((Data?, (any Error)?) -> Void)?
+
+        init() {
+            provider.registerDataRepresentation(forTypeIdentifier: UTType.plainText.identifier, visibility: .all) { [weak self] completion in
+                let progress = Progress(totalUnitCount: 1)
+                progress.cancellationHandler = { [weak self] in
+                    guard let self else { return }
+                    self.lock.withLock {
+                        self.cancelHandlerInvoked = true
+                    }
+                    self.cancelled.signal()
+                }
+                self?.lock.withLock {
+                    self?.storedProgress = progress
+                    self?.completionHandler = completion
+                }
+                self?.started.signal()
+                return progress
+            }
+        }
+
+        var isProgressCancelled: Bool {
+            lock.withLock { storedProgress?.isCancelled ?? false }
+        }
+
+        var didInvokeCancelHandler: Bool {
+            lock.withLock { cancelHandlerInvoked }
+        }
+
+        func finish(text: String) {
+            let handler = lock.withLock { () -> ((Data?, (any Error)?) -> Void)? in
+                let current = completionHandler
+                completionHandler = nil
+                return current
+            }
+            handler?(Data(text.utf8), nil)
+        }
+    }
+
+    @MainActor
+    private func makeHost(engine: FakeEngine = FakeEngine(), views: Screens = Screens()) -> AppHost {
+        AppHost(
+            engine: engine,
+            root: Route("editor"),
+            views: views,
+            store: { _ in AppHost.Store(database: "", endpoint: "") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+    }
+
+    @MainActor
+    private func drainMainActor() async {
+        await Task { @MainActor in }.value
+        await Task { @MainActor in }.value
+    }
+
     func testTextDropCollectorIgnoresDuplicateCallbacksForSameIndex() {
         let deliveries = LockedBox<[[String]]>([])
         let collector = DropAndDialogModifiers.TextDropCollector(count: 2) { items in
@@ -274,6 +366,246 @@ final class DropAndDialogModifiersTests: XCTestCase {
         XCTAssertTrue(accepted)
         wait(for: [delivered], timeout: 2.0)
         XCTAssertEqual(received, ["text": "Survivor", "items": #"["Survivor"]"#, "count": "1"])
+    }
+
+    func testTextDropCollectorCancelCancelsProgressesAndSuppressesLateCompletion() async {
+        let deliveries = LockedBox<[[String]]>([])
+        let collector = DropAndDialogModifiers.TextDropCollector(count: 2) { items in
+            deliveries.withValue { $0.append(items) }
+        }
+
+        let firstCancelled = AsyncSignal()
+        let firstProgress = Progress(totalUnitCount: 1)
+        firstProgress.cancellationHandler = { firstCancelled.signal() }
+
+        let secondCancelled = AsyncSignal()
+        let secondProgress = Progress(totalUnitCount: 1)
+        secondProgress.cancellationHandler = { secondCancelled.signal() }
+
+        collector.register(firstProgress)
+        collector.register(secondProgress)
+        collector.record("first", at: 0)
+
+        XCTAssertTrue(collector.cancel(), "Cancelling an active collector must return true")
+        XCTAssertTrue(collector.isCancelled)
+        XCTAssertFalse(collector.cancel(), "Repeated cancel must return false")
+        XCTAssertTrue(firstProgress.isCancelled)
+        XCTAssertTrue(secondProgress.isCancelled)
+        await firstCancelled.wait()
+        await secondCancelled.wait()
+
+        // Progress registered after cancellation must be cancelled immediately.
+        let lateProgress = Progress(totalUnitCount: 1)
+        collector.register(lateProgress)
+        XCTAssertTrue(lateProgress.isCancelled)
+
+        // Settling remaining indices after cancellation must not invoke completion.
+        collector.record("second", at: 1)
+        XCTAssertTrue(deliveries.withValue { $0.isEmpty })
+    }
+
+    @MainActor
+    func testTextDropCollectorCancelSuppressesQueuedMainActorDeliveryTask() async {
+        let deliveries = LockedBox<[[String]]>([])
+        let collector = DropAndDialogModifiers.TextDropCollector(count: 1, mainActorCompletion: { items in
+            deliveries.withValue { $0.append(items) }
+        })
+
+        // Record on MainActor enqueues the MainActor delivery task; cancelling before yielding aborts it.
+        collector.record("queued-before-cancel", at: 0)
+        XCTAssertTrue(collector.cancel(), "Cancelling while MainActor delivery is queued must return true")
+        XCTAssertFalse(collector.cancel())
+
+        await drainMainActor()
+        XCTAssertTrue(deliveries.withValue { $0.isEmpty }, "Cancelled queued MainActor delivery must not fire")
+    }
+
+    @MainActor
+    func testLoadPlainTextItemsCancellableCancelsProgressAndSuppressesLateCompletion() async throws {
+        // Non-plain-text providers return nil without creating a handle.
+        let nonTextProvider = NSItemProvider()
+        nonTextProvider.registerDataRepresentation(forTypeIdentifier: UTType.json.identifier, visibility: .all) { completion in
+            completion(Data("{}".utf8), nil)
+            return nil
+        }
+        XCTAssertNil(DropAndDialogModifiers.loadPlainTextItemsCancellable(from: [nonTextProvider]) { _ in })
+
+        let controllable = ControllableTextProvider()
+        let delivered = LockedBox<[[String]]>([])
+        let handle = try XCTUnwrap(
+            DropAndDialogModifiers.loadPlainTextItemsCancellable(from: [controllable.provider]) { items in
+                delivered.withValue { $0.append(items) }
+            }
+        )
+
+        await controllable.started.wait()
+        XCTAssertTrue(handle.cancel())
+        XCTAssertTrue(handle.isCancelled)
+        XCTAssertFalse(handle.cancel())
+        await controllable.cancelled.wait()
+        XCTAssertTrue(controllable.isProgressCancelled, "Cancelling handle must cancel NSItemProvider Progress")
+        XCTAssertTrue(controllable.didInvokeCancelHandler)
+
+        // Simulate a non-cooperative provider completing after cancellation.
+        controllable.finish(text: "stale-after-cancel")
+        await drainMainActor()
+        XCTAssertTrue(delivered.withValue { $0.isEmpty }, "Cancelled drop handle must suppress late completion")
+    }
+
+    @MainActor
+    func testDropControllerCancelsOnReplacementDisappearAndDeinit() async throws {
+        let spec = try XCTUnwrap(DropAndDialogModifiers.onDropSpec("$hover; dropped_text"))
+        let controller = DropAndDialogModifiers.DropController()
+        let delivered = LockedBox<[(String, [String: String])]>([])
+
+        // 1. Replacement cancels previous provider Progress and suppresses stale delivery.
+        let first = ControllableTextProvider()
+        XCTAssertTrue(
+            controller.handle(spec: spec, providers: [first.provider]) { action, payload in
+                delivered.withValue { $0.append((action, payload)) }
+            }
+        )
+        await first.started.wait()
+
+        let secondDone = AsyncSignal()
+        let secondProvider = NSItemProvider(object: "Fresh drop" as NSString)
+        XCTAssertTrue(
+            controller.handle(spec: spec, providers: [secondProvider]) { action, payload in
+                delivered.withValue { $0.append((action, payload)) }
+                secondDone.signal()
+            }
+        )
+        await first.cancelled.wait()
+        XCTAssertTrue(first.isProgressCancelled, "New drop must cancel superseded provider Progress")
+        await secondDone.wait()
+
+        // Non-cooperative first provider finishes late: must not overwrite or fire again.
+        first.finish(text: "Stale drop")
+        await drainMainActor()
+
+        let afterReplace = delivered.withValue { $0 }
+        XCTAssertEqual(afterReplace.count, 1)
+        XCTAssertEqual(afterReplace.first?.0, "dropped_text")
+        XCTAssertEqual(afterReplace.first?.1["text"], "Fresh drop")
+        XCTAssertFalse(controller.cancel(), "Controller must be idle once latest drop completes")
+
+        // 2. Disappear (`controller.cancel()`) cancels Progress and suppresses late completion.
+        delivered.withValue { $0.removeAll() }
+        let disappearProvider = ControllableTextProvider()
+        XCTAssertTrue(
+            controller.handle(spec: spec, providers: [disappearProvider.provider]) { action, payload in
+                delivered.withValue { $0.append((action, payload)) }
+            }
+        )
+        await disappearProvider.started.wait()
+
+        XCTAssertTrue(controller.cancel())
+        XCTAssertFalse(controller.cancel())
+        await disappearProvider.cancelled.wait()
+        XCTAssertTrue(disappearProvider.isProgressCancelled)
+
+        disappearProvider.finish(text: "After disappear")
+        await drainMainActor()
+        XCTAssertTrue(delivered.withValue { $0.isEmpty })
+
+        // 3. Teardown (`deinit`) cancels active Progress outside locks without retaining controller.
+        weak var weakScoped: DropAndDialogModifiers.DropController?
+        let deinitProvider = ControllableTextProvider()
+        do {
+            let scoped = DropAndDialogModifiers.DropController()
+            weakScoped = scoped
+            XCTAssertTrue(
+                scoped.handle(spec: spec, providers: [deinitProvider.provider]) { action, payload in
+                    delivered.withValue { $0.append((action, payload)) }
+                }
+            )
+            await deinitProvider.started.wait()
+        }
+
+        XCTAssertNil(weakScoped, "In-flight drop load must not retain DropController")
+        await deinitProvider.cancelled.wait()
+        XCTAssertTrue(deinitProvider.isProgressCancelled, "Deinit must cancel active NSItemProvider Progress")
+
+        deinitProvider.finish(text: "After deinit")
+        await drainMainActor()
+        XCTAssertTrue(delivered.withValue { $0.isEmpty })
+    }
+
+    @MainActor
+    func testOnDropActionDelivererAndControllerDoNotRetainAppHost() async throws {
+        // Live AppHost receives delivered drop actions.
+        let liveEngine = FakeEngine()
+        let liveHost = makeHost(engine: liveEngine)
+        liveHost.locals.of(liveHost.root).declare("dropped_flag ")
+        let liveSpec = try XCTUnwrap(DropAndDialogModifiers.onDropSpec("local:set dropped_flag yes"))
+        let liveDeliver = DropAndDialogModifiers.actionDeliverer(route: liveHost.root, host: liveHost, args: [:])
+        let liveDone = AsyncSignal()
+        let liveController = DropAndDialogModifiers.DropController()
+        XCTAssertTrue(
+            liveController.handle(spec: liveSpec, providers: [NSItemProvider(object: "hello" as NSString)]) { action, payload in
+                liveDeliver(action, payload)
+                liveDone.signal()
+            }
+        )
+        await liveDone.wait()
+        XCTAssertEqual(liveHost.locals.of(liveHost.root).box("dropped_flag").value, "yes")
+
+        // In-flight drop holding actionDeliverer must not retain AppHost.
+        let engine = FakeEngine()
+        weak var weakHost: AppHost?
+        let spec = try XCTUnwrap(DropAndDialogModifiers.onDropSpec("dropped"))
+        let controller = DropAndDialogModifiers.DropController()
+        let controllable = ControllableTextProvider()
+        let orphanDelivered = AsyncSignal()
+        do {
+            let host = makeHost(engine: engine)
+            weakHost = host
+            let deliver = DropAndDialogModifiers.actionDeliverer(route: host.root, host: host, args: ["source": "drop"])
+            XCTAssertTrue(
+                controller.handle(spec: spec, providers: [controllable.provider]) { action, payload in
+                    deliver(action, payload)
+                    orphanDelivered.signal()
+                }
+            )
+            await controllable.started.wait()
+        }
+
+        XCTAssertNil(weakHost, "In-flight OnDrop load and actionDeliverer must not retain AppHost")
+
+        controllable.finish(text: "orphan-drop")
+        await orphanDelivered.wait()
+        XCTAssertTrue(engine.calls.isEmpty, "Deallocated AppHost must not receive late OnDrop action")
+    }
+
+    @MainActor
+    func testTextDropCollectorClaimsDeliveryAtomicallyAndSkipsAlreadySettledProgress() async {
+        // 1. Calling cancel() from inside MainActor completion must return false because delivery was claimed atomically.
+        let cancelDuringDelivery = LockedBox<Bool?>(nil)
+        let delivered = AsyncSignal()
+        let collectorBox = LockedBox<DropAndDialogModifiers.TextDropCollector?>(nil)
+        let collector = DropAndDialogModifiers.TextDropCollector(count: 1, mainActorCompletion: { _ in
+            let cancelled = collectorBox.withValue { $0 }?.cancel()
+            cancelDuringDelivery.withValue { $0 = cancelled }
+            delivered.signal()
+        })
+        collectorBox.withValue { $0 = collector }
+
+        collector.record("hello", at: 0)
+        await delivered.wait()
+        XCTAssertEqual(cancelDuringDelivery.withValue { $0 }, false, "cancel() after delivery is claimed must report false")
+
+        // 2. Registering a Progress for an already-settled provider index must not retain or cancel it later.
+        let multi = DropAndDialogModifiers.TextDropCollector(count: 2) { _ in }
+        let settledProgress = Progress(totalUnitCount: 1)
+        let pendingProgress = Progress(totalUnitCount: 1)
+
+        multi.record("sync-first", at: 0)
+        multi.register(settledProgress, at: 0)
+        multi.register(pendingProgress, at: 1)
+
+        XCTAssertTrue(multi.cancel())
+        XCTAssertFalse(settledProgress.isCancelled, "Already-settled provider Progress must not be cancelled")
+        XCTAssertTrue(pendingProgress.isCancelled, "Pending provider Progress must be cancelled")
     }
 
     // MARK: - file-dialog-directory Parser Parity
@@ -425,19 +757,6 @@ final class DropAndDialogModifiersTests: XCTestCase {
                 box.tokens.append(token)
             }
         }
-    }
-
-    @MainActor
-    private func makeHost(views: Screens = Screens()) -> AppHost {
-        AppHost(
-            engine: FakeEngine(),
-            root: Route("editor"),
-            views: views,
-            store: { _ in AppHost.Store(database: "", endpoint: "") },
-            exchange: { _ in "200\n" },
-            clock: ManualClock(),
-            reachability: ManualReachability()
-        )
     }
 
     @MainActor

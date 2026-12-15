@@ -236,21 +236,43 @@ extension FileDialogModifiers {
     /// Reads safe metadata and bounded inline UTF-8 text from imported URLs
     /// using balanced `startAccessingSecurityScopedResource` /
     /// `stopAccessingSecurityScopedResource` calls. Never throws or traps.
+    /// Aborts early between URLs when `Task.isCancelled` becomes true.
     nonisolated static func readImportedURLs(
         _ urls: [URL],
         maxInlineTextBytes: Int = FileDialogModifiers.maxInlineTextBytes
     ) -> [String: String] {
+        readImportedURLsIfActive(
+            urls,
+            maxInlineTextBytes: maxInlineTextBytes
+        ) ?? cancelledImportPayload
+    }
+
+    /// Cancellable variant of `readImportedURLs` that checks cancellation
+    /// before starting, between URLs, and before assembling the payload,
+    /// returning `nil` if cancelled.
+    nonisolated static func readImportedURLsIfActive(
+        _ urls: [URL],
+        maxInlineTextBytes: Int = FileDialogModifiers.maxInlineTextBytes,
+        isCancelled: () -> Bool = { Task.isCancelled },
+        onBeforeReadURL: ((URL) -> Void)? = nil
+    ) -> [String: String]? {
+        guard !isCancelled(), !Task.isCancelled else { return nil }
         var jsonEntries: [[String: Any]] = []
         jsonEntries.reserveCapacity(urls.count)
         var first: ImportedFileRecord?
 
         for url in urls {
+            guard !isCancelled(), !Task.isCancelled else { return nil }
+            onBeforeReadURL?(url)
+            guard !isCancelled(), !Task.isCancelled else { return nil }
             let record = readImportedURL(url, maxInlineTextBytes: maxInlineTextBytes)
             if first == nil {
                 first = record
             }
             jsonEntries.append(record.entry)
         }
+
+        guard !isCancelled(), !Task.isCancelled else { return nil }
 
         var payload: [String: String] = [
             "status": "ok",

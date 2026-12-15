@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Thread-safe single-slot cancellation handle whose `deinit` cancels any live
 /// work without touching `@MainActor`-isolated state.
-private final class CancellationSlot: @unchecked Sendable {
+final class CancellationSlot: @unchecked Sendable {
     private enum State {
         case idle
         case pending
