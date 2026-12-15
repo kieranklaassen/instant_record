@@ -41,6 +41,15 @@ module InstantRecord
       Toolchain.resolve(given: toolchain, fetch: fetch, files: [gem_root.join("compiled/toolchain.env").to_s])
     end
 
+    # The windows of loaded models, for `sync_windows:`. A limit may be anything Ruby works out
+    # by then; a build that is not given them reads the models' source (ReachabilityTracer).
+    def self.sync_windows(models)
+      models.each_with_object({}) do |model, windows|
+        window = model.instant_record_sync_window
+        windows[model.name] = { limit: window.limit, partition_by: window.partition_by } if window
+      end
+    end
+
     def self.build(root:, toolchain:, endpoint:, models: nil, sync_windows: nil, mount_path: nil, baseline: nil, migration_paths: nil, island: nil, overrides: nil, shell_snapshot: nil)
       with_workspace(root: root, toolchain: toolchain, stage_web: true) do |shared|
         WasmBuild.new(
@@ -150,12 +159,13 @@ module InstantRecord
     end
 
     # Analyze a Rails app's local-first island(s) and return its Manifest without compiling.
-    def self.manifest(root:, island: nil, overrides: nil, native: false, migration_paths: nil)
+    def self.manifest(root:, island: nil, overrides: nil, native: false, sync_windows: nil, migration_paths: nil)
       AppStage.analyze(
         source: root,
         native: native,
         island: island,
         overrides: overrides,
+        sync_windows: sync_windows,
         migration_paths: migration_paths
       ).manifest
     end

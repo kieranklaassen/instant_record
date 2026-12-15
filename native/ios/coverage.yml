@@ -71,6 +71,7 @@ views:
     Slider: slider
     Spacer: spacer
     Stepper: stepper
+    Table: data_table, table_column, table_line
     TabView: pages, tab_view
     Text: text
     TextEditor: text_editor
@@ -86,7 +87,6 @@ views:
     InsettableShape:
     RoundedRectangularShape:
     Shape:
-    Table: data_table draws a Grid, which does not sort or select
     UIViewControllerRepresentable:
     UIViewRepresentable:
   internal:
@@ -174,6 +174,7 @@ modifiers:
     accessibilityActivationPoint: styled accessibility-activation-point
     accessibilityAddTraits: styled heading, styled tap
     accessibilityAdjustableAction: star_rating
+    accessibilityChartDescriptor: chart
     accessibilityChildren: accessibility_children
     accessibilityCustomContent: styled custom-content
     accessibilityDefaultFocus: styled accessibility-default-focus
@@ -511,7 +512,6 @@ modifiers:
     toolbarMinimizationBehavior: styled toolbar-minimization-behavior
     toolbarMinimizationRestoration: styled toolbar-minimization-restoration
     toolbarMinimizationSafeAreaAdjustment: styled toolbar-minimization-safe-area-adjustment
-    toolbarOverflowMenu: toolbar_overflow_menu
     toolbarRole: styled toolbar-role
     toolbarTitleAlignment: styled toolbar-title-alignment
     toolbarTitleDisplayMode: styled toolbar-title-display-mode
@@ -535,7 +535,6 @@ modifiers:
     writingToolsBehavior: styled writing-tools-behavior
     zIndex: styled z
   view:
-    accessibilityChartDescriptor:
     asyncImageURLSession:
     attributedTextFormattingDefinition:
     colorEffect:
@@ -584,6 +583,7 @@ modifiers:
     documentBrowserContextMenu: an app here keeps its records in SQLite and is not built on documents
     documentLaunchSubtitle: an app here keeps its records in SQLite and is not built on documents
     documentLaunchTitle: an app here keeps its records in SQLite and is not built on documents
+    toolbarOverflowMenu: "it shows a More button also when it is empty, so `toolbar_overflow_menu` puts a ToolbarOverflowMenu in the bar"
 
 frameworks:
   covered:

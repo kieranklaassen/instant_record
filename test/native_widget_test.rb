@@ -167,15 +167,42 @@ class NativeWidgetTest < ActiveSupport::TestCase
 
   test "its layouts are plain Ruby, and are in the compiled app with a type for each" do
     root = File.expand_path("..", __dir__)
-    source = File.read(File.join(root, "lib/instant_record/native/widget_kit.rb"))
+    widget_kit_parts = Dir.glob("lib/instant_record/native/widget_kit/*.rb", base: root).sort
+    refute_empty widget_kit_parts
+    widget_kit_files = ["lib/instant_record/native/widget_kit.rb", *widget_kit_parts]
+    source = widget_kit_files.sum("") { |rel| File.read(File.join(root, rel)) }
     assert_no_match(/method_missing|instance_eval|define_method|\bsend\b|public_send/, source)
-    assert_includes InstantRecord::Compiler::GemVendor::COPY, "lib/instant_record/native/widget_kit.rb" if load_vendor
+    if load_vendor
+      widget_kit_files.each do |rel|
+        assert_includes InstantRecord::Compiler::GemVendor::COPY, rel
+      end
+    end
     types = File.read(File.join(root, "sig/instant_record/native.rbs"))
     source.scan(/^      def (\w+\??)/).flatten.each do |name|
       # Their block is what they answer with.
       next if %w[tile_frame lock_clock].include?(name)
       assert_match(/def #{Regexp.escape(name)}: /, types)
     end
+  end
+
+  test "Widget preserves exact public and private method tables across modular files" do
+    expected_public = %i[
+      bars_tile battery_tile checklist_tile count_up countdown_tile event_tile
+      goal_tile leaderboard_tile link_tile list_tile lock_screen_tile? month_tile
+      number_tile pie_tile profile_tile quote_tile ring_tile stat_tile
+      status_tile streak_tile table_tile ticker_tile tile_backdrop tile_chart
+      tile_columns tile_dot tile_frame tile_head tile_note tile_opens
+      tile_percent tile_room tile_rows tile_size tile_value timer_tile
+      trend_tile two_stat_tile weather_tile wide_tile?
+    ]
+    expected_private = %i[
+      each_tile_row lock_clock lock_icon lock_rows lock_tile month_day
+      row_lines row_mark row_name row_value status_color tile_gauge tile_half
+    ]
+
+    assert_equal expected_public, Widget.public_instance_methods(false).sort
+    assert_equal expected_private, Widget.private_instance_methods(false).sort
+    assert_empty Widget.protected_instance_methods(false)
   end
 
   private

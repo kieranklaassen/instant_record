@@ -1,3 +1,4 @@
+import Combine
 import os
 import XCTest
 @testable import InstantRecordNative
@@ -33,6 +34,19 @@ final class AppHostTests: XCTestCase {
         host.settle()
         clock.fire()
         host.settle()
+    }
+
+    /// Async equivalent of `AppHost.settle()` for `@MainActor` async tests,
+    /// where `DispatchQueue.main` only drains across suspension points.
+    @MainActor
+    private func drain(_ host: AppHost) async {
+        for _ in 0..<3 {
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            host.thread.wait()
+            host.network.sync(flags: .barrier) {}
+        }
+        host.thread.wait()
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
     }
 
     func testItDrawsFromTheDatabaseBeforeItSyncsAndFetchesOffTheAppsThread() {
@@ -436,6 +450,7 @@ final class AppHostTests: XCTestCase {
         hold.on = false
         release.signal()
         host.settle()
+        XCTAssertEqual(0, clock.planned.last, "refresh() asked for while a pass runs must schedule the follow-up immediately")
         until(timeout: 0.2) { returned.on }
         XCTAssertFalse(returned.on, "it was answered by a pass that had left before it was asked for")
 
@@ -675,6 +690,446 @@ final class AppHostTests: XCTestCase {
 
         XCTAssertNil(host.paging["older:support"])
         XCTAssertTrue(engine.calls.contains { $0.hasPrefix("history") })
+    }
+
+    func testConsecutiveLoadMoreFromScreensObserverIsNotDroppedAndSuppressesDuplicates() {
+        final class PagingEngine: Engine, @unchecked Sendable {
+            private let lock = NSLock()
+            private var phase = 0
+            private var _raisesHistory = false
+            var raisesHistory: Bool {
+                get { lock.withLock { _raisesHistory } }
+                set { lock.withLock { _raisesHistory = newValue } }
+            }
+
+            var syncs: Bool { true }
+            func boot(database: String) -> Bool { true }
+            func open(database: String) -> Bool { true }
+            func onExchange(_ answer: @escaping (String) -> String) {}
+            func notice() -> String { "" }
+            func error() -> String { "HistoryError: failed" }
+
+            func call(_ entry: String, _ input: String) -> String? {
+                switch entry {
+                case "cursor":
+                    return "cursor=1 pending=0 bootstrap=ready identity= notices=0"
+                case "sync_plan":
+                    return "{\"push\":\"\",\"bootstrap\":false}"
+                case "sync":
+                    return "unchanged"
+                case "history":
+                    if raisesHistory { return nil }
+                    lock.withLock { phase += 1 }
+                    return ""
+                case "render":
+                    let currentPhase = lock.withLock { phase }
+                    let children: String
+                    switch currentPhase {
+                    case 0:
+                        children = """
+                        {"kind":"more","id":"older:history","text":"","action":"","params":{},"args":{},"props":{"query":"type=Message&before_id=m50"},"children":[]},
+                        {"kind":"row","id":"m50","text":"","action":"","params":{},"args":{},"props":{},"children":[]}
+                        """
+                    case 1:
+                        // Page 1 held replies only: visible rows stay unchanged while `more` advances its query.
+                        children = """
+                        {"kind":"more","id":"older:history","text":"","action":"","params":{},"args":{},"props":{"query":"type=Message&before_id=r1"},"children":[]},
+                        {"kind":"row","id":"m50","text":"","action":"","params":{},"args":{},"props":{},"children":[]}
+                        """
+                    default:
+                        children = """
+                        {"kind":"row","id":"history-parent","text":"","action":"","params":{},"args":{},"props":{},"children":[]},
+                        {"kind":"row","id":"m50","text":"","action":"","params":{},"args":{},"props":{},"children":[]}
+                        """
+                    }
+                    return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"channel\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[\(children)]}"
+                default:
+                    return ""
+                }
+            }
+        }
+
+        let pagingEngine = PagingEngine()
+        let page1Fetching = DispatchSemaphore(value: 0)
+        let releasePage1 = DispatchSemaphore(value: 0)
+        let holdPage1 = Flag()
+        holdPage1.on = true
+
+        let host = AppHost(
+            engine: pagingEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/paging-race.sqlite3", endpoint: self.support) },
+            exchange: { request in
+                let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                self.lock.withLock { self.fetched.append(line) }
+                if line.contains("/records?type=Message&before_id=m50"), holdPage1.on {
+                    page1Fetching.signal()
+                    releasePage1.wait()
+                }
+                return "200\n{\"records\":[]}"
+            },
+            clock: clock,
+            reachability: network
+        )
+        host.start()
+        pass(host)
+        lock.withLock { fetched.removeAll() }
+
+        var observedPagingOnPage1Update: [AppHost.Paging?] = []
+        var cancellables: Set<AnyCancellable> = []
+        host.$screens
+            .sink { screens in
+                guard let more = screens[self.mailbox]?.children.first(where: { $0.kind == "more" }),
+                      more.prop("query") == "type=Message&before_id=r1" else { return }
+                observedPagingOnPage1Update.append(host.paging[more.id])
+                // Immediately trigger page 2 in the same turn that `screens` publishes page 1's redraw.
+                host.loadMore(more.id, query: more.prop("query"))
+            }
+            .store(in: &cancellables)
+
+        host.loadMore("older:history", query: "type=Message&before_id=m50")
+        XCTAssertEqual(.loading, host.paging["older:history"])
+        XCTAssertEqual(page1Fetching.wait(timeout: .now() + 2), .success)
+
+        // Duplicate in-flight call for the same page must still be suppressed.
+        host.loadMore("older:history", query: "type=Message&before_id=m50")
+        holdPage1.on = false
+        releasePage1.signal()
+
+        until(timeout: 5) {
+            host.screens[self.mailbox]?.children.map(\.id) == ["history-parent", "m50"]
+                && host.paging["older:history"] == nil
+        }
+        host.settle()
+
+        XCTAssertEqual([nil], observedPagingOnPage1Update, "paging[key] must clear before updated screens publish so consecutive loadMore is not dropped")
+        XCTAssertEqual(
+            [
+                "GET /maya-support/records?type=Message&before_id=m50",
+                "GET /maya-support/records?type=Message&before_id=r1",
+            ],
+            lock.withLock { fetched }
+        )
+        XCTAssertEqual(["history-parent", "m50"], host.screens[mailbox]?.children.map(\.id))
+        XCTAssertNil(host.paging["older:history"])
+
+        // Engine `history` failure must still mark `.failed` and allow retry.
+        pagingEngine.raisesHistory = true
+        host.loadMore("older:history", query: "type=Message&before_id=retry")
+        host.settle()
+        XCTAssertEqual(.failed, host.paging["older:history"])
+        XCTAssertEqual("HistoryError: failed", host.status.error)
+
+        pagingEngine.raisesHistory = false
+        host.loadMore("older:history", query: "type=Message&before_id=retry")
+        host.settle()
+        XCTAssertNil(host.paging["older:history"])
+    }
+
+    func testStaleLoadMoreAfterStoreSwitchIsDiscardedAndDoesNotClobberNewStorePaging() {
+        let supportEntered = DispatchSemaphore(value: 0)
+        let releaseSupport = DispatchSemaphore(value: 0)
+        let supportReturned = DispatchSemaphore(value: 0)
+        let billingEntered = DispatchSemaphore(value: 0)
+        let releaseBilling = DispatchSemaphore(value: 0)
+        let holdSupport = Flag()
+        let holdBilling = Flag()
+        holdSupport.on = true
+        holdBilling.on = true
+
+        let host = host(answer: { request in
+            if request.contains("/maya-support/records?") {
+                if holdSupport.on {
+                    supportEntered.signal()
+                    releaseSupport.wait()
+                    defer { supportReturned.signal() }
+                    return "200\n{\"records\":[\"from-support\"],\"has_more\":false}"
+                }
+                return "200\n{\"records\":[\"from-support\"],\"has_more\":false}"
+            }
+            if request.contains("/maya-billing/records?") {
+                if holdBilling.on {
+                    billingEntered.signal()
+                    releaseBilling.wait()
+                }
+                return "200\n{\"records\":[\"from-billing\"],\"has_more\":false}"
+            }
+            return "200\n"
+        })
+        engine.calls = []
+
+        // Start a paging request on the support store and pause it in flight.
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=s1")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+        // Switch to the billing store while support's request is still in flight.
+        host.replace(with: billing)
+        until { host.root == self.billing && host.screens[self.billing] != nil }
+        XCTAssertNil(host.paging["older:inbox"], "store switch must clear prior store's paging state")
+
+        // Immediately start paging the same key on the billing store and pause it in flight.
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=b1")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(billingEntered.wait(timeout: .now() + 2), .success)
+
+        // Let the stale support response return while billing's request is still loading.
+        holdSupport.on = false
+        releaseSupport.signal()
+        XCTAssertEqual(supportReturned.wait(timeout: .now() + 2), .success)
+        host.thread.wait()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("history ") }, "stale support page must not be handed to billing's engine")
+        XCTAssertEqual(.loading, host.paging["older:inbox"], "stale support completion must not overwrite billing's active loading state")
+
+        // Now complete billing's request and verify only billing's payload is applied.
+        holdBilling.on = false
+        releaseBilling.signal()
+        host.settle()
+
+        let historyCalls = engine.calls.filter { $0.hasPrefix("history ") }
+        XCTAssertEqual(1, historyCalls.count)
+        let handed = try? JSONSerialization.jsonObject(with: Data((historyCalls.first ?? "").dropFirst(8).utf8)) as? [String: String]
+        XCTAssertEqual(["key": "older:inbox", "response": "{\"records\":[\"from-billing\"],\"has_more\":false}"], handed)
+        XCTAssertNil(host.paging["older:inbox"])
+    }
+
+    func testStaleFailedLoadMoreAfterStoreSwitchDoesNotMarkNewStoreFailedAndFailedOpenKeepsActiveStorePaging() {
+        let supportEntered = DispatchSemaphore(value: 0)
+        let releaseSupport = DispatchSemaphore(value: 0)
+        let holdSupport = Flag()
+        let failSupport = Flag()
+        holdSupport.on = true
+        failSupport.on = true
+
+        let host = host(answer: { request in
+            if request.contains("/maya-support/records?") {
+                if holdSupport.on {
+                    supportEntered.signal()
+                    releaseSupport.wait()
+                }
+                return failSupport.on ? Transport.offline : "200\n{\"records\":[\"support-ok\"]}"
+            }
+            if request.contains("/maya-billing/records?") {
+                return "200\n{\"records\":[\"billing-ok\"]}"
+            }
+            return "200\n"
+        })
+        engine.calls = []
+
+        // A failed store switch (`locked` cannot open) must not break the active store's in-flight loadMore.
+        failSupport.on = false
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=stay")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+        host.replace(with: Route("mailbox", ["member": "maya", "inbox": "locked"]))
+        until { !host.status.error.isEmpty }
+        XCTAssertEqual(mailbox, host.root)
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+
+        holdSupport.on = false
+        releaseSupport.signal()
+        host.settle()
+        XCTAssertNil(host.paging["older:inbox"])
+        XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("history ") }.count, "active store paging must still complete after a failed open")
+
+        // Leave a `.failed` entry on support, plus a second in-flight request that will fail after switching.
+        engine.calls = []
+        failSupport.on = true
+        host.loadMore("older:failed", query: "type=MailEntry&before_id=f1")
+        host.settle()
+        XCTAssertEqual(.failed, host.paging["older:failed"])
+
+        holdSupport.on = true
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=s2")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+        // Switch to billing: both `.failed` and `.loading` must clear immediately.
+        host.replace(with: billing)
+        until { host.root == self.billing && host.screens[self.billing] != nil }
+        XCTAssertEqual([:], host.paging)
+
+        // Release the stale failed request from support: it must not mark billing `.failed`.
+        holdSupport.on = false
+        releaseSupport.signal()
+        host.settle()
+
+        XCTAssertEqual([:], host.paging, "stale failed loadMore must not leak .failed onto the new store")
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("history ") })
+
+        // New store can immediately page the same key.
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=b2")
+        host.settle()
+        XCTAssertNil(host.paging["older:inbox"])
+        XCTAssertEqual(1, engine.calls.filter { $0.hasPrefix("history ") }.count)
+    }
+
+    func testAskerChangedClearsPagingAndFencesInFlightLoadMoreOnSharedDatabase() {
+        let userAEntered = DispatchSemaphore(value: 0)
+        let releaseUserA = DispatchSemaphore(value: 0)
+        let userAReturned = DispatchSemaphore(value: 0)
+        let userBEntered = DispatchSemaphore(value: 0)
+        let releaseUserB = DispatchSemaphore(value: 0)
+        let holdUserA = Flag()
+        let holdUserB = Flag()
+        let failUserA = Flag()
+        holdUserA.on = true
+        holdUserB.on = true
+
+        let host = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/shared.sqlite3", endpoint: self.support) },
+            exchange: { request in
+                let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                self.lock.withLock { self.fetched.append(line) }
+                if line.contains("before_id=failed") {
+                    return Transport.offline
+                }
+                if line.contains("before_id=userA") {
+                    if holdUserA.on {
+                        userAEntered.signal()
+                        releaseUserA.wait()
+                        defer { userAReturned.signal() }
+                        return failUserA.on ? "401\n" : "200\n{\"records\":[\"userA-secret\"],\"has_more\":false}"
+                    }
+                    return failUserA.on ? "401\n" : "200\n{\"records\":[\"userA-secret\"],\"has_more\":false}"
+                }
+                if line.contains("before_id=userB") {
+                    if holdUserB.on {
+                        userBEntered.signal()
+                        releaseUserB.wait()
+                    }
+                    return "200\n{\"records\":[\"userB-page\"],\"has_more\":false}"
+                }
+                return "200\n"
+            },
+            clock: clock,
+            reachability: network
+        )
+        host.start()
+        pass(host)
+        engine.calls = []
+
+        // Create a `.failed` entry and an in-flight `.loading` entry for User A.
+        host.loadMore("older:other", query: "type=MailEntry&before_id=failed")
+        host.settle()
+        XCTAssertEqual(.failed, host.paging["older:other"])
+
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=userA")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(userAEntered.wait(timeout: .now() + 2), .success)
+
+        // User B signs in on the same shared database.
+        host.askerChanged()
+        XCTAssertEqual([:], host.paging, "askerChanged() must clear both .loading and .failed paging state")
+
+        // User B immediately starts paging the same key.
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=userB")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(userBEntered.wait(timeout: .now() + 2), .success)
+
+        // User A's in-flight response returns on the shared database.
+        holdUserA.on = false
+        releaseUserA.signal()
+        XCTAssertEqual(userAReturned.wait(timeout: .now() + 2), .success)
+        host.thread.wait()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("history ") }, "User A's /records response must not be fed to history after askerChanged()")
+        XCTAssertEqual(.loading, host.paging["older:inbox"], "User A's stale completion must not clobber User B's loading state")
+
+        // User B's response completes cleanly.
+        holdUserB.on = false
+        releaseUserB.signal()
+        host.settle()
+
+        let historyCalls = engine.calls.filter { $0.hasPrefix("history ") }
+        XCTAssertEqual(1, historyCalls.count)
+        let handed = try? JSONSerialization.jsonObject(with: Data((historyCalls.first ?? "").dropFirst(8).utf8)) as? [String: String]
+        XCTAssertEqual(["key": "older:inbox", "response": "{\"records\":[\"userB-page\"],\"has_more\":false}"], handed)
+        XCTAssertNil(host.paging["older:inbox"])
+
+        // A stale 401/error response returning after askerChanged() must not set `.failed` either.
+        engine.calls = []
+        failUserA.on = true
+        holdUserA.on = true
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=userA")
+        XCTAssertEqual(userAEntered.wait(timeout: .now() + 2), .success)
+
+        host.askerChanged()
+        XCTAssertEqual([:], host.paging)
+
+        holdUserA.on = false
+        releaseUserA.signal()
+        XCTAssertEqual(userAReturned.wait(timeout: .now() + 2), .success)
+        host.settle()
+
+        XCTAssertEqual([:], host.paging, "stale failed loadMore after askerChanged() must not mark paging .failed")
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("history ") })
+    }
+
+    func testSharedDatabaseHeaderSwitchFencesInFlightLoadMore() {
+        let supportEntered = DispatchSemaphore(value: 0)
+        let releaseSupport = DispatchSemaphore(value: 0)
+        let holdSupport = Flag()
+        holdSupport.on = true
+
+        let host = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { route in
+                let inbox = route.params["inbox"] ?? "support"
+                return AppHost.Store(
+                    database: "/tmp/shared-partition.sqlite3",
+                    endpoint: self.support,
+                    headers: ["X-Instant-Record-Partition": "inbox:\(inbox)"]
+                )
+            },
+            exchange: { request in
+                if request.contains("/records?type=MailEntry&before_id=partA"), holdSupport.on {
+                    supportEntered.signal()
+                    releaseSupport.wait()
+                    return "200\n{\"records\":[\"partA\"]}"
+                }
+                if request.contains("/records?type=MailEntry&before_id=partB") {
+                    return "200\n{\"records\":[\"partB\"]}"
+                }
+                return "200\n"
+            },
+            clock: clock,
+            reachability: network
+        )
+        host.start()
+        pass(host)
+        engine.calls = []
+
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=partA")
+        XCTAssertEqual(.loading, host.paging["older:inbox"])
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+        // Same database path, different partition headers.
+        host.replace(with: billing)
+        until { host.root == self.billing && host.screens[self.billing] != nil }
+        XCTAssertNil(host.paging["older:inbox"])
+
+        holdSupport.on = false
+        releaseSupport.signal()
+        host.settle()
+
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("history ") }, "stale partition response must be discarded")
+        XCTAssertNil(host.paging["older:inbox"])
+
+        host.loadMore("older:inbox", query: "type=MailEntry&before_id=partB")
+        host.settle()
+        let historyCalls = engine.calls.filter { $0.hasPrefix("history ") }
+        XCTAssertEqual(1, historyCalls.count)
+        let handed = try? JSONSerialization.jsonObject(with: Data((historyCalls.first ?? "").dropFirst(8).utf8)) as? [String: String]
+        XCTAssertEqual(["key": "older:inbox", "response": "{\"records\":[\"partB\"]}"], handed)
+        XCTAssertNil(host.paging["older:inbox"])
     }
 
     @MainActor
@@ -1568,5 +2023,3938 @@ final class AppHostTests: XCTestCase {
         host.settle()
         XCTAssertEqual(host.root, billing)
         XCTAssertEqual(host.status.error, "")
+    }
+
+    func testSettleDrainsMainQueueBehindSlowRunLoopSource() throws {
+        final class SourceState: @unchecked Sendable {
+            let ran = OSAllocatedUnfairLock(initialState: false)
+            let onFire: @MainActor () -> Void
+
+            init(onFire: @escaping @MainActor () -> Void) {
+                self.onFire = onFire
+            }
+        }
+
+        let host = host()
+        let targetRoute = thread
+        let state = SourceState {
+            host.path.append(targetRoute)
+        }
+        try withExtendedLifetime(state) {
+            var context = CFRunLoopSourceContext(
+                version: 0,
+                info: Unmanaged.passUnretained(state).toOpaque(),
+                retain: nil,
+                release: nil,
+                copyDescription: nil,
+                equal: nil,
+                hash: nil,
+                schedule: nil,
+                cancel: nil,
+                perform: { info in
+                    guard let info else { return }
+                    let state = Unmanaged<SourceState>.fromOpaque(info).takeUnretainedValue()
+                    Thread.sleep(forTimeInterval: 0.05)
+                    state.ran.withLock { $0 = true }
+                    MainActor.assumeIsolated { state.onFire() }
+                }
+            )
+            let source = try XCTUnwrap(CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context))
+            let runLoop = CFRunLoopGetMain()
+            CFRunLoopAddSource(runLoop, source, .defaultMode)
+            defer {
+                CFRunLoopRemoveSource(runLoop, source, .defaultMode)
+                CFRunLoopSourceInvalidate(source)
+            }
+
+            CFRunLoopSourceSignal(source)
+            host.settle()
+        }
+
+        XCTAssertTrue(state.ran.withLock { $0 }, "slow RunLoop source0 should have executed during settle()")
+        XCTAssertEqual([thread], host.path)
+        XCTAssertEqual("thread", host.screens[thread]?.text, "settle() must drain draw() publication behind a >10ms RunLoop source0")
+    }
+
+    func testSettleCompletesMultiHopChainBehindSlowMainQueueBacklog() {
+        let host = host(answer: { request in
+            request.contains("/records?") ? "200\n{\"records\":[],\"has_more\":false}" : "200\n"
+        })
+        engine.calls = []
+        fetched = []
+
+        let backlogRan = OSAllocatedUnfairLock(initialState: false)
+        let targetRoute = thread
+        DispatchQueue.main.async {
+            Thread.sleep(forTimeInterval: 0.05)
+            backlogRan.withLock { $0 = true }
+        }
+        DispatchQueue.main.async {
+            host.loadMore("older:support", query: "type=MailEntry&before_id=m1")
+            host.path.append(targetRoute)
+        }
+
+        host.settle()
+
+        XCTAssertTrue(backlogRan.withLock { $0 }, "queued main-queue backlog must run during settle()")
+        XCTAssertEqual(["GET /maya-support/records?type=MailEntry&before_id=m1"], lock.withLock { fetched })
+        XCTAssertTrue(engine.calls.contains { $0.hasPrefix("history ") }, "loadMore history handoff must finish during settle()")
+        XCTAssertNil(host.paging["older:support"], "loadMore paging state must clear after history and draw finish")
+        XCTAssertEqual([thread], host.path)
+        XCTAssertEqual("thread", host.screens[thread]?.text)
+    }
+
+    @MainActor
+    func testSettleFromReentrantMainActorTurnDoesNotStall() async {
+        let host = self.host()
+        engine.calls = []
+        engine.rows = ["m3", "m2", "m1"]
+        engine.noticeAfter = ["stream": "records_changed\nMailEntry:m3"]
+
+        await host.feed("id: 8\nevent: change\ndata: {}\n\n", from: AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: support))
+
+        let start = ProcessInfo.processInfo.systemUptime
+        host.settle()
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+
+        XCTAssertLessThan(elapsed, 1.0, "re-entrant settle() inside a @MainActor async turn must not stall")
+        XCTAssertEqual(["stream id: 8\nevent: change\ndata: {}\n\n", renderMailbox], engine.calls)
+        XCTAssertEqual(["m3", "m2", "m1"], host.screens[mailbox]?.children.map(\.id))
+    }
+
+    func testStoreSwitchDuringInFlightSyncErrorAndOfflinePreservesNewStoreStateAndSchedule() {
+        // Case 1: In-flight HTTP error for store A after switching to unbootstrapped store B.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let supportEntered = DispatchSemaphore(value: 0)
+            let releaseSupport = DispatchSemaphore(value: 0)
+            let holdSupport = Flag()
+            let recorded = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+            localEngine.onOpen = { path in
+                if path.contains("billing") {
+                    localEngine.bootstrapped = false
+                    localEngine.rows = []
+                } else {
+                    localEngine.bootstrapped = true
+                    localEngine.rows = ["m2", "m1"]
+                }
+                return true
+            }
+
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { request in
+                    let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                    recorded.withLock { $0.append(line) }
+                    if line.contains("/maya-support/events"), holdSupport.on {
+                        supportEntered.signal()
+                        releaseSupport.wait()
+                        return "500\nserver error"
+                    }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+            localEngine.calls = []
+            recorded.withLock { $0.removeAll() }
+
+            holdSupport.on = true
+            host.sync()
+            localClock.fire()
+            XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+            host.replace(with: billing)
+            until { host.root == self.billing && host.fetchingFirst }
+            XCTAssertTrue(host.fetchingFirst)
+
+            holdSupport.on = false
+            releaseSupport.signal()
+            host.settle()
+
+            XCTAssertTrue(host.fetchingFirst, "stale store A completion must not clear store B fetchingFirst")
+            XCTAssertEqual(AppHost.Status(), host.status, "stale store A HTTP error must not leak onto store B")
+            XCTAssertFalse(localEngine.calls.contains("sync " + support), "stale store A replies must not be synced into store B")
+            XCTAssertTrue(localClock.waiting, "store B's queued sync must be scheduled immediately after stale pass releases")
+            XCTAssertEqual(0, localClock.planned.last, "stale store A failure must not back off SyncSchedule")
+
+            localClock.fire()
+            host.settle()
+
+            XCTAssertFalse(host.fetchingFirst)
+            XCTAssertEqual(AppHost.Status(), host.status)
+            XCTAssertTrue(recorded.withLock { $0 }.contains("GET /maya-billing/bootstrap"))
+            XCTAssertFalse(localClock.waiting)
+        }
+
+        // Case 2: In-flight offline failure for store A (with prior backoff on store A) after switching to store B.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let supportEntered = DispatchSemaphore(value: 0)
+            let releaseSupport = DispatchSemaphore(value: 0)
+            let holdSupport = Flag()
+            let billingOffline = Flag()
+            let supportOffline = Flag()
+
+            localEngine.onOpen = { path in
+                if path.contains("billing") {
+                    localEngine.bootstrapped = false
+                    localEngine.rows = []
+                } else {
+                    localEngine.bootstrapped = true
+                    localEngine.rows = ["m2", "m1"]
+                }
+                return true
+            }
+
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { request in
+                    if request.contains("/maya-support/") {
+                        if holdSupport.on {
+                            supportEntered.signal()
+                            releaseSupport.wait()
+                            return Transport.offline
+                        }
+                        return supportOffline.on ? Transport.offline : "200\n"
+                    }
+                    if request.contains("/maya-billing/") {
+                        return billingOffline.on ? Transport.offline : "200\n"
+                    }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            // Drive store A offline once so SyncSchedule has already backed off (next wait = 10s).
+            supportOffline.on = true
+            host.sync()
+            localClock.fire()
+            host.settle()
+            XCTAssertTrue(host.status.offline)
+            XCTAssertEqual(5, localClock.planned.last)
+
+            // Fire store A's retry pass and pause it in flight.
+            holdSupport.on = true
+            localClock.fire()
+            XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+            // Switch to unbootstrapped store B while store A's retry is in flight.
+            host.replace(with: billing)
+            until { host.root == self.billing && host.fetchingFirst }
+            XCTAssertFalse(host.status.offline, "switching to store B must clear store A's prior offline status")
+
+            holdSupport.on = false
+            releaseSupport.signal()
+            host.settle()
+
+            XCTAssertTrue(host.fetchingFirst, "stale offline pass must not clear store B fetchingFirst")
+            XCTAssertEqual(AppHost.Status(), host.status, "stale offline failure must not leak onto store B")
+            XCTAssertTrue(localClock.waiting)
+            XCTAssertEqual(0, localClock.planned.last, "store B's queued pass must run immediately, not with backoff")
+
+            // If store B's first sync fails offline, backoff must start fresh at base retry (5s, not 10s/20s).
+            billingOffline.on = true
+            localClock.fire()
+            host.settle()
+            XCTAssertTrue(host.status.offline)
+            XCTAssertEqual(5, localClock.planned.last, "store B retry backoff must start at base pace.retry")
+
+            // Store B recovers cleanly on retry.
+            billingOffline.on = false
+            localClock.fire()
+            host.settle()
+            XCTAssertFalse(host.fetchingFirst)
+            XCTAssertEqual(AppHost.Status(), host.status)
+            XCTAssertFalse(localClock.waiting)
+        }
+    }
+
+    func testStoreSwitchViaStartDuringInFlightSyncFencesStaleCompletion() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let useBilling = Flag()
+        let supportEntered = DispatchSemaphore(value: 0)
+        let releaseSupport = DispatchSemaphore(value: 0)
+        let holdSupport = Flag()
+
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in
+                if useBilling.on {
+                    return AppHost.Store(database: "/tmp/maya-billing.sqlite3", endpoint: "http://example.test/maya-billing")
+                }
+                return AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: "http://example.test/maya-support")
+            },
+            exchange: { request in
+                if request.contains("/maya-support/"), holdSupport.on {
+                    supportEntered.signal()
+                    releaseSupport.wait()
+                    return "500\nboom"
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        holdSupport.on = true
+        host.sync()
+        localClock.fire()
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+
+        // Switch stores through start() to an unbootstrapped store B while store A's sync is in flight.
+        useBilling.on = true
+        localEngine.bootstrapped = false
+        host.start()
+        until { host.fetchingFirst }
+        XCTAssertTrue(host.fetchingFirst)
+
+        holdSupport.on = false
+        releaseSupport.signal()
+        host.settle()
+
+        XCTAssertTrue(host.fetchingFirst, "stale store A pass must not clear fetchingFirst set by start() for store B")
+        XCTAssertEqual(AppHost.Status(), host.status, "stale store A error must not leak after start() switched stores")
+        XCTAssertTrue(localClock.waiting)
+        XCTAssertEqual(0.3, localClock.planned.last)
+
+        localClock.fire()
+        host.settle()
+        XCTAssertFalse(host.fetchingFirst)
+        XCTAssertEqual(AppHost.Status(), host.status)
+    }
+
+    func testRefreshContinuationResolvesWhenStoreSwitchSupersedesInFlightPass() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let supportEntered = DispatchSemaphore(value: 0)
+        let releaseSupport = DispatchSemaphore(value: 0)
+        let holdSupport = Flag()
+        let refreshDone = Flag()
+
+        localEngine.onOpen = { path in
+            if path.contains("billing") {
+                localEngine.bootstrapped = false
+                localEngine.rows = []
+            }
+            return true
+        }
+
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { request in
+                if request.contains("/maya-support/"), holdSupport.on {
+                    supportEntered.signal()
+                    releaseSupport.wait()
+                    return Transport.offline
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        holdSupport.on = true
+        Task { @MainActor in
+            await host.refresh()
+            refreshDone.on = true
+        }
+        until { localClock.waiting }
+        localClock.fire()
+        XCTAssertEqual(supportEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertFalse(refreshDone.on)
+
+        // Switch stores while the refresh-backed pass is in flight.
+        host.replace(with: billing)
+        until { host.root == self.billing && host.fetchingFirst }
+
+        holdSupport.on = false
+        releaseSupport.signal()
+        until { refreshDone.on }
+
+        XCTAssertTrue(refreshDone.on, "awaiting refresh() must resolve when its in-flight pass is superseded by a store switch")
+        XCTAssertTrue(host.fetchingFirst, "superseded refresh pass must not clear store B fetchingFirst")
+        XCTAssertEqual(AppHost.Status(), host.status, "superseded refresh pass must not leak offline status onto store B")
+        XCTAssertTrue(localClock.waiting)
+        XCTAssertEqual(0, localClock.planned.last)
+
+        localClock.fire()
+        host.settle()
+        XCTAssertFalse(host.fetchingFirst)
+        XCTAssertEqual(AppHost.Status(), host.status)
+    }
+
+    func testPassWhileClosedReleasesScheduleWithoutBackoffAndResolvesRefresh() {
+        let localEngine = FakeEngine()
+        localEngine.boots = false
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let refreshDone = Flag()
+
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        XCTAssertFalse(localClock.waiting, "a pass while databaseState is .closed must not spin a retry backoff timer")
+
+        Task { @MainActor in
+            await host.refresh()
+            refreshDone.on = true
+        }
+        until { localClock.waiting }
+        localClock.fire()
+        until { refreshDone.on }
+
+        XCTAssertTrue(refreshDone.on, "refresh() must resolve even when databaseState is .closed")
+        XCTAssertFalse(localClock.waiting)
+
+        localEngine.calls = []
+        host.replace(with: billing)
+        host.settle()
+        localClock.fire()
+        host.settle()
+        XCTAssertEqual("sync http://example.test/maya-billing", localEngine.calls.filter { $0.hasPrefix("sync ") }.last)
+    }
+
+    func testSyncCompletionFinishingJustBeforeStoreSwitchDoesNotLeakStatusOrBackoff() {
+        final class SyncSignallingEngine: Engine, @unchecked Sendable {
+            private let base = FakeEngine()
+            private let lock = NSLock()
+            private var watchSupportSync = false
+            let supportSynced = DispatchSemaphore(value: 0)
+
+            var calls: [String] { base.calls }
+            func armSupportSyncSignal() { lock.withLock { watchSupportSync = true } }
+            func boot(database: String) -> Bool { base.boot(database: database) }
+            func open(database: String) -> Bool {
+                let ok = base.open(database: database)
+                if database.contains("billing") {
+                    base.bootstrapped = false
+                    base.rows = []
+                }
+                return ok
+            }
+            func notice() -> String { base.notice() }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+            func call(_ entry: String, _ input: String) -> String? {
+                let result = base.call(entry, input)
+                if entry == "sync", input.contains("maya-support") {
+                    let shouldSignal = lock.withLock { () -> Bool in
+                        guard watchSupportSync else { return false }
+                        watchSupportSync = false
+                        return true
+                    }
+                    if shouldSignal { supportSynced.signal() }
+                }
+                return result
+            }
+        }
+
+        let signallingEngine = SyncSignallingEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let failSupport = Flag()
+        let billingOffline = Flag()
+
+        let host = AppHost(
+            engine: signallingEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { request in
+                if request.contains("/maya-support/"), failSupport.on {
+                    return "500\nboom"
+                }
+                if request.contains("/maya-billing/"), billingOffline.on {
+                    return Transport.offline
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        // Run a failing store A pass and hold the main thread while store A's `ended()`
+        // and store B's `replace(with:)` both finish on the engine thread before main drains.
+        failSupport.on = true
+        signallingEngine.armSupportSyncSignal()
+        host.sync()
+        localClock.fire()
+        XCTAssertEqual(signallingEngine.supportSynced.wait(timeout: .now() + 2), .success)
+        // Wait for store A's `ended()` to finish queueing onto DispatchQueue.main,
+        // then switch stores on the engine thread before main executes that block.
+        host.thread.wait()
+        host.replace(with: billing)
+        host.thread.wait()
+
+        // Now drain main: store A's queued `ended()` runs before store B's `arrive()`,
+        // and must be fenced by syncEpoch so it neither leaks status nor advances backoff.
+        host.settle()
+
+        XCTAssertEqual(billing, host.root)
+        XCTAssertTrue(host.fetchingFirst)
+        XCTAssertEqual(AppHost.Status(), host.status)
+        XCTAssertTrue(localClock.waiting)
+        XCTAssertEqual(0, localClock.planned.last)
+
+        billingOffline.on = true
+        localClock.fire()
+        host.settle()
+        XCTAssertTrue(host.status.offline)
+        XCTAssertEqual(5, localClock.planned.last, "store B retry must start at base pace.retry without store A's backoff")
+    }
+
+    func testSupersededReplaceWhileLeavingPendingWritesNeverOpensStaleDatabase() {
+        let sales = Route("mailbox", ["member": "maya", "inbox": "sales"])
+        let firstFlushEntered = DispatchSemaphore(value: 0)
+        let releaseFirstFlush = DispatchSemaphore(value: 0)
+        let firstFlushReturned = DispatchSemaphore(value: 0)
+        let flushCount = OSAllocatedUnfairLock(initialState: 0)
+
+        engine.onOpen = { path in
+            if path.contains("billing") {
+                self.engine.rows = ["b1"]
+            } else if path.contains("sales") {
+                self.engine.rows = ["s1"]
+            } else {
+                self.engine.rows = ["m2", "m1"]
+            }
+            return true
+        }
+
+        let host = host(leaveWithin: 0.12, answer: { request in
+            if request.contains("POST /maya-support/mutations") || request.contains("/maya-support/mutations") {
+                let attempt = flushCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    firstFlushEntered.signal()
+                    releaseFirstFlush.wait()
+                    defer { firstFlushReturned.signal() }
+                    return "200\n"
+                }
+            }
+            return "200\n"
+        })
+
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+        engine.calls = []
+        fetched = []
+
+        // Start A -> B while A has a pending write, pausing B's flush in flight.
+        host.replace(with: billing)
+        XCTAssertEqual(firstFlushEntered.wait(timeout: .now() + 2), .success)
+
+        // Before B's flush finishes or leaveWithin fires, supersede with A -> C.
+        host.replace(with: sales)
+        until { host.root == sales && host.screens[sales] != nil }
+
+        // Let B's leaveWithin timer fire, then release B's old flush request.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        releaseFirstFlush.signal()
+        XCTAssertEqual(firstFlushReturned.wait(timeout: .now() + 2), .success)
+        host.settle()
+
+        XCTAssertEqual(sales, host.root)
+        XCTAssertEqual(["s1"], host.screens[sales]?.children.map(\.id))
+        XCTAssertNil(host.screens[billing], "superseded switch must not publish stale store screens")
+        XCTAssertFalse(engine.calls.contains("open /tmp/maya-billing.sqlite3"), "superseded switch must never open stale database")
+        XCTAssertTrue(engine.calls.contains("open /tmp/maya-sales.sqlite3"))
+    }
+
+    func testSupersededReplaceReturningToSameDatabaseIgnoresStaleSwitchAndTimeout() {
+        let flushEntered = DispatchSemaphore(value: 0)
+        let releaseFlush = DispatchSemaphore(value: 0)
+        let flushReturned = DispatchSemaphore(value: 0)
+        let holdFlush = Flag()
+        holdFlush.on = true
+
+        let host = host(leaveWithin: 0.12, answer: { request in
+            if request.contains("/maya-support/mutations"), holdFlush.on {
+                holdFlush.on = false
+                flushEntered.signal()
+                releaseFlush.wait()
+                flushReturned.signal()
+            }
+            return "200\n"
+        })
+
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+        host.typed[mailbox] = ["draft": "keep me"]
+        engine.calls = []
+
+        // Start A -> B while A has a pending write, pausing B's flush in flight.
+        host.replace(with: billing)
+        XCTAssertEqual(flushEntered.wait(timeout: .now() + 2), .success)
+
+        // Immediately switch back to A (fast same-database path).
+        host.replace(with: mailbox)
+        host.thread.wait()
+
+        // Wait past leaveWithin so B's timer fires, then complete B's old flush.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        releaseFlush.signal()
+        XCTAssertEqual(flushReturned.wait(timeout: .now() + 2), .success)
+        host.settle()
+
+        XCTAssertEqual(mailbox, host.root)
+        XCTAssertNotNil(host.screens[mailbox])
+        XCTAssertNil(host.screens[billing])
+        XCTAssertEqual(["draft": "keep me"], host.typed[mailbox], "superseded switch must not wipe typed state after returning to A")
+        XCTAssertFalse(engine.calls.contains("open /tmp/maya-billing.sqlite3"), "superseded switch must never open B after returning to A")
+    }
+
+    func testStartCancelsPendingLeaveWithinReplace() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let flushEntered = DispatchSemaphore(value: 0)
+        let releaseFlush = DispatchSemaphore(value: 0)
+        let flushReturned = DispatchSemaphore(value: 0)
+        let holdFlush = Flag()
+        holdFlush.on = true
+
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            leaveWithin: 0.12,
+            exchange: { request in
+                if request.contains("/maya-support/mutations"), holdFlush.on {
+                    holdFlush.on = false
+                    flushEntered.signal()
+                    releaseFlush.wait()
+                    flushReturned.signal()
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+        localEngine.calls = []
+
+        host.replace(with: billing)
+        XCTAssertEqual(flushEntered.wait(timeout: .now() + 2), .success)
+
+        host.start()
+        host.thread.wait()
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        releaseFlush.signal()
+        XCTAssertEqual(flushReturned.wait(timeout: .now() + 2), .success)
+        host.settle()
+
+        XCTAssertEqual(mailbox, host.root)
+        XCTAssertNil(host.screens[billing])
+        XCTAssertFalse(localEngine.calls.contains("open /tmp/maya-billing.sqlite3"), "start() must cancel pending leaveWithin replace(with:)")
+    }
+
+    func testStartFollowedImmediatelyByReplaceBootsThenOpensTargetStore() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        host.thread.run {
+            entered.signal()
+            release.wait()
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+
+        host.start()
+        host.replace(with: billing)
+        release.signal()
+        host.settle()
+
+        XCTAssertEqual(billing, host.root)
+        XCTAssertEqual(["b1"], host.screens[billing]?.children.map(\.id))
+        XCTAssertEqual(
+            "boot /tmp/maya-support.sqlite3",
+            localEngine.calls.first,
+            "cold-boot start(); replace(with:) must boot the engine first"
+        )
+        XCTAssertTrue(localEngine.calls.contains("open /tmp/maya-billing.sqlite3"))
+    }
+
+    func testReplaceFollowedByFailedReplaceStaysConsistentOnOpenedStore() {
+        let locked = Route("mailbox", ["member": "maya", "inbox": "locked"])
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { request in
+                request.contains("/records?") ? "200\n{\"records\":[\"b-page\"],\"has_more\":false}" : "200\n"
+            },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        // Open billing on EngineThread and queue its arrive() on main, then immediately
+        // issue a failing replace(with: locked) before main drains.
+        host.replace(with: billing)
+        host.thread.wait()
+        host.replace(with: locked)
+        host.thread.wait()
+        host.settle()
+
+        XCTAssertEqual(billing, host.root, "root must reflect the billing database that remained open")
+        XCTAssertEqual(["b1"], host.screens[billing]?.children.map(\.id))
+        XCTAssertNil(host.screens[locked])
+        XCTAssertEqual("ArgumentError: No screen named nowhere", host.status.error, "failed open must still report its error")
+
+        // Paging fence must match billing's store epoch so loadMore works without split-brain.
+        localEngine.calls = []
+        host.loadMore("older:billing", query: "type=MailEntry&before_id=b1")
+        host.settle()
+        XCTAssertNil(host.paging["older:billing"])
+        XCTAssertEqual(1, localEngine.calls.filter { $0.hasPrefix("history ") }.count)
+    }
+
+    func testAskerChangedFencesInFlightSyncAndShellHydrationWhilePreservingPerformNative() {
+        // Case 1: askerChanged() during an in-flight sync pass on the same Store.
+        do {
+            let localEngine = FakeEngine()
+            localEngine.bootstrapped = false
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let userAEntered = DispatchSemaphore(value: 0)
+            let releaseUserA = DispatchSemaphore(value: 0)
+            let userAReturned = DispatchSemaphore(value: 0)
+            let asker = OSAllocatedUnfairLock(initialState: "alice")
+            let holdAlice = Flag()
+            holdAlice.on = true
+
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/shared-asker.sqlite3", endpoint: self.support) },
+                exchange: { request in
+                    let who = asker.withLock { $0 }
+                    if who == "alice", holdAlice.on, request.contains("/bootstrap") {
+                        holdAlice.on = false
+                        userAEntered.signal()
+                        releaseUserA.wait()
+                        defer { userAReturned.signal() }
+                        return "500\nalice-stale-error"
+                    }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            XCTAssertTrue(host.fetchingFirst)
+            localEngine.calls = []
+
+            localClock.fire()
+            XCTAssertEqual(userAEntered.wait(timeout: .now() + 2), .success)
+
+            // Bob signs in on the same shared Store while Alice's bootstrap is in flight.
+            asker.withLock { $0 = "bob" }
+            host.askerChanged()
+
+            releaseUserA.signal()
+            XCTAssertEqual(userAReturned.wait(timeout: .now() + 2), .success)
+            host.settle()
+
+            XCTAssertFalse(localEngine.calls.contains("sync " + support), "stale asker reply must not be synced into SQLite")
+            XCTAssertTrue(host.fetchingFirst, "stale asker pass must not clear fetchingFirst")
+            XCTAssertEqual(AppHost.Status(), host.status, "stale asker error must not clobber status")
+            XCTAssertTrue(localClock.waiting)
+            XCTAssertEqual(0.3, localClock.planned.last, "stale asker error must not back off SyncSchedule")
+
+            // Bob's subsequent sync pass succeeds cleanly.
+            localClock.fire()
+            host.settle()
+
+            XCTAssertTrue(localEngine.calls.contains("sync " + support))
+            XCTAssertFalse(host.fetchingFirst)
+            XCTAssertEqual(AppHost.Status(), host.status)
+            XCTAssertFalse(localClock.waiting)
+        }
+
+        // Case 2: askerChanged() during an in-flight shell hydration on the same Store.
+        do {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ir-asker-shell-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let dbPath = dir.appendingPathComponent("shared.sqlite3").path
+            let sqliteBytes = Data("SQLite format 3\0alice-shell".utf8)
+
+            let localEngine = FakeEngine()
+            localEngine.bootstrapped = false
+            localEngine.shellFingerprint = "fp-shared"
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let grantEntered = DispatchSemaphore(value: 0)
+            let releaseGrant = DispatchSemaphore(value: 0)
+            let grantReturned = DispatchSemaphore(value: 0)
+            let asker = OSAllocatedUnfairLock(initialState: "alice")
+            let holdGrant = Flag()
+            holdGrant.on = true
+            let downloadedPaths = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: dbPath, endpoint: self.support) },
+                exchange: { request in
+                    if request.contains("/shell?fingerprint=fp-shared") {
+                        let who = asker.withLock { $0 }
+                        if who == "alice", holdGrant.on {
+                            holdGrant.on = false
+                            grantEntered.signal()
+                            releaseGrant.wait()
+                            defer { grantReturned.signal() }
+                            return "200\n{\"path\":\"/shell/file?token=alice\",\"cursor\":10,\"identity\":\"id-alice\"}"
+                        }
+                        return "404\n"
+                    }
+                    return "200\n"
+                },
+                download: { address in
+                    downloadedPaths.withLock { $0.append(address) }
+                    return (200, sqliteBytes)
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            XCTAssertTrue(host.fetchingFirst)
+            localEngine.calls = []
+
+            localClock.fire()
+            XCTAssertEqual(grantEntered.wait(timeout: .now() + 2), .success)
+
+            asker.withLock { $0 = "bob" }
+            host.askerChanged()
+
+            releaseGrant.signal()
+            XCTAssertEqual(grantReturned.wait(timeout: .now() + 2), .success)
+            host.settle()
+
+            XCTAssertFalse(localEngine.calls.contains { $0.contains(".shell.") }, "stale asker shell must never be opened or promoted")
+            XCTAssertTrue(host.fetchingFirst, "stale asker shell hydration must not clear fetchingFirst")
+            let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.filter { $0.contains(".shell.") } ?? []
+            XCTAssertEqual([], leftovers, "rejected stale staged shell must be cleaned up")
+
+            // Bob's pass falls back to /bootstrap and completes cleanly.
+            localClock.fire()
+            host.settle()
+            XCTAssertFalse(host.fetchingFirst)
+            XCTAssertTrue(localEngine.calls.contains("sync " + support))
+        }
+    }
+
+    @MainActor
+    func testAskerChangedInsidePerformNativePreservesCapabilityDelivery() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/shared-native-session.sqlite3", endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("session.sign_in") { _ in
+            host.askerChanged()
+            let refreshTask = Task { @MainActor in await host.refresh() }
+            for _ in 0..<400 where host.refreshing.isEmpty || !localClock.waiting {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            localClock.fire()
+            await refreshTask.value
+            return ["person": "bob"]
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+
+        host.perform("native:session.sign_in", on: mailbox)
+        for _ in 0..<400 where !localEngine.calls.contains(where: { $0.contains("native:session.sign_in") }) {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        host.settle()
+
+        XCTAssertTrue(
+            localEngine.calls.contains("action mailbox inbox=support,member=maya native:session.sign_in  values person=bob")
+                || localEngine.calls.contains("action mailbox inbox=support,member=maya native:session.sign_in values person=bob"),
+            "performNative must still deliver facts after askerChanged() on the same Store; calls: \(localEngine.calls)"
+        )
+    }
+
+    @MainActor
+    func testStaleEpochStreamEventsAreDroppedAfterAskerChangedAndStoreReopen() async {
+        let host = self.host()
+        let first = await host.streamAddress()
+        XCTAssertNotNil(first)
+        guard let first else { return }
+
+        // Advance syncEpoch via askerChanged() on the same Store.
+        host.askerChanged()
+        let second = await host.streamAddress()
+        XCTAssertNotNil(second)
+        guard let second else { return }
+        XCTAssertEqual(first.store, second.store)
+        XCTAssertNotEqual(first.epoch, second.epoch)
+
+        engine.calls = []
+        await host.feed("id: 8\nevent: change\ndata: {\"user\":\"old\"}\n\n", from: first.store, epoch: first.epoch)
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("stream") }, "stale-epoch SSE event after askerChanged() must be dropped")
+
+        await host.feed("id: 9\nevent: change\ndata: {\"user\":\"new\"}\n\n", from: second.store, epoch: second.epoch)
+        XCTAssertEqual(["stream id: 9\nevent: change\ndata: {\"user\":\"new\"}\n\n"], engine.calls.filter { $0.hasPrefix("stream") })
+
+        // Switch away to billing and back to support so the exact same Store is open again at a new epoch.
+        host.replace(with: billing)
+        pass(host)
+        host.replace(with: mailbox)
+        pass(host)
+
+        let third = await host.streamAddress()
+        XCTAssertNotNil(third)
+        guard let third else { return }
+        XCTAssertEqual(first.store, third.store)
+        XCTAssertNotEqual(second.epoch, third.epoch)
+
+        engine.calls = []
+        await host.feed("id: 10\nevent: change\ndata: {\"reopen\":\"stale\"}\n\n", from: second.store, epoch: second.epoch)
+        XCTAssertEqual([], engine.calls.filter { $0.hasPrefix("stream") }, "stale-epoch SSE event after store reopen must be dropped")
+
+        await host.feed("id: 11\nevent: change\ndata: {\"reopen\":\"fresh\"}\n\n", from: third.store, epoch: third.epoch)
+        XCTAssertEqual(["stream id: 11\nevent: change\ndata: {\"reopen\":\"fresh\"}\n\n"], engine.calls.filter { $0.hasPrefix("stream") })
+    }
+
+    func testStaleDrawDoesNotClobberScreensErrorOrChangedAfterAskerChangedOrStoreSwitch() {
+        // Case 1: Stale draw queued on main before askerChanged() must not overwrite screens, error, or fire changed?().
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+            XCTAssertEqual(["m2", "m1"], host.screens[mailbox]?.children.map(\.id))
+
+            var changedCalls = 0
+            host.changed = { changedCalls += 1 }
+            localEngine.rows = ["stale-asker-row"]
+            host.thread.run { host.draw(recordsChanged: true) }
+            host.thread.wait()
+
+            // Advance syncEpoch on main before the stale draw's main-queue block runs.
+            host.askerChanged()
+            host.settle()
+
+            XCTAssertEqual(["m2", "m1"], host.screens[mailbox]?.children.map(\.id), "stale draw after askerChanged() must not overwrite screens")
+            XCTAssertEqual(0, changedCalls, "stale draw after askerChanged() must not fire changed?()")
+
+            // Also verify stale render error does not clobber status.error after askerChanged().
+            localEngine.raises.insert("render")
+            host.thread.run { host.draw() }
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+            XCTAssertEqual("", host.status.error, "stale draw error after askerChanged() must not set status.error")
+        }
+
+        // Case 2: Stale draw error and changed?() from Store A must not clobber Store B after replace(with:).
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            localEngine.onOpen = { path in
+                if path.contains("billing") {
+                    localEngine.raises.remove("render")
+                    localEngine.rows = ["b1"]
+                }
+                return true
+            }
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            var changedCalls = 0
+            host.changed = { changedCalls += 1 }
+            localEngine.raises.insert("render")
+            host.thread.run { host.draw(recordsChanged: true) }
+            host.thread.wait()
+
+            host.replace(with: billing)
+            host.thread.wait()
+            host.settle()
+
+            XCTAssertEqual(billing, host.root)
+            XCTAssertEqual(["b1"], host.screens[billing]?.children.map(\.id))
+            XCTAssertEqual("", host.status.error, "stale Store A render error must not leak onto Store B")
+            XCTAssertEqual(0, changedCalls, "stale Store A changed?() must not fire after switching to Store B")
+        }
+    }
+
+    func testSupersededArriveAndStartMainPublishesDoNotClobberActiveStore() {
+        // Case 1: replace(with: billing) immediately superseded by replace(with: sales) before main drains.
+        do {
+            let sales = Route("mailbox", ["member": "maya", "inbox": "sales"])
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            localEngine.onOpen = { path in
+                if path.contains("billing") {
+                    localEngine.rows = ["b1"]
+                } else if path.contains("sales") {
+                    localEngine.rows = ["s1"]
+                }
+                return true
+            }
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            var observedRoots: [Route] = []
+            let cancellable = host.$root.dropFirst().sink { observedRoots.append($0) }
+            defer { cancellable.cancel() }
+            var switchedCalls = 0
+            host.switched = { switchedCalls += 1 }
+
+            host.replace(with: billing)
+            host.thread.wait()
+            host.replace(with: sales)
+            host.thread.wait()
+            host.settle()
+
+            XCTAssertEqual(sales, host.root)
+            XCTAssertEqual([sales], observedRoots, "superseded arrive(billing) must not publish billing as root")
+            XCTAssertEqual(1, switchedCalls, "superseded arrive(billing) must not fire switched?()")
+            XCTAssertEqual(["s1"], host.screens[sales]?.children.map(\.id))
+            XCTAssertNil(host.screens[billing])
+        }
+
+        // Case 2: replace(with: billing) followed by same-DB replace(with: billingUnread) before main drains
+        // still applies store-switch cleanup (typed cleared, pagingFence synced) on the superseding arrival.
+        do {
+            let billingUnread = Route("mailbox", ["member": "maya", "inbox": "billing", "filter": "unread"])
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { request in
+                    request.contains("/records?") ? "200\n{\"records\":[\"b-page\"],\"has_more\":false}" : "200\n"
+                },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            host.typed[mailbox] = ["draft": "store-a-draft"]
+            var observedRoots: [Route] = []
+            let cancellable = host.$root.dropFirst().sink { observedRoots.append($0) }
+            defer { cancellable.cancel() }
+
+            host.replace(with: billing)
+            host.thread.wait()
+            host.replace(with: billingUnread)
+            host.thread.wait()
+            host.settle()
+
+            XCTAssertEqual(billingUnread, host.root)
+            XCTAssertEqual([billingUnread], observedRoots, "superseded arrive(billing) must not flash billing")
+            XCTAssertEqual([:], host.typed, "store switch cleanup must still clear previous store's typed state")
+
+            localEngine.calls = []
+            host.loadMore("older:billing", query: "type=MailEntry&before_id=b1")
+            host.settle()
+            XCTAssertNil(host.paging["older:billing"])
+            XCTAssertEqual(1, localEngine.calls.filter { $0.hasPrefix("history ") }.count, "pagingFence must stay synced after carried-forward store switch")
+        }
+
+        // Case 3: start() superseded by replace(with: billing) before main drains does not publish start()'s fetchingFirst.
+        do {
+            let localEngine = FakeEngine()
+            localEngine.bootstrapped = true
+            localEngine.onOpen = { path in
+                if path.contains("billing") {
+                    localEngine.bootstrapped = false
+                    localEngine.rows = []
+                }
+                return true
+            }
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+
+            var observedFetchingFirst: [Bool] = []
+            let cancellable = host.$fetchingFirst.dropFirst().sink { observedFetchingFirst.append($0) }
+            defer { cancellable.cancel() }
+
+            host.start()
+            host.thread.wait()
+            host.replace(with: billing)
+            host.thread.wait()
+            host.settle()
+
+            XCTAssertEqual(billing, host.root)
+            XCTAssertTrue(host.fetchingFirst)
+            XCTAssertEqual([true], observedFetchingFirst, "superseded start() must not publish its stale fetchingFirst")
+        }
+
+        // Case 4: start() followed by askerChanged() before main drains still publishes fetchingFirst cleanly.
+        do {
+            let localEngine = FakeEngine()
+            localEngine.bootstrapped = false
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+
+            host.start()
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+
+            XCTAssertTrue(host.fetchingFirst, "start() + askerChanged() must preserve fetchingFirst for the open store")
+        }
+    }
+
+    func testStaleStoreNoticesDoNotOverwriteActiveStoreNotices() {
+        let noticeA = """
+        {"id":"n-a","mutation_id":"m-a","kind":"rejected","record_type":"MailEntry","record_id":"r-a","operation":"update","reason":"Store A rejected","attempted_changes":{},"server_attributes":{},"server_version":1}
+        """
+        let noticeB = """
+        {"id":"n-b","mutation_id":"m-b","kind":"rejected","record_type":"MailEntry","record_id":"r-b","operation":"update","reason":"Store B rejected","attempted_changes":{},"server_attributes":{},"server_version":1}
+        """
+
+        final class NoticeSwitchEngine: Engine, @unchecked Sendable {
+            private let base = FakeEngine()
+            private let lock = NSLock()
+            var activeDB = ""
+            var noticeToEmit = ""
+            var noticesByDB: [String: String] = [:]
+            var customNoticeResponses: [String: String] = [:]
+
+            func boot(database: String) -> Bool {
+                lock.withLock { activeDB = database }
+                return base.boot(database: database)
+            }
+            func open(database: String) -> Bool {
+                lock.withLock { activeDB = database }
+                return base.open(database: database)
+            }
+            func notice() -> String {
+                lock.withLock {
+                    let current = noticeToEmit
+                    noticeToEmit = ""
+                    return current
+                }
+            }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+            func call(_ entry: String, _ input: String) -> String? {
+                if entry == "cursor" {
+                    let count = lock.withLock { noticesByDB[activeDB] == nil ? 0 : 1 }
+                    return "cursor=7 pending=0 bootstrap=ready identity= notices=\(count)"
+                }
+                if entry == "notices" {
+                    let obj = (try? JSONSerialization.jsonObject(with: Data(input.utf8))) as? [String: Any] ?? [:]
+                    let action = obj["action"] as? String ?? ""
+                    return lock.withLock {
+                        if let custom = customNoticeResponses[action] { return custom }
+                        if action == "list", let json = noticesByDB[activeDB] {
+                            return "{\"ok\":true,\"notices\":[\(json)]}"
+                        }
+                        return "{\"ok\":true,\"notices\":[]}"
+                    }
+                }
+                return base.call(entry, input)
+            }
+        }
+
+        let noticeEngine = NoticeSwitchEngine()
+        noticeEngine.noticesByDB["/tmp/maya-support.sqlite3"] = noticeA
+        noticeEngine.noticesByDB["/tmp/maya-billing.sqlite3"] = noticeB
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: noticeEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        XCTAssertEqual(["n-a"], host.notices.map(\.id))
+
+        // 1. Stale mergeNotices + loadNoticesIfNeeded from Store A queued before switching to Store B
+        // (and before askerChanged() where no new store loadNoticesIfNeeded overwrites it).
+        noticeEngine.noticeToEmit = "records_changed\nsync_notice:" + noticeA
+        var observedNoticeIDs: [[String]] = []
+        let noticesCancellable = host.$notices.dropFirst().sink { observedNoticeIDs.append($0.map(\.id)) }
+        defer { noticesCancellable.cancel() }
+
+        host.thread.run {
+            _ = host.recordsChanged()
+            host.loadNoticesIfNeeded(from: ["notices": "1"])
+        }
+        host.thread.wait()
+
+        host.replace(with: billing)
+        host.thread.wait()
+        host.settle()
+
+        XCTAssertEqual(["n-b"], host.notices.map(\.id), "Store A's stale loadNoticesIfNeeded/mergeNotices must not overwrite Store B's notices")
+        XCTAssertEqual([["n-b"]], observedNoticeIDs, "Store A's stale loadNoticesIfNeeded/mergeNotices must not publish after Store B opened")
+
+        // Stale mergeNotices + loadNoticesIfNeeded queued before askerChanged() must not overwrite notices.
+        noticeEngine.noticeToEmit = "records_changed\nsync_notice:" + noticeA
+        host.thread.run {
+            _ = host.recordsChanged()
+            host.loadNoticesIfNeeded(from: ["notices": "0"])
+        }
+        host.thread.wait()
+        host.askerChanged()
+        host.settle()
+
+        XCTAssertEqual(["n-b"], host.notices.map(\.id), "stale mergeNotices/loadNoticesIfNeeded before askerChanged() must not mutate notices")
+
+        // 2. Stale resolveNotice (returning error + notices) and changeWrite from Store B queued before switching back to Store A.
+        noticeEngine.customNoticeResponses["dismiss"] = "{\"ok\":false,\"error\":\"Stale resolve error\",\"notices\":[\(noticeB)]}"
+        noticeEngine.customNoticeResponses["write_amend"] = "{\"ok\":false,\"error\":\"Stale write error\",\"notices\":[\(noticeB)]}"
+
+        host.dismissNotice("n-b")
+        host.changeWrite(.amend, type: "MailEntry", id: "r-b")
+        host.thread.wait()
+
+        host.replace(with: mailbox)
+        host.thread.wait()
+        host.settle()
+
+        XCTAssertEqual(["n-a"], host.notices.map(\.id), "Store B's stale resolveNotice/changeWrite must not overwrite Store A's notices")
+        XCTAssertEqual("", host.status.error, "Store B's stale resolveNotice/changeWrite errors must not leak onto Store A")
+
+        // 3. Stale notice update before askerChanged() must not overwrite notices or error after askerChanged().
+        noticeEngine.customNoticeResponses["dismiss"] = "{\"ok\":false,\"error\":\"Old asker error\",\"notices\":[\(noticeB)]}"
+        host.dismissNotice("n-a")
+        host.thread.wait()
+        host.askerChanged()
+        host.settle()
+
+        XCTAssertEqual(["n-a"], host.notices.map(\.id), "stale resolveNotice before askerChanged() must not overwrite notices")
+        XCTAssertEqual("", host.status.error, "stale resolveNotice error before askerChanged() must not surface after askerChanged()")
+    }
+
+    @MainActor
+    func testPerformNativeFencesStoreRoundTripABA() async throws {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        var resumeCapability: (([String: String]) -> Void)?
+        var capabilityEntered: CheckedContinuation<Void, Never>?
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("prompt.pick") { _ in
+            let picked: [String: String] = await withCheckedContinuation { continuation in
+                resumeCapability = { continuation.resume(returning: $0) }
+                capabilityEntered?.resume()
+                capabilityEntered = nil
+            }
+            return picked
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+
+        let nativeTask = host.performNativeTask("native:prompt.pick", on: mailbox)
+        if resumeCapability == nil {
+            await withCheckedContinuation { continuation in
+                capabilityEntered = continuation
+            }
+        }
+        let resume = try XCTUnwrap(resumeCapability)
+
+        // Switch Store A -> Store B -> Store A while the native capability prompt is suspended.
+        host.replace(with: billing)
+        host.settle()
+        host.replace(with: mailbox)
+        host.settle()
+        localEngine.calls = []
+
+        resume(["picked": "stale-from-first-visit"])
+        await nativeTask.value
+        host.settle()
+
+        XCTAssertFalse(
+            localEngine.calls.contains(where: { $0.contains("native:prompt.pick") }),
+            "performNative must drop stale results after an A->B->A store round-trip; calls: \(localEngine.calls)"
+        )
+    }
+
+    func testPerformDoesNotClearTypedTextAfterAskerChangedOrStoreSwitch() {
+        // Case 1: askerChanged() before perform's main-thread typed clear drains.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            host.typed[mailbox] = ["body": "hello"]
+            host.perform("archive", args: ["id": "m2"], on: mailbox)
+            host.thread.wait()
+
+            // New asker takes over and types the same text before the old perform's clear runs on main.
+            host.askerChanged()
+            host.typed[mailbox] = ["body": "hello"]
+            host.settle()
+
+            XCTAssertEqual(["body": "hello"], host.typed[mailbox], "completed action from previous asker must not clear new asker's typed text")
+        }
+
+        // Case 2: store switch via start() onto the same route before perform's typed clear drains.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let useSecondStore = Flag()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in
+                    let suffix = useSecondStore.on ? "store-b" : "store-a"
+                    return AppHost.Store(database: "/tmp/\(suffix).sqlite3", endpoint: "http://example.test/\(suffix)")
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            host.typed[mailbox] = ["body": "hello"]
+            host.perform("archive", args: ["id": "m2"], on: mailbox)
+            host.thread.wait()
+
+            useSecondStore.on = true
+            host.start()
+            host.thread.wait()
+            host.typed[mailbox] = ["body": "hello"]
+            host.settle()
+
+            XCTAssertEqual(["body": "hello"], host.typed[mailbox], "completed action from Store A must not clear typed text on Store B")
+        }
+    }
+
+    func testLeftReturnsTrueForNonNilDatabaseWhenClosedAndPageOrTakeRejectsIt() async throws {
+        let localEngine = FakeEngine()
+        localEngine.boots = false
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localEngine.calls = []
+
+        let leftNonNil = await host.onThread { host.left("/tmp/maya-support.sqlite3") }
+        let leftNil = await host.onThread { host.left(nil) }
+        XCTAssertTrue(leftNonNil, "left(_:) must return true for a non-nil database when databaseState is .closed")
+        XCTAssertFalse(leftNil, "left(nil) must remain false")
+
+        let reply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=stale", of: "/tmp/maya-support.sqlite3")
+        XCTAssertNil(reply)
+        XCTAssertEqual([], localEngine.calls, "page(_:of:) must not execute against a closed engine for a previous database")
+
+        let form = try XCTUnwrap(WriteForm(
+            path: "/ir/sync_notices/writes/retry",
+            mount: "/ir",
+            body: "record_type=Order&record_id=o-1"
+        ))
+        let problem = await host.take(form, of: "/tmp/maya-support.sqlite3")
+        XCTAssertEqual("Another account was opened.", problem)
+        XCTAssertEqual([], localEngine.calls, "take(_:of:) must not execute against a closed engine for a previous database")
+    }
+
+    func testStoreOpenNoticesSurviveAskerChangedBeforeMainDrains() {
+        let noticeA = """
+        {"id":"n-a","mutation_id":"m-a","kind":"rejected","record_type":"MailEntry","record_id":"r-a","operation":"update","reason":"Store A rejected","attempted_changes":{},"server_attributes":{},"server_version":1}
+        """
+        let noticeB = """
+        {"id":"n-b","mutation_id":"m-b","kind":"rejected","record_type":"MailEntry","record_id":"r-b","operation":"update","reason":"Store B rejected","attempted_changes":{},"server_attributes":{},"server_version":1}
+        """
+
+        final class StoreNoticeEngine: Engine, @unchecked Sendable {
+            private let base = FakeEngine()
+            private let lock = NSLock()
+            var activeDB = ""
+            var noticesByDB: [String: String] = [:]
+
+            func boot(database: String) -> Bool {
+                lock.withLock { activeDB = database }
+                return base.boot(database: database)
+            }
+            func open(database: String) -> Bool {
+                lock.withLock { activeDB = database }
+                return base.open(database: database)
+            }
+            func notice() -> String { base.notice() }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+            func call(_ entry: String, _ input: String) -> String? {
+                if entry == "cursor" {
+                    let count = lock.withLock { noticesByDB[activeDB] == nil ? 0 : 1 }
+                    return "cursor=7 pending=0 bootstrap=ready identity= notices=\(count)"
+                }
+                if entry == "notices" {
+                    return lock.withLock {
+                        if let json = noticesByDB[activeDB] {
+                            return "{\"ok\":true,\"notices\":[\(json)]}"
+                        }
+                        return "{\"ok\":true,\"notices\":[]}"
+                    }
+                }
+                return base.call(entry, input)
+            }
+        }
+
+        // Case 1: askerChanged() racing arrive(at:) before main drains still updates notices
+        // both to a store with notices and to a store with zero notices.
+        do {
+            let sales = Route("mailbox", ["member": "maya", "inbox": "sales"])
+            let noticeEngine = StoreNoticeEngine()
+            noticeEngine.noticesByDB["/tmp/maya-support.sqlite3"] = noticeA
+            noticeEngine.noticesByDB["/tmp/maya-billing.sqlite3"] = noticeB
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: noticeEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            host.settle()
+            XCTAssertEqual(["n-a"], host.notices.map(\.id))
+
+            host.replace(with: billing)
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+
+            XCTAssertEqual(billing, host.root)
+            XCTAssertEqual(["n-b"], host.notices.map(\.id), "askerChanged() racing arrive(at:) must not drop Store B's notices")
+
+            host.replace(with: sales)
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+
+            XCTAssertEqual(sales, host.root)
+            XCTAssertEqual([], host.notices.map(\.id), "askerChanged() racing arrive(at:) must still clear notices for a store with none")
+        }
+
+        // Case 2: askerChanged() racing start() before main drains still publishes the booted store's notices.
+        do {
+            let noticeEngine = StoreNoticeEngine()
+            noticeEngine.noticesByDB["/tmp/store-a.sqlite3"] = noticeA
+            noticeEngine.noticesByDB["/tmp/store-b.sqlite3"] = noticeB
+            let useSecondStore = Flag()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: noticeEngine,
+                root: mailbox,
+                store: { _ in
+                    let suffix = useSecondStore.on ? "store-b" : "store-a"
+                    return AppHost.Store(database: "/tmp/\(suffix).sqlite3", endpoint: "http://example.test/\(suffix)")
+                },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+
+            host.start()
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+            XCTAssertEqual(["n-a"], host.notices.map(\.id), "askerChanged() racing initial start() must not drop Store A's notices")
+
+            useSecondStore.on = true
+            host.start()
+            host.thread.wait()
+            host.askerChanged()
+            host.settle()
+            XCTAssertEqual(["n-b"], host.notices.map(\.id), "askerChanged() racing store-switching start() must not drop Store B's notices")
+        }
+    }
+
+    func testFailedStartDoesNotClearBootErrorViaCarriedForwardRecovered() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+
+        // Put the host into an unavailable state so the next open commits unappliedRecovered = true.
+        host.thread.run {
+            host.databaseState = .unavailable("Previous database unavailable")
+            host.report("Previous database unavailable")
+        }
+        host.settle()
+        XCTAssertEqual("Previous database unavailable", host.status.error)
+
+        // Recover via replace(with:) on EngineThread without draining main yet.
+        host.replace(with: billing)
+        host.thread.wait()
+
+        // Immediately supersede with a failing start() before the recovered publication drains on main.
+        localEngine.boots = false
+        host.start()
+        host.thread.wait()
+        host.settle()
+
+        XCTAssertEqual(
+            localEngine.error(),
+            host.status.error,
+            "failed start() must clear carried-forward unappliedRecovered and keep its boot error banner"
+        )
+    }
+
+    func testLentMainDispatchIsFencedBySyncEpoch() {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let localNetwork = ManualReachability()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: localNetwork
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        XCTAssertFalse(localClock.waiting)
+
+        var sharedCalls = 0
+        host.shared = { _ in sharedCalls += 1 }
+
+        let plannedBefore = localClock.planned
+        host.thread.run { host.lent(to: nil) }
+        host.thread.wait()
+        host.advanceSyncEpoch()
+        host.settle()
+
+        XCTAssertEqual(0, sharedCalls, "stale lent(to:) must not fire shared?()")
+        XCTAssertFalse(localClock.waiting, "stale lent(to:) must not call schedule.request()")
+        XCTAssertEqual(plannedBefore, localClock.planned)
+
+        host.thread.run { host.lent(to: nil) }
+        host.thread.wait()
+        host.askerChanged()
+        host.settle()
+        XCTAssertEqual(0, sharedCalls, "lent(to:) superseded by askerChanged() must not fire shared?()")
+
+        localClock.fire()
+        host.settle()
+        XCTAssertFalse(localClock.waiting)
+
+        host.thread.run { host.lent(to: nil) }
+        host.thread.wait()
+        host.settle()
+        XCTAssertEqual(1, sharedCalls, "current-epoch lent(to:) must fire shared?()")
+        XCTAssertTrue(localClock.waiting, "current-epoch lent(to:) must call schedule.request()")
+    }
+
+    @MainActor
+    func testPageAndTakeMainDispatchesAreFencedBySyncEpoch() async throws {
+        // 1. page(_:of:) fences both pageTrouble and schedule.request() against stale syncEpoch.
+        do {
+            final class HookBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var action: (@Sendable () -> Void)?
+                func set(_ action: (@Sendable () -> Void)?) { lock.withLock { self.action = action } }
+                func run() { lock.withLock { action }?() }
+            }
+
+            let requestHook = HookBox()
+            let requestFails = Flag()
+            requestFails.on = true
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let devEngine = DevelopmentEngine(
+                server: "http://localhost:3000/instant_record",
+                library: FakeEngine(),
+                looks: true,
+                find: { _ in .init(url: "http://127.0.0.1:1", key: "k") },
+                post: { _, path, data in
+                    let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                    let entry = body["entry"] as? String ?? path
+                    func reply(_ payload: [String: Any]) -> DevelopmentEngine.Sent {
+                        .answered(200, (try? JSONSerialization.data(withJSONObject: payload)) ?? Data())
+                    }
+                    if entry == "boot" || entry == "open" || entry == "/drawn" {
+                        return reply(["ok": true, "out": "", "notice": "", "error": ""])
+                    }
+                    if entry == "cursor" {
+                        return reply(["ok": true, "out": "cursor=7 pending=0 bootstrap=ready identity= notices=0", "notice": "", "error": ""])
+                    }
+                    if entry == "sync_plan" {
+                        return reply(["ok": true, "out": "{\"push\":\"\",\"bootstrap\":false}", "notice": "", "error": ""])
+                    }
+                    if entry == "sync" {
+                        return reply(["ok": true, "out": "changed", "notice": "", "error": ""])
+                    }
+                    if entry == "render" {
+                        let screen = "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"mailbox\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]}"
+                        return reply(["ok": true, "out": screen, "notice": "", "error": ""])
+                    }
+                    if entry == "request" {
+                        requestHook.run()
+                        if requestFails.on {
+                            return reply(["ok": false, "error": "Stale page crash"])
+                        }
+                        return reply(["ok": true, "out": "200\n\n<p>ok</p>", "notice": "", "error": ""])
+                    }
+                    return reply(["ok": true, "out": "", "notice": "", "error": ""])
+                },
+                listens: false
+            )
+            let host = AppHost(
+                engine: devEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support) },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+            XCTAssertNil(host.pageTrouble)
+
+            requestHook.set { host.advanceSyncEpoch() }
+            let staleReply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=stale")
+            XCTAssertNil(staleReply)
+            XCTAssertNil(host.pageTrouble, "stale page(_:of:) must not update pageTrouble")
+            XCTAssertFalse(localClock.waiting, "stale page(_:of:) must not call schedule.request()")
+
+            requestHook.set(nil)
+            let freshFailedReply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=fresh-fail")
+            XCTAssertNil(freshFailedReply)
+            XCTAssertEqual("Stale page crash", host.pageTrouble, "current-epoch page(_:of:) must update pageTrouble")
+            XCTAssertFalse(localClock.waiting, "failed write page(_:of:) must not call schedule.request()")
+
+            requestFails.on = false
+            requestHook.set { host.advanceSyncEpoch() }
+            let staleSuccessReply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=stale-ok")
+            XCTAssertEqual(200, staleSuccessReply?.status)
+            XCTAssertEqual("Stale page crash", host.pageTrouble, "stale successful page(_:of:) must not clear pageTrouble")
+            XCTAssertFalse(localClock.waiting, "stale successful write page(_:of:) must not call schedule.request()")
+
+            requestHook.set(nil)
+            let freshSuccessReply = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=fresh-ok")
+            XCTAssertEqual(200, freshSuccessReply?.status)
+            XCTAssertNil(host.pageTrouble, "current-epoch successful page(_:of:) must clear pageTrouble")
+            XCTAssertTrue(localClock.waiting, "current-epoch successful write page(_:of:) must call schedule.request()")
+        }
+
+        // 2. take(_:of:) fences schedule.request() against stale syncEpoch.
+        do {
+            final class HookNoticesEngine: Engine, @unchecked Sendable {
+                private let base = FakeEngine()
+                private let lock = NSLock()
+                private var hook: (@Sendable () -> Void)?
+
+                func setHook(_ hook: (@Sendable () -> Void)?) { lock.withLock { self.hook = hook } }
+                func boot(database: String) -> Bool { base.boot(database: database) }
+                func open(database: String) -> Bool { base.open(database: database) }
+                func notice() -> String { base.notice() }
+                func error() -> String { base.error() }
+                func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+                func call(_ entry: String, _ input: String) -> String? {
+                    if entry == "notices" {
+                        lock.withLock { hook }?()
+                    }
+                    return base.call(entry, input)
+                }
+            }
+
+            let hookEngine = HookNoticesEngine()
+            let localClock = ManualClock()
+            let localNetwork = ManualReachability()
+            let host = AppHost(
+                engine: hookEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/maya-support.sqlite3", endpoint: self.support) },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: localNetwork
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+
+            let form = try XCTUnwrap(WriteForm(
+                path: "/ir/sync_notices/writes/retry",
+                mount: "/ir",
+                body: "record_type=Order&record_id=o-1"
+            ))
+
+            hookEngine.setHook { host.advanceSyncEpoch() }
+            let staleProblem = await host.take(form)
+            XCTAssertNil(staleProblem)
+            XCTAssertFalse(localClock.waiting, "stale take(_:of:) must not call schedule.request()")
+
+            hookEngine.setHook(nil)
+            let freshProblem = await host.take(form)
+            XCTAssertNil(freshProblem)
+            XCTAssertTrue(localClock.waiting, "current-epoch sending take(_:of:) must call schedule.request()")
+        }
+    }
+
+    @MainActor
+    func testRefreshReturnsImmediatelyWhenTaskIsAlreadyCancelled() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/refresh-precancel.sqlite3", endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+        let plannedBefore = localClock.planned
+        XCTAssertFalse(localClock.waiting)
+
+        let task = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            await host.refresh()
+        }
+        await task.value
+
+        XCTAssertEqual(plannedBefore, localClock.planned, "pre-cancelled refresh() must not schedule a pass")
+        XCTAssertFalse(localClock.waiting)
+        XCTAssertTrue(host.refreshing.isEmpty)
+        XCTAssertTrue(host.passing.isEmpty)
+    }
+
+    @MainActor
+    func testRefreshCancellationWhileQueuedPrunesWaiterWithoutBreakingPeers() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/refresh-cancel-queued.sqlite3", endpoint: self.support) },
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+
+        let cancelledDone = Flag()
+        let peerDone = Flag()
+        let cancelledTask = Task { @MainActor in
+            await host.refresh()
+            cancelledDone.on = true
+        }
+        let peerTask = Task { @MainActor in
+            await host.refresh()
+            peerDone.on = true
+        }
+        for _ in 0..<400 where host.refreshing.count < 2 || !localClock.waiting {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(2, host.refreshing.count)
+
+        cancelledTask.cancel()
+        let cancelledReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await cancelledTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+
+        XCTAssertTrue(cancelledReturned, "cancelled queued refresh() must return promptly")
+        XCTAssertTrue(cancelledDone.on)
+        XCTAssertFalse(peerDone.on, "cancelling one waiter must not release its concurrent peer")
+        XCTAssertEqual(1, host.refreshing.count, "cancelled waiter must be pruned from refreshing")
+
+        localClock.fire()
+        let peerReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await peerTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+
+        XCTAssertTrue(peerReturned, "non-cancelled peer must resolve once the pass ends")
+        XCTAssertTrue(peerDone.on)
+        XCTAssertTrue(host.refreshing.isEmpty)
+        XCTAssertTrue(host.passing.isEmpty)
+    }
+
+    @MainActor
+    func testRefreshCancellationDuringInFlightPassPrunesWaiterWithoutBreakingPeers() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let hold = Flag()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/refresh-cancel-passing.sqlite3", endpoint: self.support) },
+            exchange: { _ in
+                if hold.on {
+                    entered.signal()
+                    release.wait()
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+
+        hold.on = true
+        let cancelledDone = Flag()
+        let peerDone = Flag()
+        let cancelledTask = Task { @MainActor in
+            await host.refresh()
+            cancelledDone.on = true
+        }
+        let peerTask = Task { @MainActor in
+            await host.refresh()
+            peerDone.on = true
+        }
+        for _ in 0..<400 where host.refreshing.count < 2 || !localClock.waiting {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        localClock.fire()
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(2, host.passing.count)
+
+        cancelledTask.cancel()
+        let cancelledReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await cancelledTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+
+        XCTAssertTrue(cancelledReturned, "cancelled in-flight refresh() must return promptly")
+        XCTAssertTrue(cancelledDone.on)
+        XCTAssertFalse(peerDone.on, "cancelling one in-flight waiter must not release its concurrent peer")
+        XCTAssertEqual(1, host.passing.count, "cancelled waiter must be pruned from passing")
+
+        hold.on = false
+        release.signal()
+        let peerReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await peerTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+
+        XCTAssertTrue(peerReturned, "non-cancelled in-flight peer must resolve when the pass ends")
+        XCTAssertTrue(peerDone.on)
+        XCTAssertTrue(host.refreshing.isEmpty)
+        XCTAssertTrue(host.passing.isEmpty)
+    }
+
+    @MainActor
+    func testFrontFalseReleasesQueuedRefreshWaitersWhileKeepingInFlightPassWaiters() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let hold = Flag()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/refresh-front-false.sqlite3", endpoint: self.support) },
+            exchange: { _ in
+                if hold.on {
+                    entered.signal()
+                    release.wait()
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+
+        // Case 1: No pass is running; front(false) cancels the scheduled timer and releases queued refresh().
+        host.front(true)
+        localClock.fire()
+        await drain(host)
+
+        let queuedTask = Task { @MainActor in await host.refresh() }
+        for _ in 0..<400 where host.refreshing.isEmpty || !localClock.waiting {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(1, host.refreshing.count)
+        XCTAssertTrue(localClock.waiting)
+
+        host.front(false)
+        let queuedReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await queuedTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(queuedReturned, "front(false) must release queued refresh() waiters when cancelling the pending timer")
+        XCTAssertFalse(localClock.waiting)
+        XCTAssertTrue(host.refreshing.isEmpty)
+
+        // Case 2: A pass is in flight; front(false) releases queued follow-up waiters while in-flight waiters finish with the pass.
+        host.front(true)
+        localClock.fire()
+        await drain(host)
+
+        hold.on = true
+        let inFlightDone = Flag()
+        let inFlightTask = Task { @MainActor in
+            await host.refresh()
+            inFlightDone.on = true
+        }
+        for _ in 0..<400 where host.refreshing.isEmpty || !localClock.waiting {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        localClock.fire()
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(1, host.passing.count)
+
+        let followUpTask = Task { @MainActor in await host.refresh() }
+        for _ in 0..<400 where host.refreshing.isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(1, host.refreshing.count)
+
+        host.front(false)
+        let followUpReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await followUpTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(followUpReturned, "front(false) must release queued follow-up refresh() waiters")
+        XCTAssertFalse(inFlightDone.on, "in-flight pass waiter must continue waiting for its running pass to finish")
+        XCTAssertEqual(1, host.passing.count)
+
+        hold.on = false
+        release.signal()
+        let inFlightReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await inFlightTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(inFlightReturned)
+        XCTAssertTrue(inFlightDone.on)
+        XCTAssertTrue(host.passing.isEmpty)
+        XCTAssertEqual(0, localClock.planned.last, "refresh() queued during a running pass must schedule the follow-up at 0s")
+    }
+
+    @MainActor
+    func testAppHostDeinitDrainsPendingRefreshAndPassingWaiters() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        weak var weakHost: AppHost?
+
+        let queuedWaiter = AppHost.RefreshWaiter()
+        let passingWaiter = AppHost.RefreshWaiter()
+        let queuedAttached = Flag()
+        let passingAttached = Flag()
+
+        let queuedTask = Task { @MainActor in
+            await withCheckedContinuation { done in
+                queuedWaiter.attach(done)
+                queuedAttached.on = true
+            }
+        }
+        let passingTask = Task { @MainActor in
+            await withCheckedContinuation { done in
+                passingWaiter.attach(done)
+                passingAttached.on = true
+            }
+        }
+        for _ in 0..<400 where !queuedAttached.on || !passingAttached.on {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(queuedAttached.on)
+        XCTAssertTrue(passingAttached.on)
+
+        autoreleasepool {
+            var host: AppHost? = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/refresh-deinit.sqlite3", endpoint: self.support) },
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            host?.refreshing.append(queuedWaiter)
+            host?.passing.append(passingWaiter)
+            host = nil
+        }
+
+        XCTAssertNil(weakHost, "AppHost must deallocate cleanly")
+        let drained = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await queuedTask.value
+                await passingTask.value
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(drained, "AppHost.deinit must resume all pending refreshing and passing waiters")
+    }
+
+    func testRefreshWaiterResumeBeforeAttachAndRepeatedConcurrentResume() async {
+        // 1. resume() before attach(_:) resolves immediately on attach and ignores extra resumes.
+        let preResolved = AppHost.RefreshWaiter()
+        preResolved.resume()
+        preResolved.resume()
+        let resumedImmediately = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await withCheckedContinuation { done in
+                    preResolved.attach(done)
+                }
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(resumedImmediately, "attach(_:) after resume() must resume immediately")
+        preResolved.resume()
+
+        // 2. Repeated and concurrent resume() calls after attach(_:) resolve exactly once.
+        let attachedWaiter = AppHost.RefreshWaiter()
+        let attached = Flag()
+        let attachedCompleted = OSAllocatedUnfairLock(initialState: 0)
+        let attachedTask = Task {
+            await withCheckedContinuation { done in
+                attachedWaiter.attach(done)
+                attached.on = true
+            }
+            attachedCompleted.withLock { $0 += 1 }
+        }
+        for _ in 0..<400 where !attached.on {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(attached.on)
+        await Task.detached {
+            DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                attachedWaiter.resume()
+            }
+        }.value
+        attachedWaiter.resume()
+        let attachedReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await attachedTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(attachedReturned, "attached waiter must resume when resumed concurrently")
+        XCTAssertEqual(1, attachedCompleted.withLock { $0 })
+
+        // 3. Concurrent attach(_:) and multi-thread resume() races resolve exactly once.
+        for _ in 0..<50 {
+            let waiter = AppHost.RefreshWaiter()
+            let completed = OSAllocatedUnfairLock(initialState: 0)
+            let finished = await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    await withCheckedContinuation { done in
+                        waiter.attach(done)
+                    }
+                    completed.withLock { $0 += 1 }
+                    return true
+                }
+                group.addTask {
+                    DispatchQueue.concurrentPerform(iterations: 8) { _ in
+                        waiter.resume()
+                    }
+                    return false
+                }
+                var waiterFinished = false
+                for await isWaiter in group where isWaiter {
+                    waiterFinished = true
+                }
+                return waiterFinished
+            }
+            XCTAssertTrue(finished, "racing attach(_:) and concurrent resume() must resolve cleanly")
+            XCTAssertEqual(1, completed.withLock { $0 })
+            waiter.resume()
+        }
+    }
+
+    @MainActor
+    func testRefreshFollowUpWaiterStaysPendingWithSynchronousZeroClock() async {
+        final class ImmediateZeroClock: Timekeeper {
+            private(set) var planned: [TimeInterval] = []
+            private var block: (() -> Void)?
+
+            func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> () -> Void {
+                planned.append(seconds)
+                if seconds == 0 {
+                    block()
+                    return {}
+                }
+                self.block = block
+                return { self.block = nil }
+            }
+
+            func fire() {
+                let due = block
+                block = nil
+                due?()
+            }
+        }
+
+        let localEngine = FakeEngine()
+        let localClock = ImmediateZeroClock()
+        let gatePasses = Flag()
+        let passNumber = OSAllocatedUnfairLock(initialState: 0)
+        let pass1Entered = DispatchSemaphore(value: 0)
+        let pass1Release = DispatchSemaphore(value: 0)
+        let pass2Entered = DispatchSemaphore(value: 0)
+        let pass2Release = DispatchSemaphore(value: 0)
+        let pass1Released = OSAllocatedUnfairLock(initialState: false)
+        let pass2Released = OSAllocatedUnfairLock(initialState: false)
+        let releasePass1: () -> Void = {
+            if pass1Released.withLock({ let was = $0; $0 = true; return !was }) {
+                pass1Release.signal()
+            }
+        }
+        let releasePass2: () -> Void = {
+            if pass2Released.withLock({ let was = $0; $0 = true; return !was }) {
+                pass2Release.signal()
+            }
+        }
+        defer {
+            releasePass1()
+            releasePass2()
+        }
+
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/refresh-sync-zero-clock.sqlite3", endpoint: self.support) },
+            exchange: { _ in
+                if gatePasses.on {
+                    let current = passNumber.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if current == 1 {
+                        pass1Entered.signal()
+                        pass1Release.wait()
+                    } else if current == 2 {
+                        pass2Entered.signal()
+                        pass2Release.wait()
+                    }
+                }
+                return "200\n"
+            },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+
+        gatePasses.on = true
+
+        let firstDone = Flag()
+        let firstTask = Task { @MainActor in
+            await host.refresh()
+            firstDone.on = true
+        }
+        for _ in 0..<400 where host.passing.isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(1, host.passing.count)
+        XCTAssertEqual(pass1Entered.wait(timeout: .now() + 2), .success)
+
+        let secondDone = Flag()
+        let secondTask = Task { @MainActor in
+            await host.refresh()
+            secondDone.on = true
+        }
+        for _ in 0..<400 where host.refreshing.isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(1, host.refreshing.count)
+
+        releasePass1()
+        let firstReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await firstTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(firstReturned, "first refresh() must resolve when the first pass ends")
+        XCTAssertTrue(firstDone.on)
+
+        XCTAssertEqual(pass2Entered.wait(timeout: .now() + 2), .success, "0s follow-up pass must start immediately when first pass finishes")
+        for _ in 0..<2 {
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        }
+        XCTAssertFalse(secondDone.on, "follow-up refresh() waiter must stay pending until the second pass completes")
+        XCTAssertEqual(1, host.passing.count, "follow-up waiter must remain in passing while the second pass is in flight")
+        XCTAssertTrue(host.refreshing.isEmpty)
+
+        releasePass2()
+        let secondReturned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await secondTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        await drain(host)
+        XCTAssertTrue(secondReturned, "follow-up refresh() must resolve once the second pass completes")
+        XCTAssertTrue(secondDone.on)
+        XCTAssertEqual(2, passNumber.withLock { $0 })
+        XCTAssertEqual([0, 0], Array(localClock.planned.suffix(2)))
+        XCTAssertTrue(host.passing.isEmpty)
+        XCTAssertTrue(host.refreshing.isEmpty)
+    }
+
+    func testUnstartedHostDeallocationNeverSpawnsEngineThread() {
+        var host: AppHost? = AppHost(
+            engine: FakeEngine(),
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/unstarted.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        let engineThread = host!.thread
+        weak var weakHost: AppHost?
+        weakHost = host
+
+        XCTAssertFalse(engineThread.hasStarted)
+        XCTAssertFalse(engineThread.isExecuting)
+
+        host = nil
+
+        XCTAssertNil(weakHost)
+        XCTAssertFalse(engineThread.hasStarted, "deallocating an unstarted AppHost must never spawn a 16 MB OS thread")
+        XCTAssertFalse(engineThread.isExecuting)
+        XCTAssertTrue(engineThread.hasFinished)
+        engineThread.wait()
+    }
+
+    func testStartedHostDeallocationClosesLenderPagesOnEngineThreadAndStopsThread() throws {
+        final class TrackingPages: EnginePages, @unchecked Sendable {
+            private let lock = NSLock()
+            private var openedOn: ObjectIdentifier?
+            private var closedOn: ObjectIdentifier?
+            private var closeCountValue = 0
+            private var rolledBackValue = 0
+            var openLease = false
+
+            var openedThread: ObjectIdentifier? { lock.withLock { openedOn } }
+            var closedThread: ObjectIdentifier? { lock.withLock { closedOn } }
+            var closeCount: Int { lock.withLock { closeCountValue } }
+            var rolledBack: Int { lock.withLock { rolledBackValue } }
+
+            func recordOpen() { lock.withLock { openedOn = ObjectIdentifier(Thread.current) } }
+            func begin() -> (size: Int, count: Int, version: Int)? {
+                openLease = true
+                return (16, 2, 1)
+            }
+            func read(first: Int, count: Int) -> Data? { nil }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { false }
+            func rollback() {
+                if openLease {
+                    lock.withLock { rolledBackValue += 1 }
+                }
+                openLease = false
+            }
+            func copy(to path: String) -> Bool {
+                (try? Data("copy".utf8).write(to: URL(fileURLWithPath: path))) != nil
+            }
+            func close() {
+                lock.withLock {
+                    closedOn = ObjectIdentifier(Thread.current)
+                    closeCountValue += 1
+                }
+            }
+        }
+
+        final class PagesEngine: Engine, @unchecked Sendable {
+            let pages: TrackingPages
+            init(pages: TrackingPages) { self.pages = pages }
+            func boot(database: String) -> Bool { true }
+            func open(database: String) -> Bool { true }
+            func call(_ entry: String, _ input: String) -> String? {
+                switch entry {
+                case "render": return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"mailbox\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]}"
+                case "cursor": return "cursor=1 pending=0 bootstrap=ready"
+                default: return ""
+                }
+            }
+            func notice() -> String { "" }
+            func error() -> String { "" }
+            func onExchange(_ answer: @escaping (String) -> String) {}
+            func pages(of database: String) -> EnginePages? {
+                pages.recordOpen()
+                return pages
+            }
+        }
+
+        let dbURL = FileManager.default.temporaryDirectory.appending(path: "apphost-deinit-\(UUID().uuidString).sqlite3")
+        try Data("sqlite".utf8).write(to: dbURL)
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let pages = TrackingPages()
+        let pagesEngine = PagesEngine(pages: pages)
+        let callerThread = ObjectIdentifier(Thread.current)
+        let engineThread: EngineThread
+        weak var weakHost: AppHost?
+
+        do {
+            let host = AppHost(
+                engine: pagesEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: dbURL.path, endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            engineThread = host.thread
+            host.start()
+            host.settle()
+
+            let opened = expectation(description: "lender opened database")
+            host.lender.open { answer in
+                XCTAssertEqual(answer.status, 200)
+                opened.fulfill()
+            }
+            wait(for: [opened], timeout: 2)
+            host.settle()
+
+            XCTAssertNotNil(pages.openedThread)
+            XCTAssertNil(pages.closedThread)
+        }
+
+        XCTAssertNil(weakHost)
+        engineThread.wait()
+        XCTAssertTrue(engineThread.hasFinished)
+        if !engineThread.isFinished {
+            let exited = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in engineThread.isFinished }, object: nil)
+            wait(for: [exited], timeout: 2)
+        }
+        XCTAssertTrue(engineThread.isFinished, "OS thread must terminate after AppHost deallocates")
+        XCTAssertEqual(pages.closeCount, 1)
+        XCTAssertEqual(pages.closedThread, pages.openedThread, "AppHost.deinit must close lender EnginePages on the engine thread")
+        XCTAssertNotEqual(pages.closedThread, callerThread)
+    }
+
+    func testHostDeallocationRevokesActiveLeaseAndTerminatesThreadPromptly() throws {
+        final class LeasePages: EnginePages, @unchecked Sendable {
+            private let lock = NSLock()
+            private var openLease = false
+            private var rolledBackCount = 0
+            private var closedCount = 0
+            var rolledBack: Int { lock.withLock { rolledBackCount } }
+            var closed: Int { lock.withLock { closedCount } }
+            func begin() -> (size: Int, count: Int, version: Int)? {
+                lock.withLock { openLease = true }
+                return (16, 2, 1)
+            }
+            func read(first: Int, count: Int) -> Data? { nil }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { false }
+            func rollback() {
+                lock.withLock {
+                    if openLease { rolledBackCount += 1 }
+                    openLease = false
+                }
+            }
+            func copy(to path: String) -> Bool { false }
+            func close() { lock.withLock { closedCount += 1 } }
+        }
+
+        let dbURL = FileManager.default.temporaryDirectory.appending(path: "apphost-lease-deinit-\(UUID().uuidString).sqlite3")
+        try Data("sqlite".utf8).write(to: dbURL)
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let pages = LeasePages()
+        let leaseEngine = FakeEngine()
+        leaseEngine.lends = pages
+        let engineThread: EngineThread
+        let externalLender: DatabaseLender
+        weak var weakHost: AppHost?
+
+        do {
+            let host = AppHost(
+                engine: leaseEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: dbURL.path, endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            engineThread = host.thread
+            externalLender = host.lender
+            host.start()
+            host.settle()
+
+            let opened = expectation(description: "opened")
+            let dbID = OSAllocatedUnfairLock<String>(initialState: "")
+            externalLender.open { answer in
+                let fields = (try? JSONSerialization.jsonObject(with: answer.body)) as? [String: Any]
+                let id = fields?["database"] as? String ?? ""
+                dbID.withLock { $0 = id }
+                opened.fulfill()
+            }
+            wait(for: [opened], timeout: 2)
+
+            let leased = expectation(description: "leased")
+            externalLender.lease(dbID.withLock { $0 }) { answer in
+                XCTAssertEqual(answer.status, 200)
+                leased.fulfill()
+            }
+            wait(for: [leased], timeout: 2)
+        }
+
+        let began = Date()
+        XCTAssertNil(weakHost)
+        engineThread.wait()
+        XCTAssertLessThan(Date().timeIntervalSince(began), 1.0, "AppHost.deinit must revoke active lease promptly instead of waiting for 3s idle timeout")
+        XCTAssertTrue(engineThread.hasFinished)
+        XCTAssertEqual(pages.rolledBack, 1)
+        XCTAssertEqual(pages.closed, 1)
+
+        // Post-deinit external lender calls return immediately instead of hanging.
+        let postOpen = expectation(description: "post-deinit open")
+        externalLender.open { answer in
+            XCTAssertEqual(answer, .busy)
+            postOpen.fulfill()
+        }
+        wait(for: [postOpen], timeout: 2)
+    }
+
+    func testTrialDoneCleansUpTempFolderAfterAppHostDeallocates() async throws {
+        final class TrialPages: EnginePages, @unchecked Sendable {
+            private let lock = NSLock()
+            private var copiedPathsValue: [String] = []
+            private var closedCountValue = 0
+
+            var copiedPaths: [String] { lock.withLock { copiedPathsValue } }
+            var closedCount: Int { lock.withLock { closedCountValue } }
+
+            func begin() -> (size: Int, count: Int, version: Int)? { nil }
+            func read(first: Int, count: Int) -> Data? { nil }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { false }
+            func rollback() {}
+            func copy(to path: String) -> Bool {
+                lock.withLock { copiedPathsValue.append(path) }
+                return (try? Data("trial-copy".utf8).write(to: URL(fileURLWithPath: path))) != nil
+            }
+            func close() {
+                lock.withLock { closedCountValue += 1 }
+            }
+        }
+
+        let dbURL = FileManager.default.temporaryDirectory.appending(path: "apphost-trial-\(UUID().uuidString).sqlite3")
+        try Data("sqlite".utf8).write(to: dbURL)
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let mainPages = TrialPages()
+        let trialPages = TrialPages()
+        let trialEngine = FakeEngine()
+        trialEngine.lends = mainPages
+
+        let trialLender: DatabaseLender
+        let done: () -> Void
+        let engineThread: EngineThread
+        let trialFolder: URL
+        weak var weakHost: AppHost?
+
+        do {
+            let host = AppHost(
+                engine: trialEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: dbURL.path, endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            engineThread = host.thread
+            host.start()
+            host.settle()
+
+            let rawResult = await host.trial()
+            let result = try XCTUnwrap(rawResult)
+            trialLender = result.lender
+            done = result.done
+
+            let copiedPath = try XCTUnwrap(mainPages.copiedPaths.first)
+            trialFolder = URL(fileURLWithPath: copiedPath).deletingLastPathComponent()
+            XCTAssertTrue(FileManager.default.fileExists(atPath: trialFolder.path))
+
+            // Open pages on the trial lender before AppHost deallocates.
+            trialEngine.lends = trialPages
+            let trialOpened = expectation(description: "trial lender opened")
+            trialLender.open { answer in
+                XCTAssertEqual(answer.status, 200)
+                trialOpened.fulfill()
+            }
+            await fulfillment(of: [trialOpened], timeout: 2)
+            host.settle()
+        }
+
+        XCTAssertNil(weakHost)
+        engineThread.wait()
+        XCTAssertTrue(engineThread.hasFinished)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trialFolder.path), "trial folder should remain until done() is called")
+
+        // Calling done() after AppHost deallocated and EngineThread stopped must
+        // still close trial pages and remove the temporary folder without hanging.
+        done()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: trialFolder.path), "done() must remove trial temp folder even after EngineThread has stopped")
+        XCTAssertEqual(trialPages.closedCount, 1)
+
+        // Calling done() again is a clean no-op, and post-stop trialLender calls do not hang.
+        done()
+        let postDoneOpen = expectation(description: "post-stop trial open returns busy")
+        trialLender.open { answer in
+            XCTAssertEqual(answer, .busy)
+            postDoneOpen.fulfill()
+        }
+        await fulfillment(of: [postDoneOpen], timeout: 2)
+    }
+
+    private final class NativeCapabilityGate: @unchecked Sendable {
+        private let enteredWaiter = AppHost.OneShotWaiter<Void>()
+        private let cancelledWaiter = AppHost.OneShotWaiter<Void>()
+        private let releaseWaiter = AppHost.OneShotWaiter<[String: String]>()
+        private let state = OSAllocatedUnfairLock(initialState: (entered: 0, onCancelFired: false, sawTaskCancelled: false))
+
+        var enteredCount: Int { state.withLock { $0.entered } }
+        var onCancelFired: Bool { state.withLock { $0.onCancelFired } }
+        var sawTaskCancelled: Bool { state.withLock { $0.sawTaskCancelled } }
+
+        func awaitResult(throwOnCancel: Bool = true) async throws -> [String: Any] {
+            state.withLock { $0.entered += 1 }
+            enteredWaiter.resolve(())
+            let result = await withTaskCancellationHandler {
+                await withCheckedContinuation { done in
+                    releaseWaiter.attach(done)
+                }
+            } onCancel: {
+                self.state.withLock { $0.onCancelFired = true }
+                self.cancelledWaiter.resolve(())
+                if throwOnCancel {
+                    self.releaseWaiter.resolve([:], cancelling: true)
+                }
+            }
+            if Task.isCancelled {
+                state.withLock { $0.sawTaskCancelled = true }
+                if throwOnCancel {
+                    throw CancellationError()
+                }
+            }
+            return result.mapValues { $0 as Any }
+        }
+
+        func waitUntilEntered() async {
+            await withCheckedContinuation { enteredWaiter.attach($0) }
+        }
+
+        func waitUntilCancelled() async {
+            await withCheckedContinuation { cancelledWaiter.attach($0) }
+        }
+
+        func release(_ values: [String: String] = [:]) {
+            releaseWaiter.resolve(values)
+        }
+    }
+
+    @MainActor
+    func testPerformNativeDeinitReleasesHostAndCancelsInFlightCapability() async {
+        let localEngine = FakeEngine()
+        let gate = NativeCapabilityGate()
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("prompt.hang") { _ in
+            try await gate.awaitResult(throwOnCancel: true)
+        }
+
+        weak var weakHost: AppHost?
+        let engineThread: EngineThread
+        let nativeTask: Task<Void, Never>
+
+        do {
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/native-deinit.sqlite3", endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            engineThread = host.thread
+            host.capabilities = capabilities
+            host.start()
+            host.settle()
+            localEngine.calls = []
+
+            nativeTask = host.performNativeTask("native:prompt.hang", on: mailbox)
+            await gate.waitUntilEntered()
+            XCTAssertEqual(host.activeNativeTaskCount, 1)
+        }
+
+        XCTAssertNil(weakHost, "AppHost must deallocate promptly while performNativeTask is suspended in capabilities.call")
+        await gate.waitUntilCancelled()
+        await nativeTask.value
+        engineThread.wait()
+
+        XCTAssertTrue(gate.onCancelFired, "AppHost.deinit must cancel in-flight performNativeTask capability")
+        XCTAssertTrue(gate.sawTaskCancelled, "in-flight capability must observe Task.isCancelled on AppHost.deinit")
+        XCTAssertTrue(engineThread.hasFinished)
+        XCTAssertFalse(localEngine.calls.contains(where: { $0.contains("native:prompt.hang") }))
+    }
+
+    @MainActor
+    func testPerformNativeStoreSwitchCancelsInFlightCapabilityAndDropsResultOnABA() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/native-switch-\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+
+        // Case 1: Capability suspended on Store A is cancelled immediately on switch to Store B,
+        // and even if it ignores cancellation and returns after A -> B -> A, its result is dropped.
+        let ignoringGate = NativeCapabilityGate()
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("prompt.pick") { _ in
+            try await ignoringGate.awaitResult(throwOnCancel: false)
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+
+        let nativeTask = host.performNativeTask("native:prompt.pick", on: mailbox)
+        await ignoringGate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        host.replace(with: billing)
+        await ignoringGate.waitUntilCancelled()
+        XCTAssertTrue(ignoringGate.onCancelFired, "replace(with:) to a different database must cancel in-flight performNativeTask promptly")
+        host.settle()
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        // Return to Store A before releasing the cancelled capability to prove A -> B -> A drops stale output.
+        host.replace(with: mailbox)
+        host.settle()
+        localEngine.calls = []
+
+        ignoringGate.release(["picked": "stale-after-aba"])
+        await nativeTask.value
+        host.settle()
+
+        XCTAssertTrue(ignoringGate.sawTaskCancelled)
+        XCTAssertFalse(
+            localEngine.calls.contains(where: { $0.contains("native:prompt.pick") }),
+            "cancelled performNativeTask must not deliver stale values after A->B->A; calls: \(localEngine.calls)"
+        )
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        // Case 2: performNativeTask queued right before replace(with:) is cancelled on EngineThread before @MainActor yields to invoke capabilities.
+        let preSwitchGate = NativeCapabilityGate()
+        capabilities.add("prompt.queued") { _ in
+            try await preSwitchGate.awaitResult(throwOnCancel: true)
+        }
+        localEngine.calls = []
+        let queuedTask = host.performNativeTask("native:prompt.queued", on: mailbox)
+        host.replace(with: billing)
+        host.thread.wait()
+        await queuedTask.value
+        host.settle()
+
+        XCTAssertEqual(preSwitchGate.enteredCount, 0, "performNativeTask superseded by immediate replace(with:) must not invoke capability")
+        XCTAssertFalse(localEngine.calls.contains(where: { $0.contains("native:prompt.queued") }))
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+    }
+
+    @MainActor
+    func testPerformNativeSameStoreAskerChangedDoesNotCancelAndDeliversResult() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/native-asker-same-store.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        let gate = NativeCapabilityGate()
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("session.sign_in") { _ in
+            try await gate.awaitResult(throwOnCancel: true)
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+
+        let nativeTask = host.performNativeTask("native:session.sign_in", on: mailbox)
+        await gate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        host.askerChanged()
+        host.settle()
+
+        XCTAssertFalse(gate.onCancelFired, "same-store askerChanged() must not cancel an in-flight performNativeTask")
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        // Drain the sync requested by askerChanged() so we can also confirm post-act schedule.request().
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+        XCTAssertFalse(localClock.waiting)
+
+        gate.release(["person": "bob"])
+        await nativeTask.value
+        host.settle()
+
+        XCTAssertFalse(gate.sawTaskCancelled)
+        XCTAssertTrue(
+            localEngine.calls.contains("action mailbox inbox=support,member=maya native:session.sign_in  values person=bob")
+                || localEngine.calls.contains("action mailbox inbox=support,member=maya native:session.sign_in values person=bob"),
+            "same-store askerChanged() must preserve performNativeTask act delivery; calls: \(localEngine.calls)"
+        )
+        XCTAssertTrue(localEngine.calls.contains(where: { $0.hasPrefix("render mailbox ") }), "performNativeTask must redraw after delivering result")
+        XCTAssertTrue(localClock.waiting, "performNativeTask must request sync after delivering result")
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+    }
+
+    @MainActor
+    func testPerformNativeCallerCancellationPropagatesAndSkipsActAndSchedule() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/native-caller-cancel.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        let throwingGate = NativeCapabilityGate()
+        let returningGate = NativeCapabilityGate()
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("prompt.throw_on_cancel") { _ in
+            try await throwingGate.awaitResult(throwOnCancel: true)
+        }
+        capabilities.add("prompt.return_on_cancel") { _ in
+            try await returningGate.awaitResult(throwOnCancel: false)
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+        XCTAssertFalse(localClock.waiting)
+
+        // Subcase 1: Capability throws CancellationError when caller cancels.
+        let throwingTask = host.performNativeTask("native:prompt.throw_on_cancel", on: mailbox)
+        await throwingGate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        throwingTask.cancel()
+        await throwingGate.waitUntilCancelled()
+        await throwingTask.value
+        host.settle()
+
+        XCTAssertTrue(throwingGate.onCancelFired)
+        XCTAssertTrue(throwingGate.sawTaskCancelled)
+        XCTAssertFalse(localEngine.calls.contains(where: { $0.contains("native:prompt.throw_on_cancel") }))
+        XCTAssertFalse(localClock.waiting, "cancelled performNativeTask must not call schedule.request()")
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        // Subcase 2: Capability ignores cancellation and returns a value after caller cancels.
+        let returningTask = host.performNativeTask("native:prompt.return_on_cancel", on: mailbox)
+        await returningGate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        returningTask.cancel()
+        await returningGate.waitUntilCancelled()
+        returningGate.release(["picked": "late"])
+        await returningTask.value
+        host.settle()
+
+        XCTAssertTrue(returningGate.onCancelFired)
+        XCTAssertTrue(returningGate.sawTaskCancelled)
+        XCTAssertFalse(localEngine.calls.contains(where: { $0.contains("native:prompt.return_on_cancel") }))
+        XCTAssertFalse(localClock.waiting, "cancelled performNativeTask must not call schedule.request()")
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+    }
+
+    @MainActor
+    func testPerformNativeRemovesCompletedTasksFromTrackingBagAndHandlesStoppedThread() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/native-tracking-cleanup.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("echo") { args in
+            ["said": args["word"] ?? ""]
+        }
+        capabilities.add("fail") { _ in
+            throw Capabilities.Failure("nope")
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        for i in 0..<5 {
+            let okTask = host.performNativeTask("native:echo", args: ["word": "v\(i)"], on: mailbox)
+            await okTask.value
+        }
+        XCTAssertEqual(host.activeNativeTaskCount, 0, "completed performNativeTask entries must be removed from tracking bag")
+
+        let failTask = host.performNativeTask("native:fail", on: mailbox)
+        await failTask.value
+        XCTAssertEqual(host.activeNativeTaskCount, 0, "failed capability performNativeTask entries must be removed from tracking bag")
+
+        // Stopping EngineThread before or during performNativeTask exits cleanly without trapping or leaking continuations.
+        let gate = NativeCapabilityGate()
+        capabilities.add("during_stop") { _ in
+            try await gate.awaitResult(throwOnCancel: false)
+        }
+        let duringStopTask = host.performNativeTask("native:during_stop", on: mailbox)
+        await gate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        host.thread.stop()
+        host.thread.wait()
+        gate.release(["value": "after-stop"])
+        await duringStopTask.value
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        let postStopTask = host.performNativeTask("native:echo", args: ["word": "post-stop"], on: mailbox)
+        await postStopTask.value
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+    }
+
+    func testInitSanitizesInvalidLeaveWithinAndPreservesValidValues() {
+        for invalid in [TimeInterval.nan, -.infinity, .infinity, -0.01, -5] {
+            let candidate = AppHost(
+                engine: FakeEngine(),
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/leave-invalid.sqlite3", endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                leaveWithin: invalid,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            XCTAssertEqual(candidate.leaveWithin, 1, "expected leaveWithin \(invalid) to fall back to 1")
+        }
+
+        for valid in [0.0, 0.25, 3.5] {
+            let candidate = AppHost(
+                engine: FakeEngine(),
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/leave-valid.sqlite3", endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                leaveWithin: valid,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            XCTAssertEqual(candidate.leaveWithin, valid, "expected valid leaveWithin \(valid) to be preserved")
+        }
+    }
+
+    @MainActor
+    func testPerformClipboardWriteTracksTaskReleasesHostCancelsOnDeinitAndSurvivesAskerChanged() async {
+        // 1. Writes text through capabilities, prunes completed task, and survives same-store askerChanged().
+        let copiedLock = NSLock()
+        var copiedTexts: [String] = []
+        let gate = NativeCapabilityGate()
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("clipboard.write") { args in
+            let text = args["text"] ?? ""
+            copiedLock.withLock { copiedTexts.append(text) }
+            if text == "wait-asker" {
+                return try await gate.awaitResult(throwOnCancel: true)
+            }
+            return [:]
+        }
+
+        let host = AppHost(
+            engine: FakeEngine(),
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/clipboard-write.sqlite3", endpoint: self.support) },
+            follows: false,
+            syncs: false,
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+
+        let quickTask = host.performClipboardWrite("hello")
+        await quickTask.value
+        XCTAssertEqual(copiedLock.withLock { copiedTexts }, ["hello"])
+        XCTAssertEqual(host.activeNativeTaskCount, 0, "completed clipboard write task must be removed from nativeTasks")
+
+        let askerTask = host.performClipboardWrite("wait-asker")
+        await gate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        host.askerChanged()
+        host.settle()
+        XCTAssertFalse(gate.onCancelFired, "same-store askerChanged() must not cancel in-flight clipboard write")
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        gate.release([:])
+        await askerTask.value
+        XCTAssertFalse(gate.sawTaskCancelled)
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        // 2. Nil capabilities exits cleanly without leaving stale entries in nativeTasks.
+        host.capabilities = nil
+        let nilCapTask = host.performClipboardWrite("ignored")
+        await nilCapTask.value
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        // 3. AppHost.deinit releases promptly and cancels a suspended clipboard.write capability.
+        let deinitGate = NativeCapabilityGate()
+        let deinitCapabilities = Capabilities(standard: false)
+        deinitCapabilities.add("clipboard.write") { _ in
+            try await deinitGate.awaitResult(throwOnCancel: true)
+        }
+
+        weak var weakHost: AppHost?
+        let deinitTask: Task<Void, Never>
+        do {
+            let transient = AppHost(
+                engine: FakeEngine(),
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/clipboard-deinit.sqlite3", endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = transient
+            transient.capabilities = deinitCapabilities
+            deinitTask = transient.performClipboardWrite("secret")
+            await deinitGate.waitUntilEntered()
+            XCTAssertEqual(transient.activeNativeTaskCount, 1)
+        }
+
+        XCTAssertNil(weakHost, "suspended clipboard.write task must not retain AppHost")
+        await deinitGate.waitUntilCancelled()
+        await deinitTask.value
+        XCTAssertTrue(deinitGate.onCancelFired, "AppHost.deinit must cancel in-flight clipboard.write task")
+        XCTAssertTrue(deinitGate.sawTaskCancelled, "in-flight clipboard.write capability must observe Task.isCancelled on AppHost.deinit")
+    }
+
+    func testReplaceWithPendingWritesReleasesHostPromptlyAfterFlushAndFallsBackWhenStalled() {
+        // 1. Quick flush with a long leaveWithin (30s) must cancel the leave
+        //    timeout and release AppHost immediately once the switch completes.
+        let quickEngine = FakeEngine()
+        let quickClock = ManualClock()
+        let quickNetwork = ManualReachability()
+        weak var weakQuickHost: AppHost?
+        do {
+            let candidate = AppHost(
+                engine: quickEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                leaveWithin: 30,
+                exchange: { _ in "200\n" },
+                clock: quickClock,
+                reachability: quickNetwork
+            )
+            weakQuickHost = candidate
+            candidate.start()
+            candidate.settle()
+            quickClock.fire()
+            candidate.settle()
+
+            candidate.perform("archive", args: ["id": "m2"], on: mailbox)
+            candidate.settle()
+            quickEngine.calls = []
+
+            candidate.replace(with: billing)
+            candidate.settle()
+
+            XCTAssertEqual(candidate.root, billing)
+            XCTAssertTrue(quickEngine.calls.contains("open /tmp/maya-billing.sqlite3"))
+        }
+
+        XCTAssertNil(weakQuickHost, "AppHost must be released promptly once replace(with:) completes instead of waiting for leaveWithin")
+
+        // 2. A newer replace(with:) that supersedes a pending leaveWithin flush
+        //    must cancel the prior timeout and also release AppHost promptly.
+        let supersededEngine = FakeEngine()
+        let supersededClock = ManualClock()
+        let supersededNetwork = ManualReachability()
+        let supersededEntered = DispatchSemaphore(value: 0)
+        let releaseSuperseded = DispatchSemaphore(value: 0)
+        let supersededDone = DispatchSemaphore(value: 0)
+        let holdSuperseded = Flag()
+        holdSuperseded.on = true
+        defer { releaseSuperseded.signal() }
+
+        weak var weakSupersededHost: AppHost?
+        do {
+            let candidate = AppHost(
+                engine: supersededEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                leaveWithin: 30,
+                exchange: { request in
+                    if request.contains("/maya-support/mutations"), holdSuperseded.on {
+                        holdSuperseded.on = false
+                        supersededEntered.signal()
+                        releaseSuperseded.wait()
+                        supersededDone.signal()
+                    }
+                    return "200\n"
+                },
+                clock: supersededClock,
+                reachability: supersededNetwork
+            )
+            weakSupersededHost = candidate
+            candidate.start()
+            candidate.settle()
+            supersededClock.fire()
+            candidate.settle()
+
+            candidate.perform("archive", args: ["id": "m2"], on: mailbox)
+            candidate.settle()
+
+            candidate.replace(with: billing)
+            XCTAssertEqual(supersededEntered.wait(timeout: .now() + 2), .success)
+            candidate.thread.wait()
+            let installedTimeout = candidate.lock.withLock { candidate.leaveTimeout?.item }
+            XCTAssertNotNil(installedTimeout)
+            XCTAssertEqual(installedTimeout?.isCancelled, false)
+
+            candidate.replace(with: mailbox)
+            XCTAssertEqual(installedTimeout?.isCancelled, true)
+            XCTAssertNil(candidate.lock.withLock { candidate.leaveTimeout })
+            releaseSuperseded.signal()
+            XCTAssertEqual(supersededDone.wait(timeout: .now() + 2), .success)
+            candidate.settle()
+            XCTAssertEqual(candidate.root, mailbox)
+        }
+
+        XCTAssertNil(weakSupersededHost, "Superseded replace(with:) must cancel prior leaveWithin timeout and not retain AppHost")
+
+        // 3. When run(leaving) stalls while AppHost stays alive, leaveWithin
+        //    still fires and switches stores without waiting for the stalled flush.
+        let stalledEngine = FakeEngine()
+        let stalledClock = ManualClock()
+        let stalledNetwork = ManualReachability()
+        let stalledEntered = DispatchSemaphore(value: 0)
+        let releaseStalled = DispatchSemaphore(value: 0)
+        let holdStalled = Flag()
+        holdStalled.on = true
+        defer { releaseStalled.signal() }
+
+        let stalledHost = AppHost(
+            engine: stalledEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            leaveWithin: 0.08,
+            exchange: { request in
+                if request.contains("/maya-support/mutations"), holdStalled.on {
+                    holdStalled.on = false
+                    stalledEntered.signal()
+                    releaseStalled.wait()
+                }
+                return "200\n"
+            },
+            clock: stalledClock,
+            reachability: stalledNetwork
+        )
+        stalledHost.start()
+        stalledHost.settle()
+        stalledClock.fire()
+        stalledHost.settle()
+
+        stalledHost.perform("archive", args: ["id": "m2"], on: mailbox)
+        stalledHost.settle()
+        stalledEngine.calls = []
+
+        stalledHost.replace(with: billing)
+        XCTAssertEqual(stalledEntered.wait(timeout: .now() + 2), .success)
+        until(timeout: 2) { stalledHost.root == billing && stalledEngine.calls.contains("open /tmp/maya-billing.sqlite3") }
+        XCTAssertEqual(stalledHost.root, billing)
+        XCTAssertTrue(stalledEngine.calls.contains("open /tmp/maya-billing.sqlite3"))
+
+        releaseStalled.signal()
+        stalledHost.settle()
+    }
+
+    func testStartAndDeinitCancelInstalledLeaveTimeoutCleanly() throws {
+        let startEngine = FakeEngine()
+        let startClock = ManualClock()
+        let startNetwork = ManualReachability()
+        let startEntered = DispatchSemaphore(value: 0)
+        let releaseStart = DispatchSemaphore(value: 0)
+        let startDone = DispatchSemaphore(value: 0)
+        let holdStart = Flag()
+        holdStart.on = true
+        defer { releaseStart.signal() }
+
+        let startLeaveWithin: TimeInterval = 0.25
+        let startHost = AppHost(
+            engine: startEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            leaveWithin: startLeaveWithin,
+            exchange: { request in
+                if request.contains("/maya-support/mutations"), holdStart.on {
+                    holdStart.on = false
+                    startEntered.signal()
+                    releaseStart.wait()
+                    startDone.signal()
+                }
+                return "200\n"
+            },
+            clock: startClock,
+            reachability: startNetwork
+        )
+        startHost.start()
+        startHost.settle()
+        startClock.fire()
+        startHost.settle()
+
+        startHost.perform("archive", args: ["id": "m2"], on: mailbox)
+        startHost.settle()
+        startEngine.calls = []
+
+        startHost.replace(with: billing)
+        XCTAssertEqual(startEntered.wait(timeout: .now() + 2), .success)
+        startHost.thread.wait()
+        let startTimeout = try XCTUnwrap(startHost.lock.withLock { startHost.leaveTimeout?.item })
+        XCTAssertFalse(startTimeout.isCancelled)
+
+        startHost.start()
+        XCTAssertTrue(startTimeout.isCancelled, "AppHost.start() must cancel an installed leaveTimeout")
+        XCTAssertNil(startHost.lock.withLock { startHost.leaveTimeout })
+
+        RunLoop.main.run(until: Date().addingTimeInterval(startLeaveWithin + 0.1))
+        startHost.thread.wait()
+        XCTAssertEqual(startHost.root, mailbox)
+        XCTAssertFalse(startEngine.calls.contains("open /tmp/maya-billing.sqlite3"))
+
+        releaseStart.signal()
+        XCTAssertEqual(startDone.wait(timeout: .now() + 2), .success)
+        startHost.settle()
+        XCTAssertEqual(startHost.root, mailbox)
+        XCTAssertFalse(startEngine.calls.contains("open /tmp/maya-billing.sqlite3"))
+
+        let deinitClock = ManualClock()
+        let deinitNetwork = ManualReachability()
+        let timeoutFired = Flag()
+        let deinitTimeout = DispatchWorkItem { timeoutFired.on = true }
+        weak var weakDeinitHost: AppHost?
+        do {
+            let candidate = AppHost(
+                engine: FakeEngine(),
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                leaveWithin: 30,
+                exchange: { _ in "200\n" },
+                clock: deinitClock,
+                reachability: deinitNetwork
+            )
+            weakDeinitHost = candidate
+            let generation = candidate.advanceReplaceGeneration()
+            XCTAssertTrue(candidate.installLeaveTimeout(deinitTimeout, for: generation))
+            candidate.network.asyncAfter(deadline: .now() + 30, execute: deinitTimeout)
+            XCTAssertFalse(deinitTimeout.isCancelled)
+        }
+
+        XCTAssertNil(weakDeinitHost, "AppHost must deallocate promptly instead of being retained by leaveTimeout")
+        XCTAssertTrue(deinitTimeout.isCancelled, "AppHost.deinit must cancel an installed, uncompleted leaveTimeout")
+        XCTAssertFalse(timeoutFired.on)
+    }
+
+    @MainActor
+    func testPerformNativeTaskRefreshesStandaloneWidgetsAndSkipsWidgetAndSyncOnFailure() async {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "widgets-native-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let localEngine = FakeEngine()
+        localEngine.syncs = false
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/native-standalone-widgets.sqlite3", endpoint: self.support) },
+            follows: false,
+            syncs: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.widgets = Widgets(
+            snapshots: WidgetSnapshots(folder: folder),
+            scheme: "com.example.shop",
+            kinds: ["stock": [.small]],
+            opens: [],
+            wait: 60
+        ) { _ in }
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("echo") { args in
+            ["said": args["word"] ?? ""]
+        }
+        host.capabilities = capabilities
+
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+        host.drawWidgets()
+        await drain(host)
+        localEngine.calls = []
+        XCTAssertFalse(localClock.waiting)
+
+        let okTask = host.performNativeTask("native:echo", args: ["word": "hi"], on: mailbox)
+        await okTask.value
+        await drain(host)
+        host.drawWidgets()
+        await drain(host)
+        XCTAssertTrue(
+            localEngine.calls.contains("render stock_widget family=small"),
+            "standalone performNativeTask must trigger widget redraw on success; calls: \(localEngine.calls)"
+        )
+        XCTAssertTrue(localClock.waiting)
+        localClock.fire()
+        await drain(host)
+
+        localEngine.calls = []
+        localEngine.raises = ["action"]
+        let failTask = host.performNativeTask("native:echo", args: ["word": "boom"], on: mailbox)
+        await failTask.value
+        await drain(host)
+        host.drawWidgets()
+        await drain(host)
+        XCTAssertFalse(
+            localEngine.calls.contains("render stock_widget family=small"),
+            "failed performNativeTask must not trigger widget redraw; calls: \(localEngine.calls)"
+        )
+        XCTAssertFalse(localClock.waiting, "failed performNativeTask must not call schedule.request()")
+        XCTAssertEqual(localEngine.error(), host.status.error)
+    }
+
+    func testFailedPerformDoesNotScheduleSyncOrRefreshStandaloneWidgets() {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "widgets-perform-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let localEngine = FakeEngine()
+        localEngine.syncs = false
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/perform-failed.sqlite3", endpoint: self.support) },
+            follows: false,
+            syncs: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.widgets = Widgets(
+            snapshots: WidgetSnapshots(folder: folder),
+            scheme: "com.example.shop",
+            kinds: ["stock": [.small]],
+            opens: [],
+            wait: 60
+        ) { _ in }
+
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        host.drawWidgets()
+        host.settle()
+        localEngine.calls = []
+        XCTAssertFalse(localClock.waiting)
+
+        host.typed[mailbox] = ["body": "Draft"]
+        localEngine.raises = ["action"]
+        host.perform("archive", args: ["id": "m2"], on: mailbox)
+        host.settle()
+        host.drawWidgets()
+        host.settle()
+
+        XCTAssertFalse(localClock.waiting, "failed perform must not call schedule.request()")
+        XCTAssertFalse(localEngine.calls.contains("render stock_widget family=small"))
+        XCTAssertEqual(["body": "Draft"], host.typed[mailbox])
+        XCTAssertEqual(localEngine.error(), host.status.error)
+    }
+
+    @MainActor
+    func testChangeWriteAndTakeSkipSyncOnFailureAndChangeWriteDeliversCallbackWhenThreadStopped() async throws {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/change-write-hardening.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+        XCTAssertFalse(localClock.waiting)
+
+        localEngine.noticesResponses["write_amend"] = "{\"ok\":false,\"error\":\"Title can't be blank\"}"
+        let refusedProblem: String? = await withCheckedContinuation { cont in
+            host.changeWrite(.amend, type: "Note", id: "n-1", overrides: ["title": ""]) { problem in
+                cont.resume(returning: problem)
+            }
+        }
+        await drain(host)
+        XCTAssertEqual("Title can't be blank", refusedProblem)
+        XCTAssertEqual("Title can't be blank", host.status.error)
+        XCTAssertFalse(localClock.waiting, "refused changeWrite must not call schedule.request()")
+
+        localEngine.raises = ["notices"]
+        let raisedProblem: String? = await withCheckedContinuation { cont in
+            host.changeWrite(.retry, type: "Note", id: "n-1") { problem in
+                cont.resume(returning: problem)
+            }
+        }
+        await drain(host)
+        XCTAssertEqual(localEngine.error(), raisedProblem)
+        XCTAssertFalse(localClock.waiting, "failed changeWrite must not call schedule.request()")
+        localEngine.raises = []
+
+        let form = try XCTUnwrap(WriteForm(
+            path: "/ir/sync_notices/writes/amend",
+            mount: "/ir",
+            body: "record_type=Note&record_id=n-1&overrides[title]="
+        ))
+        let takeProblem = await host.take(form)
+        await drain(host)
+        XCTAssertEqual("Title can't be blank", takeProblem)
+        XCTAssertFalse(localClock.waiting, "refused take(_:of:) must not call schedule.request()")
+
+        host.thread.stop()
+        host.thread.wait()
+        let stoppedDone = expectation(description: "changeWrite done callback invoked when engine thread is stopped")
+        let stoppedOutcome = OSAllocatedUnfairLock<(problem: String?, isMain: Bool)>(initialState: (nil, false))
+        DispatchQueue.global().async {
+            host.changeWrite(.retry, type: "Note", id: "n-1") { problem in
+                let isMain = Thread.isMainThread
+                stoppedOutcome.withLock { $0 = (problem, isMain) }
+                stoppedDone.fulfill()
+            }
+        }
+        await fulfillment(of: [stoppedDone], timeout: 2)
+        let outcome = stoppedOutcome.withLock { $0 }
+        XCTAssertEqual("The app is no longer running.", outcome.problem)
+        XCTAssertTrue(outcome.isMain, "changeWrite done callback must run on the main thread when engine thread is stopped")
+        XCTAssertFalse(localClock.waiting)
+    }
+
+    func testResolveNoticeErrorPathUpdatesNoticesAndErrorWithoutSchedulingSync() {
+        let sampleNotice = """
+        {"id":"n-1","mutation_id":"m-1","kind":"conflict","record_type":"MailEntry","record_id":"e-1","operation":"update","reason":"Conflict","attempted_changes":{},"server_attributes":{},"server_version":2}
+        """
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/resolve-notice-error.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        XCTAssertFalse(localClock.waiting)
+
+        localEngine.noticesResponses["retry"] = "{\"ok\":false,\"error\":\"Notice already resolved\",\"notices\":[\(sampleNotice)]}"
+        host.retryNotice("n-1")
+        host.settle()
+        XCTAssertEqual(["n-1"], host.notices.map(\.id))
+        XCTAssertEqual("Notice already resolved", host.status.error)
+        XCTAssertFalse(localClock.waiting, "failed retryNotice must not call schedule.request()")
+
+        localEngine.noticesResponses["fork"] = "{\"ok\":false,\"error\":\"Cannot fork notice\",\"notices\":[]}"
+        host.forkNotice("n-1")
+        host.settle()
+        XCTAssertTrue(host.notices.isEmpty)
+        XCTAssertEqual("Cannot fork notice", host.status.error)
+        XCTAssertFalse(localClock.waiting, "failed forkNotice must not call schedule.request()")
+
+        localEngine.raises = ["notices"]
+        host.retryNotice("n-1")
+        host.settle()
+        XCTAssertEqual(localEngine.error(), host.status.error)
+        XCTAssertFalse(localClock.waiting, "engine-failed retryNotice must not call schedule.request()")
+    }
+
+    @MainActor
+    func testStoppedEngineThreadDuringPassAndRunDoesNotHangRefreshOrStickSchedule() async {
+        // Case 1: EngineThread is already stopped when pass() runs.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/stopped-pass.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+
+            host.thread.stop()
+            host.thread.wait()
+
+            let pull = Task { await host.refresh() }
+            defer { pull.cancel() }
+            for _ in 0..<200 where !localClock.waiting { try? await Task.sleep(nanoseconds: 5_000_000) }
+            XCTAssertTrue(localClock.waiting)
+            localClock.fire()
+
+            let returned = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { await pull.value; return true }
+                group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+                let first = await group.next() ?? false
+                if !first { pull.cancel() }
+                group.cancelAll()
+                return first
+            }
+            XCTAssertTrue(returned, "refresh() must not hang when pass() hits a stopped EngineThread")
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+
+            // SyncSchedule must not remain stuck in running == true; a new sync() must plan normally.
+            host.sync()
+            XCTAssertTrue(localClock.waiting, "SyncSchedule must not stay stuck running after pass() fails to enqueue")
+            localClock.fire()
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+        }
+
+        // Case 2: EngineThread stops while run(...) is in flight on network.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let hold = Flag()
+            let exchangeEntered = DispatchSemaphore(value: 0)
+            let releaseExchange = DispatchSemaphore(value: 0)
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/stopped-run.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in
+                    if hold.on {
+                        exchangeEntered.signal()
+                        releaseExchange.wait()
+                    }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+
+            hold.on = true
+            let pull = Task { await host.refresh() }
+            defer { pull.cancel() }
+            for _ in 0..<200 where !localClock.waiting { try? await Task.sleep(nanoseconds: 5_000_000) }
+            XCTAssertTrue(localClock.waiting)
+            localClock.fire()
+
+            XCTAssertEqual(exchangeEntered.wait(timeout: .now() + 2), .success)
+            host.thread.stop()
+            host.thread.wait()
+            hold.on = false
+            releaseExchange.signal()
+
+            let returned = await withTaskGroup(of: Bool.self) { group in
+                group.addTask { await pull.value; return true }
+                group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+                let first = await group.next() ?? false
+                if !first { pull.cancel() }
+                group.cancelAll()
+                return first
+            }
+            XCTAssertTrue(returned, "refresh() must not hang when EngineThread stops during run()")
+            await drain(host)
+            XCTAssertFalse(localClock.waiting)
+
+            host.sync()
+            XCTAssertTrue(localClock.waiting, "SyncSchedule must not stay stuck running after run() fails to enqueue")
+        }
+
+        // Case 3: EngineThread stops while replace(with:) leave flush is in flight on network;
+        // stale completion must not call engine.open off EngineThread and must cancel leaveTimeout.
+        do {
+            let localEngine = FakeEngine()
+            let localClock = ManualClock()
+            let hold = Flag()
+            let flushEntered = DispatchSemaphore(value: 0)
+            let releaseFlush = DispatchSemaphore(value: 0)
+            let openedOffEngineThread = Flag()
+            let hostBox = OSAllocatedUnfairLock<AppHost?>(initialState: nil)
+            localEngine.onOpen = { _ in
+                if let host = hostBox.withLock({ $0 }), Thread.current !== host.thread {
+                    openedOffEngineThread.on = true
+                }
+                return true
+            }
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/stopped-leave-\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                follows: false,
+                leaveWithin: 30,
+                exchange: { request in
+                    if hold.on, request.contains("/mutations") {
+                        flushEntered.signal()
+                        releaseFlush.wait()
+                    }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            hostBox.withLock { $0 = host }
+            defer { hostBox.withLock { $0 = nil } }
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+
+            host.perform("archive", args: ["id": "m2"], on: mailbox)
+            await drain(host)
+            hold.on = true
+            host.replace(with: billing)
+            XCTAssertEqual(flushEntered.wait(timeout: .now() + 2), .success)
+
+            host.thread.stop()
+            host.thread.wait()
+            hold.on = false
+            releaseFlush.signal()
+            host.network.sync(flags: .barrier) {}
+
+            XCTAssertFalse(openedOffEngineThread.on, "replace(with:) must never invoke engine.open off EngineThread when run() falls back to network")
+            XCTAssertNil(host.lock.withLock { host.leaveTimeout }, "leaveTimeout must be cancelled when run() completes off EngineThread")
+        }
+    }
+
+    @MainActor
+    func testFailedPagePostAndTellOpenedSkipSyncWhileSuccessfulCallsScheduleSync() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/page-open-sync-gating.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+        localClock.fire()
+        await drain(host)
+        XCTAssertFalse(localClock.waiting)
+
+        // Failed POST in page(_:of:) must report the error and skip schedule.request().
+        localEngine.raises = ["request"]
+        let failedPage = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=fail")
+        await drain(host)
+        XCTAssertNil(failedPage)
+        XCTAssertEqual(localEngine.error(), host.status.error)
+        XCTAssertFalse(localClock.waiting, "failed POST in page(_:of:) must not schedule a sync pass")
+
+        // Successful POST in page(_:of:) must still schedule a sync pass.
+        localEngine.raises = []
+        localEngine.pageBody = "<p>created</p>"
+        host.dismissError()
+        let succeededPage = await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=ok")
+        await drain(host)
+        XCTAssertEqual(200, succeededPage?.status)
+        XCTAssertTrue(localClock.waiting, "successful POST in page(_:of:) must schedule a sync pass")
+        localClock.fire()
+        await drain(host)
+        XCTAssertFalse(localClock.waiting)
+
+        // Failed "open" action in tellOpened(_:) must report the error and skip schedule.request().
+        localEngine.raises = ["action"]
+        host.path.append(thread)
+        await drain(host)
+        XCTAssertEqual(localEngine.error(), host.status.error)
+        XCTAssertFalse(localClock.waiting, "failed open action in tellOpened(_:) must not schedule a sync pass")
+
+        // Successful "open" action in tellOpened(_:) must still schedule a sync pass.
+        host.path = []
+        await drain(host)
+        localEngine.raises = []
+        host.dismissError()
+        host.path.append(thread)
+        await drain(host)
+        XCTAssertTrue(localClock.waiting, "successful open action in tellOpened(_:) must schedule a sync pass")
     }
 }

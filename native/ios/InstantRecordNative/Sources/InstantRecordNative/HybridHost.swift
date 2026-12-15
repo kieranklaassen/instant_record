@@ -1,23 +1,10 @@
+import Combine
 import Foundation
-import WebKit
 #if canImport(UIKit)
 import UIKit
 #elseif canImport(AppKit)
 import AppKit
 #endif
-
-/// One SwiftUI view tab of a hybrid app, holding the places pushed or
-/// presented over it.
-@MainActor
-final class ViewTab: ObservableObject {
-    let name: String
-    @Published var path: [Route] = []
-    @Published var sheet: Route?
-
-    init(name: String) {
-        self.name = name
-    }
-}
 
 /// A hybrid app: the tabs and routes the server's config names, each drawn
 /// by a web page, a Ruby screen or a SwiftUI view, whichever this app has.
@@ -54,16 +41,19 @@ public final class HybridHost: ObservableObject {
         set { ownWidgets = newValue }
     }
     private var ownWidgets: Widgets?
-    private let screens: Set<String>
-    private let store: HybridConfigStore
-    private let releases: Releases?
-    private let mount: String
-    private let prepare: (inout URLRequest) -> Void
+    let screens: Set<String>
+    let store: HybridConfigStore
+    let releases: Releases?
+    let mount: String
+    let prepare: (inout URLRequest) -> Void
     /// The release last taken over the air, or why one was not.
-    @Published public private(set) var update: Result<Int, Error>?
-    private var reading = false
-    private var releasing = false
+    @Published public internal(set) var update: Result<Int, Error>?
+    var readingGeneration: UInt64?
+    var pendingRefreshGeneration: UInt64?
+    var releasing = false
+    var activeReleaseTask: (id: UUID, task: Task<Void, Never>)?
     private let switchWatchID = UUID()
+    let frontTasks = FrontTaskBag()
 
     /// - app: the compiled app, started. A tab that names its first screen is
     ///   drawn by it.
@@ -102,21 +92,24 @@ public final class HybridHost: ObservableObject {
         site.watchAccountSwitch(switchWatchID) { [weak self] in self?.accountChanged() }
         // A release in use is there before the first page is asked for.
         if let releases {
+            let expectedLocal = site.local
             #if DEBUG
             let appBox = WeakBox(app)
             #endif
-            site.hold(until: Task { [weak site] in
+            site.hold(until: Task { [weak site, weak expectedLocal] in
                 #if DEBUG
                 // The pages are the Mac's while it draws the app.
                 if await Self.isDeveloping(appBox) { return }
                 #endif
-                await site?.start(with: releases)
+                guard !Task.isCancelled, let site, site.local === expectedLocal else { return }
+                await site.start(with: releases)
             })
         }
         show(config)
     }
 
     deinit {
+        frontTasks.cancelAll()
         let site = site, id = switchWatchID
         Task { @MainActor in site.unwatchAccountSwitch(id) }
     }
@@ -142,106 +135,8 @@ public final class HybridHost: ObservableObject {
         #endif
     }
 
-    /// The app came to the front: read the config again.
-    public func front() {
-        Task { [weak self] in
-            await self?.refresh()
-        }
-        // Not after the config: a server that never ends it would end this.
-        Task { [weak self] in
-            await self?.updateReleases()
-        }
-    }
-
-    private func updateReleases() async {
-        guard let releases, !releasing else { return }
-        releasing = true
-        defer { releasing = false }
-        #if DEBUG
-        // And what waits to be sent is counted in the Mac's database.
-        if await Self.isDeveloping(WeakBox(app)) { return }
-        #endif
-        await site.heed(releases, mount: mount, prepare: prepare)
-        await site.retire(releases, mount: mount, prepare: prepare)
-        update = await site.update(from: releases, mount: mount, prepare: prepare, waiting: { [weak app = self.app] in app?.status.pending ?? 0 })
-        await releases.tell()
-    }
-
-    /// Open the place a widget's tap names (DeepLink): in a matching SwiftUI
-    /// view tab, in the tab Ruby draws for a Ruby screen, over the page on
-    /// show, or over a SwiftUI view tab when there is no page tab. False, and
-    /// nothing happens, for a URL that names no place links may open.
-    @discardableResult
-    public func open(_ url: URL) -> Bool {
-        guard let widgets else { return false }
-        // What links may open, of what the app can draw.
-        let drawn = app.map { screens.union([$0.home]) } ?? []
-        guard let route = DeepLink.route(url, scheme: widgets.scheme, opens: widgets.opens.union(app.map { [$0.home] } ?? []), views: views, server: site.server),
-              !route.isScreen || drawn.contains(route.screen) else { return false }
-        // Nothing stays over what is opened.
-        app?.sheet = nil
-        for tab in shown.compactMap(\.page) where tab.sheet != nil {
-            tab.sheet = nil
-            app?.visited(tab.path, in: ObjectIdentifier(tab))
-        }
-        for tab in shown.compactMap(\.view) where tab.sheet != nil {
-            tab.sheet = nil
-            app?.visited(tab.path, in: ObjectIdentifier(tab))
-        }
-        func push(_ route: Route, onto path: inout [Route], in stack: ObjectIdentifier) {
-            guard path.last != route else { return }
-            app?.comesByLink(route)
-            path.append(route)
-            // The tab may not have been on show, and have no view to say so.
-            app?.visited(path, in: stack)
-        }
-        let ruby = shown.first { if case .screen = $0.kind { true } else { false } }
-        let page = shown.first { $0.id == selected && $0.page != nil } ?? shown.first { $0.page != nil }
-        let view = shown.first { $0.id == selected && $0.view != nil } ?? shown.first { $0.view != nil }
-        if let name = route.viewName,
-           let matched = shown.first(where: { $0.id == selected && $0.view?.name == name }) ?? shown.first(where: { $0.view?.name == name }),
-           let tab = matched.view {
-            selected = matched.id
-            if route.params.isEmpty {
-                if !tab.path.isEmpty {
-                    tab.path = []
-                    app?.visited([], in: ObjectIdentifier(tab))
-                }
-            } else {
-                push(route, onto: &tab.path, in: ObjectIdentifier(tab))
-            }
-        } else if let app, let ruby, route.isScreen || (page == nil && view == nil) {
-            selected = ruby.id
-            app.go(to: route)
-        } else if let page, let tab = page.page {
-            selected = page.id
-            push(route, onto: &tab.path, in: ObjectIdentifier(tab))
-        } else if let view, let tab = view.view {
-            selected = view.id
-            push(route, onto: &tab.path, in: ObjectIdentifier(tab))
-        } else {
-            return false
-        }
-        return true
-    }
-
-    func refresh() async {
-        guard !reading else { return }
-        reading = true
-        defer { reading = false }
-        let storeBox = UncheckedTransfer(value: store)
-        let fresh = await Task.detached { UncheckedTransfer(value: storeBox.value.fetch()) }.value.value
-        if let fresh, fresh != config { show(fresh) }
-    }
-
-    #if DEBUG
-    private nonisolated static func isDeveloping(_ app: WeakBox<AppHost>) async -> Bool {
-        await app.value?.develops() == true
-    }
-    #endif
-
     // A tab that is still listed keeps its web view or view stack, and where it was.
-    private func show(_ config: HybridConfig) {
+    func show(_ config: HybridConfig) {
         site.use(config.places(screens: screens, views: views))
         let drawn = config.screenTab(root: app?.home)
         let previous = shown
@@ -277,17 +172,3 @@ public final class HybridHost: ObservableObject {
         for tab in shown where tab.tab.eager || tab.id == selected { tab.page?.load() }
     }
 }
-
-private struct UncheckedTransfer<Value>: @unchecked Sendable {
-    let value: Value
-}
-
-#if DEBUG
-private final class WeakBox<Value: AnyObject>: @unchecked Sendable {
-    weak var value: Value?
-
-    init(_ value: Value?) {
-        self.value = value
-    }
-}
-#endif

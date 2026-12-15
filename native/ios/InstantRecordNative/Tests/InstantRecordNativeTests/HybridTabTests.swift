@@ -1581,6 +1581,219 @@ final class HybridTabTests: XCTestCase {
             committedInFlightTab.signals?.navbar?.title == "Next B" && committedInFlightTab.failure == nil
         }
     }
+
+    // MARK: - Task teardown and cancellation
+
+    func testDeinitCancelsPendingNavigationAwaitingSettledPromptly() async throws {
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        await harness.site.learnTask?.value
+
+        let gate = makeGate()
+        defer { gate.open() }
+        harness.site.hold(until: gate.task)
+
+        weak var weakTab: HybridTab?
+        let pending: Task<Void, Never>
+        do {
+            let tab = HybridTab(site: harness.site, path: "/orders")
+            weakTab = tab
+            tab.load()
+            pending = try XCTUnwrap(tab.pendingNavigation)
+            await Task.yield()
+        }
+
+        XCTAssertNil(weakTab, "HybridTab must deallocate immediately while pendingNavigation awaits site.settled()")
+        XCTAssertTrue(pending.isCancelled, "HybridTab.deinit must cancel pendingNavigation synchronously")
+        await pending.value
+        XCTAssertFalse(gate.task.isCancelled, "cancelling one tab must not cancel the site's shared ready task")
+        XCTAssertTrue(engine.requestedPaths.isEmpty, "cancelled pendingNavigation must not request a page")
+    }
+
+    func testDeinitCancelsPendingNavigationAwaitingLocalLearnPromptly() async throws {
+        let engine = LocalTestEngine()
+        engine.returnNilRoutesOnce()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        await harness.site.learnTask?.value
+        XCTAssertTrue(harness.site.local?.routes.isEmpty == true)
+
+        let routesGate = DispatchSemaphore(value: 0)
+        var released = false
+        defer { if !released { routesGate.signal() } }
+        let routesEntered = AppHost.OneShotWaiter<Void>()
+        engine.blockRoutes(on: routesGate, entered: routesEntered)
+
+        weak var weakTab: HybridTab?
+        let pending: Task<Void, Never>
+        do {
+            let tab = HybridTab(site: harness.site, path: "/orders")
+            weakTab = tab
+            tab.visit("/first")
+            pending = try XCTUnwrap(tab.pendingNavigation)
+            await withCheckedContinuation { routesEntered.attach($0) }
+        }
+
+        XCTAssertNil(weakTab, "HybridTab must deallocate immediately while pendingNavigation awaits local.learn()")
+        XCTAssertTrue(pending.isCancelled, "HybridTab.deinit must cancel pendingNavigation while local.learn() is in flight")
+        released = true
+        routesGate.signal()
+        await pending.value
+
+        XCTAssertTrue(harness.site.local?.routes.isEmpty == true, "cancelled local.learn() must not populate routes")
+        XCTAssertTrue(engine.requestedPaths.isEmpty, "cancelled pendingNavigation must not navigate after learn()")
+    }
+
+    func testBeginNavigationAndSupersededVisitCancelPreviousPendingNavigationPromptly() async throws {
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        await harness.site.learnTask?.value
+
+        let gate = makeGate()
+        defer { gate.open() }
+        harness.site.hold(until: gate.task)
+
+        let tab = HybridTab(site: harness.site, path: "/orders")
+        tab.visit("/first")
+        let firstTask = try XCTUnwrap(tab.pendingNavigation)
+        await Task.yield()
+
+        tab.beginNavigation()
+        XCTAssertTrue(firstTask.isCancelled)
+        XCTAssertNil(tab.pendingNavigation)
+        await firstTask.value
+
+        tab.visit("/first")
+        let secondTask = try XCTUnwrap(tab.pendingNavigation)
+        await Task.yield()
+
+        tab.visit("/second")
+        let thirdTask = try XCTUnwrap(tab.pendingNavigation)
+        XCTAssertTrue(secondTask.isCancelled)
+        XCTAssertFalse(thirdTask.isCancelled)
+        await secondTask.value
+        XCTAssertNotNil(tab.pendingNavigation)
+    }
+
+    #if DEBUG
+    private func loadLocalOrdersDeterministically(_ tab: HybridTab) async {
+        let finished = AppHost.OneShotWaiter<Void>()
+        let spy = FinishNotifyingNavigationSpy(forwardingTo: tab) {
+            finished.resolve(())
+        }
+        tab.web.navigationDelegate = spy
+        tab.load()
+        await withCheckedContinuation { finished.attach($0) }
+        tab.web.navigationDelegate = tab
+    }
+
+    func testRedrawnTracksReplacementBeginNavigationCancellationAndDeinitCancellationDeterministically() async throws {
+        // Part 1: Replacement cancels previous in-flight redrawn() without clearing the newer slot
+        // and skips JS evaluation for the cancelled task even when LocalPages.answer returns 499 (< 500).
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        await harness.site.learnTask?.value
+
+        let tab = HybridTab(site: harness.site, path: "/orders")
+        await loadLocalOrdersDeterministically(tab)
+        XCTAssertTrue(tab.hasCommittedScheme(LocalPages.scheme))
+
+        _ = try await js(tab, "window.turboVisits = 0; window.Turbo = { visit: () => { window.turboVisits += 1 } }")
+
+        let firstGate = DispatchSemaphore(value: 0)
+        var releasedFirst = false
+        defer { if !releasedFirst { firstGate.signal() } }
+        let firstEntered = AppHost.OneShotWaiter<Void>()
+        engine.blockPath("/orders", on: firstGate, entered: firstEntered)
+
+        tab.redrawn()
+        let firstTask = try XCTUnwrap(tab.redrawnTask)
+        await withCheckedContinuation { firstEntered.attach($0) }
+
+        let secondGate = DispatchSemaphore(value: 0)
+        var releasedSecond = false
+        defer { if !releasedSecond { secondGate.signal() } }
+        let secondEntered = AppHost.OneShotWaiter<Void>()
+        engine.blockPath("/orders", on: secondGate, entered: secondEntered)
+
+        tab.redrawn()
+        let secondTask = try XCTUnwrap(tab.redrawnTask)
+        XCTAssertTrue(firstTask.isCancelled, "subsequent redrawn() must cancel the previous in-flight redrawn() task")
+        XCTAssertFalse(secondTask.isCancelled)
+        XCTAssertNotEqual(secondTask, firstTask)
+
+        releasedFirst = true
+        firstGate.signal()
+        await firstTask.value
+        await withCheckedContinuation { secondEntered.attach($0) }
+
+        XCTAssertEqual(tab.redrawnTask, secondTask, "cancelled first redrawn() completion must not clear the newer redrawn() slot")
+        let visitsBeforeSecond = try await js(tab, "return window.turboVisits") as? Int
+        XCTAssertEqual(visitsBeforeSecond, 0, "cancelled redrawn() must not evaluate JS")
+
+        releasedSecond = true
+        secondGate.signal()
+        await secondTask.value
+        XCTAssertNil(tab.redrawnTask, "completed redrawn() must clear its tracking slot")
+        let visitsAfterSecond = try await js(tab, "return window.turboVisits") as? Int
+        XCTAssertEqual(visitsAfterSecond, 1, "active redrawn() must evaluate JS once upon completion")
+
+        // Part 2: beginNavigation() cancels any in-flight redrawn() task and suppresses JS evaluation.
+        _ = try await js(tab, "window.turboVisits = 0")
+        let navGate = DispatchSemaphore(value: 0)
+        var releasedNav = false
+        defer { if !releasedNav { navGate.signal() } }
+        let navEntered = AppHost.OneShotWaiter<Void>()
+        engine.blockPath("/orders", on: navGate, entered: navEntered)
+
+        tab.redrawn()
+        let navCancelledTask = try XCTUnwrap(tab.redrawnTask)
+        await withCheckedContinuation { navEntered.attach($0) }
+
+        tab.beginNavigation()
+        XCTAssertTrue(navCancelledTask.isCancelled, "beginNavigation() must cancel in-flight redrawn() task")
+        XCTAssertNil(tab.redrawnTask, "beginNavigation() must clear redrawnTask slot")
+
+        releasedNav = true
+        navGate.signal()
+        await navCancelledTask.value
+        let visitsAfterBeginNavigation = try await js(tab, "return window.turboVisits") as? Int
+        XCTAssertEqual(visitsAfterBeginNavigation, 0, "redrawn() cancelled by beginNavigation() must not evaluate JS")
+
+        // Part 3: HybridTab.deinit cancels any in-flight redrawn() task synchronously without retaining the tab.
+        let deinitEngine = LocalTestEngine()
+        let deinitHarness = makeLocalHarness(engine: deinitEngine)
+        defer { try? FileManager.default.removeItem(at: deinitHarness.folder) }
+        await deinitHarness.site.learnTask?.value
+
+        let deinitGate = DispatchSemaphore(value: 0)
+        var releasedDeinit = false
+        defer { if !releasedDeinit { deinitGate.signal() } }
+        let deinitEntered = AppHost.OneShotWaiter<Void>()
+
+        weak var weakTab: HybridTab?
+        let deinitTask: Task<Void, Never>
+        do {
+            let ephemeralTab = HybridTab(site: deinitHarness.site, path: "/orders")
+            weakTab = ephemeralTab
+            await loadLocalOrdersDeterministically(ephemeralTab)
+            XCTAssertTrue(ephemeralTab.hasCommittedScheme(LocalPages.scheme))
+            deinitEngine.blockPath("/orders", on: deinitGate, entered: deinitEntered)
+            ephemeralTab.redrawn()
+            deinitTask = try XCTUnwrap(ephemeralTab.redrawnTask)
+            await withCheckedContinuation { deinitEntered.attach($0) }
+        }
+
+        XCTAssertNil(weakTab, "HybridTab must deallocate immediately while redrawn() is in flight")
+        XCTAssertTrue(deinitTask.isCancelled, "HybridTab.deinit must cancel in-flight redrawn() task synchronously")
+        releasedDeinit = true
+        deinitGate.signal()
+        await deinitTask.value
+    }
+    #endif
 }
 
 private final class SendableFlag: @unchecked Sendable {
@@ -1777,6 +1990,44 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
 }
 
 @MainActor
+private final class FinishNotifyingNavigationSpy: NSObject, WKNavigationDelegate {
+    private unowned let target: HybridTab
+    private let onFinish: @MainActor () -> Void
+
+    init(forwardingTo target: HybridTab, onFinish: @escaping @MainActor () -> Void) {
+        self.target = target
+        self.onFinish = onFinish
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        target.webView(webView, decidePolicyFor: navigationAction, decisionHandler: decisionHandler)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        target.webView(webView, didStartProvisionalNavigation: navigation)
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        target.webView(webView, didCommit: navigation)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        target.webView(webView, didFinish: navigation)
+        onFinish()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        target.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
+        onFinish()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        target.webView(webView, didFail: navigation, withError: error)
+        onFinish()
+    }
+}
+
+@MainActor
 private final class CancellingNavigationSpy: NSObject, WKNavigationDelegate {
     private unowned let target: HybridTab
     private(set) var allowedURLs: [URL] = []
@@ -1824,20 +2075,29 @@ private final class AsyncGate {
     }
 }
 
-private final class LocalTestEngine: Engine {
+private final class LocalTestEngine: Engine, @unchecked Sendable {
     private let lock = NSLock()
     private var requests: [String] = []
+    private var nilRoutesOnce = false
     private var routesGate: DispatchSemaphore?
-    private var blocks: [String: (semaphore: DispatchSemaphore, firstBody: String?, subsequentBody: String?, hitCount: Int)] = [:]
+    private var routesEntered: AppHost.OneShotWaiter<Void>?
+    private var blocks: [String: (semaphore: DispatchSemaphore, entered: AppHost.OneShotWaiter<Void>?, firstBody: String?, subsequentBody: String?, hitCount: Int)] = [:]
 
     var requestedPaths: [String] { lock.withLock { requests } }
 
-    func blockRoutes(on semaphore: DispatchSemaphore) {
-        lock.withLock { routesGate = semaphore }
+    func returnNilRoutesOnce() {
+        lock.withLock { nilRoutesOnce = true }
     }
 
-    func blockPath(_ path: String, on semaphore: DispatchSemaphore, firstBody: String? = nil, subsequentBody: String? = nil) {
-        lock.withLock { blocks[path] = (semaphore, firstBody, subsequentBody, 0) }
+    func blockRoutes(on semaphore: DispatchSemaphore, entered: AppHost.OneShotWaiter<Void>? = nil) {
+        lock.withLock {
+            routesGate = semaphore
+            routesEntered = entered
+        }
+    }
+
+    func blockPath(_ path: String, on semaphore: DispatchSemaphore, entered: AppHost.OneShotWaiter<Void>? = nil, firstBody: String? = nil, subsequentBody: String? = nil) {
+        lock.withLock { blocks[path] = (semaphore, entered, firstBody, subsequentBody, 0) }
     }
 
     func boot(database: String) -> Bool { true }
@@ -1848,11 +2108,19 @@ private final class LocalTestEngine: Engine {
 
     func call(_ entry: String, _ input: String) -> String? {
         if entry == "routes" {
-            let gate = lock.withLock { () -> DispatchSemaphore? in
+            let (returnNil, gate, entered): (Bool, DispatchSemaphore?, AppHost.OneShotWaiter<Void>?) = lock.withLock {
+                if nilRoutesOnce {
+                    nilRoutesOnce = false
+                    return (true, nil, nil)
+                }
                 let pending = routesGate
+                let waiter = routesEntered
                 routesGate = nil
-                return pending
+                routesEntered = nil
+                return (false, pending, waiter)
             }
+            if returnNil { return nil }
+            entered?.resolve(())
             gate?.wait()
             return [
                 "GET /orders",
@@ -1876,17 +2144,18 @@ private final class LocalTestEngine: Engine {
         let rawTarget = firstLine.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
         let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
 
-        let blockAction: (semaphore: DispatchSemaphore?, bodyOverride: String?) = lock.withLock {
+        let blockAction: (semaphore: DispatchSemaphore?, entered: AppHost.OneShotWaiter<Void>?, bodyOverride: String?) = lock.withLock {
             requests.append(path)
-            guard var entry = blocks[path] else { return (nil, nil) }
+            guard var entry = blocks[path] else { return (nil, nil, nil) }
             entry.hitCount += 1
             blocks[path] = entry
             if entry.hitCount == 1 {
-                return (entry.semaphore, entry.firstBody)
+                return (entry.semaphore, entry.entered, entry.firstBody)
             }
-            return (nil, entry.subsequentBody)
+            return (nil, nil, entry.subsequentBody)
         }
 
+        blockAction.entered?.resolve(())
         blockAction.semaphore?.wait()
 
         if let bodyOverride = blockAction.bodyOverride {

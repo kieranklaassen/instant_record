@@ -69,6 +69,48 @@ enum Moment {
         private var dayStart = Date.distantFuture
         private var dayEnd = Date.distantPast
         private var cachedEpoch: Epoch?
+        private var otherDayCache: [Int64: String] = [:]
+        private var sameDayCache: [Int64: String] = [:]
+
+        private func formatOtherDayLocked(_ date: Date, timeZone: TimeZone, calendarID: Calendar.Identifier) -> String {
+            guard calendarID == .gregorian || calendarID == .iso8601 else {
+                return otherDay.format(date)
+            }
+            let localSeconds = date.timeIntervalSince1970 + Double(timeZone.secondsFromGMT(for: date))
+            guard localSeconds.isFinite, abs(localSeconds) < 1e15 else {
+                return otherDay.format(date)
+            }
+            let dayKey = Int64(floor(localSeconds / 86_400.0))
+            if let hit = otherDayCache[dayKey] {
+                return hit
+            }
+            let formatted = otherDay.format(date)
+            if otherDayCache.count >= 512 {
+                otherDayCache.removeAll(keepingCapacity: true)
+            }
+            otherDayCache[dayKey] = formatted
+            return formatted
+        }
+
+        private func formatSameDayLocked(_ date: Date, timeZone: TimeZone, calendarID: Calendar.Identifier) -> String {
+            guard calendarID == .gregorian || calendarID == .iso8601 else {
+                return sameDay.format(date)
+            }
+            let localSeconds = date.timeIntervalSince1970 + Double(timeZone.secondsFromGMT(for: date))
+            guard localSeconds.isFinite, abs(localSeconds) < 1e15 else {
+                return sameDay.format(date)
+            }
+            let minuteKey = Int64(floor(localSeconds / 60.0))
+            if let hit = sameDayCache[minuteKey] {
+                return hit
+            }
+            let formatted = sameDay.format(date)
+            if sameDayCache.count >= 512 {
+                sameDayCache.removeAll(keepingCapacity: true)
+            }
+            sameDayCache[minuteKey] = formatted
+            return formatted
+        }
 
         private func refreshLocked(now: Date, calendar: Calendar) -> (hasInterval: Bool, epoch: Epoch) {
             let resolvedLocale = calendar.locale ?? Locale.current
@@ -83,6 +125,8 @@ enum Moment {
                 dayStart = .distantFuture
                 dayEnd = .distantPast
                 cachedEpoch = nil
+                otherDayCache.removeAll(keepingCapacity: true)
+                sameDayCache.removeAll(keepingCapacity: true)
             }
 
             if now >= dayStart, now < dayEnd {
@@ -147,7 +191,9 @@ enum Moment {
                 isSameDay = calendar.isDate(date, inSameDayAs: now)
             }
 
-            return isSameDay ? sameDay.format(date) : otherDay.format(date)
+            return isSameDay
+                ? formatSameDayLocked(date, timeZone: state.epoch.timeZone, calendarID: state.epoch.calendarID)
+                : formatOtherDayLocked(date, timeZone: state.epoch.timeZone, calendarID: state.epoch.calendarID)
         }
 
         func format(_ date: Date, in epoch: Epoch) -> String {
@@ -156,7 +202,9 @@ enum Moment {
 
             if let token = epoch.token, let cachedToken = cachedEpoch?.token, token === cachedToken {
                 let isSameDay = date >= dayStart && date < dayEnd
-                return isSameDay ? sameDay.format(date) : otherDay.format(date)
+                return isSameDay
+                    ? formatSameDayLocked(date, timeZone: epoch.timeZone, calendarID: epoch.calendarID)
+                    : formatOtherDayLocked(date, timeZone: epoch.timeZone, calendarID: epoch.calendarID)
             }
 
             if epoch.locale != locale || epoch.timeZone != timeZone || epoch.calendarID != calendarID {
@@ -171,10 +219,14 @@ enum Moment {
                 dayStart = .distantFuture
                 dayEnd = .distantPast
                 cachedEpoch = nil
+                otherDayCache.removeAll(keepingCapacity: true)
+                sameDayCache.removeAll(keepingCapacity: true)
             }
 
             let isSameDay = date >= epoch.dayStart && date < epoch.dayEnd
-            return isSameDay ? sameDay.format(date) : otherDay.format(date)
+            return isSameDay
+                ? formatSameDayLocked(date, timeZone: epoch.timeZone, calendarID: epoch.calendarID)
+                : formatOtherDayLocked(date, timeZone: epoch.timeZone, calendarID: epoch.calendarID)
         }
     }
 
@@ -219,9 +271,8 @@ enum Moment {
             else { return nil }
 
             guard year >= 1600,
-                  (1...12).contains(month),
-                  day >= 1, day <= daysInMonth(year: year, month: month),
-                  hour <= 23, minute <= 59, second <= 59
+                  hour <= 23, minute <= 59, second <= 59,
+                  let days = daysSinceUnixEpoch(year: year, month: month, day: day)
             else { return nil }
 
             var index = 19
@@ -264,20 +315,27 @@ enum Moment {
                 return nil
             }
 
-            let y = month <= 2 ? year - 1 : year
-            let era = y / 400
-            let yoe = y - era * 400
-            let m = month > 2 ? month - 3 : month + 9
-            let doy = (153 * m + 2) / 5 + day - 1
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-            let days = Int64(era * 146097 + doe - 719468)
             let wholeSeconds = days * 86400 + Int64(hour * 3600 + minute * 60 + second - offsetSeconds)
             return Date(timeIntervalSince1970: Double(wholeSeconds) + Double(milliseconds) / 1000.0)
         }
     }
 
     @inline(__always)
-    private static func digits2(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int) -> Int? {
+    static func daysSinceUnixEpoch(year: Int, month: Int, day: Int) -> Int64? {
+        guard year >= 1, (1...12).contains(month), day >= 1, day <= daysInMonth(year: year, month: month) else {
+            return nil
+        }
+        let y = month <= 2 ? year - 1 : year
+        let era = y / 400
+        let yoe = y - era * 400
+        let m = month > 2 ? month - 3 : month + 9
+        let doy = (153 * m + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return Int64(era * 146097 + doe - 719468)
+    }
+
+    @inline(__always)
+    static func digits2(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int) -> Int? {
         let a = bytes[i], b = bytes[i + 1]
         guard a >= UInt8(ascii: "0"), a <= UInt8(ascii: "9"),
               b >= UInt8(ascii: "0"), b <= UInt8(ascii: "9") else { return nil }
@@ -285,7 +343,7 @@ enum Moment {
     }
 
     @inline(__always)
-    private static func digits4(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int) -> Int? {
+    static func digits4(_ bytes: UnsafeBufferPointer<UInt8>, at i: Int) -> Int? {
         guard let hi = digits2(bytes, at: i), let lo = digits2(bytes, at: i + 2) else { return nil }
         return hi * 100 + lo
     }

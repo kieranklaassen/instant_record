@@ -39,43 +39,62 @@ export default class extends Controller {
   async change(url, body) {
     this.personTargets.forEach((button) => (button.disabled = true))
     this.proofTarget.replaceChildren() // what the server told someone else
+    const hold = this.hold() // before the server is told: the database can follow before its answer is read here
+    const before = this.session?.person?.id
     try {
       this.show(await this.request("POST", url, body))
     } catch {
       this.whoTarget.textContent = "That needs the server, and it is out of reach."
       this.personTargets.forEach((button) => (button.disabled = false))
-      return
+      return this.settle()
     }
     // Rails holds the notes and the session both: ask for the page as the
     // person now signed in, and fold it in.
-    if (this.runtimeValue === "server") return this.refresh()
+    if (this.runtimeValue === "server") return this.settle()
 
     // A cookie is kept for one origin. A build that syncs with a server on
     // another origin has no session there, and it is better said than hidden.
     const kept = await this.request("GET", this.sessionUrlValue).catch(() => null)
+    if (this.holding !== hold) return // someone else was pressed in the meantime
     if (kept && (kept.person?.id || null) !== (this.session.person?.id || null)) {
       this.show(kept)
       this.whoTarget.textContent = "The session cookie did not reach the sync server: it is on another origin than this page."
-      return
+      return this.settle()
     }
 
-    // This browser's database follows in two sync passes: one empties it of
-    // the last person's notes, the next fills it with this one's. The page is
-    // told after each (refresh, below), and drawing the empty moment between
-    // them would blank the list. So it waits for as many notes as the server
-    // says this session is sent, and the notes both people hold never move.
-    // The timer is for a count that never comes, such as a note written
-    // elsewhere in the meantime.
-    this.awaiting = this.session.notes_for_you
-    this.listTarget.setAttribute("aria-busy", "true")
+    // The timer is for a list that never comes, such as when a note is
+    // written elsewhere in the meantime.
+    this.awaiting = noteIds(this.session.note_ids)
     clearTimeout(this.settling)
     this.settling = setTimeout(() => this.settle(), 3000)
+    // The database may have followed already, and for the same person again it
+    // has nothing to follow: nobody would say so a second time.
+    if (this.passedOver || this.session.person?.id === before) this.refresh()
+  }
+
+  // This browser's database follows a change of person in two sync passes: one
+  // empties it of the last person's notes, the next fills it with this one's.
+  // The page is told after each (refresh, below), and drawing the empty moment
+  // between them would blank the list. So the list stays as it is until a page
+  // holds the notes the server says this session is sent, and the notes both
+  // people hold never move. Not their number alone: two people can be sent as
+  // many, and the page could still be the last person's.
+  hold() {
+    clearTimeout(this.settling)
+    this.awaiting = null
+    this.passedOver = false
+    this.listTarget.setAttribute("aria-busy", "true")
+    return (this.holding = {})
+  }
+
+  release() {
+    clearTimeout(this.settling)
+    this.holding = null
+    this.listTarget.removeAttribute("aria-busy")
   }
 
   settle() {
-    this.awaiting = null
-    this.listTarget.removeAttribute("aria-busy")
-    clearTimeout(this.settling)
+    this.release()
     this.refresh()
   }
 
@@ -122,11 +141,10 @@ export default class extends Controller {
     const fresh = new DOMParser().parseFromString(html, "text/html")
     const list = fresh.querySelector("[data-auth-target=list]")
     if (!list) return
-    if (this.awaiting != null) {
-      if (list.querySelectorAll(".auth-note").length !== this.awaiting) return
-      this.awaiting = null
-      this.listTarget.removeAttribute("aria-busy")
-      clearTimeout(this.settling)
+    if (this.holding) {
+      const drawn = [...list.querySelectorAll(".auth-note")].map((row) => row.dataset.id)
+      if (noteIds(drawn) !== this.awaiting) return (this.passedOver = true)
+      this.release()
     }
     foldRows(this.listTarget, list)
     const held = fresh.querySelector("[data-auth-target=held]")
@@ -228,6 +246,9 @@ export default class extends Controller {
     return response.json()
   }
 }
+
+// Which notes, in whatever order, as one value to compare.
+const noteIds = (ids) => JSON.stringify([...ids].sort())
 
 // The fresh list folded into the one on screen, by note id. A note that stays
 // keeps its element and its place, so nothing blinks; one that arrives opens

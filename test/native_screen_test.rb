@@ -576,7 +576,11 @@ class NativeScreenTest < ActiveSupport::TestCase
   end
 
   test "the app draws every element Ruby has" do
-    ruby = File.read(File.expand_path("../lib/instant_record/native/screen.rb", __dir__))
+    screen_files = [
+      File.expand_path("../lib/instant_record/native/screen.rb", __dir__),
+      *Dir[File.expand_path("../lib/instant_record/native/screen/*.rb", __dir__)].sort
+    ]
+    ruby = screen_files.sum("") { |file| File.read(file) }
     swift = Dir[File.expand_path("../native/ios/InstantRecordNative/Sources/InstantRecordNative/*.swift", __dir__)].sum("") { |file| File.read(file) }
     kinds = ruby.scan(/(?:add|control)\("([a-z-]+)"/).flatten.uniq
     assert_operator kinds.size, :>, 70
@@ -1161,6 +1165,159 @@ class NativeScreenTest < ActiveSupport::TestCase
     assert_equal "gesture ", fresh.props["with"][0, 8]
   end
 
+  test "inline props preserve order, updates, escaping, spill to hash and stay isolated on Screen defaults" do
+    node = InstantRecord::Native::Node.new("text", "hi")
+    node.set("first", "1")
+    node.set("second", "2")
+    node.set("third", "3")
+    assert_equal '{"kind":"text","id":"","text":"hi","action":"","params":{},"args":{},"props":{"first":"1","second":"2","third":"3"},"children":[]}', node.json
+
+    # Overwriting inline slots preserves key order and escapes newly assigned values.
+    node.set("second", "two \"quoted\"\nline")
+    assert_equal '{"kind":"text","id":"","text":"hi","action":"","params":{},"args":{},"props":{"first":"1","second":"two \\"quoted\\"\\nline","third":"3"},"children":[]}', node.json
+
+    # A fourth prop spills cleanly to a materialized hash preserving exact order.
+    node.set("fourth", "4")
+    assert_equal %w[first second third fourth], node.props.keys
+    assert_equal '{"kind":"text","id":"","text":"hi","action":"","params":{},"args":{},"props":{"first":"1","second":"two \\"quoted\\"\\nline","third":"3","fourth":"4"},"children":[]}', node.json
+
+    # Unsafe keys and empty keys are escaped and serialized properly.
+    odd_keys = InstantRecord::Native::Node.new("box\"1")
+    odd_keys.set("a\"b", "x\\y")
+    odd_keys.set("", "empty-key")
+    parsed_odd = JSON.parse(odd_keys.json)
+    assert_equal "box\"1", parsed_odd["kind"]
+    assert_equal({ "a\"b" => "x\\y", "" => "empty-key" }, parsed_odd["props"])
+
+    # Screen default empty hashes remain isolated and mutable per node.
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        list refreshable: true do
+          row(id: "r1") do
+            text "Line zero", lines: 0
+            text "Line ten", style: "headline", lines: 10
+            text "Line eleven", style: "body", tone: "secondary", lines: 11
+            swipe "Act", action: "act"
+            button "Tap", action: "tap"
+          end
+          row(id: "r2") do
+            swipe "Act2", action: "act2"
+            button "Tap2", action: "tap2"
+          end
+        end
+      end
+    end
+
+    root = screen.new.render
+    list_node = root.children.sole
+    r1, r2 = list_node.children
+    t0, t10, t11, s1, b1 = r1.children
+    s2, b2 = r2.children
+
+    assert_nil t0.props["lines"]
+    assert_equal({ "style" => "headline", "lines" => "10" }, t10.props)
+    assert_equal({ "style" => "body", "tone" => "secondary", "lines" => "11" }, t11.props)
+
+    r1.link_params["k"] = "v1"
+    s1.args["a"] = "1"
+    b1.link_params["b"] = "2"
+    b1.args["c"] = "3"
+
+    assert_equal({}, r2.link_params)
+    assert_equal({}, s2.args)
+    assert_equal({}, b2.link_params)
+    assert_equal({}, b2.args)
+
+    # Overwriting a Screen-set safe prop value still escapes unsafe content.
+    t10.set("lines", "1\"2")
+    assert_equal({ "style" => "headline", "lines" => "1\"2" }, JSON.parse(t10.json)["props"])
+
+    # on_pull removes "refresh" even when stored in an inline prop slot.
+    list_node.on_pull("sync")
+    refute list_node.props.key?("refresh")
+    assert_equal "gesture ", list_node.props["with"][0, 8]
+  end
+
+  test "Node#write preserves multi-byte prefixes when falling back to safe writer on broken UTF-8" do
+    broken = +"\"\xff\n"
+    byte = +"\xff"
+    byte.define_singleton_method(:ord) { 255 }
+    broken.define_singleton_method(:each_char) { |&block| ["\"", byte, "\n"].each(&block) }
+
+    node = InstantRecord::Native::Node.new("text", "ok")
+    node.set("note", broken)
+
+    out = +"café:"
+    returned = node.write(out)
+    assert_same out, returned
+    expected = "café:{\"kind\":\"text\",\"id\":\"\",\"text\":\"ok\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{\"note\":\"\\\"\xff\\n\"},\"children\":[]}"
+    assert_equal expected.b, out.b
+
+    # Real invalid UTF-8 inside an inline prop still raises ArgumentError.
+    invalid = "a\xffb".dup.force_encoding(Encoding::UTF_8)
+    bad_node = InstantRecord::Native::Node.new("text", "ok")
+    bad_node.set("note", invalid)
+    assert_raises(ArgumentError) { bad_node.json }
+  end
+
+  test "Node#styled keeps empty-name parity across inline slots and materialized props" do
+    slot1 = InstantRecord::Native::Node.new("text").styled("").styled("bold")
+    slot2 = InstantRecord::Native::Node.new("text")
+    slot2.set("a", "1")
+    slot2.styled("").styled("bold")
+
+    slot3 = InstantRecord::Native::Node.new("text")
+    slot3.set("a", "1")
+    slot3.set("b", "2")
+    slot3.styled("").styled("padding", "4")
+
+    materialized = InstantRecord::Native::Node.new("text")
+    materialized.props["a"] = "1"
+    materialized.styled("").styled("bold")
+
+    materialized_val = InstantRecord::Native::Node.new("text")
+    materialized_val.props["a"] = "1"
+    materialized_val.props["b"] = "2"
+    materialized_val.styled("").styled("padding", "4")
+
+    assert_equal "bold", JSON.parse(slot1.json).dig("props", "with")
+    assert_equal "bold", slot1.props["with"]
+    assert_equal JSON.parse(materialized.json), JSON.parse(slot2.json)
+    assert_equal "bold", slot2.props["with"]
+    assert_equal JSON.parse(materialized_val.json), JSON.parse(slot3.json)
+    assert_equal "padding 4", slot3.props["with"]
+  end
+
+  test "Node#set_p1, set_p2 and set_p3 fall back safely on materialized and non-fresh nodes" do
+    node_cls = InstantRecord::Native::Node
+
+    # Materialized node: existing props stay intact and unsafe values are escaped.
+    mat1 = node_cls.new("text", "hi")
+    mat1.props["existing"] = "keep"
+    mat1.set_p1("title", "a\"b\nc", node_cls::SAFE_P1_KV)
+    assert_equal({ "existing" => "keep", "title" => "a\"b\nc" }, JSON.parse(mat1.json)["props"])
+    assert_equal({ "existing" => "keep", "title" => "a\"b\nc" }, mat1.props)
+
+    mat2 = node_cls.new("text", "hi")
+    mat2.props["existing"] = "keep"
+    mat2.set_p2("style", "headline", "lines", "1\"2", node_cls::SAFE_P2_KEYS_V2)
+    assert_equal({ "existing" => "keep", "style" => "headline", "lines" => "1\"2" }, JSON.parse(mat2.json)["props"])
+    assert_equal({ "existing" => "keep", "style" => "headline", "lines" => "1\"2" }, mat2.props)
+
+    mat3 = node_cls.new("text", "hi")
+    mat3.props["existing"] = "keep"
+    mat3.set_p3("style", "body", "tone", "muted", "lines", "3\\4", node_cls::SAFE_P3_KEYS_V3)
+    assert_equal({ "existing" => "keep", "style" => "body", "tone" => "muted", "lines" => "3\\4" }, JSON.parse(mat3.json)["props"])
+    assert_equal({ "existing" => "keep", "style" => "body", "tone" => "muted", "lines" => "3\\4" }, mat3.props)
+
+    # Non-fresh inline node: existing slot is kept and overwritten safe slot clears safety bit.
+    occupied = node_cls.new("text", "hi")
+    occupied.set_p1("lines", "1", node_cls::SAFE_P1_KV)
+    occupied.set_p2("lines", "bad\"val", "tone", "q\"w", node_cls::SAFE_P2_KEYS_V2)
+    assert_equal({ "lines" => "bad\"val", "tone" => "q\"w" }, JSON.parse(occupied.json)["props"])
+    assert_equal({ "lines" => "bad\"val", "tone" => "q\"w" }, occupied.props)
+  end
+
   test "section_actions, safe_area_bar, and tab chrome build their nodes cleanly" do
     screen = Class.new(InstantRecord::Native::Screen) do
       def body
@@ -1336,5 +1493,103 @@ class NativeScreenTest < ActiveSupport::TestCase
 
     assert_equal({ "name" => "tab", "customization" => "main-tabs" }, custom_tabs.props)
     assert_equal({ "name" => "plain" }, plain_tabs.props)
+  end
+
+  test "data_table supports static grid and sortable selectable SwiftUI Table options, and chart supports accessibility descriptor options" do
+    screen = Class.new(InstantRecord::Native::Screen) do
+      def body
+        data_table do
+          table_line { text "Col" }
+        end
+        data_table(head: false) do
+          table_line { text "Plain" }
+        end
+        data_table(selection: "empty_sel")
+        data_table do
+          table_line id: "empty-row"
+        end
+        data_table(
+          selection: "selected_row",
+          multiple: true,
+          sort: "table_sort",
+          sort_order: "amount:desc",
+          sortable: true,
+          action: "row_picked",
+          sort_action: "table_sorted",
+          args: { "scope" => "orders" },
+          height: "320"
+        ) do
+          table_column "Name", key: "name", sortable: true, min_width: "120", max_width: "260"
+          table_column "Amount", key: "amount", sortable: true, sort_type: "number", width: "90"
+          table_column "Created", key: "created", sort_type: "date"
+          table_column "Note"
+          table_line id: "ord-1", sort_values: { "name" => "Tea", "amount" => "12.5" } do
+            text "Tea"
+            text "$12.50"
+            date "2026-11-19T06:00:00Z"
+            text "Rush"
+          end
+        end
+        chart style: "bar" do
+          point "Mon", "4"
+        end
+        chart style: "line", height: "200", title: "Weekly Orders", summary: "Orders climbed all week", x_label: "Day", y_label: "Orders" do
+          point "Mon", "4", series: "Online"
+          point "Tue", "9", series: "Online"
+        end
+      end
+    end
+
+    legacy, headless, empty_table, empty_row_table, interactive, plain_chart, described_chart = screen.new.render.children
+
+    assert_equal ["table", { "head" => "true" }, "", {}], [legacy.kind, legacy.props, legacy.action, legacy.args]
+    assert_equal ["line", "", {}], [legacy.children.sole.kind, legacy.children.sole.id, legacy.children.sole.args]
+    assert_equal ["table", {}], [headless.kind, headless.props]
+    assert_equal ["table", { "head" => "true", "selection" => "empty_sel" }, []],
+                 [empty_table.kind, empty_table.props, empty_table.children]
+    assert_equal ["line", "empty-row", []],
+                 [empty_row_table.children.sole.kind, empty_row_table.children.sole.id, empty_row_table.children.sole.children]
+
+    assert_equal "table", interactive.kind
+    assert_equal "row_picked", interactive.action
+    assert_equal({ "scope" => "orders" }, interactive.args)
+    assert_equal(
+      {
+        "head" => "true",
+        "selection" => "selected_row",
+        "multiple" => "true",
+        "sort" => "table_sort",
+        "sort_order" => "amount:desc",
+        "sortable" => "true",
+        "sort_action" => "table_sorted",
+        "height" => "320"
+      },
+      interactive.props
+    )
+
+    col_name, col_amount, col_created, col_note, row = interactive.children
+    assert_equal ["table-column", "Name", { "key" => "name", "sortable" => "true", "min_width" => "120", "max_width" => "260" }],
+                 [col_name.kind, col_name.text, col_name.props]
+    assert_equal ["table-column", "Amount", { "key" => "amount", "sortable" => "true", "sort_type" => "number", "width" => "90" }],
+                 [col_amount.kind, col_amount.text, col_amount.props]
+    assert_equal ["table-column", "Created", { "key" => "created", "sort_type" => "date" }],
+                 [col_created.kind, col_created.text, col_created.props]
+    assert_equal ["table-column", "Note", {}],
+                 [col_note.kind, col_note.text, col_note.props]
+    assert_equal ["line", "ord-1", { "name" => "Tea", "amount" => "12.5" }, 4],
+                 [row.kind, row.id, row.args, row.children.size]
+
+    assert_equal ["chart", { "style" => "bar" }], [plain_chart.kind, plain_chart.props]
+    assert_equal(
+      {
+        "style" => "line",
+        "height" => "200",
+        "title" => "Weekly Orders",
+        "summary" => "Orders climbed all week",
+        "x_label" => "Day",
+        "y_label" => "Orders"
+      },
+      described_chart.props
+    )
   end
 end

@@ -56,6 +56,16 @@ try {
   assert.match(await proof("Write a note as someone else", "answered"), /rejected, not permitted/);
   assert.ok(!(await page.content()).includes("Payroll"));
 
+  // From here on the list always holds a note: "Welcome" is everyone's. A list
+  // drawn empty, even for a moment, was drawn between two people.
+  await page.evaluate(() => {
+    window.__blanks = 0;
+    const list = document.querySelector("[data-auth-target=list]");
+    new MutationObserver(() => {
+      if (!list.querySelector(".auth-note:not(.auth-leave)")) window.__blanks++;
+    }).observe(list, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
+  });
+
   // Sign in as Ben: his notes arrive. Ada's and Cleo's never do.
   await page.getByRole("button", { name: /Ben/ }).click();
   await settle("Signed in as Ben.", ben);
@@ -90,12 +100,21 @@ try {
   assert.equal(await held(), 4);
   assert.ok(!(await page.content()).includes("gift list"));
 
+  // From Ada to Cleo and on to Ben, who are sent as many notes as each other:
+  // the list is the new person's, and not the last one's that counts the same.
+  await page.getByRole("button", { name: /Cleo/ }).click();
+  await settle("Signed in as Cleo.", ["Cleo's reminder", "Team lunch is Thursday", "Welcome"]);
+  await page.getByRole("button", { name: /Ben/ }).click();
+  await settle("Signed in as Ben.", ben);
+  assert.deepEqual(await kept(["auth-welcome", "auth-lunch", "auth-ben"]), [true, true, false]);
+
   // Sign out: everything but the public note is taken out again.
   await page.getByRole("button", { name: "Sign out" }).click();
   await settle("Signed out.", everyone);
   assert.deepEqual(await kept(["auth-welcome"]), [true]);
   assert.equal(await held(), 1);
   assert.ok(!(await page.content()).includes("Payroll"));
+  assert.equal(await page.evaluate(() => window.__blanks), 0, "the list went blank on the way to another person");
 
   // A second browser never signed in, and was never sent a secret.
   const stranger = await (await browser.newContext()).newPage();

@@ -354,8 +354,14 @@ Requests are told to leave cookies alone, because each
 ## What has run, and what has not
 
 On macOS arm64 with Xcode 27.2, in the iPhone 17 simulator on iOS 26.5:
-everything above, and a fresh `rails new` app with one synced model and one
-screen, generated, built and launched twice.
+everything above for the Inbox, and a fresh `rails new` app with one synced
+model and one screen, generated, built and launched twice.
+
+Todo, Chat, Assistant and Auth too: on 2026-12-15, at 988aa52, in the iPhone 17
+simulator on iOS 27.2, all 25 of the app's flows passed, and both that run in
+the dark at the largest text size. Those two sizes are the only ones tried: not
+the dark at the normal size, nor the largest text in the light. VoiceOver itself
+was not turned on; the flows find every control by what it would say.
 
 Not signed or run on a phone. No Android renderer. A tab bar
 comes with a hybrid app ([docs/ios](../../docs/ios/README.md)), which was run in

@@ -19,8 +19,62 @@ final class FileDialogModifiersTests: XCTestCase {
         }
     }
 
+    private final class BackgroundHookGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entered = false
+        private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+        private let release = DispatchSemaphore(value: 0)
+        private var released = false
+
+        func waitUntilEntered() async {
+            await withCheckedContinuation { continuation in
+                let alreadyEntered = lock.withLock { () -> Bool in
+                    if entered { return true }
+                    enterWaiters.append(continuation)
+                    return false
+                }
+                if alreadyEntered { continuation.resume() }
+            }
+        }
+
+        func pause() {
+            let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                entered = true
+                let ready = enterWaiters
+                enterWaiters = []
+                return ready
+            }
+            for waiter in waiters { waiter.resume() }
+            release.wait()
+        }
+
+        func resume() {
+            let shouldSignal = lock.withLock { () -> Bool in
+                guard !released else { return false }
+                released = true
+                return true
+            }
+            if shouldSignal {
+                release.signal()
+            }
+        }
+    }
+
     private struct SampleError: LocalizedError {
         let errorDescription: String?
+    }
+
+    @MainActor
+    private func makeHost(engine: FakeEngine = FakeEngine(), views: Screens = Screens()) -> AppHost {
+        AppHost(
+            engine: engine,
+            root: Route("files"),
+            views: views,
+            store: { _ in AppHost.Store(database: "", endpoint: "") },
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
     }
 
     // MARK: - file-importer Parser Parity & Plan Resolution
@@ -242,6 +296,488 @@ final class FileDialogModifiersTests: XCTestCase {
         }
         wait(for: [cancelExp], timeout: 2.0)
         XCTAssertEqual(cancelPayload, ["status": "cancelled", "count": "0", "files": "[]"])
+    }
+
+    @MainActor
+    func testFileImporterHandleRunsFileIOOffCooperativePoolAndSkipsWhenPreCancelled() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("instant-record-importer-off-pool-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let first = dir.appendingPathComponent("first.txt")
+        let second = dir.appendingPathComponent("second.txt")
+        try "one".write(to: first, atomically: true, encoding: .utf8)
+        try "two".write(to: second, atomically: true, encoding: .utf8)
+
+        let spec = try XCTUnwrap(FileDialogModifiers.fileImporterSpec("$importing; plain-text; multiple; imported"))
+
+        // 1. Pre-cancelled handle skips reading any URL and never delivers.
+        let preCancelledVisited = LockedBox<[String]>([])
+        let preCancelledDelivered = LockedBox<Int>(0)
+        let preCancelledTask = spec.handle(
+            result: .success([first, second]),
+            onBeforeReadURL: { url in
+                preCancelledVisited.withValue { $0.append(url.lastPathComponent) }
+            },
+            perform: { _, _ in
+                preCancelledDelivered.withValue { $0 += 1 }
+            }
+        )
+        preCancelledTask.cancel()
+        await preCancelledTask.value
+        XCTAssertTrue(preCancelledVisited.withValue { $0.isEmpty }, "Pre-cancelled FileImporterSpec.handle must skip reading URLs")
+        XCTAssertEqual(preCancelledDelivered.withValue { $0 }, 0)
+
+        // 2. Active handle runs file I/O off the main thread and off Swift's cooperative pool,
+        //    and cancellation unblocks task completion immediately via OneShotWaiter without
+        //    waiting for a blocked GCD read to resume.
+        let gate = BackgroundHookGate()
+        defer { gate.resume() }
+        let executionContext = LockedBox<(onMain: Bool?, insideSwiftTask: Bool?)>((nil, nil))
+        let visited = LockedBox<[String]>([])
+        let delivered = LockedBox<[(String, [String: String])]>([])
+
+        let blockedTask = spec.handle(
+            result: .success([first, second]),
+            onBeforeReadURL: { url in
+                visited.withValue { $0.append(url.lastPathComponent) }
+                let onMain = Thread.isMainThread
+                let insideSwiftTask = withUnsafeCurrentTask { $0 != nil }
+                executionContext.withValue { $0 = (onMain, insideSwiftTask) }
+                if url == first {
+                    gate.pause()
+                }
+            },
+            perform: { action, payload in
+                delivered.withValue { $0.append((action, payload)) }
+            }
+        )
+        await gate.waitUntilEntered()
+
+        let observed = executionContext.withValue { $0 }
+        XCTAssertEqual(observed.onMain, false, "FileImporterSpec.handle must read URLs off the main thread")
+        XCTAssertEqual(observed.insideSwiftTask, false, "FileImporterSpec.handle must offload synchronous file I/O off Swift's cooperative pool")
+
+        let cooperativeProbe = await Task.detached { 42 }.value
+        XCTAssertEqual(cooperativeProbe, 42)
+
+        blockedTask.cancel()
+        let unblocked = AppHost.OneShotWaiter<Bool>()
+        let observer = Task {
+            await blockedTask.value
+            unblocked.resolve(true)
+        }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            unblocked.resolve(false)
+        }
+        let finishedWhilePaused = await unblocked.wait(cancellingWith: false)
+        timer.cancel()
+        gate.resume()
+        await observer.value
+
+        XCTAssertTrue(finishedWhilePaused, "Cancelling FileImporterSpec.handle must unblock immediately via OneShotWaiter while I/O is paused")
+        XCTAssertEqual(visited.withValue { $0 }, ["first.txt"], "Cancelled read must abort before reading subsequent URLs")
+        XCTAssertTrue(delivered.withValue { $0.isEmpty })
+
+        // 3. Normal uncancelled read still executes off main / off cooperative pool and delivers on MainActor.
+        let normalContext = LockedBox<(onMain: Bool?, insideSwiftTask: Bool?)>((nil, nil))
+        let normalDelivered = LockedBox<[(Bool, String, [String: String])]>([])
+        let normalTask = spec.handle(
+            result: .success([first, second]),
+            onBeforeReadURL: { _ in
+                normalContext.withValue {
+                    $0 = (Thread.isMainThread, withUnsafeCurrentTask { $0 != nil })
+                }
+            },
+            perform: { action, payload in
+                normalDelivered.withValue { $0.append((Thread.isMainThread, action, payload)) }
+            }
+        )
+        await normalTask.value
+        let normalObserved = normalContext.withValue { $0 }
+        XCTAssertEqual(normalObserved.onMain, false)
+        XCTAssertEqual(normalObserved.insideSwiftTask, false)
+        let normalResults = normalDelivered.withValue { $0 }
+        XCTAssertEqual(normalResults.count, 1)
+        XCTAssertEqual(normalResults.first?.0, true)
+        XCTAssertEqual(normalResults.first?.1, "imported")
+        XCTAssertEqual(normalResults.first?.2["status"], "ok")
+        XCTAssertEqual(normalResults.first?.2["name"], "first.txt")
+        XCTAssertEqual(normalResults.first?.2["text"], "one")
+        XCTAssertEqual(normalResults.first?.2["count"], "2")
+    }
+
+    func testReadImportedURLsIfActiveAbortsBeforeAndBetweenURLsWhenCancelled() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("instant-record-importer-cancel-loop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let first = dir.appendingPathComponent("first.txt")
+        let second = dir.appendingPathComponent("second.txt")
+        let third = dir.appendingPathComponent("third.txt")
+        try "one".write(to: first, atomically: true, encoding: .utf8)
+        try "two".write(to: second, atomically: true, encoding: .utf8)
+        try "three".write(to: third, atomically: true, encoding: .utf8)
+
+        // Already cancelled before loop starts: returns nil and reads zero URLs.
+        var preCancelledVisited: [String] = []
+        XCTAssertNil(
+            FileDialogModifiers.readImportedURLsIfActive(
+                [first, second, third],
+                isCancelled: { true },
+                onBeforeReadURL: { preCancelledVisited.append($0.lastPathComponent) }
+            )
+        )
+        XCTAssertTrue(preCancelledVisited.isEmpty)
+
+        // Cancelled between first.txt and second.txt: third.txt is never visited.
+        var midLoopVisited: [String] = []
+        var cancelled = false
+        XCTAssertNil(
+            FileDialogModifiers.readImportedURLsIfActive(
+                [first, second, third],
+                isCancelled: { cancelled },
+                onBeforeReadURL: { url in
+                    midLoopVisited.append(url.lastPathComponent)
+                    if url == second {
+                        cancelled = true
+                    }
+                }
+            )
+        )
+        XCTAssertEqual(midLoopVisited, ["first.txt", "second.txt"])
+
+        // Cancelled Swift Task aborts readImportedURLs via Task.isCancelled and returns cancelledImportPayload.
+        let cancelledTask = Task<[String: String], Never> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return FileDialogModifiers.readImportedURLs([first, second])
+        }
+        let cancelledResult = await cancelledTask.value
+        XCTAssertEqual(cancelledResult, FileDialogModifiers.cancelledImportPayload)
+    }
+
+    @MainActor
+    func testFileImporterControllerCancelsMidLoopOnReplacementDisappearAndDeinit() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("instant-record-importer-controller-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let firstA = dir.appendingPathComponent("first-a.txt")
+        let firstB = dir.appendingPathComponent("first-b.txt")
+        let second = dir.appendingPathComponent("second.txt")
+        try "A".write(to: firstA, atomically: true, encoding: .utf8)
+        try "B".write(to: firstB, atomically: true, encoding: .utf8)
+        try "SECOND".write(to: second, atomically: true, encoding: .utf8)
+
+        let spec = try XCTUnwrap(FileDialogModifiers.fileImporterSpec("$importing; plain-text; multiple; imported"))
+        let controller = FileDialogModifiers.TaskController()
+        let delivered = LockedBox<[(String, [String: String])]>([])
+
+        // 1. Replacement cancels the older import mid-loop and delivers only the newer import.
+        let replaceGate = BackgroundHookGate()
+        defer { replaceGate.resume() }
+        let replaceVisited = LockedBox<[String]>([])
+
+        let task1 = controller.handleImport(
+            spec: spec,
+            result: .success([firstA, firstB]),
+            onBeforeReadURL: { url in
+                replaceVisited.withValue { $0.append(url.lastPathComponent) }
+                if url == firstA {
+                    replaceGate.pause()
+                }
+            },
+            perform: { action, payload in
+                delivered.withValue { $0.append((action, payload)) }
+            }
+        )
+        await replaceGate.waitUntilEntered()
+
+        let task2 = controller.handleImport(
+            spec: spec,
+            result: .success([second]),
+            perform: { action, payload in
+                delivered.withValue { $0.append((action, payload)) }
+            }
+        )
+        replaceGate.resume()
+        await task2.value
+        await task1.value
+
+        XCTAssertEqual(replaceVisited.withValue { $0 }, ["first-a.txt"], "Cancelled import must stop before reading second URL")
+        let afterReplace = delivered.withValue { $0 }
+        XCTAssertEqual(afterReplace.count, 1)
+        XCTAssertEqual(afterReplace.first?.0, "imported")
+        XCTAssertEqual(afterReplace.first?.1["name"], "second.txt")
+        XCTAssertEqual(afterReplace.first?.1["text"], "SECOND")
+        XCTAssertFalse(controller.cancel(), "Controller must be idle after latest import completes")
+
+        // 2. Replacement by cancellation callback cancels an in-flight import and delivers only cancellation.
+        delivered.withValue { $0.removeAll() }
+        let cancelReplaceGate = BackgroundHookGate()
+        defer { cancelReplaceGate.resume() }
+        let cancelReplaceVisited = LockedBox<[String]>([])
+
+        let supersededByCancel = controller.handleImport(
+            spec: spec,
+            result: .success([firstA, firstB]),
+            onBeforeReadURL: { url in
+                cancelReplaceVisited.withValue { $0.append(url.lastPathComponent) }
+                if url == firstA {
+                    cancelReplaceGate.pause()
+                }
+            },
+            perform: { action, payload in
+                delivered.withValue { $0.append((action, payload)) }
+            }
+        )
+        await cancelReplaceGate.waitUntilEntered()
+
+        let cancelCallbackTask = controller.handleImportCancellation(spec: spec) { action, payload in
+            delivered.withValue { $0.append((action, payload)) }
+        }
+        await cancelCallbackTask.value
+        cancelReplaceGate.resume()
+        await supersededByCancel.value
+
+        XCTAssertEqual(cancelReplaceVisited.withValue { $0 }, ["first-a.txt"])
+        let afterCancelReplace = delivered.withValue { $0 }
+        XCTAssertEqual(afterCancelReplace.count, 1)
+        XCTAssertEqual(afterCancelReplace.first?.1, FileDialogModifiers.cancelledImportPayload)
+
+        // 3. Disappear (`controller.cancel()`) aborts mid-loop and never delivers stale payload.
+        delivered.withValue { $0.removeAll() }
+        let disappearGate = BackgroundHookGate()
+        defer { disappearGate.resume() }
+        let disappearVisited = LockedBox<[String]>([])
+
+        let disappearTask = controller.handleImport(
+            spec: spec,
+            result: .success([firstA, firstB]),
+            onBeforeReadURL: { url in
+                disappearVisited.withValue { $0.append(url.lastPathComponent) }
+                if url == firstA {
+                    disappearGate.pause()
+                }
+            },
+            perform: { action, payload in
+                delivered.withValue { $0.append((action, payload)) }
+            }
+        )
+        await disappearGate.waitUntilEntered()
+
+        XCTAssertTrue(controller.cancel(), "Disappear cancel must report active work was cancelled")
+        XCTAssertFalse(controller.cancel(), "Second cancel on idle controller must return false")
+        disappearGate.resume()
+        await disappearTask.value
+
+        XCTAssertEqual(disappearVisited.withValue { $0 }, ["first-a.txt"])
+        XCTAssertTrue(delivered.withValue { $0.isEmpty }, "Disappearing view must never deliver stale import payload")
+
+        // 4. Teardown (`deinit`) cancels active work outside locks without retaining controller or delivering payload.
+        weak var weakScoped: FileDialogModifiers.TaskController?
+        let deinitGate = BackgroundHookGate()
+        defer { deinitGate.resume() }
+        let deinitVisited = LockedBox<[String]>([])
+        let deinitTask: Task<Void, Never>
+        do {
+            let scoped = FileDialogModifiers.TaskController()
+            weakScoped = scoped
+            deinitTask = scoped.handleImport(
+                spec: spec,
+                result: .success([firstA, firstB]),
+                onBeforeReadURL: { url in
+                    deinitVisited.withValue { $0.append(url.lastPathComponent) }
+                    if url == firstA {
+                        deinitGate.pause()
+                    }
+                },
+                perform: { action, payload in
+                    delivered.withValue { $0.append((action, payload)) }
+                }
+            )
+            await deinitGate.waitUntilEntered()
+        }
+
+        XCTAssertNil(weakScoped, "In-flight import task must not retain TaskController")
+        deinitGate.resume()
+        await deinitTask.value
+
+        XCTAssertEqual(deinitVisited.withValue { $0 }, ["first-a.txt"])
+        XCTAssertTrue(delivered.withValue { $0.isEmpty }, "Deallocated controller must never deliver stale import payload")
+    }
+
+    @MainActor
+    func testFileDialogActionDelivererDoesNotRetainAppHostAndCancelsExporterAndMoverOnTeardown() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("instant-record-weak-host-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = dir.appendingPathComponent("note.txt")
+        try "hello".write(to: file, atomically: true, encoding: .utf8)
+
+        let importerSpec = try XCTUnwrap(FileDialogModifiers.fileImporterSpec("$importing; plain-text; local:set imported_name ok"))
+        let exporterSpec = try XCTUnwrap(FileDialogModifiers.fileExporterSpec("$exporting; $body; json; out.json; exported"))
+        let moverSpec = try XCTUnwrap(FileDialogModifiers.fileMoverSpec("$moving; documents/a.txt; moved"))
+
+        // 1. Live AppHost receives delivered actions through actionDeliverer.
+        let liveEngine = FakeEngine()
+        let liveHost = makeHost(engine: liveEngine)
+        liveHost.locals.of(liveHost.root).declare("imported_name ")
+        let liveDeliver = FileDialogModifiers.actionDeliverer(route: liveHost.root, host: liveHost, args: [:])
+        let liveController = FileDialogModifiers.TaskController()
+        let liveTask = liveController.handleImport(spec: importerSpec, result: .success([file]), perform: liveDeliver)
+        await liveTask.value
+        XCTAssertEqual(liveHost.locals.of(liveHost.root).box("imported_name").value, "ok")
+
+        // 2. FileImporter in-flight task + actionDeliverer + presentedBinding must not retain AppHost.
+        let importEngine = FakeEngine()
+        weak var weakImportHost: AppHost?
+        let importBinding: Binding<Bool>
+        let importController = FileDialogModifiers.TaskController()
+        let importGate = BackgroundHookGate()
+        defer { importGate.resume() }
+        let orphanImportTask: Task<Void, Never>
+        do {
+            let importHost = makeHost(engine: importEngine)
+            weakImportHost = importHost
+            importBinding = FileDialogModifiers.presentedBinding(local: "importing", route: importHost.root, host: importHost)
+            let importDeliver = FileDialogModifiers.actionDeliverer(route: importHost.root, host: importHost, args: [:])
+            orphanImportTask = importController.handleImport(
+                spec: try XCTUnwrap(FileDialogModifiers.fileImporterSpec("$importing; plain-text; imported")),
+                result: .success([file]),
+                onBeforeReadURL: { _ in importGate.pause() },
+                perform: importDeliver
+            )
+            await importGate.waitUntilEntered()
+        }
+
+        XCTAssertNil(weakImportHost, "In-flight FileImporter task, actionDeliverer, and presentedBinding must not retain AppHost")
+        XCTAssertFalse(importBinding.wrappedValue)
+        importBinding.wrappedValue = true
+
+        importGate.resume()
+        await orphanImportTask.value
+        XCTAssertTrue(importEngine.calls.isEmpty, "Deallocated AppHost must not receive late FileImporter action")
+
+        // 3. FileExporter: weak AppHost non-retention plus replacement, disappear, and deinit cancellation.
+        let exportEngine = FakeEngine()
+        weak var weakExportHost: AppHost?
+        let exportController = FileDialogModifiers.TaskController()
+        let queuedExportForDeadHost: Task<Void, Never>
+        do {
+            let exportHost = makeHost(engine: exportEngine)
+            weakExportHost = exportHost
+            let exportDeliver = FileDialogModifiers.actionDeliverer(route: exportHost.root, host: exportHost, args: [:])
+            queuedExportForDeadHost = exportController.handleExport(
+                spec: exporterSpec,
+                result: .success(URL(fileURLWithPath: "/tmp/out.json")),
+                perform: exportDeliver
+            )
+        }
+        XCTAssertNil(weakExportHost, "Queued FileExporter task and actionDeliverer must not retain AppHost")
+        await queuedExportForDeadHost.value
+        XCTAssertTrue(exportEngine.calls.isEmpty, "Deallocated AppHost must not receive FileExporter action")
+
+        let exportDelivered = LockedBox<[[String: String]]>([])
+        let replacedExport1 = exportController.handleExport(
+            spec: exporterSpec,
+            result: .success(URL(fileURLWithPath: "/tmp/first.json"))
+        ) { _, payload in
+            exportDelivered.withValue { $0.append(payload) }
+        }
+        let replacedExport2 = exportController.handleExport(
+            spec: exporterSpec,
+            result: .success(URL(fileURLWithPath: "/tmp/second.json"))
+        ) { _, payload in
+            exportDelivered.withValue { $0.append(payload) }
+        }
+        await replacedExport1.value
+        await replacedExport2.value
+        XCTAssertEqual(exportDelivered.withValue { $0 }, [["status": "ok", "filename": "second.json"]])
+
+        exportDelivered.withValue { $0.removeAll() }
+        let cancelledExport = exportController.handleExport(
+            spec: exporterSpec,
+            result: .success(URL(fileURLWithPath: "/tmp/disappear.json"))
+        ) { _, payload in
+            exportDelivered.withValue { $0.append(payload) }
+        }
+        XCTAssertTrue(exportController.cancel(), "Disappear cancel must cancel queued FileExporter task")
+        await cancelledExport.value
+        XCTAssertTrue(exportDelivered.withValue { $0.isEmpty })
+
+        let deinitExport: Task<Void, Never>
+        do {
+            let scopedExportController = FileDialogModifiers.TaskController()
+            deinitExport = scopedExportController.handleExportCancellation(spec: exporterSpec) { _, payload in
+                exportDelivered.withValue { $0.append(payload) }
+            }
+        }
+        await deinitExport.value
+        XCTAssertTrue(exportDelivered.withValue { $0.isEmpty }, "Deallocated FileExporter controller must cancel queued task")
+
+        // 4. FileMover: weak AppHost non-retention plus replacement, disappear, and deinit cancellation.
+        let moveEngine = FakeEngine()
+        weak var weakMoveHost: AppHost?
+        let moveController = FileDialogModifiers.TaskController()
+        let queuedMoveForDeadHost: Task<Void, Never>
+        do {
+            let moveHost = makeHost(engine: moveEngine)
+            weakMoveHost = moveHost
+            let moveDeliver = FileDialogModifiers.actionDeliverer(route: moveHost.root, host: moveHost, args: [:])
+            queuedMoveForDeadHost = moveController.handleMove(
+                spec: moverSpec,
+                result: .success(URL(fileURLWithPath: "/tmp/moved.txt")),
+                perform: moveDeliver
+            )
+        }
+        XCTAssertNil(weakMoveHost, "Queued FileMover task and actionDeliverer must not retain AppHost")
+        await queuedMoveForDeadHost.value
+        XCTAssertTrue(moveEngine.calls.isEmpty, "Deallocated AppHost must not receive FileMover action")
+
+        let moveDelivered = LockedBox<[[String: String]]>([])
+        let replacedMove1 = moveController.handleMove(
+            spec: moverSpec,
+            result: .success(URL(fileURLWithPath: "/tmp/first.txt"))
+        ) { _, payload in
+            moveDelivered.withValue { $0.append(payload) }
+        }
+        let replacedMove2 = moveController.handleMoveCancellation(spec: moverSpec) { _, payload in
+            moveDelivered.withValue { $0.append(payload) }
+        }
+        await replacedMove1.value
+        await replacedMove2.value
+        XCTAssertEqual(moveDelivered.withValue { $0 }, [FileDialogModifiers.cancelledURLActionPayload])
+
+        moveDelivered.withValue { $0.removeAll() }
+        let cancelledMove = moveController.handleMove(
+            spec: moverSpec,
+            result: .success(URL(fileURLWithPath: "/tmp/disappear.txt"))
+        ) { _, payload in
+            moveDelivered.withValue { $0.append(payload) }
+        }
+        XCTAssertTrue(moveController.cancel(), "Disappear cancel must cancel queued FileMover task")
+        await cancelledMove.value
+        XCTAssertTrue(moveDelivered.withValue { $0.isEmpty })
+
+        let deinitMove: Task<Void, Never>
+        do {
+            let scopedMoveController = FileDialogModifiers.TaskController()
+            deinitMove = scopedMoveController.handleMove(
+                spec: moverSpec,
+                result: .success(URL(fileURLWithPath: "/tmp/deinit.txt"))
+            ) { _, payload in
+                moveDelivered.withValue { $0.append(payload) }
+            }
+        }
+        await deinitMove.value
+        XCTAssertTrue(moveDelivered.withValue { $0.isEmpty }, "Deallocated FileMover controller must cancel queued task")
     }
 
     // MARK: - file-exporter Parser Parity, Plan & Transferable
@@ -1011,19 +1547,6 @@ final class FileDialogModifiersTests: XCTestCase {
                 box.tokens.append(token)
             }
         }
-    }
-
-    @MainActor
-    private func makeHost(views: Screens = Screens()) -> AppHost {
-        AppHost(
-            engine: FakeEngine(),
-            root: Route("files"),
-            views: views,
-            store: { _ in AppHost.Store(database: "", endpoint: "") },
-            exchange: { _ in "200\n" },
-            clock: ManualClock(),
-            reachability: ManualReachability()
-        )
     }
 
     @MainActor

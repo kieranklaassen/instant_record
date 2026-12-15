@@ -1,7 +1,5 @@
-import AVKit
 import Charts
 import MapKit
-import SceneKit
 import SwiftUI
 
 /// The elements beyond lists and text: controls, pictures, charts, maps,
@@ -15,6 +13,11 @@ struct ElementView: View {
     let route: Route
     @ObservedObject var host: AppHost
     @Environment(\.theme) private var theme
+    @State private var foot = Foot()
+
+    /// The row at the foot of a vertical `scroll` as its reader left it. A box,
+    /// not state: it changes with every row scrolled past, and draws nothing.
+    private final class Foot { var id: String? }
 
     var body: some View {
         switch node.kind {
@@ -33,7 +36,8 @@ struct ElementView: View {
         case "gauge":
             Gauge(value: min(max(amount("value"), 0), total), in: 0...total) { Text(node.text) } currentValueLabel: { Text(node.prop("value")) }
                 .gaugeStyle(.accessoryCircularCapacity)
-        case "divider": Divider()
+        // The theme's hairline, as its lists' separators and its bars have.
+        case "divider": Divider().overlay { theme.hairline }
         case "scroll": scroll
         case "grid":
             let item = GridItem(.adaptive(minimum: max(40, amount("width"))), spacing: 12)
@@ -86,8 +90,17 @@ struct ElementView: View {
                 if horizontal {
                     LazyHStack(spacing: 12) { scrollChildren }.scrollTargetLayout()
                 } else {
-                    LazyVStack(alignment: .leading, spacing: 12) { scrollChildren }.scrollTargetLayout().padding(.horizontal)
+                    // A margin at the ends too, so the last row is not flush against a bar.
+                    LazyVStack(alignment: .leading, spacing: 12) { scrollChildren }.scrollTargetLayout().padding()
                 }
+            }
+            // Rows that come in above the first, a page of older messages say,
+            // leave the offset as it was and so carry the reader away. The row
+            // that was at the foot goes back there.
+            .scrollPosition(id: Binding(get: { foot.id }, set: { foot.id = $0 }), anchor: .bottom)
+            .onChange(of: Self.firstRow(node)) { was, _ in
+                guard !horizontal, let was, let id = foot.id, node.keyed.contains(where: { $0.id == was }) else { return }
+                proxy.scrollTo(id, anchor: .bottom)
             }
             .onAppear {
                 if let target { proxy.scrollTo(target) }
@@ -96,6 +109,11 @@ struct ElementView: View {
                 if let next { proxy.scrollTo(next) }
             }
         }
+    }
+
+    /// The first of a scroll's rows: a spinner above them is none.
+    static func firstRow(_ node: Node) -> String? {
+        node.keyed.first { $0.node.kind != "more" }?.id
     }
 
     private var scrollChildren: some View {
@@ -154,23 +172,18 @@ struct ElementView: View {
         }
     }
 
-    private struct Point: Identifiable {
-        let id: Int
-        let label: String
-        let value: Double
-        let series: String
-    }
-
     // One series is drawn in the theme's tint, as a link is, not Charts' blue.
     @ViewBuilder private var chart: some View {
-        let several = node.prop("style") == "pie" || node.children(of: "point").contains { !$0.prop("series").isEmpty }
-        if several { plot } else { plot.chartForegroundStyleScale(range: [theme.tint]) }
+        let points = ChartPoint.points(from: node)
+        let style = node.prop("style")
+        let several = style == "pie" || points.contains { !$0.series.isEmpty }
+        if several { plot(points, style: style, several: true) } else { plot(points, style: style, several: false).chartForegroundStyleScale(range: [theme.tint]) }
     }
 
-    private var plot: some View {
-        let points = node.children(of: "point").enumerated().map { Point(id: $0, label: $1.text, value: Double($1.prop("value")).flatMap { $0.isFinite ? $0 : nil } ?? 0, series: $1.prop("series")) }
+    private func plot(_ points: [ChartPoint], style: String, several: Bool) -> some View {
+        let descriptor = ChartAccessibilityDescriptor(node: node, points: points)
         return Chart(points) { point in
-            switch node.prop("style") {
+            switch style {
             case "line": LineMark(x: .value("", point.label), y: .value("", point.value)).foregroundStyle(by: .value("", point.series))
             case "area": AreaMark(x: .value("", point.label), y: .value("", point.value)).foregroundStyle(by: .value("", point.series))
             case "point": PointMark(x: .value("", point.label), y: .value("", point.value)).foregroundStyle(by: .value("", point.series))
@@ -178,7 +191,8 @@ struct ElementView: View {
             default: BarMark(x: .value("", point.label), y: .value("", point.value)).foregroundStyle(by: .value("", point.series))
             }
         }
-        .chartLegend(node.prop("style") == "pie" || points.contains { !$0.series.isEmpty } ? .visible : .hidden)
+        .chartLegend(several ? .visible : .hidden)
+        .accessibilityChartDescriptor(descriptor)
         .frame(height: height(220))
     }
 
@@ -197,143 +211,5 @@ struct ElementView: View {
         #else
         ScrollView(.horizontal) { HStack { children } }.frame(height: height(240))
         #endif
-    }
-}
-
-/// A day with no time, as the calendar on the wall has it.
-enum Day {
-    private final class Cache: @unchecked Sendable {
-        private let lock = NSLock()
-        private let formatter: DateFormatter = {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.calendar = Calendar(identifier: .gregorian)
-            formatter.dateFormat = "yyyy-MM-dd"
-            return formatter
-        }()
-
-        func date(_ text: String, zone: TimeZone) -> Date? {
-            lock.withLock {
-                if formatter.timeZone != zone { formatter.timeZone = zone }
-                guard let parsed = formatter.date(from: text),
-                      formatter.string(from: parsed) == text else { return nil }
-                return parsed
-            }
-        }
-
-        func written(_ date: Date, zone: TimeZone) -> String {
-            lock.withLock {
-                if formatter.timeZone != zone { formatter.timeZone = zone }
-                return formatter.string(from: date)
-            }
-        }
-    }
-
-    private static let cache = Cache()
-
-    static func date(_ text: String, zone: TimeZone = .current) -> Date? { cache.date(text, zone: zone) }
-    static func written(_ date: Date, zone: TimeZone = .current) -> String { cache.written(date, zone: zone) }
-}
-
-private struct SliderView: View {
-    let label: String
-    let range: ClosedRange<Double>
-    let step: Double
-    @Binding var number: Double
-    @State private var moving: Double?
-
-    var body: some View {
-        if range.upperBound > range.lowerBound {
-            Slider(value: Binding(get: { moving ?? number }, set: { moving = $0 }), in: range, step: step) { Text(label) } onEditingChanged: { began in
-                if !began, let end = moving {
-                    moving = nil
-                    number = end
-                }
-            }
-        }
-    }
-}
-
-private struct Film: View {
-    let url: URL
-    @State private var player: AVPlayer?
-    var body: some View {
-        VideoPlayer(player: player)
-            .onAppear { if player == nil { player = AVPlayer(url: url) } }
-            .onChange(of: url) { _, next in
-                player?.pause()
-                player = AVPlayer(url: next)
-            }
-            .onDisappear { player?.pause() }
-    }
-}
-
-/// A 3D model that a finger turns: a USDZ, fetched once.
-struct Model: View {
-    let url: URL
-    @State private var scene: SCNScene?
-    @State private var failed = false
-
-    var body: some View {
-        Group {
-            if let scene {
-                SceneView(scene: scene, options: [.allowsCameraControl, .autoenablesDefaultLighting])
-            } else if failed {
-                Label("The model could not be loaded", systemImage: "cube.transparent")
-            } else {
-                ProgressView()
-            }
-        }
-        .task(id: url) {
-            scene = nil
-            failed = false
-            do {
-                scene = try await Self.load(from: url)
-            } catch { failed = !Task.isCancelled }
-        }
-    }
-
-    static func load(from url: URL, session: URLSession = .shared) async throws -> SCNScene {
-        let (file, response) = try await session.download(from: url)
-        var cleanup = file
-        defer { try? FileManager.default.removeItem(at: cleanup) }
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
-        let named = file.deletingLastPathComponent()
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension("usdz")
-        try FileManager.default.moveItem(at: file, to: named)
-        cleanup = named
-        return try SCNScene(url: named)
-    }
-}
-
-extension URL {
-    /// Itself when it is the web's. A screen names no file of the phone's.
-    var web: URL? {
-        guard ["http", "https"].contains(scheme?.lowercased() ?? ""),
-              let host, !host.isEmpty else { return nil }
-        return self
-    }
-
-    /// Resolves a trimmed string (optionally against `base`) and accepts only http/https URLs.
-    static func web(_ raw: String, relativeTo base: URL? = nil) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return URL(string: trimmed, relativeTo: base)?.absoluteURL.web
-    }
-}
-
-extension Color {
-    init?(hex: String) {
-        guard let value = HybridConfig.hex(hex) else { return nil }
-        self.init(Theme.Shade(light: value, dark: value))
-    }
-
-    var hex: String {
-        let parts = resolve(in: EnvironmentValues())
-        let byte = { (part: Float) in part.isNaN ? 0 : Int((min(max(part, 0), 1) * 255).rounded()) }
-        return String(format: "#%02X%02X%02X", byte(parts.red), byte(parts.green), byte(parts.blue))
     }
 }

@@ -26,16 +26,10 @@ namespace :instant_record do
     require "instant_record/compiler"
     Rails.application.eager_load!
     models = InstantRecord.syncable_models
-    sync_windows = models.each_with_object({}) do |model, map|
-      window = model.instant_record_sync_window
-      next unless window
-
-      map[model.name] = { limit: window.limit, partition_by: window.partition_by }
-    end
     {
       **schema_options.call,
       models: models.map(&:name),
-      sync_windows: sync_windows,
+      sync_windows: InstantRecord::Compiler.sync_windows(models),
       toolchain: toolchain.call,
       endpoint: ENV.fetch("SYNC_ENDPOINT") { mount_path.call },
       mount_path: mount_path.call,
@@ -51,10 +45,12 @@ namespace :instant_record do
   desc "Print the canonical instant_record.manifest.json for this app's local-first island"
   task :manifest, [:island] => :environment do |_task, args|
     require "instant_record/compiler"
+    Rails.application.eager_load!
     manifest = InstantRecord::Compiler.manifest(
       root: Rails.root,
       island: args[:island].presence || app_island.call,
       overrides: settings.call.include,
+      sync_windows: InstantRecord::Compiler.sync_windows(InstantRecord.syncable_models),
       migration_paths: migration_paths.call
     )
     puts manifest.to_json

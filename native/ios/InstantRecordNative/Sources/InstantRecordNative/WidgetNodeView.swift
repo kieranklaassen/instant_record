@@ -129,20 +129,15 @@ struct WidgetNodeView: View {
         }
     }
 
-    private struct Point: Identifiable {
-        let id: Int
-        let label: String
-        let value: Double
-        let series: String
-    }
-
     private var chart: some View {
-        let points = node.children(of: "point").prefix(200).enumerated().map { Point(id: $0, label: $1.text, value: Double($1.prop("value")).flatMap { $0.isFinite ? $0 : nil } ?? 0, series: $1.prop("series")) }
-        let pie = node.prop("style") == "pie"
+        let points = ChartPoint.points(from: node, limit: 200)
+        let descriptor = ChartAccessibilityDescriptor(node: node, points: points)
+        let style = node.prop("style")
+        let pie = style == "pie"
         let series = points.contains { !$0.series.isEmpty }
         let chart = Chart(points) { point in
             let x = PlottableValue.value("", point.label), y = PlottableValue.value("", point.value)
-            switch node.prop("style") {
+            switch style {
             case "line": LineMark(x: x, y: y, series: .value("", point.series))
             case "area": AreaMark(x: x, y: y, series: .value("", point.series)).opacity(0.6)
             case "point": PointMark(x: x, y: y)
@@ -154,16 +149,31 @@ struct WidgetNodeView: View {
         .chartYAxis(size == .small ? .hidden : .automatic)
         .chartLegend(position: .trailing)
         .chartLegend((pie && size != .small) || (series && !pie) ? .visible : .hidden)
+        .accessibilityChartDescriptor(descriptor)
         return Group {
             if node.prop("height") == "fill" { chart.frame(maxWidth: .infinity, maxHeight: .infinity) } else { chart.frame(height: side("height") ?? 60) }
         }
     }
 
     private var table: some View {
-        Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 3) {
-            ForEach(Array(node.children(of: "line").enumerated()), id: \.offset) { n, line in
-                GridRow { ForEach(Node.keyed(line.children)) { WidgetNodeView(node: $0.node, size: size, scheme: scheme) } }
-                if n == 0, node.prop("head") == "true" { Divider() }
+        let columns = node.children(of: "table-column")
+        let lines = node.children(of: "line")
+        let rows: [[Node]] = columns.isEmpty
+            ? lines.map(\.children)
+            : [columns] + lines.map(\.children)
+        let showHeaderDivider = columns.isEmpty ? node.prop("head") == "true" : !lines.isEmpty
+        return Grid(alignment: .leading, horizontalSpacing: 6, verticalSpacing: 3) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { n, cells in
+                GridRow {
+                    if !columns.isEmpty, n == 0 {
+                        ForEach(Array(cells.enumerated()), id: \.offset) { _, column in
+                            Text(column.text).fontWeight(.semibold)
+                        }
+                    } else {
+                        ForEach(Node.keyed(cells)) { WidgetNodeView(node: $0.node, size: size, scheme: scheme) }
+                    }
+                }
+                if n == 0, showHeaderDivider { Divider() }
             }
         }
     }

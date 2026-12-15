@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import SceneKit
 import SwiftUI
 import XCTest
 @testable import InstantRecordNative
@@ -82,6 +83,388 @@ final class MoreElementsTests: XCTestCase {
         XCTAssertGreaterThan(first?.width ?? 0, 0)
         XCTAssertGreaterThan(first?.height ?? 0, 0)
         XCTAssertGreaterThan(second?.width ?? 0, 0)
+    }
+
+    @MainActor
+    func testCodeImageCachesRepeatedInputsSeparatesDistinctAndBoundsEviction() throws {
+        Code.clearCache()
+        defer { Code.clearCache() }
+
+        XCTAssertNil(Code.image(""))
+
+        let first = try XCTUnwrap(Code.image("qr-cache-hit-alpha"))
+        let repeated = try XCTUnwrap(Code.image("qr-cache-hit-alpha"))
+        let distinct = try XCTUnwrap(Code.image("qr-cache-hit-beta"))
+        XCTAssertTrue(first === repeated, "Repeated Code.image calls must return the cached CGImage instance")
+        XCTAssertFalse(first === distinct, "Distinct QR inputs must return distinct CGImage instances")
+
+        // Fill all cache slots then insert additional entries beyond cacheLimit.
+        // NSCache eviction order is implementation-defined, so assert bounded eviction
+        // rather than exact single-slot LRU ordering.
+        let limit = Code.cacheLimit
+        var filled: [CGImage] = []
+        filled.reserveCapacity(limit)
+        for index in 0..<limit {
+            filled.append(try XCTUnwrap(Code.image("qr-evict-\(index)")))
+        }
+
+        for index in 0..<limit {
+            let overflow = try XCTUnwrap(Code.image("qr-evict-overflow-\(index)"))
+            XCTAssertTrue(try XCTUnwrap(Code.image("qr-evict-overflow-\(index)")) === overflow)
+        }
+
+        let survivingCount = try (0..<limit).reduce(into: 0) { count, index in
+            let current = try XCTUnwrap(Code.image("qr-evict-\(index)"))
+            if current === filled[index] {
+                count += 1
+            }
+        }
+        XCTAssertLessThan(survivingCount, limit, "Inserting beyond cacheLimit must evict earlier cached entries")
+
+        // Oversized inputs render without being cached and without disturbing a freshly cached entry.
+        let probeKey = "qr-oversized-probe"
+        let probe = try XCTUnwrap(Code.image(probeKey))
+        let largeInput = String(repeating: "A", count: Code.maxCachedTextBytes + 64)
+        let largeFirst = try XCTUnwrap(Code.image(largeInput))
+        let largeSecond = try XCTUnwrap(Code.image(largeInput))
+        XCTAssertGreaterThan(largeFirst.width, 0)
+        XCTAssertFalse(largeFirst === largeSecond, "Inputs exceeding maxCachedTextBytes must not be cached")
+        XCTAssertTrue(try XCTUnwrap(Code.image(probeKey)) === probe, "Uncached oversized inputs must not evict cached entries")
+    }
+
+    @MainActor
+    func testCodeClearCacheEvictsCachedImagesAndPreservesUTF8SizeGuard() throws {
+        Code.clearCache()
+        defer { Code.clearCache() }
+
+        XCTAssertNil(Code.image(""))
+
+        let token = "https://example.invalid/invite/qr-secret-token"
+        let first = try XCTUnwrap(Code.image(token))
+        XCTAssertTrue(try XCTUnwrap(Code.image(token)) === first, "Repeated payload must hit the QR cache")
+
+        // Exact UTF-8 byte boundary is cached; multi-byte UTF-8 exceeding maxCachedTextBytes is not.
+        let atLimit = String(repeating: "a", count: Code.maxCachedTextBytes)
+        let atLimitFirst = try XCTUnwrap(Code.image(atLimit))
+        XCTAssertTrue(try XCTUnwrap(Code.image(atLimit)) === atLimitFirst, "Payload at exact maxCachedTextBytes must be cached")
+
+        let overLimit = String(repeating: "é", count: (Code.maxCachedTextBytes / 2) + 1)
+        XCTAssertGreaterThan(overLimit.utf8.count, Code.maxCachedTextBytes)
+        let overFirst = try XCTUnwrap(Code.image(overLimit))
+        let overSecond = try XCTUnwrap(Code.image(overLimit))
+        XCTAssertFalse(overFirst === overSecond, "Payload exceeding maxCachedTextBytes UTF-8 bytes must not be cached")
+        XCTAssertTrue(try XCTUnwrap(Code.image(atLimit)) === atLimitFirst, "Uncached oversized payload must not evict cached entries")
+
+        Code.clearCache()
+
+        let regenerated = try XCTUnwrap(Code.image(token))
+        XCTAssertFalse(regenerated === first, "Code.clearCache() must evict cached QR images")
+        XCTAssertTrue(try XCTUnwrap(Code.image(token)) === regenerated, "Code.image must cache again after clearCache()")
+
+        let atLimitRegenerated = try XCTUnwrap(Code.image(atLimit))
+        XCTAssertFalse(atLimitRegenerated === atLimitFirst, "Code.clearCache() must evict all cached QR entries")
+    }
+
+    @MainActor
+    func testAccountAndDatabaseTransitionsClearCodeCache() throws {
+        Code.clearCache()
+        defer { Code.clearCache() }
+
+        func seedQR(_ label: String) throws -> (payload: String, image: CGImage) {
+            let payload = "https://example.invalid/qr/\(label)/\(UUID().uuidString)"
+            let image = try XCTUnwrap(Code.image(payload))
+            XCTAssertTrue(try XCTUnwrap(Code.image(payload)) === image)
+            return (payload, image)
+        }
+
+        // 1. AppHost.askerChanged() clears cached QR images.
+        let host = makeHost()
+        let beforeAsker = try seedQR("asker")
+        host.askerChanged()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeAsker.payload)) === beforeAsker.image,
+            "AppHost.askerChanged() must clear Code cache"
+        )
+
+        // 2. AppHost.start() clears when opening or switching to a different store,
+        //    and preserves cache when re-starting on the already-open store.
+        var activeDB = "account-a.sqlite"
+        let startHost = AppHost(
+            engine: FakeEngine(),
+            root: Route("home"),
+            views: Screens(),
+            store: { _ in AppHost.Store(database: activeDB, endpoint: "https://example.invalid") },
+            syncs: false,
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        let beforeFirstStart = try seedQR("start-open")
+        startHost.start()
+        startHost.settle()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeFirstStart.payload)) === beforeFirstStart.image,
+            "AppHost.start() opening a store must clear Code cache"
+        )
+
+        let beforeSameStart = try seedQR("start-same")
+        startHost.start()
+        startHost.settle()
+        XCTAssertTrue(
+            try XCTUnwrap(Code.image(beforeSameStart.payload)) === beforeSameStart.image,
+            "AppHost.start() on the already-open store must not spuriously evict Code cache"
+        )
+
+        activeDB = "account-b.sqlite"
+        let beforeSwitchedStart = try seedQR("start-switch")
+        startHost.start()
+        startHost.settle()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeSwitchedStart.payload)) === beforeSwitchedStart.image,
+            "AppHost.start() switching to a different store must clear Code cache"
+        )
+
+        // 3. AppHost.replace(with:) switching to another database clears Code cache,
+        //    while staying on the same database/store preserves it.
+        let switchHost = AppHost(
+            engine: FakeEngine(),
+            root: Route("account_a"),
+            views: Screens(),
+            store: { route in
+                let db = route.screen == "account_b" ? "switch-b.sqlite" : "switch-a.sqlite"
+                return AppHost.Store(database: db, endpoint: "https://example.invalid")
+            },
+            syncs: false,
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        switchHost.start()
+        switchHost.settle()
+
+        let beforeReplaceAnother = try seedQR("replace-another")
+        switchHost.replace(with: Route("account_b"))
+        switchHost.settle()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeReplaceAnother.payload)) === beforeReplaceAnother.image,
+            "AppHost.replace(with:) switching to another database must clear Code cache"
+        )
+
+        let beforeReplaceSame = try seedQR("replace-same")
+        switchHost.replace(with: Route("account_b", ["tab": "2"]))
+        switchHost.settle()
+        XCTAssertTrue(
+            try XCTUnwrap(Code.image(beforeReplaceSame.payload)) === beforeReplaceSame.image,
+            "AppHost.replace(with:) within the same store must not spuriously evict Code cache"
+        )
+
+        // 4. HybridSite.accountChanged() clears Code cache.
+        let site = HybridSite(server: URL(string: "https://example.invalid")!, data: .nonPersistent(), outside: { _ in })
+        let beforeAccountChanged = try seedQR("hybrid-account")
+        site.accountChanged()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeAccountChanged.payload)) === beforeAccountChanged.image,
+            "HybridSite.accountChanged() must clear Code cache"
+        )
+
+        // 5. HybridSite.notifyDatabaseReplaced() clears Code cache.
+        let beforeDBReplaced = try seedQR("hybrid-db-replaced")
+        site.notifyDatabaseReplaced()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeDBReplaced.payload)) === beforeDBReplaced.image,
+            "HybridSite.notifyDatabaseReplaced() must clear Code cache"
+        )
+    }
+
+    // MARK: - Model.load
+
+    @MainActor
+    func testModelLoadRunsOffMainThreadHandlesErrorsAndCleansUpTempFiles() async throws {
+        struct ParseFailure: Error {}
+
+        let host = "more-model-test-\(UUID().uuidString.lowercased()).invalid"
+        defer { MoreModelStubURLProtocol.unregister(host: host) }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MoreModelStubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let requestCount = LockedBox(0)
+        let hangingStarted = AsyncGate<Void>()
+        let hangingStopped = AsyncGate<Void>()
+
+        MoreModelStubURLProtocol.register(host: host) { request, protocolClient in
+            requestCount.set(requestCount.get() + 1)
+            switch request.url?.path {
+            case "/ok.usdz":
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                protocolClient.finish(response: response, data: Data("fake-usdz".utf8))
+            case "/not-found.usdz":
+                let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                protocolClient.finish(response: response, data: Data("Not Found".utf8))
+            case "/server-error.usdz":
+                let response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!
+                protocolClient.finish(response: response, data: Data("Server Error".utf8))
+            case "/non-http.usdz":
+                let response = URLResponse(url: request.url!, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)
+                protocolClient.finish(response: response, data: Data("nope".utf8))
+            case "/hanging.usdz":
+                protocolClient.onStop {
+                    hangingStopped.resume(returning: ())
+                }
+                hangingStarted.resume(returning: ())
+            default:
+                let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: "HTTP/1.1", headerFields: nil)!
+                protocolClient.finish(response: response, data: Data())
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+        func snapshotUSDZFiles() -> Set<String> {
+            Set(
+                (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path))?
+                    .filter { $0.hasSuffix(".usdz") } ?? []
+            )
+        }
+        let usdzFilesBefore = snapshotUSDZFiles()
+
+        // 1. Successful load executes move + parse off the main thread and deletes temp .usdz file afterward.
+        let parseOnMain = LockedBox<Bool?>(nil)
+        let parsedURL = LockedBox<URL?>(nil)
+        let parsedFileExisted = LockedBox(false)
+        let okURL = URL(string: "https://\(host)/ok.usdz")!
+
+        let scene = try await Model.load(from: okURL, session: session) { url in
+            parseOnMain.set(Self.isMainThreadNow())
+            parsedURL.set(url)
+            parsedFileExisted.set(FileManager.default.fileExists(atPath: url.path))
+            let built = SCNScene()
+            let node = SCNNode()
+            node.name = "loaded-off-main"
+            built.rootNode.addChildNode(node)
+            return built
+        }
+        XCTAssertTrue(Self.isMainThreadNow(), "Caller resumes on @MainActor")
+        XCTAssertEqual(parseOnMain.get(), false, "Model.load must execute file move and USDZ parsing off the main thread")
+        XCTAssertTrue(parsedFileExisted.get(), "Moved .usdz temp file must exist during parse")
+        let movedURL = try XCTUnwrap(parsedURL.get())
+        XCTAssertEqual(movedURL.pathExtension, "usdz")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: movedURL.path), "Model.load must remove temp .usdz file after success")
+        XCTAssertNotNil(scene.rootNode.childNode(withName: "loaded-off-main", recursively: true))
+
+        // 2. Parse failure cleans up the moved .usdz temp file (custom parser and real SCNScene on corrupt bytes).
+        let failedURL = LockedBox<URL?>(nil)
+        do {
+            _ = try await Model.load(from: okURL, session: session) { url in
+                failedURL.set(url)
+                XCTAssertFalse(Self.isMainThreadNow())
+                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+                throw ParseFailure()
+            }
+            XCTFail("Expected ParseFailure")
+        } catch is ParseFailure {
+            let url = try XCTUnwrap(failedURL.get())
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "Model.load must remove temp .usdz file when parsing throws")
+        }
+
+        // 3. Non-2xx and non-HTTP responses reject with URLError.badServerResponse without invoking parse.
+        let rejectedParseCalls = LockedBox(0)
+        for path in ["/not-found.usdz", "/server-error.usdz", "/non-http.usdz"] {
+            let url = URL(string: "https://\(host)\(path)")!
+            do {
+                _ = try await Model.load(from: url, session: session) { _ in
+                    rejectedParseCalls.set(rejectedParseCalls.get() + 1)
+                    return SCNScene()
+                }
+                XCTFail("Expected URLError.badServerResponse for \(path)")
+            } catch let error as URLError {
+                XCTAssertEqual(error.code, .badServerResponse, "Wrong URLError code for \(path)")
+            }
+        }
+        XCTAssertEqual(rejectedParseCalls.get(), 0, "Non-2xx/non-HTTP responses must not invoke USDZ parser")
+
+        // 4. Pre-cancelled task throws CancellationError before touching network or parser.
+        let requestsBeforeCancel = requestCount.get()
+        let cancelledParseCalls = LockedBox(0)
+        let preCancelGate = AsyncGate<Void>()
+        let preCancelled = Task { () throws -> Void in
+            try? await preCancelGate.wait()
+            _ = try await Model.load(from: okURL, session: session) { _ in
+                cancelledParseCalls.set(cancelledParseCalls.get() + 1)
+                return SCNScene()
+            }
+        }
+        await preCancelGate.waitUntilStarted()
+        preCancelled.cancel()
+        await preCancelGate.waitUntilCancelled()
+        preCancelGate.resume(returning: ())
+        do {
+            try await preCancelled.value
+            XCTFail("Expected CancellationError for pre-cancelled Model.load")
+        } catch is CancellationError {
+            // Expected before download starts.
+        }
+        XCTAssertEqual(requestCount.get(), requestsBeforeCancel, "Pre-cancelled Model.load must not start a network download")
+        XCTAssertEqual(cancelledParseCalls.get(), 0, "Cancelled Model.load must not parse USDZ")
+
+        // 5. Cancelling an in-flight download aborts without invoking parse and cleans up temp files.
+        let hangingURL = URL(string: "https://\(host)/hanging.usdz")!
+        let inFlightTask = Task { () throws -> Void in
+            _ = try await Model.load(from: hangingURL, session: session) { _ in
+                cancelledParseCalls.set(cancelledParseCalls.get() + 1)
+                return SCNScene()
+            }
+        }
+        try await hangingStarted.wait()
+        inFlightTask.cancel()
+        try await hangingStopped.wait()
+        do {
+            try await inFlightTask.value
+            XCTFail("Expected cancellation error for in-flight Model.load")
+        } catch is CancellationError {
+            // Expected.
+        } catch let error as URLError where error.code == .cancelled {
+            // Expected.
+        }
+        XCTAssertEqual(cancelledParseCalls.get(), 0, "Cancelled in-flight Model.load must not parse USDZ")
+
+        // 6. Cancellation arriving just as download completes skips parsing and removes downloaded temp file.
+        let raceHost = "more-model-race-\(UUID().uuidString.lowercased()).invalid"
+        defer { MoreModelStubURLProtocol.unregister(host: raceHost) }
+        let raceTaskBox = LockedBox<Task<Void, Error>?>(nil)
+        let raceReady = AsyncGate<Void>()
+        let raceParseCalls = LockedBox(0)
+        MoreModelStubURLProtocol.register(host: raceHost) { request, protocolClient in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            Task {
+                try? await raceReady.wait()
+                raceTaskBox.get()?.cancel()
+                protocolClient.finish(response: response, data: Data("race-usdz".utf8))
+            }
+        }
+        let raceURL = URL(string: "https://\(raceHost)/race.usdz")!
+        let raceTask = Task { () throws -> Void in
+            _ = try await Model.load(from: raceURL, session: session) { _ in
+                raceParseCalls.set(raceParseCalls.get() + 1)
+                return SCNScene()
+            }
+        }
+        raceTaskBox.set(raceTask)
+        raceReady.resume(returning: ())
+        do {
+            try await raceTask.value
+            XCTFail("Expected cancellation error when cancelled at download completion")
+        } catch is CancellationError {
+            // Expected from post-download Task.checkCancellation().
+        } catch let error as URLError where error.code == .cancelled {
+            // Expected when URLSession observes cancellation first.
+        }
+        XCTAssertEqual(raceParseCalls.get(), 0, "Post-download cancelled Model.load must not parse USDZ")
+
+        XCTAssertEqual(
+            snapshotUSDZFiles().subtracting(usdzFilesBefore),
+            [],
+            "Model.load must not leak temporary .usdz files across success, error, or cancellation"
+        )
     }
 
     // MARK: - Signature
@@ -187,6 +570,333 @@ final class MoreElementsTests: XCTestCase {
         XCTAssertEqual(pending.order, fourth.order)
     }
 
+    @MainActor
+    func testReorderControllerCancelsPreviousExpiryOnSecondMoveSyncCancelAndDeinit() {
+        let given = ["a", "b", "c"]
+        let scheduler = ManualReorderScheduler()
+        let controller = Reorder.Controller(schedule: scheduler.schedule)
+
+        // First move schedules an expiry callback.
+        let firstOrder = controller.move(given: given, from: IndexSet(integer: 2), to: 0)
+        XCTAssertEqual(firstOrder, ["c", "a", "b"])
+        XCTAssertEqual(controller.displayed(given: given), ["c", "a", "b"])
+        XCTAssertEqual(scheduler.entries.count, 1)
+        XCTAssertEqual(scheduler.entries[0].delay, 1)
+        XCTAssertFalse(scheduler.entries[0].cancelled)
+
+        // Second move cancels the first expiry work item and guards against stale firing.
+        let secondOrder = controller.move(given: given, from: IndexSet(integer: 0), to: 2)
+        XCTAssertEqual(secondOrder, ["a", "c", "b"])
+        XCTAssertEqual(scheduler.entries.count, 2)
+        XCTAssertTrue(scheduler.entries[0].cancelled, "Second move must cancel the previous expiry timer")
+        XCTAssertFalse(scheduler.entries[1].cancelled)
+
+        scheduler.entries[0].action()
+        XCTAssertEqual(controller.displayed(given: given), ["a", "c", "b"], "Stale first expiry callback must not clear the second move")
+
+        scheduler.entries[1].action()
+        XCTAssertTrue(controller.pending.order.isEmpty)
+        XCTAssertEqual(controller.displayed(given: given), given)
+
+        // External given sync cancels an active expiry timer and clears pending state.
+        _ = controller.move(given: given, from: IndexSet(integer: 0), to: 3)
+        XCTAssertEqual(scheduler.entries.count, 3)
+        XCTAssertFalse(scheduler.entries[2].cancelled)
+        controller.sync()
+        XCTAssertTrue(scheduler.entries[2].cancelled, "Syncing given must cancel the active expiry timer")
+        XCTAssertTrue(controller.pending.order.isEmpty)
+
+        // Disappear/cancel cancels an active expiry timer and ignores stale callbacks.
+        let fourthOrder = controller.move(given: given, from: IndexSet(integer: 1), to: 0)
+        XCTAssertEqual(scheduler.entries.count, 4)
+        scheduler.entries[2].action()
+        XCTAssertEqual(controller.displayed(given: given), fourthOrder)
+
+        controller.cancel()
+        XCTAssertTrue(scheduler.entries[3].cancelled, "Disappear/cancel must cancel the active expiry timer")
+        XCTAssertTrue(controller.pending.order.isEmpty)
+        scheduler.entries[3].action()
+        XCTAssertTrue(controller.pending.order.isEmpty)
+
+        // Deallocation cancels any lingering expiry timer.
+        var scoped: Reorder.Controller? = Reorder.Controller(schedule: scheduler.schedule)
+        _ = scoped?.move(given: given, from: IndexSet(integer: 2), to: 0)
+        XCTAssertEqual(scheduler.entries.count, 5)
+        XCTAssertFalse(scheduler.entries[4].cancelled)
+        scoped = nil
+        XCTAssertTrue(scheduler.entries[4].cancelled, "Deinit must cancel any pending expiry timer")
+        scheduler.entries[4].action()
+    }
+
+    @MainActor
+    func testReorderControllerRowVisibilityCancelsOnlyWhenLastVisibleRowDisappears() {
+        let given = ["a", "b", "c"]
+        let scheduler = ManualReorderScheduler()
+        let controller = Reorder.Controller(schedule: scheduler.schedule)
+
+        controller.rowAppeared("a")
+        controller.rowAppeared("b")
+        // Duplicate appear callback is idempotent.
+        controller.rowAppeared("a")
+
+        _ = controller.move(given: given, from: IndexSet(integer: 2), to: 0)
+        XCTAssertEqual(controller.displayed(given: given), ["c", "a", "b"])
+        XCTAssertFalse(scheduler.entries[0].cancelled)
+
+        // Scrolling one row offscreen must NOT cancel the optimistic reorder.
+        controller.rowDisappeared("a")
+        XCTAssertFalse(scheduler.entries[0].cancelled, "Single row scrolling offscreen must not cancel pending reorder")
+        XCTAssertEqual(controller.displayed(given: given), ["c", "a", "b"])
+
+        // Duplicate/unknown rowDisappeared must be ignored while another row remains visible.
+        controller.rowDisappeared("a")
+        controller.rowDisappeared("unknown")
+        XCTAssertFalse(scheduler.entries[0].cancelled)
+        XCTAssertEqual(controller.displayed(given: given), ["c", "a", "b"])
+
+        // When the last visible row disappears (screen/tab disappear), pending reorder is cancelled.
+        controller.rowDisappeared("b")
+        XCTAssertTrue(scheduler.entries[0].cancelled, "Last visible row disappearing must cancel expiry timer")
+        XCTAssertTrue(controller.pending.order.isEmpty)
+        XCTAssertEqual(controller.displayed(given: given), given)
+
+        // sync(given:) prunes removed row IDs from visibleRows even if SwiftUI omits onDisappear.
+        controller.rowAppeared("a")
+        controller.rowAppeared("b")
+        controller.rowAppeared("c")
+        controller.sync(given: ["a", "b"])
+        _ = controller.move(given: ["a", "b"], from: IndexSet(integer: 1), to: 0)
+        controller.rowDisappeared("a")
+        XCTAssertFalse(scheduler.entries[1].cancelled)
+        controller.rowDisappeared("b")
+        XCTAssertTrue(scheduler.entries[1].cancelled, "Pruned removed row must not keep visibleRows non-empty")
+        // Late onDisappear for already-pruned row is a harmless no-op.
+        controller.rowDisappeared("c")
+        XCTAssertTrue(controller.pending.order.isEmpty)
+    }
+
+    @MainActor
+    func testReorderControllerMainQueueScheduleFiresAndCancelsOnMainActor() async {
+        let firedGate = AsyncGate<Void>()
+        var firedOnMain = false
+        _ = Reorder.Controller.mainQueueSchedule(0) {
+            firedOnMain = Thread.isMainThread
+            firedGate.resume(returning: ())
+        }
+        try? await firedGate.wait()
+        XCTAssertTrue(firedOnMain, "mainQueueSchedule action must execute on the main actor")
+
+        var cancelledActionFired = false
+        let stopImmediate = Reorder.Controller.mainQueueSchedule(0) {
+            cancelledActionFired = true
+        }
+        stopImmediate()
+        let stopLong = Reorder.Controller.mainQueueSchedule(60) {
+            cancelledActionFired = true
+        }
+        stopLong()
+
+        let barrier = AsyncGate<Void>()
+        _ = Reorder.Controller.mainQueueSchedule(0) {
+            barrier.resume(returning: ())
+        }
+        try? await barrier.wait()
+        XCTAssertFalse(cancelledActionFired, "Cancelled mainQueueSchedule tasks must not invoke their actions")
+    }
+
+    // MARK: - Photo.Loader
+
+    @MainActor
+    func testPhotoLoaderCancelsSupersededLoadAndIgnoresOutOfOrderCompletion() async throws {
+        let pngA = try makePNG(width: 240, height: 120)
+        let pngB = try makePNG(width: 120, height: 240)
+        let expectedA = try XCTUnwrap(Picture.small(pngA)).base64EncodedString()
+        let expectedB = try XCTUnwrap(Picture.small(pngB)).base64EncodedString()
+        XCTAssertNotEqual(expectedA, expectedB)
+
+        let loader = Photo.Loader()
+        let gateA = AsyncGate<Data?>()
+        var delivered: [String] = []
+
+        let taskA = loader.select({ try await gateA.wait() }, put: { delivered.append($0) })
+        await gateA.waitUntilStarted()
+
+        let taskB = loader.select({ pngB }, put: { delivered.append($0) })
+        XCTAssertTrue(gateA.wasCancelled, "Selecting Photo B must cancel the in-flight Photo A load")
+
+        await taskB?.value
+        XCTAssertEqual(delivered, [expectedB])
+
+        // Non-cooperative Photo A finishes after Photo B: must not overwrite Photo B.
+        gateA.resume(returning: pngA)
+        await taskA?.value
+        XCTAssertEqual(delivered, [expectedB])
+    }
+
+    @MainActor
+    func testPhotoLoaderNilSelectionCancelAndDeinitStopNonCooperativeDelivery() async throws {
+        let png = try makePNG(width: 160, height: 120)
+        var delivered: [String] = []
+
+        // Nil selection cancels in-flight load.
+        let loader = Photo.Loader()
+        let nilGate = AsyncGate<Data?>()
+        let nilTask = loader.select({ try await nilGate.wait() }, put: { delivered.append($0) })
+        await nilGate.waitUntilStarted()
+
+        XCTAssertNil(loader.select(nil, put: { delivered.append($0) }))
+        XCTAssertTrue(nilGate.wasCancelled, "Nil selection must cancel the in-flight load")
+        nilGate.resume(returning: png)
+        await nilTask?.value
+        XCTAssertTrue(delivered.isEmpty)
+
+        // Cancel returns false when idle, and true only when pending or active work was cancelled.
+        XCTAssertFalse(loader.cancel(), "Cancel must return false when loader is idle")
+
+        // Disappear/cancel stops delivery even when the loader ignores cancellation.
+        let cancelGate = AsyncGate<Data?>()
+        let cancelTask = loader.select({ try await cancelGate.wait() }, put: { delivered.append($0) })
+        await cancelGate.waitUntilStarted()
+
+        XCTAssertTrue(loader.cancel(), "Cancel must return true when cancelling an active load")
+        XCTAssertFalse(loader.cancel(), "Second cancel on already-cancelled loader must return false")
+        XCTAssertTrue(cancelGate.wasCancelled, "Disappear/cancel must cancel the in-flight load")
+        cancelGate.resume(returning: png)
+        await cancelTask?.value
+        XCTAssertTrue(delivered.isEmpty)
+
+        // Completed load leaves loader idle so a subsequent disappear cancel returns false.
+        let completedTask = loader.select({ png }, put: { delivered.append($0) })
+        await completedTask?.value
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertFalse(loader.cancel(), "Cancel must return false after a load has already finished")
+        delivered.removeAll()
+
+        // Deinit cancels any in-flight load and prevents delivery.
+        var scoped: Photo.Loader? = Photo.Loader()
+        let deinitGate = AsyncGate<Data?>()
+        let deinitTask = scoped?.select({ try await deinitGate.wait() }, put: { delivered.append($0) })
+        await deinitGate.waitUntilStarted()
+
+        scoped = nil
+        XCTAssertTrue(deinitGate.wasCancelled, "Deinit must cancel the in-flight load")
+        deinitGate.resume(returning: png)
+        await deinitTask?.value
+        XCTAssertTrue(delivered.isEmpty)
+    }
+
+    @MainActor
+    func testPhotoLoaderSkipsPutForNilEmptyInvalidAndThrowingData() async throws {
+        let validPNG = try makePNG(width: 80, height: 80)
+        let expected = try XCTUnwrap(Picture.small(validPNG)).base64EncodedString()
+        let loader = Photo.Loader()
+        var delivered: [String] = []
+
+        await loader.select({ nil }, put: { delivered.append($0) })?.value
+        await loader.select({ Data() }, put: { delivered.append($0) })?.value
+        await loader.select({ Data("not an image".utf8) }, put: { delivered.append($0) })?.value
+        await loader.select({ throw Capabilities.Failure("load failed") }, put: { delivered.append($0) })?.value
+        XCTAssertTrue(delivered.isEmpty)
+
+        await loader.select({ validPNG }, put: { delivered.append($0) })?.value
+        XCTAssertEqual(delivered, [expected])
+    }
+
+    @MainActor
+    func testPhotoLoaderEncodesOffMainThreadAndDeliversOnMainActor() async throws {
+        let validPNG = try makePNG(width: 160, height: 120)
+        let expected = try XCTUnwrap(Picture.small(validPNG)).base64EncodedString()
+        let encodedOnMain = LockedBox<Bool?>(nil)
+        var putOnMain: Bool?
+        var delivered: [String] = []
+
+        let loader = Photo.Loader { data in
+            encodedOnMain.set(Self.isMainThreadNow())
+            return Photo.Loader.encodePhoto(data)
+        }
+
+        await loader.select({ validPNG }, put: { value in
+            putOnMain = Self.isMainThreadNow()
+            delivered.append(value)
+        })?.value
+
+        XCTAssertEqual(encodedOnMain.get(), false, "Photo thumbnailing and base64 encoding must run off the main thread")
+        XCTAssertEqual(putOnMain, true, "Photo.Loader must deliver the encoded value on the main actor")
+        XCTAssertEqual(delivered, [expected])
+    }
+
+    @MainActor
+    func testPhotoLoaderCancelsSupersededCancelledAndDeallocatedWorkDuringEncoding() async throws {
+        let pngA = try makePNG(width: 240, height: 120)
+        let pngB = try makePNG(width: 120, height: 240)
+        let expectedB = try XCTUnwrap(Picture.small(pngB)).base64EncodedString()
+        var delivered: [String] = []
+
+        // 1. Explicit cancel during off-main encoding cancels the encoding task and prevents delivery.
+        let cancelGate = AsyncGate<Void>()
+        let cancelEncodeOnMain = LockedBox<Bool?>(nil)
+        let cancelledEncodeResult = LockedBox<String?>("unset")
+        let cancelLoader = Photo.Loader { data in
+            cancelEncodeOnMain.set(Self.isMainThreadNow())
+            try? await cancelGate.wait()
+            let result = Photo.Loader.encodePhoto(data)
+            cancelledEncodeResult.set(result)
+            return result
+        }
+        let cancelTask = cancelLoader.select({ pngA }, put: { delivered.append($0) })
+        await cancelGate.waitUntilStarted()
+        XCTAssertEqual(cancelEncodeOnMain.get(), false, "Encoding must run off the main thread")
+
+        XCTAssertTrue(cancelLoader.cancel(), "Cancel must report active work while encoding is in flight")
+        await cancelGate.waitUntilCancelled()
+        XCTAssertTrue(cancelGate.wasCancelled, "Cancelling during encoding must cancel the background encode task")
+        cancelGate.resume(returning: ())
+        await cancelTask?.value
+        XCTAssertNil(cancelledEncodeResult.get(), "Photo.Loader.encodePhoto must bail out when Task.isCancelled is true")
+        XCTAssertTrue(delivered.isEmpty)
+
+        // 2. Selecting a newer photo while encoding Photo A cancels Photo A and ignores non-cooperative completion.
+        let encodeGateA = AsyncGate<Void>()
+        let firstCall = LockedBox<Bool>(true)
+        let supersedeLoader = Photo.Loader { data in
+            let isFirst = firstCall.exchange(false)
+            if isFirst {
+                try? await encodeGateA.wait()
+                return "stale-photo-a"
+            }
+            return Photo.Loader.encodePhoto(data)
+        }
+        let taskA = supersedeLoader.select({ pngA }, put: { delivered.append($0) })
+        await encodeGateA.waitUntilStarted()
+
+        let taskB = supersedeLoader.select({ pngB }, put: { delivered.append($0) })
+        await encodeGateA.waitUntilCancelled()
+        XCTAssertTrue(encodeGateA.wasCancelled, "Selecting Photo B during Photo A encoding must cancel Photo A")
+        await taskB?.value
+        XCTAssertEqual(delivered, [expectedB])
+
+        encodeGateA.resume(returning: ())
+        await taskA?.value
+        XCTAssertEqual(delivered, [expectedB], "Non-cooperative superseded encoding must not overwrite Photo B")
+        delivered.removeAll()
+
+        // 3. Deallocating Photo.Loader while encoding cancels the background task and prevents delivery.
+        let deinitGate = AsyncGate<Void>()
+        var scoped: Photo.Loader? = Photo.Loader { _ in
+            try? await deinitGate.wait()
+            return "stale-after-deinit"
+        }
+        let deinitTask = scoped?.select({ pngA }, put: { delivered.append($0) })
+        await deinitGate.waitUntilStarted()
+
+        scoped = nil
+        await deinitGate.waitUntilCancelled()
+        XCTAssertTrue(deinitGate.wasCancelled, "Deallocating Photo.Loader during encoding must cancel the background task")
+        deinitGate.resume(returning: ())
+        await deinitTask?.value
+        XCTAssertTrue(delivered.isEmpty, "Deallocated Photo.Loader must never call put after encoding finishes")
+    }
+
     // MARK: - AudioBar
 
     @MainActor
@@ -285,6 +995,252 @@ final class MoreElementsTests: XCTestCase {
         XCTAssertGreaterThan(playback.generation, staleGeneration)
         playback.finish(staleGeneration, playing: true)
         XCTAssertFalse(playback.playing, "Stale completion must not flip playing back to true after invalid-URL tap")
+    }
+
+    @MainActor
+    func testAudioBarRunnerRapidTapCancelsFirstTaskAndAppliesOnlyLatestCompletion() async {
+        let server = URL(string: "https://example.invalid")!
+        let capabilities = Capabilities(standard: false)
+        let firstPlayGate = AsyncGate<Void>()
+        let stopGate = AsyncGate<Void>()
+        var playCalls = 0
+        var stopCalls = 0
+
+        capabilities.add("audio.play") { _ in
+            playCalls += 1
+            try await firstPlayGate.wait()
+            return [:]
+        }
+        capabilities.add("audio.stop") { _ in
+            stopCalls += 1
+            try await stopGate.wait()
+            return [:]
+        }
+
+        let runner = AudioBar.Runner()
+        let playTask = runner.tap(url: "/clips/a.mp3", server: server, capabilities: capabilities)
+        await firstPlayGate.waitUntilStarted()
+        XCTAssertTrue(runner.playing)
+        XCTAssertEqual(playCalls, 1)
+
+        // Rapid second tap cancels the in-flight play task before running stop.
+        let stopTask = runner.tap(url: "/clips/a.mp3", server: server, capabilities: capabilities)
+        XCTAssertTrue(firstPlayGate.wasCancelled, "Rapid second tap must cancel the superseded play task")
+        XCTAssertFalse(runner.playing)
+
+        await stopGate.waitUntilStarted()
+        stopGate.resume(returning: ())
+        await stopTask?.value
+        XCTAssertEqual(stopCalls, 1)
+        XCTAssertFalse(runner.playing)
+
+        // Non-cooperative first play finishes after stop: must not flip playing back to true.
+        firstPlayGate.resume(returning: ())
+        await playTask?.value
+        XCTAssertFalse(runner.playing)
+
+        // A tap that becomes invalid (e.g. nil capabilities) while a play task is in-flight also cancels it.
+        let secondPlayGate = AsyncGate<Void>()
+        capabilities.add("audio.play") { _ in
+            try await secondPlayGate.wait()
+            return [:]
+        }
+        let supersededTask = runner.tap(url: "/clips/b.mp3", server: server, capabilities: capabilities)
+        await secondPlayGate.waitUntilStarted()
+        XCTAssertTrue(runner.playing)
+
+        XCTAssertNil(runner.tap(url: "/clips/b.mp3", server: server, capabilities: nil))
+        XCTAssertTrue(secondPlayGate.wasCancelled, "Nil-capabilities tap must cancel the superseded play task")
+        XCTAssertFalse(runner.playing)
+
+        secondPlayGate.resume(returning: ())
+        await supersededTask?.value
+        XCTAssertFalse(runner.playing)
+    }
+
+    @MainActor
+    func testAudioBarRunnerCommitsSuccessfulPlayStopAndRevertsOnFailingPlay() async {
+        let server = URL(string: "https://example.invalid")!
+        let capabilities = Capabilities(standard: false)
+        var calls: [String] = []
+        capabilities.add("audio.play") { _ in
+            calls.append("play")
+            return [:]
+        }
+        capabilities.add("audio.stop") { _ in
+            calls.append("stop")
+            return [:]
+        }
+
+        let runner = AudioBar.Runner()
+        let playTask = runner.tap(url: "/clips/ok.mp3", server: server, capabilities: capabilities)
+        XCTAssertTrue(runner.playing)
+        await playTask?.value
+        XCTAssertTrue(runner.playing, "Uncancelled succeeding audio.play must keep runner.playing true")
+
+        let stopTask = runner.tap(url: "/clips/ok.mp3", server: server, capabilities: capabilities)
+        XCTAssertFalse(runner.playing)
+        await stopTask?.value
+        XCTAssertFalse(runner.playing, "Uncancelled audio.stop must keep runner.playing false")
+        XCTAssertEqual(calls, ["play", "stop"])
+
+        // Uncancelled failing audio.play starts optimistic playing = true then flips back to false via playback.finish.
+        let failingCapabilities = Capabilities(standard: false)
+        failingCapabilities.add("audio.play") { _ in
+            throw Capabilities.Failure("broken")
+        }
+        let failTask = runner.tap(url: "/clips/broken.mp3", server: server, capabilities: failingCapabilities)
+        XCTAssertTrue(runner.playing, "tap must set playing optimistically before audio.play settles")
+        await failTask?.value
+        XCTAssertFalse(runner.playing, "Failing audio.play must flip runner.playing back to false via playback.finish")
+    }
+
+    @MainActor
+    func testAudioBarRunnerCancelAndDeinitCancelInFlightTaskWithoutApplyingStaleState() async {
+        let server = URL(string: "https://example.invalid")!
+        let capabilities = Capabilities(standard: false)
+        let playGate = AsyncGate<Void>()
+        let stopGate = AsyncGate<Void>()
+        var playCalls = 0
+        var stopCalls = 0
+
+        capabilities.add("audio.play") { _ in
+            playCalls += 1
+            try await playGate.wait()
+            return [:]
+        }
+        capabilities.add("audio.stop") { _ in
+            stopCalls += 1
+            try await stopGate.wait()
+            return [:]
+        }
+
+        // Cancel/disappear while play is in-flight cancels the task and reconciles playing back to false.
+        let runner = AudioBar.Runner()
+        let playTask = runner.tap(url: "/clips/a.mp3", server: server, capabilities: capabilities)
+        await playGate.waitUntilStarted()
+        XCTAssertTrue(runner.playing)
+        XCTAssertEqual(playCalls, 1)
+
+        runner.cancel()
+        XCTAssertTrue(playGate.wasCancelled, "Disappear/cancel must cancel an in-flight play task")
+        XCTAssertFalse(runner.playing, "Cancelling an in-flight play must reset playing back to false")
+        playGate.resume(returning: ())
+        await playTask?.value
+        XCTAssertFalse(runner.playing, "Non-cooperative cancelled play must not flip playing back to true")
+
+        // Subsequent tap starts playback again (sending audio.play), and cancel while idle leaves playing true.
+        let instantCapabilities = Capabilities(standard: false)
+        var instantPlayCalls = 0
+        instantCapabilities.add("audio.play") { _ in
+            instantPlayCalls += 1
+            return [:]
+        }
+        instantCapabilities.add("audio.stop") { _ in
+            stopCalls += 1
+            try await stopGate.wait()
+            return [:]
+        }
+        let resumedPlay = runner.tap(url: "/clips/a.mp3", server: server, capabilities: instantCapabilities)
+        await resumedPlay?.value
+        XCTAssertEqual(instantPlayCalls, 1)
+        XCTAssertTrue(runner.playing)
+        runner.cancel()
+        XCTAssertTrue(runner.playing, "Disappear after play already settled must keep playing true")
+
+        // Cancel/disappear while stop is queued or in-flight must NOT abort audio.stop.
+        let stopTask = runner.tap(url: "/clips/a.mp3", server: server, capabilities: instantCapabilities)
+        XCTAssertFalse(runner.playing)
+        runner.cancel()
+        await stopGate.waitUntilStarted()
+        XCTAssertFalse(stopGate.wasCancelled, "Disappear/cancel must not abort a pending audio.stop")
+        stopGate.resume(returning: ())
+        await stopTask?.value
+        XCTAssertEqual(stopCalls, 1)
+        XCTAssertFalse(runner.playing)
+
+        // Two synchronous taps cancel the first task before it even invokes audio.play.
+        var queuedPlayCalls = 0
+        var queuedStopCalls = 0
+        let queuedCapabilities = Capabilities(standard: false)
+        queuedCapabilities.add("audio.play") { _ in
+            queuedPlayCalls += 1
+            return [:]
+        }
+        queuedCapabilities.add("audio.stop") { _ in
+            queuedStopCalls += 1
+            return [:]
+        }
+        let queuedRunner = AudioBar.Runner()
+        let firstQueued = queuedRunner.tap(url: "/clips/q.mp3", server: server, capabilities: queuedCapabilities)
+        let secondQueued = queuedRunner.tap(url: "/clips/q.mp3", server: server, capabilities: queuedCapabilities)
+        await firstQueued?.value
+        await secondQueued?.value
+        XCTAssertEqual(queuedPlayCalls, 0, "Superseded queued task must exit before invoking audio.play")
+        XCTAssertEqual(queuedStopCalls, 1)
+        XCTAssertFalse(queuedRunner.playing)
+
+        // Deinit cancels any in-flight play capability task.
+        let deinitGate = AsyncGate<Void>()
+        let deinitCapabilities = Capabilities(standard: false)
+        deinitCapabilities.add("audio.play") { _ in
+            try await deinitGate.wait()
+            return [:]
+        }
+        var scoped: AudioBar.Runner? = AudioBar.Runner()
+        let deinitTask = scoped?.tap(url: "/clips/d.mp3", server: server, capabilities: deinitCapabilities)
+        await deinitGate.waitUntilStarted()
+
+        scoped = nil
+        XCTAssertTrue(deinitGate.wasCancelled, "Deinit must cancel an in-flight audio capability task")
+        deinitGate.resume(returning: ())
+        await deinitTask?.value
+
+        // Deinit must NOT cancel a queued audio.stop task (e.g. view pops right after tapping Stop).
+        var queuedDeinitStopCalls = 0
+        let queuedDeinitStopGate = AsyncGate<Void>()
+        let queuedDeinitStopCapabilities = Capabilities(standard: false)
+        queuedDeinitStopCapabilities.add("audio.play") { _ in [:] }
+        queuedDeinitStopCapabilities.add("audio.stop") { _ in
+            queuedDeinitStopCalls += 1
+            try await queuedDeinitStopGate.wait()
+            return [:]
+        }
+        var queuedStopRunner: AudioBar.Runner? = AudioBar.Runner()
+        let initialPlay = queuedStopRunner?.tap(url: "/clips/s1.mp3", server: server, capabilities: queuedDeinitStopCapabilities)
+        await initialPlay?.value
+        XCTAssertEqual(queuedStopRunner?.playing, true)
+
+        let queuedStopTask = queuedStopRunner?.tap(url: "/clips/s1.mp3", server: server, capabilities: queuedDeinitStopCapabilities)
+        queuedStopRunner?.cancel()
+        queuedStopRunner = nil
+        await queuedDeinitStopGate.waitUntilStarted()
+        XCTAssertFalse(queuedDeinitStopGate.wasCancelled, "Deinit while audio.stop is queued must not cancel audio.stop")
+        queuedDeinitStopGate.resume(returning: ())
+        await queuedStopTask?.value
+        XCTAssertEqual(queuedDeinitStopCalls, 1)
+
+        // Deinit must NOT cancel an already in-flight audio.stop task either.
+        var inFlightDeinitStopCalls = 0
+        let inFlightDeinitStopGate = AsyncGate<Void>()
+        let inFlightDeinitStopCapabilities = Capabilities(standard: false)
+        inFlightDeinitStopCapabilities.add("audio.play") { _ in [:] }
+        inFlightDeinitStopCapabilities.add("audio.stop") { _ in
+            inFlightDeinitStopCalls += 1
+            try await inFlightDeinitStopGate.wait()
+            return [:]
+        }
+        var inFlightStopRunner: AudioBar.Runner? = AudioBar.Runner()
+        let initialPlay2 = inFlightStopRunner?.tap(url: "/clips/s2.mp3", server: server, capabilities: inFlightDeinitStopCapabilities)
+        await initialPlay2?.value
+        let inFlightStopTask = inFlightStopRunner?.tap(url: "/clips/s2.mp3", server: server, capabilities: inFlightDeinitStopCapabilities)
+        await inFlightDeinitStopGate.waitUntilStarted()
+        inFlightStopRunner?.cancel()
+        inFlightStopRunner = nil
+        XCTAssertFalse(inFlightDeinitStopGate.wasCancelled, "Deinit while audio.stop is in-flight must not cancel audio.stop")
+        inFlightDeinitStopGate.resume(returning: ())
+        await inFlightStopTask?.value
+        XCTAssertEqual(inFlightDeinitStopCalls, 1)
     }
 
     // MARK: - Rating, Skeleton & Gradient Helpers
@@ -1395,6 +2351,51 @@ final class MoreElementsTests: XCTestCase {
     }
 
     @MainActor
+    func testDrawingCanvasResolvesPrebuiltPathsAndPaint() throws {
+        let spec = try XCTUnwrap(PathSpec.parse("M 2 4 L 18 4 L 10 20 Z"))
+        let canvas = DrawingCanvas(node: node("canvas"), theme: .system)
+        let resolved = canvas.resolve([
+            .rect(CGRect(x: 4, y: 6, width: 30, height: 20), cornerRadius: 0, fill: "red", stroke: "", lineWidth: ""),
+            .rect(CGRect(x: 4, y: 6, width: 30, height: 20), cornerRadius: 99, fill: "red", stroke: "blue", lineWidth: "3"),
+            .oval(CGRect(x: 10, y: 12, width: 24, height: 18), fill: "", stroke: "", lineWidth: ""),
+            .line(from: CGPoint(x: 1, y: 2), to: CGPoint(x: 20, y: 14), color: "   ", lineWidth: 2.5),
+            .path(spec, fill: "", stroke: "", lineWidth: "4"),
+            .rect(CGRect(x: 0, y: 0, width: 10, height: 10), cornerRadius: 0, fill: "bogus", stroke: "", lineWidth: ""),
+            .oval(CGRect(x: 0, y: 0, width: 10, height: 10), fill: "", stroke: "blue", lineWidth: "0"),
+            .line(from: CGPoint(x: 0, y: 0), to: CGPoint(x: 10, y: 10), color: "bogus", lineWidth: 2),
+            .path(spec, fill: "", stroke: "bogus", lineWidth: "2"),
+        ])
+
+        XCTAssertEqual(resolved.count, 5)
+
+        XCTAssertEqual(resolved[0].path, Path(CGRect(x: 4, y: 6, width: 30, height: 20)))
+        XCTAssertEqual(resolved[0].fill, .red)
+        XCTAssertNil(resolved[0].stroke)
+
+        XCTAssertEqual(resolved[1].path, Path(roundedRect: CGRect(x: 4, y: 6, width: 30, height: 20), cornerRadius: 10))
+        XCTAssertEqual(resolved[1].fill, .red)
+        XCTAssertEqual(resolved[1].stroke, .blue)
+        XCTAssertEqual(resolved[1].strokeStyle, StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+
+        XCTAssertEqual(resolved[2].path, Path(ellipseIn: CGRect(x: 10, y: 12, width: 24, height: 18)))
+        XCTAssertEqual(resolved[2].fill, Theme.system.tint)
+        XCTAssertNil(resolved[2].stroke)
+
+        var expectedLine = Path()
+        expectedLine.move(to: CGPoint(x: 1, y: 2))
+        expectedLine.addLine(to: CGPoint(x: 20, y: 14))
+        XCTAssertEqual(resolved[3].path, expectedLine)
+        XCTAssertNil(resolved[3].fill)
+        XCTAssertEqual(resolved[3].stroke, Theme.system.tint)
+        XCTAssertEqual(resolved[3].strokeStyle, StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+
+        XCTAssertEqual(resolved[4].path, spec.makePath())
+        XCTAssertNil(resolved[4].fill)
+        XCTAssertEqual(resolved[4].stroke, Theme.system.tint)
+        XCTAssertEqual(resolved[4].strokeStyle, StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
+    }
+
+    @MainActor
     func testInspectorAndFullScreenCoverHelpersAndModalRouteState() {
         XCTAssertEqual(InspectorView.presentedKey("inspecting"), "inspecting")
         XCTAssertEqual(InspectorView.presentedKey("  inspecting  "), "inspecting")
@@ -2168,5 +3169,250 @@ final class MoreElementsTests: XCTestCase {
         CGImageDestinationAddImage(destination, image, nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         return out as Data
+    }
+
+    private nonisolated static func isMainThreadNow() -> Bool {
+        Thread.isMainThread
+    }
+
+    private final class LockedBox<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Value
+
+        init(_ initial: Value) {
+            self.value = initial
+        }
+
+        func get() -> Value {
+            lock.withLock { value }
+        }
+
+        func set(_ next: Value) {
+            lock.withLock { value = next }
+        }
+
+        func exchange(_ next: Value) -> Value {
+            lock.withLock {
+                let previous = value
+                value = next
+                return previous
+            }
+        }
+    }
+
+    private final class AsyncGate<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var started = false
+        private var cancelled = false
+        private var startWaiters: [CheckedContinuation<Void, Never>] = []
+        private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+        private var valueContinuation: CheckedContinuation<Result<Value, Error>, Never>?
+        private var pendingResult: Result<Value, Error>?
+
+        var wasCancelled: Bool { lock.withLock { cancelled } }
+
+        func waitUntilStarted() async {
+            await withCheckedContinuation { continuation in
+                let alreadyStarted = lock.withLock { () -> Bool in
+                    if started { return true }
+                    startWaiters.append(continuation)
+                    return false
+                }
+                if alreadyStarted { continuation.resume() }
+            }
+        }
+
+        func waitUntilCancelled() async {
+            await withCheckedContinuation { continuation in
+                let alreadyCancelled = lock.withLock { () -> Bool in
+                    if cancelled { return true }
+                    cancelWaiters.append(continuation)
+                    return false
+                }
+                if alreadyCancelled { continuation.resume() }
+            }
+        }
+
+        func wait() async throws -> Value {
+            let result: Result<Value, Error> = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let (immediate, waiters): (Result<Value, Error>?, [CheckedContinuation<Void, Never>]) = lock.withLock {
+                        started = true
+                        let ready = startWaiters
+                        startWaiters = []
+                        if let result = pendingResult {
+                            pendingResult = nil
+                            return (result, ready)
+                        }
+                        valueContinuation = continuation
+                        return (nil, ready)
+                    }
+                    for waiter in waiters { waiter.resume() }
+                    if let immediate { continuation.resume(returning: immediate) }
+                }
+            } onCancel: {
+                let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    cancelled = true
+                    let ready = cancelWaiters
+                    cancelWaiters = []
+                    return ready
+                }
+                for waiter in waiters { waiter.resume() }
+            }
+            return try result.get()
+        }
+
+        func resume(returning value: Value) {
+            resume(with: .success(value))
+        }
+
+        func resume(throwing error: Error) {
+            resume(with: .failure(error))
+        }
+
+        private func resume(with result: Result<Value, Error>) {
+            let continuation = lock.withLock { () -> CheckedContinuation<Result<Value, Error>, Never>? in
+                if let existing = valueContinuation {
+                    valueContinuation = nil
+                    return existing
+                }
+                pendingResult = result
+                return nil
+            }
+            continuation?.resume(returning: result)
+        }
+    }
+
+    @MainActor
+    private final class ManualReorderScheduler {
+        final class Entry: @unchecked Sendable {
+            let delay: TimeInterval
+            let action: @MainActor @Sendable () -> Void
+            private let lock = NSLock()
+            private var isCancelled = false
+
+            init(delay: TimeInterval, action: @escaping @MainActor @Sendable () -> Void) {
+                self.delay = delay
+                self.action = action
+            }
+
+            var cancelled: Bool { lock.withLock { isCancelled } }
+            func cancel() { lock.withLock { isCancelled = true } }
+        }
+
+        private(set) var entries: [Entry] = []
+
+        func schedule(_ delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> @Sendable () -> Void {
+            let entry = Entry(delay: delay, action: action)
+            entries.append(entry)
+            return { entry.cancel() }
+        }
+    }
+}
+
+private final class MoreModelStubResponder: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var proto: MoreModelStubURLProtocol?
+    private var stopHandler: (@Sendable () -> Void)?
+    private var stopped = false
+
+    init(_ proto: MoreModelStubURLProtocol) {
+        self.proto = proto
+    }
+
+    func finish(response: URLResponse, data: Data) {
+        let target = lock.withLock { () -> MoreModelStubURLProtocol? in
+            guard !stopped else { return nil }
+            return proto
+        }
+        guard let target, let client = target.client else { return }
+        client.urlProtocol(target, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !data.isEmpty {
+            client.urlProtocol(target, didLoad: data)
+        }
+        client.urlProtocolDidFinishLoading(target)
+    }
+
+    func onStop(_ handler: @escaping @Sendable () -> Void) {
+        let alreadyStopped = lock.withLock { () -> Bool in
+            if stopped { return true }
+            stopHandler = handler
+            return false
+        }
+        if alreadyStopped { handler() }
+    }
+
+    func markStopped() {
+        let handler = lock.withLock { () -> (@Sendable () -> Void)? in
+            stopped = true
+            let pending = stopHandler
+            stopHandler = nil
+            return pending
+        }
+        handler?()
+    }
+}
+
+private final class MoreModelStubRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [String: MoreModelStubURLProtocol.Handler] = [:]
+
+    func register(host: String, handler: @escaping MoreModelStubURLProtocol.Handler) {
+        lock.withLock { handlers[host] = handler }
+    }
+
+    func unregister(host: String) {
+        _ = lock.withLock { handlers.removeValue(forKey: host) }
+    }
+
+    func hasHandler(for host: String) -> Bool {
+        lock.withLock { handlers[host] != nil }
+    }
+
+    func handler(for host: String) -> MoreModelStubURLProtocol.Handler? {
+        lock.withLock { handlers[host] }
+    }
+}
+
+private final class MoreModelStubURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest, MoreModelStubResponder) -> Void
+
+    private static let registry = MoreModelStubRegistry()
+    private let lock = NSLock()
+    private var responder: MoreModelStubResponder?
+
+    static func register(host: String, handler: @escaping Handler) {
+        registry.register(host: host, handler: handler)
+    }
+
+    static func unregister(host: String) {
+        registry.unregister(host: host)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host else { return false }
+        return registry.hasHandler(for: host)
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let host = request.url?.host,
+              let handler = Self.registry.handler(for: host) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+        let responder = MoreModelStubResponder(self)
+        lock.withLock { self.responder = responder }
+        handler(request, responder)
+    }
+
+    override func stopLoading() {
+        let active = lock.withLock { () -> MoreModelStubResponder? in
+            let current = responder
+            responder = nil
+            return current
+        }
+        active?.markStopped()
     }
 }

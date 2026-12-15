@@ -118,7 +118,7 @@ public final class SyncSchedule {
     private var due: TimeInterval?
     private var scheduleToken: UInt64 = 0
     private var running = false
-    private var wanted = false
+    private var wantedDelay: TimeInterval?
     private var inFront = false
     private var wait: TimeInterval
 
@@ -151,6 +151,11 @@ public final class SyncSchedule {
         plan(0)
     }
 
+    /// Start retry backoff over when switching to another store.
+    func resetBackoff() {
+        wait = pace.retry
+    }
+
     /// The app came to the front or left it.
     public func front(_ on: Bool) {
         inFront = on
@@ -172,9 +177,9 @@ public final class SyncSchedule {
         // The wait starts over only when nothing is left to send. A server
         // that answers but keeps refusing the writes is asked less and less often.
         if ok && pending == 0 { wait = pace.retry }
-        if wanted {
-            wanted = false
-            plan(pace.delay)
+        if let delay = wantedDelay {
+            wantedDelay = nil
+            plan(delay)
         } else if !ok || pending > 0 {
             plan(wait)
             wait = min(wait * 2, pace.ceiling)
@@ -194,7 +199,7 @@ public final class SyncSchedule {
         guard seconds.isFinite else { return }
         let clamped = max(0, seconds)
         if running {
-            wanted = true
+            wantedDelay = wantedDelay.map { min($0, clamped) } ?? clamped
             return
         }
         let current = clock.now

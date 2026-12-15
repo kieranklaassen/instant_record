@@ -1145,6 +1145,665 @@ final class StreamClientTests: XCTestCase {
         )
     }
 
+    func testPassesExactSyncEpochCapturedWithEachRequestToFeed() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/epoch.sqlite3", endpoint: "http://\(host)/instant_record")
+        let currentEpoch = Locked<UInt64>(1)
+        let delivered = Locked<[(event: String, store: AppHost.Store, epoch: UInt64)]>([])
+        let done = expectation(description: "two epochs delivered on same store")
+
+        StreamStubURLProtocol.register(id: host) { request, stub in
+            stub.sendResponse(statusCode: 200)
+            if request.url?.query?.contains("epoch=1") == true {
+                // Advance the epoch before the first request's bytes arrive.
+                currentEpoch.withLock { $0 = 2 }
+                stub.send("id: 1\ndata: {\"from\":\"epoch1\"}\n\n")
+            } else {
+                stub.send("id: 2\ndata: {\"from\":\"epoch2\"}\n\n")
+            }
+            stub.finish()
+        }
+
+        let sleepCount = Locked(0)
+        let client = StreamClient(
+            transport: Transport(),
+            address: {
+                let epoch = currentEpoch.current
+                return ("\(store.endpoint)/events?after=0&epoch=\(epoch)", store, epoch)
+            },
+            feed: { event, eventStore, epoch in
+                delivered.withLock { $0.append((event, eventStore, epoch)) }
+            },
+            session: makeSession(),
+            sleep: { _ in
+                let count = sleepCount.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                if count >= 2 {
+                    done.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [done], timeout: 5)
+        client.stop()
+
+        let items = delivered.current
+        XCTAssertEqual(2, items.count)
+        XCTAssertEqual("id: 1\ndata: {\"from\":\"epoch1\"}\n\n", items[0].event)
+        XCTAssertEqual(store, items[0].store)
+        XCTAssertEqual(1, items[0].epoch)
+        XCTAssertEqual("id: 2\ndata: {\"from\":\"epoch2\"}\n\n", items[1].event)
+        XCTAssertEqual(store, items[1].store)
+        XCTAssertEqual(2, items[1].epoch)
+    }
+
+    @MainActor
+    func testStreamClientEpochFencesStaleEventDeliveredToAppHostAfterAskerChanged() async {
+        let hostName = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: hostName) }
+
+        let endpoint = "http://\(hostName)/instant_record"
+        let store = AppHost.Store(database: "/tmp/stream-asker.sqlite3", endpoint: endpoint)
+        let engine = FakeEngine()
+        let clock = ManualClock()
+        let reachability = ManualReachability()
+        let appHost = AppHost(
+            engine: engine,
+            root: Route("mailbox", ["member": "maya", "inbox": "support"]),
+            store: { _ in store },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: clock,
+            reachability: reachability
+        )
+        appHost.start()
+        appHost.settle()
+        clock.fire()
+        appHost.settle()
+        engine.calls = []
+
+        let attempts = Locked(0)
+        let firstConnected = expectation(description: "first stream connected")
+        let firstStub = Locked<StreamStubHandle?>(nil)
+        let done = expectation(description: "second stream finished")
+
+        StreamStubURLProtocol.register(id: hostName) { _, stub in
+            let attempt = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            stub.sendResponse(statusCode: 200)
+            if attempt == 1 {
+                firstStub.withLock { $0 = stub }
+                firstConnected.fulfill()
+            } else {
+                stub.send("id: 2\nevent: change\ndata: {\"fresh\":true}\n\n")
+                stub.finish()
+            }
+        }
+
+        let sleepCount = Locked(0)
+        let client = StreamClient(
+            transport: Transport(),
+            address: { await appHost.streamAddress() },
+            feed: { event, eventStore, epoch in
+                await appHost.feed(event, from: eventStore, epoch: epoch)
+            },
+            session: makeSession(),
+            sleep: { _ in
+                let count = sleepCount.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                if count >= 2 {
+                    done.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [firstConnected], timeout: 5)
+
+        // Asker changes on main while the first SSE stream is still open on the same Store.
+        appHost.askerChanged()
+        firstStub.current?.send("id: 1\nevent: change\ndata: {\"stale\":true}\n\n")
+        firstStub.current?.finish()
+
+        await fulfillment(of: [done], timeout: 5)
+        client.stop()
+
+        let streamCalls = engine.calls.filter { $0.hasPrefix("stream") }
+        XCTAssertEqual(["stream id: 2\nevent: change\ndata: {\"fresh\":true}\n\n"], streamCalls)
+    }
+
+    func testDefaultSessionIsNotAllocatedOnInitDeinitNilAddressOrInvalidExchange() async {
+        let factoryCalls = Locked(0)
+
+        // 1. Unused StreamClient allocates nothing on init or deinit.
+        do {
+            let unused = StreamClient(
+                transport: Transport(),
+                address: { nil },
+                feed: { _, _ in },
+                sessionFactory: { configuration in
+                    factoryCalls.withLock { $0 += 1 }
+                    return URLSession(configuration: configuration)
+                }
+            )
+            XCTAssertFalse(unused.hasSession)
+        }
+        XCTAssertEqual(0, factoryCalls.current)
+
+        // 2. start() seeing address() == nil sleeps without allocating a URLSession.
+        let nilAddressSlept = expectation(description: "slept on nil address without creating session")
+        let nilClient = StreamClient(
+            transport: Transport(),
+            address: { nil },
+            feed: { _, _ in },
+            sessionFactory: { configuration in
+                factoryCalls.withLock { $0 += 1 }
+                return URLSession(configuration: configuration)
+            },
+            sleep: { _ in
+                nilAddressSlept.fulfill()
+                try await Self.waitForCancellation()
+            }
+        )
+        nilClient.start()
+        await fulfillment(of: [nilAddressSlept], timeout: 5)
+        nilClient.stop()
+        XCTAssertFalse(nilClient.hasSession)
+        XCTAssertEqual(0, factoryCalls.current)
+
+        // 3. start() seeing an invalid address/header exchange sleeps without allocating a URLSession.
+        let invalidStore = AppHost.Store(
+            database: "/tmp/lazy-invalid.sqlite3",
+            endpoint: "http://example.test/instant_record",
+            headers: ["Bad Name": "value"]
+        )
+        let invalidSlept = expectation(description: "slept on invalid exchange without creating session")
+        let invalidClient = StreamClient(
+            transport: Transport(),
+            address: { ("\(invalidStore.endpoint)/events?after=0", invalidStore) },
+            feed: { _, _ in },
+            sessionFactory: { configuration in
+                factoryCalls.withLock { $0 += 1 }
+                return URLSession(configuration: configuration)
+            },
+            sleep: { _ in
+                invalidSlept.fulfill()
+                try await Self.waitForCancellation()
+            }
+        )
+        invalidClient.start()
+        await fulfillment(of: [invalidSlept], timeout: 5)
+        invalidClient.stop()
+        XCTAssertFalse(invalidClient.hasSession)
+        XCTAssertEqual(0, factoryCalls.current)
+
+        // 4. Default initializer uses ephemeral 90s configuration with CredentialsStayHome lazily.
+        let defaultClient = StreamClient(
+            transport: Transport(),
+            address: { nil },
+            feed: { _, _ in }
+        )
+        XCTAssertFalse(defaultClient.hasSession)
+        let defaultSession = defaultClient.session
+        XCTAssertNotNil(defaultSession)
+        XCTAssertTrue(defaultClient.hasSession)
+        XCTAssertEqual(90, defaultSession?.configuration.timeoutIntervalForRequest)
+        XCTAssertTrue(defaultSession?.delegate is CredentialsStayHome)
+    }
+
+    func testLazySessionAllocatesOnceReusesAcrossReconnectsAndInvalidatesOnceOnDeinit() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/lazy-reuse.sqlite3", endpoint: "http://\(host)/instant_record")
+        let requestCount = Locked(0)
+        let factoryCalls = Locked(0)
+        let observedTimeout = Locked<TimeInterval?>(nil)
+        let invalidationCount = Locked(0)
+        let invalidated = expectation(description: "lazy StreamClient URLSession invalidated on deinit")
+        let reconnected = expectation(description: "stream reconnected across stop/start and reconnect")
+        let delivered = Locked<[String]>([])
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            let attempt = requestCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            stub.sendResponse(statusCode: 200)
+            stub.send("id: \(attempt)\ndata: {\"n\":\(attempt)}\n\n")
+            stub.finish()
+        }
+
+        let spy = SessionInvalidationSpy {
+            let count = invalidationCount.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                invalidated.fulfill()
+            }
+        }
+
+        let sleepCount = Locked(0)
+        let firstStopReady = expectation(description: "two reconnects completed before stop")
+        let holder = LifetimeBox(
+            StreamClient(
+                transport: Transport(),
+                address: { ("\(store.endpoint)/events?after=0", store) },
+                feed: { event, _ in
+                    delivered.withLock { $0.append(event) }
+                },
+                sessionFactory: { configuration in
+                    factoryCalls.withLock { $0 += 1 }
+                    observedTimeout.withLock { $0 = configuration.timeoutIntervalForRequest }
+                    configuration.protocolClasses = [StreamStubURLProtocol.self]
+                    return URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+                },
+                sleep: { _ in
+                    let count = sleepCount.withLock { value -> Int in
+                        value += 1
+                        return value
+                    }
+                    if count == 2 {
+                        firstStopReady.fulfill()
+                        try await Self.waitForCancellation()
+                    }
+                    if count >= 3 {
+                        reconnected.fulfill()
+                        try await Self.waitForCancellation()
+                    }
+                }
+            )
+        )
+
+        XCTAssertFalse(holder.value!.hasSession)
+        XCTAssertEqual(0, factoryCalls.current)
+
+        holder.value?.start()
+        await fulfillment(of: [firstStopReady], timeout: 5)
+        XCTAssertTrue(holder.value!.hasSession)
+        XCTAssertEqual(1, factoryCalls.current)
+        XCTAssertEqual(90, observedTimeout.current)
+        XCTAssertEqual(0, invalidationCount.current)
+
+        holder.value?.stop()
+        holder.value?.start()
+        await fulfillment(of: [reconnected], timeout: 5)
+        holder.value?.stop()
+
+        XCTAssertEqual(1, factoryCalls.current, "Session must be allocated at most once across reconnects and restarts")
+        XCTAssertEqual(3, requestCount.current)
+        XCTAssertEqual(3, delivered.current.count)
+        XCTAssertEqual(0, invalidationCount.current)
+
+        holder.release()
+        XCTAssertNil(holder.weakValue, "StreamClient should deallocate immediately once released")
+        await fulfillment(of: [invalidated], timeout: 5)
+        // Give any erroneous second invalidation callback a chance to fire.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(1, invalidationCount.current)
+    }
+
+    func testDeinitWhileRunningLazySessionCancelsInFlightStreamAndInvalidatesOnce() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/lazy-deinit-running.sqlite3", endpoint: "http://\(host)/instant_record")
+        let factoryCalls = Locked(0)
+        let invalidationCount = Locked(0)
+        let liveEventDelivered = expectation(description: "lazy live stream delivered first event")
+        let cancelled = expectation(description: "in-flight lazy stream cancelled on deinit")
+        let invalidated = expectation(description: "lazy URLSession invalidated on deinit")
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            stub.whenStopped { cancelled.fulfill() }
+            stub.sendResponse(statusCode: 200)
+            stub.send("id: 1\ndata: {\"live\":true}\n\n")
+        }
+
+        let spy = SessionInvalidationSpy {
+            let count = invalidationCount.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                invalidated.fulfill()
+            }
+        }
+        let delivered = Locked(0)
+        let holder = LifetimeBox(
+            StreamClient(
+                transport: Transport(),
+                address: { ("\(store.endpoint)/events?after=0", store) },
+                feed: { _, _ in
+                    let count = delivered.withLock { value -> Int in
+                        value += 1
+                        return value
+                    }
+                    if count == 1 { liveEventDelivered.fulfill() }
+                },
+                sessionFactory: { configuration in
+                    factoryCalls.withLock { $0 += 1 }
+                    configuration.protocolClasses = [StreamStubURLProtocol.self]
+                    return URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+                },
+                sleep: { _ in try await Self.waitForCancellation() }
+            )
+        )
+
+        XCTAssertFalse(holder.value!.hasSession)
+        holder.value?.start()
+        await fulfillment(of: [liveEventDelivered], timeout: 5)
+        XCTAssertEqual(1, factoryCalls.current)
+        XCTAssertNotNil(holder.weakValue)
+
+        holder.release()
+        XCTAssertNil(holder.weakValue, "StreamClient should deallocate immediately once released")
+        await fulfillment(of: [cancelled, invalidated], timeout: 5)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(1, invalidationCount.current)
+    }
+
+    func testDeinitRacingWithLazySessionFactoryInvalidatesCreatedSessionWithoutStartingRequest() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/lazy-deinit-race.sqlite3", endpoint: "http://\(host)/instant_record")
+        let enteredFactory = expectation(description: "follow entered lazy session factory")
+        let invalidated = expectation(description: "raced lazy session invalidated immediately")
+        let releaseFactory = DispatchSemaphore(value: 0)
+        defer { releaseFactory.signal() }
+
+        let requestCount = Locked(0)
+        let invalidationCount = Locked(0)
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            requestCount.withLock { $0 += 1 }
+            stub.sendResponse(statusCode: 200)
+            stub.finish()
+        }
+
+        let spy = SessionInvalidationSpy {
+            let count = invalidationCount.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            if count == 1 {
+                invalidated.fulfill()
+            }
+        }
+
+        let holder = LifetimeBox(
+            StreamClient(
+                transport: Transport(),
+                address: { ("\(store.endpoint)/events?after=0", store) },
+                feed: { _, _ in },
+                sessionFactory: { configuration in
+                    enteredFactory.fulfill()
+                    _ = releaseFactory.wait(timeout: .now() + 5)
+                    configuration.protocolClasses = [StreamStubURLProtocol.self]
+                    return URLSession(configuration: configuration, delegate: spy, delegateQueue: nil)
+                },
+                sleep: { _ in try await Self.waitForCancellation() }
+            )
+        )
+
+        holder.value?.start()
+        await fulfillment(of: [enteredFactory], timeout: 5)
+
+        // Deallocate StreamClient while follow() is still constructing the lazy URLSession.
+        holder.release()
+        XCTAssertNil(holder.weakValue)
+        releaseFactory.signal()
+
+        await fulfillment(of: [invalidated], timeout: 5)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(0, requestCount.current, "Must not send request on a session created after deinit")
+        XCTAssertEqual(1, invalidationCount.current)
+    }
+
+    func testStopCancelsUnderlyingTaskImmediatelyOnOpenIdleStream() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/idle-stop.sqlite3", endpoint: "http://\(host)/instant_record")
+        let opened = expectation(description: "open idle stream sent 200 response")
+        let taskCancelled = expectation(description: "underlying task cancelled on stop while stream is idle")
+        let sleepCalls = Locked(0)
+        let delivered = Locked<[String]>([])
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            stub.whenStopped { taskCancelled.fulfill() }
+            stub.sendResponse(statusCode: 200)
+            opened.fulfill()
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+            },
+            session: makeSession(),
+            sleep: { _ in
+                sleepCalls.withLock { $0 += 1 }
+                try await Self.waitForCancellation()
+            }
+        )
+        defer { client.stop() }
+
+        client.start()
+        await fulfillment(of: [opened], timeout: 5)
+
+        client.stop()
+        await fulfillment(of: [taskCancelled], timeout: 5)
+
+        XCTAssertEqual(0, sleepCalls.current, "stopped stream must exit without sleeping or backing off")
+        XCTAssertTrue(delivered.current.isEmpty)
+    }
+
+    func testStopCancelsUnderlyingTaskImmediatelyWhileSuspendedInFeed() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/feed-cancel.sqlite3", endpoint: "http://\(host)/instant_record")
+        let feedEntered = expectation(description: "feed entered while stream remains open")
+        let taskCancelled = expectation(description: "underlying task cancelled immediately before feed returns")
+        let releaseFeed = AsyncGate()
+        let sleepCalls = Locked(0)
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            stub.whenStopped { taskCancelled.fulfill() }
+            stub.sendResponse(statusCode: 200)
+            stub.send("id: 1\ndata: {\"live\":true}\n\n")
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { _, _ in
+                feedEntered.fulfill()
+                await releaseFeed.wait()
+            },
+            session: makeSession(),
+            sleep: { _ in
+                sleepCalls.withLock { $0 += 1 }
+                try await Self.waitForCancellation()
+            }
+        )
+        defer {
+            releaseFeed.open()
+            client.stop()
+        }
+
+        client.start()
+        await fulfillment(of: [feedEntered], timeout: 5)
+
+        client.stop()
+        await fulfillment(of: [taskCancelled], timeout: 5)
+        releaseFeed.open()
+
+        XCTAssertEqual(0, sleepCalls.current)
+    }
+
+    func testNon2xxResponseCancelsUnderlyingTaskImmediatelyBeforeBackoff() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/non2xx-cancel.sqlite3", endpoint: "http://\(host)/instant_record")
+        let attempts = Locked(0)
+        let sleeps = Locked<[UInt64]>([])
+        let delivered = Locked<[String]>([])
+        let firstCancelled = expectation(description: "first non-2xx response task cancelled immediately")
+        let firstBackoffEntered = expectation(description: "first backoff sleep entered")
+        let secondCancelled = expectation(description: "second non-2xx response task cancelled immediately")
+        let secondBackoffEntered = expectation(description: "second backoff sleep entered")
+        let recovered = expectation(description: "reconnected and delivered valid event after non-2xx backoff")
+        let firstBackoffGate = AsyncGate()
+        let secondBackoffGate = AsyncGate()
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            let attempt = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            switch attempt {
+            case 1:
+                stub.whenStopped { firstCancelled.fulfill() }
+                stub.sendResponse(statusCode: 503)
+            case 2:
+                stub.whenStopped { secondCancelled.fulfill() }
+                stub.sendResponse(statusCode: 500)
+            default:
+                stub.sendResponse(statusCode: 200)
+                stub.send("id: 3\ndata: {\"recovered\":true}\n\n")
+                stub.finish()
+            }
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+            },
+            session: makeSession(),
+            sleep: { nanoseconds in
+                let count = sleeps.withLock { list -> Int in
+                    list.append(nanoseconds)
+                    return list.count
+                }
+                switch count {
+                case 1:
+                    firstBackoffEntered.fulfill()
+                    await firstBackoffGate.wait()
+                case 2:
+                    secondBackoffEntered.fulfill()
+                    await secondBackoffGate.wait()
+                default:
+                    recovered.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer {
+            firstBackoffGate.open()
+            secondBackoffGate.open()
+            client.stop()
+        }
+
+        client.start()
+        await fulfillment(of: [firstBackoffEntered, firstCancelled], timeout: 5)
+        firstBackoffGate.open()
+
+        await fulfillment(of: [secondBackoffEntered, secondCancelled], timeout: 5)
+        secondBackoffGate.open()
+
+        await fulfillment(of: [recovered], timeout: 5)
+        client.stop()
+
+        XCTAssertEqual(["id: 3\ndata: {\"recovered\":true}\n\n"], delivered.current)
+        XCTAssertEqual([5 * Self.second, 10 * Self.second, 1 * Self.second], sleeps.current)
+    }
+
+    func testOversizedFrameCancelsUnderlyingTaskImmediatelyBeforeBackoff() async {
+        let host = uniqueHost()
+        defer { StreamStubURLProtocol.unregister(id: host) }
+
+        let store = AppHost.Store(database: "/tmp/oversized-cancel.sqlite3", endpoint: "http://\(host)/instant_record")
+        let attempts = Locked(0)
+        let sleeps = Locked<[UInt64]>([])
+        let delivered = Locked<[String]>([])
+        let oversizedCancelled = expectation(description: "oversized stream task cancelled immediately before backoff ends")
+        let backoffEntered = expectation(description: "backoff sleep entered after frameTooLarge")
+        let recovered = expectation(description: "recovered after reconnect with valid event")
+        let backoffGate = AsyncGate()
+
+        StreamStubURLProtocol.register(id: host) { _, stub in
+            let attempt = attempts.withLock { value -> Int in
+                value += 1
+                return value
+            }
+            stub.sendResponse(statusCode: 200)
+            if attempt == 1 {
+                stub.whenStopped { oversizedCancelled.fulfill() }
+                stub.send("id: 1\ndata: \(String(repeating: "x", count: 80))\n\n")
+            } else {
+                stub.send("id: 2\ndata: {\"ok\":true}\n\n")
+                stub.finish()
+            }
+        }
+
+        let client = StreamClient(
+            transport: Transport(),
+            address: { ("\(store.endpoint)/events?after=0", store) },
+            feed: { event, _ in
+                delivered.withLock { $0.append(event) }
+            },
+            session: makeSession(),
+            maxFrameBytes: 64,
+            sleep: { nanoseconds in
+                let count = sleeps.withLock { list -> Int in
+                    list.append(nanoseconds)
+                    return list.count
+                }
+                if count == 1 {
+                    backoffEntered.fulfill()
+                    await backoffGate.wait()
+                } else {
+                    recovered.fulfill()
+                    try await Self.waitForCancellation()
+                }
+            }
+        )
+        defer {
+            backoffGate.open()
+            client.stop()
+        }
+
+        client.start()
+        await fulfillment(of: [backoffEntered, oversizedCancelled], timeout: 5)
+        backoffGate.open()
+
+        await fulfillment(of: [recovered], timeout: 5)
+        client.stop()
+
+        XCTAssertEqual(["id: 2\ndata: {\"ok\":true}\n\n"], delivered.current)
+        XCTAssertEqual([5 * Self.second, 1 * Self.second], sleeps.current)
+    }
+
     // MARK: - Helpers
 
     private func decodeAll(_ bytes: [UInt8], with decoder: inout StreamClient.FrameDecoder) throws -> [String] {
@@ -1194,6 +1853,37 @@ private final class Locked<Value>: @unchecked Sendable {
 
     var current: Value {
         lock.withLock { value }
+    }
+}
+
+private final class AsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let shouldResume: Bool = lock.withLock {
+                if isOpen { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if shouldResume {
+                continuation.resume()
+            }
+        }
+    }
+
+    func open() {
+        let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+            isOpen = true
+            let pending = waiters
+            waiters.removeAll()
+            return pending
+        }
+        for continuation in toResume {
+            continuation.resume()
+        }
     }
 }
 

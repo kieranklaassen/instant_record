@@ -561,9 +561,13 @@ module InstantRecord
 
       def build_artifacts!(root:, toolchain_path:)
         if root && Pathname(root).realpath != gem_root
-          models = InstantRecord.syncable_models.map(&:name)
-          Compiler.build(root: root, models: models, toolchain: toolchain_path, endpoint: InstantRecord::DEFAULT_MOUNT_PATH)
-          Compiler.build_native(root: root, models: models, toolchain: toolchain_path, endpoint: InstantRecord::DEFAULT_MOUNT_PATH)
+          models = InstantRecord.syncable_models
+          options = {
+            root: root, models: models.map(&:name), sync_windows: Compiler.sync_windows(models),
+            toolchain: toolchain_path, endpoint: InstantRecord::DEFAULT_MOUNT_PATH
+          }
+          Compiler.build(**options)
+          Compiler.build_native(**options)
         else
           Compiler.build_demo(toolchain: toolchain_path)
           Compiler.build_demo_native(toolchain: toolchain_path)

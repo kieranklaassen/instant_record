@@ -12,7 +12,8 @@ final class DemosUITests: SimulatorTests {
     }
 
     private func visit(_ demo: String, titled title: String) {
-        XCTAssertTrue(row(demo).waitForExistence(timeout: 10), "the list of demos is not there")
+        // At the largest text the row may be below the screen, and not made yet.
+        XCTAssertTrue(app.cells.firstMatch.waitForExistence(timeout: 20), "the list of demos is not there")
         reveal(row(demo))
         row(demo).tap()
         XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5), "\(title) did not open")
@@ -37,7 +38,7 @@ final class DemosUITests: SimulatorTests {
 
     func testEveryDemoOpensFromTheFirstScreenAndLeadsBack() {
         open()
-        XCTAssertTrue(app.navigationBars["InstantRecord"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.navigationBars["InstantRecord"].waitForExistence(timeout: 20))
         ask("shot demos")
 
         for (demo, title, held) in [("todo", "Todo", "Fix the header, open"), ("chat", "Chat", "#general"), ("assistant", "Assistant", "What syncs first?"), ("auth", "Auth", "Welcome")] {
@@ -123,15 +124,33 @@ final class DemosUITests: SimulatorTests {
         XCTAssertTrue(text(containing: "Alignment is not optional").isHittable)
 
         // The newest fifty are the welcome and, under it, numbers 150 to 102.
-        for _ in 0..<40 where !row("backfill-channel-general-00102").exists { app.swipeDown() }
+        // A row is kept a little way off screen too, so on screen is asked for.
         let oldest = row("backfill-channel-general-00102")
-        XCTAssertTrue(oldest.waitForExistence(timeout: 5))
-        sleep(3)
-        XCTAssertTrue(oldest.exists, "the page that came above took the reader away from what they were reading")
+        for _ in 0..<40 where !(oldest.exists && oldest.isHittable) { app.swipeDown() }
+        XCTAssertTrue(oldest.isHittable, "the oldest message the phone was sent is not on screen")
+        XCTAssertTrue(row("backfill-channel-general-00101").waitForExistence(timeout: 10), "no older page came")
+        sleep(1)
+        XCTAssertTrue(oldest.isHittable, "the page that came above took the reader away from what they were reading")
 
         for _ in 0..<60 where !row("backfill-channel-general-00001").exists { app.swipeDown(velocity: .fast) }
         XCTAssertTrue(row("backfill-channel-general-00001").waitForExistence(timeout: 5), "the first message did not load")
         eventually("it still looks for older ones") { !self.row("more").exists }
+    }
+
+    /// Someone who has read further up and then sends a message is taken down
+    /// to it. #random, which no other test reads, so its pages stay as seeded.
+    func testAMessageSentFromFurtherUpIsBroughtIntoView() {
+        launch("chat", titled: "Chat")
+        XCTAssertTrue(text("#random").waitForExistence(timeout: 20))
+        text("#random").tap()
+        let newest = text(containing: "Randomness, but on a grid.")
+        XCTAssertTrue(newest.waitForExistence(timeout: 10), "it did not open at its newest message")
+        for _ in 0..<4 where newest.exists && newest.isHittable { app.swipeDown() }
+        XCTAssertFalse(newest.exists && newest.isHittable, "the newest message is still on screen")
+
+        write("Level, but on a grid", in: "body", then: "Send")
+        let mine = text("Level, but on a grid")
+        eventually("what was sent is not on screen") { mine.exists && mine.isHittable }
     }
 
     /// The page above #history's newest fifty is all replies, which show in
@@ -196,7 +215,9 @@ final class DemosUITests: SimulatorTests {
     func testEachPersonsNotesComeAndGoAndAnUnsentReplyStays() {
         open()
         openInbox("Maya, Support")
-        XCTAssertTrue(row("ui-52").waitForExistence(timeout: 20))
+        XCTAssertTrue(row("ui-60").waitForExistence(timeout: 20))
+        // A row below the screen is not made until it is scrolled to.
+        reveal(row("ui-52"))
         ask("server-down")
         row("ui-52").tap()
         write("Back on Monday", in: "body", then: "Send")
@@ -227,7 +248,8 @@ final class DemosUITests: SimulatorTests {
 
         back()
         openInbox("Maya, Support")
-        XCTAssertTrue(row("ui-52").waitForExistence(timeout: 10))
+        XCTAssertTrue(row("ui-60").waitForExistence(timeout: 10))
+        reveal(row("ui-52"))
         row("ui-52").tap()
         XCTAssertTrue(text("Back on Monday").waitForExistence(timeout: 5), "the reply is gone")
         eventually("the reply did not go out", within: 30) { !self.status.exists }
@@ -265,7 +287,10 @@ final class DemosUITests: SimulatorTests {
         for (demo, title, control) in [("todo", "Todo", "Add"), ("chat", "Chat", "#general"), ("assistant", "Assistant", "New chat"), ("auth", "Auth", "Ada, admin")] {
             visit(demo, titled: title)
             let element = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", control)).firstMatch
-            XCTAssertTrue(element.waitForExistence(timeout: 20), "\(title): \(control)")
+            // A control below the screen is not made until it is scrolled to:
+            // at this size Auth's "Ada, admin" is three screens down.
+            if !element.waitForExistence(timeout: 20) { reveal(element) }
+            XCTAssertTrue(element.exists, "\(title): \(control)")
             reveal(element)
             ask("shot \(demo)-largest")
             back()

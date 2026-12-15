@@ -6,13 +6,13 @@ Deprecated names are left out. A modifier is listed once, however many forms it 
 
 | | Views | Modifiers | Frameworks | |
 |---|---:|---:|---:|---|
-| covered | 71 | 365 | 15 | from Ruby or a page now |
-| view | 7 | 18 | 31 | write it in SwiftUI and register the view |
+| covered | 72 | 365 | 15 | from Ruby or a page now |
+| view | 6 | 17 | 31 | write it in SwiftUI and register the view |
 | add | 0 | 0 | 97 | a few lines with `capabilities.add` |
 | target | 0 | 0 | 32 | needs an extension target of its own |
 | entitlement | 0 | 0 | 50 | the app must carry an entitlement, and some Apple grants only when asked |
 | internal | 73 | 26 | 77 | plumbing, nothing to reach |
-| wont | 2 | 3 | 12 | left out, for the reason given |
+| wont | 2 | 4 | 12 | left out, for the reason given |
 | all | 153 | 412 | 314 | |
 
 A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go to `.styled(name, value)` on any element, `gesture` names are called on one, `capability` is [the device's](capabilities.md), and `page` is a helper of a [Rails page](rails-pages.md).
@@ -84,6 +84,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `Slider` | `slider` |
 | `Spacer` | `spacer` |
 | `Stepper` | `stepper` |
+| `Table` | `data_table`, `table_column`, `table_line` |
 | `TabView` | `pages`, `tab_view` |
 | `Text` | `text` |
 | `TextEditor` | `text_editor` |
@@ -96,10 +97,6 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `ZStack` | `layers` |
 
 ### Views: view
-
-| | Why |
-|---|---|
-| `Table` | data_table draws a Grid, which does not sort or select |
 
 `GeometryReader`, `InsettableShape`, `RoundedRectangularShape`, `Shape`, `UIViewControllerRepresentable`, `UIViewRepresentable`
 
@@ -125,6 +122,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `accessibilityActivationPoint` | `styled accessibility-activation-point` |
 | `accessibilityAddTraits` | `styled heading`, `styled tap` |
 | `accessibilityAdjustableAction` | `star_rating` |
+| `accessibilityChartDescriptor` | `chart` |
 | `accessibilityChildren` | `accessibility_children` |
 | `accessibilityCustomContent` | `styled custom-content` |
 | `accessibilityDefaultFocus` | `styled accessibility-default-focus` |
@@ -462,7 +460,6 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `toolbarMinimizationBehavior` | `styled toolbar-minimization-behavior` |
 | `toolbarMinimizationRestoration` | `styled toolbar-minimization-restoration` |
 | `toolbarMinimizationSafeAreaAdjustment` | `styled toolbar-minimization-safe-area-adjustment` |
-| `toolbarOverflowMenu` | `toolbar_overflow_menu` |
 | `toolbarRole` | `styled toolbar-role` |
 | `toolbarTitleAlignment` | `styled toolbar-title-alignment` |
 | `toolbarTitleDisplayMode` | `styled toolbar-title-display-mode` |
@@ -493,7 +490,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `environment` | `styled scheme` sets the colour scheme, and nothing else can be set from Ruby |
 | `scrollInputBehavior` | every ScrollInputKind is watchOS- or visionOS-only |
 
-`accessibilityChartDescriptor`, `asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `layerEffect`, `onDragSessionUpdated`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `textRenderer`
+`asyncImageURLSession`, `attributedTextFormattingDefinition`, `colorEffect`, `distortionEffect`, `dragConfiguration`, `dragContainer`, `dragContainerSelection`, `dropConfiguration`, `layerEffect`, `onDragSessionUpdated`, `onDropSessionUpdated`, `onHingeChange`, `reorderContainer`, `sceneAccessory`, `textRenderer`
 
 ### Modifiers: internal
 
@@ -506,6 +503,7 @@ A bare name is a method of a [Ruby screen](ruby-screens.md). `styled` names go t
 | `documentBrowserContextMenu` | an app here keeps its records in SQLite and is not built on documents |
 | `documentLaunchSubtitle` | an app here keeps its records in SQLite and is not built on documents |
 | `documentLaunchTitle` | an app here keeps its records in SQLite and is not built on documents |
+| `toolbarOverflowMenu` | it shows a More button also when it is empty, so `toolbar_overflow_menu` puts a ToolbarOverflowMenu in the bar |
 
 ## Frameworks
 

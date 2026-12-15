@@ -424,7 +424,8 @@ class CompilerTest < ActiveSupport::TestCase
       assert_equal manifest.to_h, staged.manifest.to_h
 
       count = InstantRecord::Compiler::GemVendor.vendor(gem_src: GEM_ROOT, app_dir: app, demo: true)
-      assert_equal 26, count
+      assert_equal InstantRecord::Compiler::GemVendor::COPY.length + 1, count
+      assert File.file?(File.join(app, "lib/instant_record/native/node/writer.rb"))
       assert File.file?(File.join(app, "lib/instant_record/client/rebaser.rb"))
       assert File.file?(File.join(app, "lib/instant_record/inertia.rb"))
       assert File.file?(File.join(app, "lib/instant_record/read_tracker.rb"))

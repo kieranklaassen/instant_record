@@ -10,14 +10,42 @@ import Foundation
 /// should keep it thread-safe without relying on external locking.
 public struct Transport {
     public static let offline = "0\n"
-    let session: URLSession
+    private let sessionBox: SessionBox
     private let prepare: (inout URLRequest) -> Void
 
+    var session: URLSession {
+        guard let active = sessionBox.activeSession() else {
+            preconditionFailure("Transport.sessionBox is never invalidated before deinit")
+        }
+        return active
+    }
+
+    var hasSession: Bool {
+        sessionBox.hasSession
+    }
+
     public init(timeout: TimeInterval = 10, prepare: @escaping (inout URLRequest) -> Void = { _ in }) {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout.isFinite && timeout > 0 ? timeout : 10
-        configuration.waitsForConnectivity = false
-        session = URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil)
+        self.init(
+            timeout: timeout,
+            sessionFactory: { configuration in
+                URLSession(configuration: configuration, delegate: CredentialsStayHome(), delegateQueue: nil)
+            },
+            prepare: prepare
+        )
+    }
+
+    init(
+        timeout: TimeInterval = 10,
+        sessionFactory: @escaping @Sendable (URLSessionConfiguration) -> URLSession,
+        prepare: @escaping (inout URLRequest) -> Void = { _ in }
+    ) {
+        let sanitizedTimeout = timeout.isFinite && timeout > 0 ? timeout : 10
+        self.sessionBox = SessionBox(invalidation: .finishTasks) {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = sanitizedTimeout
+            configuration.waitsForConnectivity = false
+            return sessionFactory(configuration)
+        }
         self.prepare = prepare
     }
 
@@ -137,8 +165,8 @@ public struct Transport {
         guard let call = request(exchange) else { return Transport.offline }
         let answer = ResultBox(Transport.offline)
         let done = DispatchSemaphore(value: 0)
-        session.dataTask(with: call) { data, response, _ in
-            if let response = response as? HTTPURLResponse, let data {
+        session.dataTask(with: call) { data, response, error in
+            if error == nil, let response = response as? HTTPURLResponse, let data {
                 answer.set("\(response.statusCode)\n" + String(decoding: data, as: UTF8.self))
             }
             done.signal()
@@ -159,14 +187,133 @@ public struct Transport {
         call.cachePolicy = .reloadIgnoringLocalCacheData
         let result = ResultBox<(status: Int, data: Data)?>(nil)
         let done = DispatchSemaphore(value: 0)
-        session.dataTask(with: call) { data, response, _ in
-            if let response = response as? HTTPURLResponse, let data {
+        session.dataTask(with: call) { data, response, error in
+            if error == nil, let response = response as? HTTPURLResponse, let data {
                 result.set((response.statusCode, data))
             }
             done.signal()
         }.resume()
         done.wait()
         return result.get()
+    }
+}
+
+/// Thread-safe lazy (or pre-initialized) `URLSession` holder shared by
+/// `Transport`, `StreamClient`, and `TransportFileHTTPClient`.
+///
+/// Lazy sessions are constructed outside the lock on first use; any losing
+/// session from a concurrent first-access race (or a race against
+/// `invalidate()`) is invalidated immediately. Invalidation runs at most once
+/// via explicit `invalidate()` or `deinit`.
+final class SessionBox: @unchecked Sendable {
+    enum Invalidation: Sendable {
+        case finishTasks
+        case cancelTasks
+
+        func apply(to session: URLSession) {
+            switch self {
+            case .finishTasks:
+                session.finishTasksAndInvalidate()
+            case .cancelTasks:
+                session.invalidateAndCancel()
+            }
+        }
+    }
+
+    private enum State {
+        case uninitialized(@Sendable () -> URLSession)
+        case initialized(URLSession)
+        case invalidated
+    }
+
+    private let lock = NSLock()
+    private let invalidation: Invalidation
+    private var state: State
+
+    init(
+        invalidation: Invalidation = .finishTasks,
+        makeSession: @escaping @Sendable () -> URLSession
+    ) {
+        self.invalidation = invalidation
+        self.state = .uninitialized(makeSession)
+    }
+
+    init(
+        session: URLSession,
+        invalidation: Invalidation = .finishTasks
+    ) {
+        self.invalidation = invalidation
+        self.state = .initialized(session)
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    var hasSession: Bool {
+        lock.withLock {
+            if case .initialized = state { return true }
+            return false
+        }
+    }
+
+    var isInvalidated: Bool {
+        lock.withLock {
+            if case .invalidated = state { return true }
+            return false
+        }
+    }
+
+    func activeSession() -> URLSession? {
+        let make: @Sendable () -> URLSession
+        switch lock.withLock({ state }) {
+        case .initialized(let existing):
+            return existing
+        case .invalidated:
+            return nil
+        case .uninitialized(let factory):
+            make = factory
+        }
+
+        let created = make()
+        enum InstallOutcome {
+            case installed(URLSession, replaced: State)
+            case alreadyInitialized(URLSession)
+            case alreadyInvalidated
+        }
+        let outcome: InstallOutcome = lock.withLock {
+            switch state {
+            case .uninitialized:
+                let previous = state
+                state = .initialized(created)
+                return .installed(created, replaced: previous)
+            case .initialized(let existing):
+                return .alreadyInitialized(existing)
+            case .invalidated:
+                return .alreadyInvalidated
+            }
+        }
+        switch outcome {
+        case .installed(let session, replaced: _):
+            return session
+        case .alreadyInitialized(let existing):
+            invalidation.apply(to: created)
+            return existing
+        case .alreadyInvalidated:
+            invalidation.apply(to: created)
+            return nil
+        }
+    }
+
+    func invalidate() {
+        let previous: State = lock.withLock {
+            let current = state
+            state = .invalidated
+            return current
+        }
+        if case .initialized(let session) = previous {
+            invalidation.apply(to: session)
+        }
     }
 }
 

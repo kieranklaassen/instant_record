@@ -311,6 +311,29 @@ class NativeDevTest < ActiveSupport::TestCase
     end
   end
 
+  test "Engine#call answers STOPPED promptly when the runner has already stopped" do
+    runner = Dev::Runner.new
+    runner.stop
+
+    engine = Dev::Engine.allocate
+    engine.instance_variable_set(:@runner, runner)
+    server = Dev::Server.new(call: engine.method(:call))
+    engine.instance_variable_set(:@server, server)
+    server.start
+
+    uri = URI(server.url)
+    headers = { "Content-Type" => "application/json", Dev::HEADER => "1", Dev::KEY_HEADER => server.key }
+    reply = Timeout.timeout(2) do
+      Net::HTTP.start(uri.host, uri.port) { |http| http.post("/call", JSON.generate("session" => "s1", "entry" => "cursor", "input" => ""), headers) }
+    end
+
+    assert_equal "200", reply.code
+    assert_equal Dev::Server::STOPPED, JSON.parse(reply.body)
+  ensure
+    server&.stop
+    runner&.stop
+  end
+
   test "parity guards non-Hash children, rescues malformed CRuby JSON, and uses busy_timeout on copy" do
     # Non-Hash entries in children and non-Array children do not raise.
     left = { "kind" => "stack", "children" => ["oops", 123, nil, false] }
@@ -1044,6 +1067,45 @@ class NativeDevTest < ActiveSupport::TestCase
     server&.stop
   end
 
+  test "server start is idempotent, refuses start after stop, and stop closes idle keep-alive peers and joins threads" do
+    peer_thread = Queue.new
+    server = Dev::Server.new(call: ->(_input, _network, &answer) do
+      peer_thread << Thread.current
+      answer.call("ok" => true)
+    end)
+
+    t1 = server.start
+    t2 = server.start
+    assert_same t1, t2
+    assert t1.alive?
+
+    uri = URI(server.url)
+    socket = TCPSocket.new(uri.host, uri.port)
+    body = "{}"
+    socket.write("POST /call HTTP/1.1\r\nHost: 127.0.0.1:#{uri.port}\r\n#{Dev::HEADER}: 1\r\n#{Dev::KEY_HEADER}: #{server.key}\r\nContent-Type: application/json\r\nContent-Length: #{body.bytesize}\r\n\r\n#{body}")
+    response = Timeout.timeout(2) { socket.readpartial(4096) }
+    assert_includes response, "HTTP/1.1 200 OK"
+    assert_includes response, '"ok":true'
+
+    worker = peer_thread.pop(timeout: 2)
+    assert worker.alive?
+
+    Timeout.timeout(2) { server.stop }
+
+    assert_nil Timeout.timeout(2) { socket.gets }
+    refute t1.alive?
+    refute worker.alive?
+    assert_nil server.start
+
+    unstarted = Dev::Server.new(call: ->(_input, _network, &answer) { answer.call("ok" => true) })
+    unstarted.stop
+    assert_nil unstarted.start
+  ensure
+    socket&.close
+    server&.stop
+    unstarted&.stop
+  end
+
   test "parity names each place two trees differ" do
     tree = ->(text, *children) { { "kind" => "stack", "text" => text, "props" => { "a" => "1" }, "children" => children } }
     leaf = { "kind" => "text", "text" => "x", "props" => {}, "children" => [] }
@@ -1081,6 +1143,76 @@ class NativeDevTest < ActiveSupport::TestCase
       assert_includes out.string, "The development engine stopped."
       assert File.exist?(mark)
     end
+  end
+
+  test "command restores previous signal traps and stops its keys thread cleanly when input stays open" do
+    signals = %w[INT TERM HUP]
+    sentinels = signals.to_h { |name| [name, proc { :sentinel }] }
+    originals = signals.to_h { |name| [name, trap(name, sentinels[name])] }
+
+    Dir.mktmpdir do |root|
+      reader, writer = IO.pipe
+      out = StringIO.new
+      listener = TCPServer.new("127.0.0.1", 0)
+      answered = Thread.new do
+        loop do
+          peer = listener.accept
+          peer.gets
+          peer.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+          peer.close
+        end
+      rescue IOError
+        nil
+      end
+
+      done_file = File.join(root, "switched")
+      switched_to = nil
+      writer.write("o\n")
+      writer.flush
+
+      engine = [RbConfig.ruby, "-e", "deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5; sleep 0.01 until File.exist?(#{done_file.inspect}) || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline"]
+      command = Dev::Command.new(root: root, port: listener.addr[1], out: out, input: reader, server: ["false"], engine: engine)
+      spawned_keys_thread = nil
+      command.define_singleton_method(:keys) do
+        spawned_keys_thread = super()
+      end
+
+      status = with_singleton_override(Dev::Command, :switch, ->(_orig, _root, offline:) {
+        switched_to = offline
+        File.write(done_file, "1")
+        { "offline" => offline }
+      }) do
+        Timeout.timeout(5) { command.run }
+      end
+      assert_equal 0, status
+      assert_equal true, switched_to
+      assert_includes out.string, "Offline: the app has no network."
+      assert spawned_keys_thread
+      refute spawned_keys_thread.alive?
+      refute reader.closed?
+
+      signals.each do |name|
+        current = trap(name, sentinels[name])
+        assert_same sentinels[name], current, "expected #{name} trap to be restored"
+      end
+
+      Dev.announce(root, url: "http://127.0.0.1:1", key: "k")
+      assert_raises(ArgumentError) do
+        Dev::Command.new(root: root, port: listener.addr[1], out: out, input: reader, server: ["false"], engine: ["true"]).run
+      end
+      signals.each do |name|
+        current = trap(name, sentinels[name])
+        assert_same sentinels[name], current, "expected #{name} trap to remain intact after early ArgumentError"
+      end
+    ensure
+      Dev.withdraw(root) if root
+      listener&.close
+      answered&.kill
+      reader&.close
+      writer&.close
+    end
+  ensure
+    originals&.each { |name, handler| trap(name, handler) }
   end
 
   test "an engine whose process is gone is no engine, and reset wants it stopped" do

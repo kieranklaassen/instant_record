@@ -5,6 +5,19 @@ import WebKit
 /// the app: its sign-in, and which of its addresses open as native places.
 @MainActor
 public final class HybridSite {
+    struct Epoch {
+        let accountGeneration: UInt64
+        let localGeneration: UInt64
+        let localID: ObjectIdentifier?
+    }
+
+    struct OpeningRelease {
+        let number: Int
+        let localID: ObjectIdentifier?
+        let shares: Bool
+        let accountGeneration: UInt64
+    }
+
     public let server: URL
     /// What pages may ask of the device.
     public var capabilities: Capabilities?
@@ -19,6 +32,31 @@ public final class HybridSite {
     private var changed: [UUID: () -> Void] = [:]
     private var accountSwitched: [UUID: () -> Void] = [:]
 
+    let tasks = SiteTasks()
+    private(set) weak var app: AppHost?
+    private weak var switchApp: AppHost?
+    var activeApp: AppHost? { app ?? switchApp }
+    var taking = false
+    private(set) var accountGeneration: UInt64 = 0
+    private(set) var localGeneration: UInt64 = 0
+    var openingRelease: OpeningRelease?
+    var storedSeeing: (token: UUID, task: Task<Void, Never>)?
+    var seeingTask: Task<Void, Never>? {
+        get { storedSeeing?.task }
+        set { storedSeeing = newValue.map { (UUID(), $0) } }
+    }
+    var opening: Releases? {
+        didSet {
+            if opening !== oldValue { openingRelease = nil }
+        }
+    }
+    var heeding = false
+    /// Another account was opened since the app was.
+    private(set) var switched = false
+
+    private struct Held { weak var tab: HybridTab? }
+    private var tabs: [Held] = []
+
     /// `outside` opens what is another server's, or mail's, or the phone's.
     public convenience init(server: URL, outside: @escaping @MainActor (URL) -> Void) {
         self.init(server: server, data: .default(), outside: outside)
@@ -28,6 +66,24 @@ public final class HybridSite {
         self.server = server
         self.data = data
         self.outside = outside
+    }
+
+    deinit {
+        tasks.cancelAll()
+    }
+
+    func captureEpoch() -> Epoch {
+        Epoch(
+            accountGeneration: accountGeneration,
+            localGeneration: localGeneration,
+            localID: local.map(ObjectIdentifier.init)
+        )
+    }
+
+    func isCurrent(_ epoch: Epoch) -> Bool {
+        accountGeneration == epoch.accountGeneration
+            && localGeneration == epoch.localGeneration
+            && local.map(ObjectIdentifier.init) == epoch.localID
     }
 
     func watchSwitch(on app: AppHost?) {
@@ -51,6 +107,8 @@ public final class HybridSite {
         }
         self.app = app
         watchSwitch(on: app)
+        localGeneration &+= 1
+        opening = nil
         local = pages ?? LocalPages(app: app, server: server)
         scheduleLearn(waitForSettled: true) { site in
             site.tellRoutes()
@@ -66,137 +124,13 @@ public final class HybridSite {
         #endif
         app.changed = { [weak self] in self?.tabs.forEach { $0.tab?.recordsChanged() } }
         // The page that wrote has drawn what it wrote.
-        app.replaced = { [weak self] in self?.tabs.forEach { $0.tab?.databaseReplaced() } }
+        app.replaced = { [weak self] in self?.notifyDatabaseReplaced() }
         app.shared = { [weak self] writer in self?.tabs.forEach { if $0.tab?.web !== writer { $0.tab?.recordsChanged() } } }
-    }
-
-    private var learnTask: Task<Void, Never>?
-
-    private func scheduleLearn(
-        waitForSettled: Bool = false,
-        then after: @escaping @MainActor (HybridSite) -> Void
-    ) {
-        let previous = learnTask
-        let expectedLocal = local
-        previous?.cancel()
-        learnTask = Task { @MainActor [weak self, weak expectedLocal] in
-            await previous?.value
-            guard !Task.isCancelled, let self, let expectedLocal, self.local === expectedLocal else { return }
-            if waitForSettled {
-                await self.settled()
-                guard !Task.isCancelled, self.local === expectedLocal else { return }
-            }
-            await expectedLocal.learn()
-            guard !Task.isCancelled, self.local === expectedLocal else { return }
-            after(self)
-        }
-    }
-
-    private(set) weak var app: AppHost?
-    private weak var switchApp: AppHost?
-    var activeApp: AppHost? { app ?? switchApp }
-    private var taking = false
-    var opening: Releases?
-    var heeding = false
-    /// Another account was opened since the app was.
-    private(set) var switched = false
-
-    /// The release in use at launch, watched until a page of it has opened.
-    func start(with releases: Releases) async {
-        guard let release = await releases.start() else { return }
-        // One goes on as it was taken into use: with the phone's database, or
-        // with one of its own, in which writes may wait.
-        guard await releases.sharers().contains(release.list.number) else {
-            turn(to: release, before: await releases.previous())
-            opening = releases
-            return
-        }
-        // Nothing of it is in a database of its own, so the library may take over at once.
-        if await releases.caughtUp() { return await releases.retire() }
-        // Its schema is no longer the library's, which has its records and draws.
-        guard await Self.appShares(WeakAppBox(app), release.list) else { return await releases.left() }
-        turn(to: release, before: await releases.previous(), shares: true)
-        opening = releases
-    }
-
-    /// A page of this app was seen.
-    func saw() {
-        guard let releases = opening, local?.release != nil else { return }
-        opening = nil
-        Task { await releases.wasSeen() }
-    }
-
-    /// The app's own library is as new as the release: send what waits in
-    /// the release, and draw with the library from the next launch.
-    func retire(_ releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void) async {
-        guard let release = await releases.current(), await releases.caughtUp() else { return }
-        // One with no database of its own has nothing to send.
-        if await releases.sharers().contains(release.list.number), local?.release == nil || local?.shares == true {
-            await releases.retire()
-            if local?.shares == true { turn(to: nil) }
-            return
-        }
-        let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: data)
-        let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
-        if await trial.drained(path: path) { await releases.retire() }
-    }
-
-    private var ready: Task<Void, Never>?
-    func hold(until task: Task<Void, Never>) { ready = task }
-    func settled() async { await ready?.value }
-
-    /// Look for a newer release, try it, and use it from the next page on.
-    /// Writes of the library's that still wait to sync would be left behind
-    /// by the first one, so it waits for them.
-    @discardableResult
-    func update(from releases: Releases, mount: String, prepare: @escaping (inout URLRequest) -> Void, waiting: @escaping () -> Int, synced: Bool = true) async -> Result<Int, Error> {
-        guard let local, !taking else { return .failure(Releases.Trouble.old) }
-        taking = true
-        defer { taking = false }
-        do {
-            let release = try await releases.take()
-            let shares = await Self.appShares(WeakAppBox(app), release.list)
-            // It would open on an empty database of its own.
-            let first = !shares && (local.release == nil || local.shares)
-            let path = release.list.routes.first { $0.hasPrefix("GET /") && !$0.contains(":") }.map { String($0.dropFirst(4)) } ?? "/"
-            let copy = shares ? await Self.appTrial(WeakAppBox(app)) : nil
-            guard !shares || copy != nil else { return .failure(Releases.Trouble.untried) }
-            defer { copy?.done() }
-            let trial = ReleaseTrial(release: release, server: server, mount: mount, prepare: prepare, data: first ? data : .nonPersistent(), lender: copy?.lender)
-            switch await trial.run(path: path, synced: synced && first) {
-            case .opened: break
-            case .untried: return .failure(Releases.Trouble.untried)
-            case .broken:
-                await releases.refuse(release.list.number)
-                await releases.note(release.list.number, .refused, "trial")
-                return .failure(Releases.Trouble.refused)
-            }
-            guard !first || waiting() == 0 else { return .failure(Releases.Trouble.old) }
-            // What waits in the own database of the one in use is sent before it is left.
-            let own = shares && !local.shares ? local.release : nil
-            func drained() async -> Bool {
-                guard let own else { return true }
-                return await ReleaseTrial(release: own, server: server, mount: mount, prepare: prepare, data: data).drained(path: path)
-            }
-            guard await drained() else { return .failure(Releases.Trouble.untried) }
-            // Written down first: the app may be put away before all is sent.
-            if let own { await releases.drain(own.list.number) }
-            try await releases.use(release.list.number, shares: shares)
-            turn(to: release, before: await releases.previous(), shares: shares)
-            if own != nil {
-                // Its pages would go on writing where nobody looks any more,
-                // and what one wrote until now is sent.
-                tabs.forEach { $0.tab?.databaseReplaced() }
-                if await drained() { await releases.drained() }
-            }
-            // Seen at the next launch: a page on show now is of what was before.
-            opening = nil
-            return .success(release.list.number)
-        } catch { return .failure(error) }
     }
 
     /// Use a release from the next page on. A page on show is left as it is.
     func turn(to release: (folder: URL, list: Releases.List)?, before: URL? = nil, shares: Bool = false) {
+        opening = nil
         local?.turn(to: release, before: before, shares: shares)
         tellRoutes()
     }
@@ -209,12 +143,15 @@ public final class HybridSite {
         }
     }
 
-    private struct Held { weak var tab: HybridTab? }
-    private var tabs: [Held] = []
     func hold(_ tab: HybridTab) {
         tabs.removeAll { $0.tab == nil }
         guard !tabs.contains(where: { $0.tab === tab }) else { return }
         tabs.append(Held(tab: tab))
+    }
+
+    func notifyDatabaseReplaced() {
+        Code.clearCache()
+        tabs.forEach { $0.tab?.databaseReplaced() }
     }
 
     /// Whether an address is this app's: the server's, or the device's own.
@@ -232,6 +169,8 @@ public final class HybridSite {
     }
 
     func accountChanged() {
+        Code.clearCache()
+        accountGeneration &+= 1
         local?.forget()
         // Records of a release's own are the account's it was taken for.
         switched = true
@@ -240,6 +179,8 @@ public final class HybridSite {
             scheduleLearn { site in
                 site.tellRoutes()
             }
+        } else {
+            opening = nil
         }
         tabs.forEach { $0.tab?.accountChanged() }
         accountSwitched.values.forEach { $0() }
@@ -249,26 +190,4 @@ public final class HybridSite {
     func unwatch(_ id: UUID) { changed[id] = nil }
     func watchAccountSwitch(_ id: UUID, _ block: @escaping () -> Void) { accountSwitched[id] = block }
     func unwatchAccountSwitch(_ id: UUID) { accountSwitched[id] = nil }
-
-    private nonisolated static func appShares(_ app: WeakAppBox, _ list: Releases.List) async -> Bool {
-        await app.value?.shares(list) ?? false
-    }
-
-    private nonisolated static func appTrial(_ app: WeakAppBox) async -> TrialCopy? {
-        guard let trial = await app.value?.trial() else { return nil }
-        return TrialCopy(lender: trial.lender, done: trial.done)
-    }
-}
-
-private final class WeakAppBox: @unchecked Sendable {
-    weak var value: AppHost?
-
-    init(_ value: AppHost?) {
-        self.value = value
-    }
-}
-
-private struct TrialCopy: @unchecked Sendable {
-    let lender: DatabaseLender
-    let done: () -> Void
 }

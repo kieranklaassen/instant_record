@@ -93,16 +93,18 @@ private final class PageEngine: Engine {
 private final class StubURLProtocol: URLProtocol {
     enum Action {
         case respond(HTTPURLResponse, Data, URLCache.StoragePolicy)
-        case deferred(@Sendable () -> (HTTPURLResponse, Data, URLCache.StoragePolicy))
+        case deferred(@Sendable () -> (HTTPURLResponse, Data, URLCache.StoragePolicy), afterDeliver: (@Sendable () -> Void)? = nil)
         case redirect(URLRequest, HTTPURLResponse)
         case fail(Error)
     }
 
     private static let lock = NSLock()
     private nonisolated(unsafe) static var handler: ((URLRequest) -> Action)?
+    private nonisolated(unsafe) static var stopHandler: (@Sendable (URLRequest) -> Void)?
 
     static func use(_ block: ((URLRequest) -> (HTTPURLResponse, Data)?)?) {
         lock.withLock {
+            stopHandler = nil
             handler = block.map { fn in
                 { request in
                     if let result = fn(request) { return .respond(result.0, result.1, .notAllowed) }
@@ -113,7 +115,14 @@ private final class StubURLProtocol: URLProtocol {
     }
 
     static func useAction(_ block: ((URLRequest) -> Action)?) {
-        lock.withLock { handler = block }
+        lock.withLock {
+            stopHandler = nil
+            handler = block
+        }
+    }
+
+    static func onStop(_ block: (@Sendable (URLRequest) -> Void)?) {
+        lock.withLock { stopHandler = block }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -130,13 +139,14 @@ private final class StubURLProtocol: URLProtocol {
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: policy)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
-        case let .deferred(produce):
+        case let .deferred(produce, afterDeliver):
             nonisolated(unsafe) let proto = self
             DispatchQueue.global().async {
                 let (response, data, policy) = produce()
                 proto.client?.urlProtocol(proto, didReceive: response, cacheStoragePolicy: policy)
                 proto.client?.urlProtocol(proto, didLoad: data)
                 proto.client?.urlProtocolDidFinishLoading(proto)
+                afterDeliver?()
             }
         case let .redirect(next, response):
             client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: response)
@@ -145,7 +155,10 @@ private final class StubURLProtocol: URLProtocol {
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        let block = Self.lock.withLock { Self.stopHandler }
+        block?(request)
+    }
 }
 
 @MainActor
@@ -1051,5 +1064,1062 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertEqual(headReleaseMissing.status, 200)
         XCTAssertEqual(headReleaseMissing.headers[LocalPages.elsewhere], "http://localhost:1/not-in-release")
         XCTAssertTrue(headReleaseMissing.body.isEmpty)
+    }
+
+    private final class GatedEngine: Engine, @unchecked Sendable {
+        private struct Gate {
+            let match: @Sendable (String, String) -> Bool
+            let onEnter: @Sendable () -> Void
+            let release: DispatchSemaphore
+        }
+
+        private let lock = NSLock()
+        private var kept: [String] = []
+        private var gate: Gate?
+        var asked: [String] { lock.withLock { kept } }
+
+        func arm(matching match: @escaping @Sendable (String, String) -> Bool, onEnter: @escaping @Sendable () -> Void, release: DispatchSemaphore) {
+            lock.withLock { gate = Gate(match: match, onEnter: onEnter, release: release) }
+        }
+
+        func boot(database: String) -> Bool { true }
+        func open(database: String) -> Bool { true }
+        func notice() -> String { "" }
+        func error() -> String { "" }
+        func onExchange(_ answer: @escaping (String) -> String) {}
+
+        func call(_ entry: String, _ input: String) -> String? {
+            let activeGate: Gate? = lock.withLock {
+                if let current = gate, current.match(entry, input) {
+                    gate = nil
+                    return current
+                }
+                return nil
+            }
+            if let activeGate {
+                activeGate.onEnter()
+                _ = activeGate.release.wait(timeout: .now() + 5)
+            }
+            if entry == "routes" {
+                lock.withLock { kept.append("routes") }
+                return [
+                    "GET /orders",
+                    "PATCH /orders",
+                    "GET /orders/1",
+                    "GET /secret",
+                    "GET /cookies/echo",
+                ].joined(separator: "\n")
+            }
+            if entry == "notices" {
+                lock.withLock { kept.append("notices " + input) }
+                return "{\"ok\":true,\"notices\":[]}"
+            }
+            guard entry == "request" else { return "" }
+            lock.withLock { kept.append(input) }
+            let line = input.components(separatedBy: "\r\n")[0]
+            switch line {
+            case "PATCH /orders HTTP/1.1":
+                return "302\r\nLocation: /orders/1\r\nSet-Cookie: acct=A; Path=/\r\n\r\n"
+            case "GET /orders/1 HTTP/1.1":
+                return "200\r\nContent-Type: text/html\r\n\r\n<h1>order one</h1>"
+            case "GET /orders HTTP/1.1":
+                return "200\r\nContent-Type: text/html\r\n\r\n<h1>two orders</h1>"
+            case "GET /secret HTTP/1.1":
+                return "200\r\nContent-Type: text/html\r\nSet-Cookie: sid=accountA; Path=/\r\n\r\n<h1>Account A Secret</h1>"
+            case "GET /cookies/echo HTTP/1.1":
+                return "200\r\nContent-Type: text/plain\r\n\r\necho"
+            default:
+                return "404\r\n\r\nnothing"
+            }
+        }
+    }
+
+    private final class SchemeTaskStub: NSObject, WKURLSchemeTask {
+        let request: URLRequest
+        private let onTerminal: (() -> Void)?
+        var responses: [URLResponse] = []
+        var body = Data()
+        var finishCount = 0
+        var errors: [Error] = []
+
+        init(_ request: URLRequest, onTerminal: (() -> Void)? = nil) {
+            self.request = request
+            self.onTerminal = onTerminal
+        }
+
+        func didReceive(_ response: URLResponse) { responses.append(response) }
+        func didReceive(_ data: Data) { body.append(data) }
+        func didFinish() {
+            finishCount += 1
+            onTerminal?()
+        }
+        func didFailWithError(_ error: Error) {
+            errors.append(error)
+            onTerminal?()
+        }
+    }
+
+    private final class CountingEnginePages: EnginePages, @unchecked Sendable {
+        private let lock = NSLock()
+        private var begins = 0
+        private var rollbacks = 0
+        private var beginHandler: (@Sendable () -> Void)?
+        private var rollbackHandler: (@Sendable () -> Void)?
+
+        var beginCount: Int { lock.withLock { begins } }
+        var rollbackCount: Int { lock.withLock { rollbacks } }
+
+        func onBegin(_ handler: (@Sendable () -> Void)?) { lock.withLock { beginHandler = handler } }
+        func onRollback(_ handler: (@Sendable () -> Void)?) { lock.withLock { rollbackHandler = handler } }
+
+        func begin() -> (size: Int, count: Int, version: Int)? {
+            let handler: (@Sendable () -> Void)? = lock.withLock {
+                begins += 1
+                return beginHandler
+            }
+            handler?()
+            return (size: 4096, count: 1, version: 1)
+        }
+
+        func read(first: Int, count: Int) -> Data? { Data(repeating: 0, count: count * 4096) }
+        func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { true }
+        func rollback() {
+            let handler: (@Sendable () -> Void)? = lock.withLock {
+                rollbacks += 1
+                return rollbackHandler
+            }
+            handler?()
+        }
+        func copy(to path: String) -> Bool { true }
+        func close() {}
+    }
+
+    private func drainMainQueue() async {
+        await withCheckedContinuation { done in
+            DispatchQueue.main.async { done.resume() }
+        }
+    }
+
+    func testForgetDuringInFlightFetchPageDropsCookiesSkipsRedirectsAndHidesBody() async throws {
+        let gatedEngine = GatedEngine()
+        let gatedApp = AppHost(engine: gatedEngine, root: Route("mailbox"), store: { _ in AppHost.Store(database: "d", endpoint: "e") }, exchange: { _ in "0\n" }, reachability: ManualReachability())
+        gatedApp.start()
+        let gatedPages = LocalPages(app: gatedApp, server: server, bundled: nil, copies: folder.appending(path: "gated-fetch-copies"))
+        await gatedPages.learn()
+
+        // 1. In-flight redirect with Set-Cookie racing forget(): must not store cookies or follow the redirect.
+        let enteredRedirect = expectation(description: "entered PATCH /orders")
+        let releaseRedirect = DispatchSemaphore(value: 0)
+        gatedEngine.arm(matching: { entry, input in entry == "request" && input.hasPrefix("PATCH /orders ") }, onEnter: { enteredRedirect.fulfill() }, release: releaseRedirect)
+
+        var patch = URLRequest(url: URL(string: "instant-record://app/orders")!)
+        patch.httpMethod = "POST"
+        patch.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        patch.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        patch.httpBody = Data("_method=patch".utf8)
+
+        let redirectTask = Task { await gatedPages.answer(patch) }
+        await fulfillment(of: [enteredRedirect], timeout: 5)
+        gatedPages.forget()
+        releaseRedirect.signal()
+
+        let redirectAnswer = await redirectTask.value
+        XCTAssertEqual(redirectAnswer.status, 503)
+        XCTAssertNil(redirectAnswer.headers[LocalPages.elsewhere])
+        XCTAssertFalse(String(decoding: redirectAnswer.body, as: UTF8.self).contains("order one"))
+        XCTAssertFalse(gatedEngine.asked.contains { $0.hasPrefix("GET /orders/1 ") }, "redirect target must not be fetched after forget()")
+
+        // Account B's request must not inherit Account A's Set-Cookie header.
+        let echoAfterRedirect = await gatedPages.answer(URLRequest(url: URL(string: "instant-record://app/cookies/echo")!))
+        XCTAssertEqual(echoAfterRedirect.status, 200)
+        let firstEcho = try XCTUnwrap(gatedEngine.asked.last { $0.hasPrefix("GET /cookies/echo ") })
+        XCTAssertFalse(firstEcho.contains("Cookie:"), firstEcho)
+        XCTAssertFalse(firstEcho.contains("acct=A"), firstEcho)
+
+        // 2. In-flight 200 response with body + Set-Cookie racing forget(): must not leak body or cookies.
+        let enteredBody = expectation(description: "entered GET /secret")
+        let releaseBody = DispatchSemaphore(value: 0)
+        gatedEngine.arm(matching: { entry, input in entry == "request" && input.hasPrefix("GET /secret ") }, onEnter: { enteredBody.fulfill() }, release: releaseBody)
+
+        let bodyTask = Task { await gatedPages.answer(URLRequest(url: URL(string: "instant-record://app/secret")!)) }
+        await fulfillment(of: [enteredBody], timeout: 5)
+        gatedPages.forget()
+        releaseBody.signal()
+
+        let bodyAnswer = await bodyTask.value
+        XCTAssertEqual(bodyAnswer.status, 503)
+        XCTAssertFalse(String(decoding: bodyAnswer.body, as: UTF8.self).contains("Account A Secret"))
+
+        let echoAfterBody = await gatedPages.answer(URLRequest(url: URL(string: "instant-record://app/cookies/echo")!))
+        XCTAssertEqual(echoAfterBody.status, 200)
+        let secondEcho = try XCTUnwrap(gatedEngine.asked.last { $0.hasPrefix("GET /cookies/echo ") })
+        XCTAssertFalse(secondEcho.contains("Cookie:"), secondEcho)
+        XCTAssertFalse(secondEcho.contains("sid=accountA"), secondEcho)
+    }
+
+    func testForgetDuringInFlightTakeFormAbortsWithoutFollowingPostFormPage() async {
+        let gatedEngine = GatedEngine()
+        let gatedApp = AppHost(engine: gatedEngine, root: Route("mailbox"), store: { _ in AppHost.Store(database: "d", endpoint: "e") }, exchange: { _ in "0\n" }, reachability: ManualReachability())
+        gatedApp.start()
+        let gatedPages = LocalPages(app: gatedApp, server: server, bundled: nil, copies: folder.appending(path: "gated-form-copies"))
+        await gatedPages.learn()
+
+        let enteredForm = expectation(description: "entered takeForm notices")
+        let releaseForm = DispatchSemaphore(value: 0)
+        gatedEngine.arm(matching: { entry, _ in entry == "notices" }, onEnter: { enteredForm.fulfill() }, release: releaseForm)
+
+        var request = URLRequest(url: URL(string: "instant-record://app/instant_record/sync_notices/writes/amend")!)
+        request.httpMethod = "POST"
+        request.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("record_type=Order&record_id=o-1&return_to=%2Forders&overrides%5Btitle%5D=tea".utf8)
+
+        let formTask = Task { await gatedPages.answer(request) }
+        await fulfillment(of: [enteredForm], timeout: 5)
+        gatedPages.forget()
+        releaseForm.signal()
+
+        let answer = await formTask.value
+        XCTAssertEqual(answer.status, 503)
+        XCTAssertNil(answer.headers[LocalPages.elsewhere])
+        XCTAssertFalse(String(decoding: answer.body, as: UTF8.self).contains("two orders"))
+        XCTAssertFalse(gatedEngine.asked.contains { $0.hasPrefix("GET /orders ") }, "must not follow through to return_to page after forget()")
+    }
+
+    func testForgetDuringInFlightLearnAndReleaseRouteFetchAbortsCleanly() async throws {
+        let gatedEngine = GatedEngine()
+        let gatedApp = AppHost(engine: gatedEngine, root: Route("mailbox"), store: { _ in AppHost.Store(database: "d", endpoint: "e") }, exchange: { _ in "0\n" }, reachability: ManualReachability())
+        gatedApp.start()
+        let gatedPages = LocalPages(app: gatedApp, server: server, bundled: nil, copies: folder.appending(path: "gated-routes-copies"))
+
+        // 1. Routes empty -> answer() awaits learn() -> forget() runs mid-flight.
+        let enteredLearn = expectation(description: "entered learn routes")
+        let releaseLearn = DispatchSemaphore(value: 0)
+        gatedEngine.arm(matching: { entry, _ in entry == "routes" }, onEnter: { enteredLearn.fulfill() }, release: releaseLearn)
+
+        let learnTask = Task { await gatedPages.answer(URLRequest(url: URL(string: "instant-record://app/orders")!)) }
+        await fulfillment(of: [enteredLearn], timeout: 5)
+        gatedPages.forget()
+        releaseLearn.signal()
+
+        let learnAnswer = await learnTask.value
+        XCTAssertEqual(learnAnswer.status, 503, "forget() during learn() must abort instead of sending away() with empty routes")
+        XCTAssertNil(learnAnswer.headers[LocalPages.elsewhere])
+        XCTAssertFalse(gatedEngine.asked.contains { $0.hasPrefix("GET /orders ") })
+
+        // 2. Active OTA release + POST form -> answer() awaits fetchRoutes() -> forget() runs mid-flight.
+        let releaseFolder = folder.appending(path: "gated-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        gatedPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: ["GET /orders"], files: [:])))
+
+        let enteredReleaseRoutes = expectation(description: "entered fetchRoutes for OTA POST")
+        let releaseRoutesSem = DispatchSemaphore(value: 0)
+        gatedEngine.arm(matching: { entry, _ in entry == "routes" }, onEnter: { enteredReleaseRoutes.fulfill() }, release: releaseRoutesSem)
+
+        var post = URLRequest(url: URL(string: "instant-record://app/orders")!)
+        post.httpMethod = "POST"
+        post.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        post.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        post.httpBody = Data("_method=patch".utf8)
+
+        let releasePostTask = Task { await gatedPages.answer(post) }
+        await fulfillment(of: [enteredReleaseRoutes], timeout: 5)
+        gatedPages.forget()
+        releaseRoutesSem.signal()
+
+        let releasePostAnswer = await releasePostTask.value
+        XCTAssertEqual(releasePostAnswer.status, 503)
+        XCTAssertFalse(gatedEngine.asked.contains { $0.hasPrefix("PATCH /orders ") })
+    }
+
+    func testForgetCancelsActiveProxyStreamsAndFailsTasksOnce() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let entered = expectation(description: "proxy request entered network")
+        let release = DispatchSemaphore(value: 0)
+        StubURLProtocol.useAction { request in
+            let url = request.url!
+            return .deferred {
+                entered.fulfill()
+                _ = release.wait(timeout: .now() + 5)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!, Data("account-a-sync".utf8), .notAllowed)
+            }
+        }
+
+        let releaseFolder = folder.appending(path: "proxy-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        let proxyPages = LocalPages(app: app, server: server, bundled: nil, copies: folder.appending(path: "proxy-copies"), session: session)
+        proxyPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: [], files: [:])))
+
+        let web = WKWebView()
+        let task = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/instant_record/records?id=1")!))
+        proxyPages.webView(web, start: task)
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertEqual(proxyPages.proxies.count, 1)
+
+        proxyPages.forget()
+        XCTAssertTrue(proxyPages.proxies.isEmpty, "forget() must cancel and clear active proxy streams")
+        XCTAssertEqual(task.errors.count, 1)
+        XCTAssertEqual((task.errors.first as? URLError)?.code, .userAuthenticationRequired)
+        XCTAssertEqual(task.finishCount, 0)
+        XCTAssertTrue(task.responses.isEmpty)
+        XCTAssertTrue(task.body.isEmpty)
+
+        // Late stop and network completion must not double-fail or deliver stale bytes.
+        proxyPages.webView(web, stop: task)
+        release.signal()
+        await drainMainQueue()
+        await drainMainQueue()
+        XCTAssertEqual(task.errors.count, 1)
+        XCTAssertEqual(task.finishCount, 0)
+        XCTAssertTrue(task.responses.isEmpty)
+        XCTAssertTrue(task.body.isEmpty)
+    }
+
+    func testForgetFencesActiveBorrowingRequestsAndRevokesLateLease() async throws {
+        let dbFile = folder.appending(path: "lender.sqlite3")
+        try Data("db".utf8).write(to: dbFile)
+        let thread = EngineThread()
+        defer {
+            thread.stop()
+            thread.wait()
+        }
+        let enginePages = CountingEnginePages()
+        let lender = DatabaseLender(run: thread.run, path: { dbFile.path }, open: { _ in enginePages }, idle: 5, most: 10)
+
+        let releaseFolder = folder.appending(path: "borrow-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        let borrowPages = LocalPages(app: nil, server: server, bundled: nil, copies: folder.appending(path: "borrow-copies"))
+        borrowPages.lender = lender
+        borrowPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: [], files: [:])), shares: true)
+
+        let web = WKWebView()
+        func postBridge(_ path: String, onTerminal: (() -> Void)? = nil) -> SchemeTaskStub {
+            var request = URLRequest(url: URL(string: "instant-record://app/instant_record_database/\(path)")!)
+            request.httpMethod = "POST"
+            request.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+            return SchemeTaskStub(request, onTerminal: onTerminal)
+        }
+
+        // Open once to learn the active database id.
+        let openedDone = expectation(description: "open database")
+        let openTask = postBridge("open") { openedDone.fulfill() }
+        borrowPages.webView(web, start: openTask)
+        await fulfillment(of: [openedDone], timeout: 5)
+        let databaseID = try XCTUnwrap(((try? JSONSerialization.jsonObject(with: openTask.body)) as? [String: Any])?["database"] as? String)
+
+        // 1. Queued lease behind a blocked engine thread: forget() marks borrower left before wanted() runs.
+        let blockerEntered = expectation(description: "engine thread blocked")
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        thread.run {
+            blockerEntered.fulfill()
+            _ = releaseBlocker.wait(timeout: .now() + 5)
+        }
+        await fulfillment(of: [blockerEntered], timeout: 5)
+
+        let queuedLease = postBridge("lease?database=\(databaseID)")
+        borrowPages.webView(web, start: queuedLease)
+        borrowPages.forget()
+
+        XCTAssertEqual(queuedLease.errors.count, 1)
+        XCTAssertEqual((queuedLease.errors.first as? URLError)?.code, .cancelled)
+        XCTAssertEqual(queuedLease.finishCount, 0)
+        XCTAssertTrue(queuedLease.responses.isEmpty)
+
+        let flushed = expectation(description: "engine thread flushed after queued lease")
+        releaseBlocker.signal()
+        thread.run { flushed.fulfill() }
+        await fulfillment(of: [flushed], timeout: 5)
+        await drainMainQueue()
+        XCTAssertEqual(enginePages.beginCount, 0, "queued lease whose borrower left during forget() must not begin a transaction")
+        XCTAssertEqual(queuedLease.errors.count, 1)
+        XCTAssertEqual(queuedLease.finishCount, 0)
+
+        // 2. Lease already begun on engine thread whose reply races forget() on main: token must be revoked immediately.
+        let leaseBegun = DispatchSemaphore(value: 0)
+        let rolledBack = expectation(description: "late lease token revoked and rolled back")
+        enginePages.onBegin { leaseBegun.signal() }
+        enginePages.onRollback { rolledBack.fulfill() }
+
+        let lateLease = postBridge("lease?database=\(databaseID)")
+        borrowPages.webView(web, start: lateLease)
+        XCTAssertEqual(leaseBegun.wait(timeout: .now() + 5), .success)
+        // Main thread is still holding this turn, so reply's DispatchQueue.main.async has not executed yet.
+        borrowPages.forget()
+        XCTAssertEqual(lateLease.errors.count, 1)
+        XCTAssertEqual((lateLease.errors.first as? URLError)?.code, .cancelled)
+        XCTAssertTrue(lateLease.responses.isEmpty)
+
+        // Yield main so reply runs, sees !borrower.there, revokes the token, and rolls back well before the 5s idle timeout.
+        await fulfillment(of: [rolledBack], timeout: 2)
+        await drainMainQueue()
+        XCTAssertEqual(enginePages.beginCount, 1)
+        XCTAssertEqual(enginePages.rollbackCount, 1)
+        XCTAssertEqual(lateLease.errors.count, 1)
+        XCTAssertEqual(lateLease.finishCount, 0)
+        XCTAssertTrue(lateLease.responses.isEmpty)
+
+        // 3. Sync request racing forget() before its Task executes: fails with cancelled and does not deliver a late reply.
+        let syncTask = postBridge("sync")
+        borrowPages.webView(web, start: syncTask)
+        borrowPages.forget()
+        await drainMainQueue()
+        await drainMainQueue()
+        XCTAssertEqual(syncTask.errors.count, 1)
+        XCTAssertEqual((syncTask.errors.first as? URLError)?.code, .cancelled)
+        XCTAssertEqual(syncTask.finishCount, 0)
+        XCTAssertTrue(syncTask.responses.isEmpty)
+    }
+
+    func testForgetFailsInFlightSchemeTasksOnceAndNeverTouchesStoppedTasks() async {
+        let gatedEngine = GatedEngine()
+        let gatedApp = AppHost(engine: gatedEngine, root: Route("mailbox"), store: { _ in AppHost.Store(database: "d", endpoint: "e") }, exchange: { _ in "0\n" }, reachability: ManualReachability())
+        gatedApp.start()
+        let gatedPages = LocalPages(app: gatedApp, server: server, bundled: nil, copies: folder.appending(path: "scheme-task-copies"))
+        await gatedPages.learn()
+        let web = WKWebView()
+
+        // 1. Running scheme task racing forget(): failed once with cancelled, never receives Account A's HTTP response.
+        let enteredRunning = expectation(description: "scheme task entered GET /secret")
+        let releaseRunning = DispatchSemaphore(value: 0)
+        gatedEngine.arm(matching: { entry, input in entry == "request" && input.hasPrefix("GET /secret ") }, onEnter: { enteredRunning.fulfill() }, release: releaseRunning)
+
+        let runningTask = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/secret")!))
+        gatedPages.webView(web, start: runningTask)
+        await fulfillment(of: [enteredRunning], timeout: 5)
+        gatedPages.forget()
+
+        XCTAssertEqual(runningTask.errors.count, 1)
+        XCTAssertEqual((runningTask.errors.first as? URLError)?.code, .cancelled)
+        XCTAssertEqual(runningTask.finishCount, 0)
+        XCTAssertTrue(runningTask.responses.isEmpty)
+
+        gatedPages.webView(web, stop: runningTask)
+        releaseRunning.signal()
+        await drainMainQueue()
+        await drainMainQueue()
+        XCTAssertEqual(runningTask.errors.count, 1)
+        XCTAssertEqual(runningTask.finishCount, 0)
+        XCTAssertTrue(runningTask.responses.isEmpty)
+        XCTAssertTrue(runningTask.body.isEmpty)
+
+        // 2. Task stopped before forget(): forget() and late answer completion must never touch it.
+        let enteredStopped = expectation(description: "stopped scheme task entered GET /secret")
+        let releaseStopped = DispatchSemaphore(value: 0)
+        gatedEngine.arm(matching: { entry, input in entry == "request" && input.hasPrefix("GET /secret ") }, onEnter: { enteredStopped.fulfill() }, release: releaseStopped)
+
+        let stoppedTask = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/secret")!))
+        gatedPages.webView(web, start: stoppedTask)
+        await fulfillment(of: [enteredStopped], timeout: 5)
+        gatedPages.webView(web, stop: stoppedTask)
+        gatedPages.forget()
+        releaseStopped.signal()
+        await drainMainQueue()
+        await drainMainQueue()
+
+        XCTAssertTrue(stoppedTask.errors.isEmpty, "stopped task must not be failed by forget()")
+        XCTAssertEqual(stoppedTask.finishCount, 0)
+        XCTAssertTrue(stoppedTask.responses.isEmpty)
+    }
+
+    func testForgetPreservesDocumentDatabaseFenceUntilNextAccountCommits() async throws {
+        let dbEngine = GatedEngine()
+        let docFolder = folder!
+        let dbApp = AppHost(
+            engine: dbEngine,
+            root: Route("accountA"),
+            store: { route in AppHost.Store(database: docFolder.appending(path: "\(route.screen).sqlite3").path, endpoint: "e") },
+            exchange: { _ in "0\n" },
+            reachability: ManualReachability()
+        )
+        dbApp.start()
+        let switched = expectation(description: "switched to accountB")
+        let dbPages = LocalPages(app: dbApp, server: server, bundled: nil, copies: folder.appending(path: "doc-fence-copies"))
+        await dbPages.learn()
+        let web = WKWebView()
+        dbPages.committed(web)
+
+        dbApp.switched = {
+            dbPages.forget()
+            switched.fulfill()
+        }
+        dbApp.replace(with: Route("accountB"))
+        await fulfillment(of: [switched], timeout: 5)
+
+        // Before Account B commits a new document in `web`, a POST from Account A's still-open DOM must still be rejected.
+        var post = URLRequest(url: URL(string: "instant-record://app/orders")!)
+        post.httpMethod = "POST"
+        post.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        post.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        post.httpBody = Data("_method=patch&title=stale".utf8)
+
+        let staleDone = expectation(description: "stale POST answered")
+        let staleTask = SchemeTaskStub(post) { staleDone.fulfill() }
+        dbPages.webView(web, start: staleTask)
+        await fulfillment(of: [staleDone], timeout: 5)
+        XCTAssertEqual((staleTask.responses.first as? HTTPURLResponse)?.statusCode, 500)
+        XCTAssertFalse(dbEngine.asked.contains { $0.contains("title=stale") }, "stale Account A document must not write to Account B after forget()")
+
+        // Once Account B commits, writes from `web` target Account B normally.
+        dbPages.committed(web)
+        let freshDone = expectation(description: "fresh POST answered")
+        let freshTask = SchemeTaskStub(post) { freshDone.fulfill() }
+        dbPages.webView(web, start: freshTask)
+        await fulfillment(of: [freshDone], timeout: 5)
+        XCTAssertEqual((freshTask.responses.first as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertTrue(dbEngine.asked.contains { $0.contains("title=stale") })
+    }
+
+    private final class PausedClock: Timekeeper {
+        private var scheduled: [() -> Void] = []
+        var onSchedule: ((TimeInterval) -> Void)?
+
+        func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> () -> Void {
+            var cancelled = false
+            scheduled.append {
+                if !cancelled { block() }
+            }
+            onSchedule?(seconds)
+            return { cancelled = true }
+        }
+
+        func flush() {
+            let pending = scheduled
+            scheduled = []
+            for block in pending { block() }
+        }
+    }
+
+    func testStopCancelsInFlightAssetDownloadAndPreventsCaching() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let started = expectation(description: "asset download started")
+        let stopped = expectation(description: "asset URLSession task stopped on webView(_:stop:)")
+        let delivered = expectation(description: "late stub delivery finished")
+        let release = DispatchSemaphore(value: 0)
+        var released = false
+        defer {
+            if !released { release.signal() }
+        }
+
+        StubURLProtocol.useAction { request in
+            let url = request.url!
+            started.fulfill()
+            return .deferred({
+                _ = release.wait(timeout: .now() + 5)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("body{color:purple}".utf8), .notAllowed)
+            }, afterDeliver: {
+                delivered.fulfill()
+            })
+        }
+        StubURLProtocol.onStop { _ in stopped.fulfill() }
+
+        let copies = folder.appending(path: "stop-asset-copies")
+        let assetPages = LocalPages(app: app, server: server, bundled: nil, copies: copies, session: session)
+        let web = WKWebView()
+        let task = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/assets/hero-1234abcd.css")!))
+
+        assetPages.webView(web, start: task)
+        await fulfillment(of: [started], timeout: 5)
+        XCTAssertEqual(assetPages.schemeTasks.count, 1)
+
+        assetPages.webView(web, stop: task)
+        XCTAssertTrue(assetPages.schemeTasks.isEmpty)
+        await fulfillment(of: [stopped], timeout: 5)
+
+        released = true
+        release.signal()
+        await fulfillment(of: [delivered], timeout: 5)
+        await drainMainQueue()
+        await drainMainQueue()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path), "stopped asset download must not write to copies")
+        XCTAssertTrue(task.responses.isEmpty)
+        XCTAssertTrue(task.body.isEmpty)
+        XCTAssertEqual(task.finishCount, 0)
+        XCTAssertTrue(task.errors.isEmpty)
+    }
+
+    func testForgetCancelsInFlightAssetDownloadFailsTaskAndPreventsCaching() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let started = expectation(description: "asset download started")
+        let stopped = expectation(description: "asset URLSession task stopped on forget()")
+        let delivered = expectation(description: "late stub delivery finished")
+        let release = DispatchSemaphore(value: 0)
+        var released = false
+        defer {
+            if !released { release.signal() }
+        }
+
+        StubURLProtocol.useAction { request in
+            let url = request.url!
+            started.fulfill()
+            return .deferred({
+                _ = release.wait(timeout: .now() + 5)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("body{color:orange}".utf8), .notAllowed)
+            }, afterDeliver: {
+                delivered.fulfill()
+            })
+        }
+        StubURLProtocol.onStop { _ in stopped.fulfill() }
+
+        let copies = folder.appending(path: "forget-asset-copies")
+        let assetPages = LocalPages(app: app, server: server, bundled: nil, copies: copies, session: session)
+        let web = WKWebView()
+        let task = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/assets/private-1234abcd.css")!))
+
+        assetPages.webView(web, start: task)
+        await fulfillment(of: [started], timeout: 5)
+        XCTAssertEqual(assetPages.schemeTasks.count, 1)
+
+        assetPages.forget()
+        XCTAssertTrue(assetPages.schemeTasks.isEmpty)
+        XCTAssertEqual(task.errors.count, 1)
+        XCTAssertEqual((task.errors.first as? URLError)?.code, .cancelled)
+        XCTAssertTrue(task.responses.isEmpty)
+        XCTAssertEqual(task.finishCount, 0)
+
+        await fulfillment(of: [stopped], timeout: 5)
+
+        released = true
+        release.signal()
+        await fulfillment(of: [delivered], timeout: 5)
+        await drainMainQueue()
+        await drainMainQueue()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path), "forgotten asset download must not write stale file to copies")
+        XCTAssertEqual(task.errors.count, 1)
+        XCTAssertTrue(task.responses.isEmpty)
+        XCTAssertTrue(task.body.isEmpty)
+        XCTAssertEqual(task.finishCount, 0)
+    }
+
+    func testStopAndForgetCancelInFlightDatabaseSyncTaskAndReleaseRefreshWaiter() async throws {
+        let clock = PausedClock()
+        let syncApp = AppHost(
+            engine: PageEngine(),
+            root: Route("mailbox"),
+            store: { _ in AppHost.Store(database: "d", endpoint: "e") },
+            exchange: { _ in "0\n" },
+            clock: clock,
+            reachability: ManualReachability()
+        )
+        syncApp.start()
+
+        let releaseFolder = folder.appending(path: "sync-cancel-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        let syncPages = LocalPages(app: syncApp, server: server, bundled: nil, copies: folder.appending(path: "sync-cancel-copies"))
+        syncPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: [], files: [:])), shares: true)
+
+        let web = WKWebView()
+        func syncRequest() -> SchemeTaskStub {
+            var request = URLRequest(url: URL(string: "instant-record://app/instant_record_database/sync")!)
+            request.httpMethod = "POST"
+            request.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+            return SchemeTaskStub(request)
+        }
+
+        // 1. webView(_:stop:) cancels an in-flight sync task and releases its RefreshWaiter immediately.
+        let scheduledStop = expectation(description: "first sync scheduled refresh")
+        clock.onSchedule = { delay in
+            if delay == 0 {
+                clock.onSchedule = nil
+                scheduledStop.fulfill()
+            }
+        }
+        let stoppedSync = syncRequest()
+        syncPages.webView(web, start: stoppedSync)
+        await fulfillment(of: [scheduledStop], timeout: 5)
+        XCTAssertEqual(syncApp.refreshing.count, 1)
+        XCTAssertEqual(syncPages.schemeTasks.count, 1)
+
+        syncPages.webView(web, stop: stoppedSync)
+        XCTAssertTrue(syncPages.schemeTasks.isEmpty)
+        await Task.yield()
+        await drainMainQueue()
+        await drainMainQueue()
+
+        XCTAssertTrue(syncApp.refreshing.isEmpty, "stopping sync task must release queued RefreshWaiter without waiting for a sync pass")
+        XCTAssertTrue(syncApp.passing.isEmpty)
+        XCTAssertTrue(stoppedSync.responses.isEmpty)
+        XCTAssertTrue(stoppedSync.body.isEmpty)
+        XCTAssertEqual(stoppedSync.finishCount, 0)
+        XCTAssertTrue(stoppedSync.errors.isEmpty)
+
+        // 2. forget() cancels an in-flight sync task, fails it with .cancelled, and releases its RefreshWaiter immediately.
+        syncApp.front(true)
+        syncApp.front(false)
+        let scheduledForget = expectation(description: "second sync scheduled refresh")
+        clock.onSchedule = { delay in
+            if delay == 0 {
+                clock.onSchedule = nil
+                scheduledForget.fulfill()
+            }
+        }
+        let forgottenSync = syncRequest()
+        syncPages.webView(web, start: forgottenSync)
+        await fulfillment(of: [scheduledForget], timeout: 5)
+        XCTAssertEqual(syncApp.refreshing.count, 1)
+        XCTAssertEqual(syncPages.schemeTasks.count, 1)
+
+        syncPages.forget()
+        XCTAssertTrue(syncPages.schemeTasks.isEmpty)
+        XCTAssertEqual(forgottenSync.errors.count, 1)
+        XCTAssertEqual((forgottenSync.errors.first as? URLError)?.code, .cancelled)
+        XCTAssertTrue(forgottenSync.responses.isEmpty)
+        XCTAssertEqual(forgottenSync.finishCount, 0)
+
+        await Task.yield()
+        await drainMainQueue()
+        await drainMainQueue()
+
+        XCTAssertTrue(syncApp.refreshing.isEmpty, "forget() must release queued RefreshWaiter without waiting for a sync pass")
+        XCTAssertTrue(syncApp.passing.isEmpty)
+
+        // Flushing the paused sync schedule afterwards must not deliver any late replies to either task.
+        clock.flush()
+        await drainMainQueue()
+        await drainMainQueue()
+        XCTAssertTrue(stoppedSync.responses.isEmpty)
+        XCTAssertEqual(stoppedSync.finishCount, 0)
+        XCTAssertTrue(stoppedSync.errors.isEmpty)
+        XCTAssertTrue(forgottenSync.responses.isEmpty)
+        XCTAssertEqual(forgottenSync.finishCount, 0)
+        XCTAssertEqual(forgottenSync.errors.count, 1)
+    }
+
+    func testStopAbortsInFlightRedirectLoopAndTokenPreventsStaleCleanupOfReusedTask() async throws {
+        let gatedEngine = GatedEngine()
+        let gatedApp = AppHost(engine: gatedEngine, root: Route("mailbox"), store: { _ in AppHost.Store(database: "d", endpoint: "e") }, exchange: { _ in "0\n" }, reachability: ManualReachability())
+        gatedApp.start()
+        let gatedPages = LocalPages(app: gatedApp, server: server, bundled: nil, copies: folder.appending(path: "stop-redirect-copies"))
+        await gatedPages.learn()
+        let web = WKWebView()
+
+        // 1. Stopping during a 302 redirect hop aborts before keeping cookies or fetching the redirect target.
+        let enteredRedirect = expectation(description: "entered PATCH /orders")
+        let releaseRedirect = DispatchSemaphore(value: 0)
+        gatedEngine.arm(matching: { entry, input in entry == "request" && input.hasPrefix("PATCH /orders ") }, onEnter: { enteredRedirect.fulfill() }, release: releaseRedirect)
+
+        var patch = URLRequest(url: URL(string: "instant-record://app/orders")!)
+        patch.httpMethod = "POST"
+        patch.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        patch.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        patch.httpBody = Data("_method=patch".utf8)
+
+        let patchTask = SchemeTaskStub(patch)
+        gatedPages.webView(web, start: patchTask)
+        await fulfillment(of: [enteredRedirect], timeout: 5)
+
+        gatedPages.webView(web, stop: patchTask)
+        XCTAssertTrue(gatedPages.schemeTasks.isEmpty)
+        releaseRedirect.signal()
+        let engineDrained = expectation(description: "engine thread finished PATCH /orders")
+        gatedApp.afterwards { engineDrained.fulfill() }
+        await fulfillment(of: [engineDrained], timeout: 5)
+        await drainMainQueue()
+        await drainMainQueue()
+
+        XCTAssertFalse(gatedEngine.asked.contains { $0.hasPrefix("GET /orders/1 ") }, "stopped task must not follow redirect hop")
+        XCTAssertTrue(patchTask.responses.isEmpty)
+        XCTAssertEqual(patchTask.finishCount, 0)
+        XCTAssertTrue(patchTask.errors.isEmpty)
+
+        let echo = await gatedPages.answer(URLRequest(url: URL(string: "instant-record://app/cookies/echo")!))
+        XCTAssertEqual(echo.status, 200)
+        let lastEcho = try XCTUnwrap(gatedEngine.asked.last { $0.hasPrefix("GET /cookies/echo ") })
+        XCTAssertFalse(lastEcho.contains("acct=A"), lastEcho)
+
+        // 2. Reusing the same task ObjectIdentifier after stop: cancelled task's defer must not clear the newer task.
+        let enteredFirst = expectation(description: "first GET /secret entered engine")
+        let releaseFirst = DispatchSemaphore(value: 0)
+        gatedEngine.arm(matching: { entry, input in entry == "request" && input.hasPrefix("GET /secret ") }, onEnter: { enteredFirst.fulfill() }, release: releaseFirst)
+
+        let secondDone = expectation(description: "reused task completed on second start")
+        let reusedTask = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/secret")!)) { secondDone.fulfill() }
+        gatedPages.webView(web, start: reusedTask)
+        await fulfillment(of: [enteredFirst], timeout: 5)
+
+        gatedPages.webView(web, stop: reusedTask)
+        XCTAssertTrue(gatedPages.schemeTasks.isEmpty)
+
+        let enteredSecond = expectation(description: "second GET /secret entered engine")
+        let releaseSecond = DispatchSemaphore(value: 0)
+        gatedEngine.arm(matching: { entry, input in entry == "request" && input.hasPrefix("GET /secret ") }, onEnter: { enteredSecond.fulfill() }, release: releaseSecond)
+
+        gatedPages.webView(web, start: reusedTask)
+        releaseFirst.signal()
+        await fulfillment(of: [enteredSecond], timeout: 5)
+        await drainMainQueue()
+        await drainMainQueue()
+
+        XCTAssertEqual(gatedPages.schemeTasks.count, 1, "cancelled task defer must not remove newer task with matching ObjectIdentifier")
+        XCTAssertEqual(reusedTask.finishCount, 0)
+
+        releaseSecond.signal()
+        await fulfillment(of: [secondDone], timeout: 5)
+        await drainMainQueue()
+        XCTAssertEqual(reusedTask.finishCount, 1)
+        XCTAssertEqual(reusedTask.responses.count, 1)
+        XCTAssertTrue(reusedTask.errors.isEmpty)
+        XCTAssertTrue(gatedPages.schemeTasks.isEmpty)
+    }
+
+    func testDeinitCancelsInFlightSyncTaskAndReleasesRefreshWaiter() async throws {
+        let clock = PausedClock()
+        let syncApp = AppHost(
+            engine: PageEngine(),
+            root: Route("mailbox"),
+            store: { _ in AppHost.Store(database: "d", endpoint: "http://example.test") },
+            exchange: { _ in "200\n{}" },
+            clock: clock,
+            reachability: ManualReachability()
+        )
+        syncApp.start()
+        syncApp.settle()
+
+        var syncRequest = URLRequest(url: URL(string: "instant-record://app/instant_record_database/sync")!)
+        syncRequest.httpMethod = "POST"
+        syncRequest.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+
+        let syncTask = SchemeTaskStub(syncRequest)
+        let web = WKWebView()
+        weak var weakPages: LocalPages?
+        do {
+            let syncPages = LocalPages(app: syncApp, server: server, bundled: nil, copies: folder.appending(path: "deinit-sync-copies"))
+            weakPages = syncPages
+            syncPages.webView(web, start: syncTask)
+            await drainMainQueue()
+            await drainMainQueue()
+            XCTAssertEqual(syncApp.refreshing.count, 1, "in-flight sync task must queue a RefreshWaiter")
+            XCTAssertEqual(syncPages.schemeTasks.count, 1)
+        }
+
+        XCTAssertNil(weakPages, "LocalPages must deallocate without a retain cycle through in-flight sync tasks")
+        await Task.yield()
+        await drainMainQueue()
+        await drainMainQueue()
+
+        XCTAssertTrue(syncApp.refreshing.isEmpty, "LocalPages.deinit must cancel in-flight sync task and release RefreshWaiter without waiting for a sync pass")
+        XCTAssertTrue(syncApp.passing.isEmpty)
+        XCTAssertTrue(syncTask.responses.isEmpty)
+        XCTAssertEqual(syncTask.finishCount, 0)
+        XCTAssertTrue(syncTask.errors.isEmpty)
+    }
+
+    private final class MutableRequestSchemeTaskStub: NSObject, WKURLSchemeTask {
+        var request: URLRequest
+        private let onTerminal: (() -> Void)?
+        var responses: [URLResponse] = []
+        var body = Data()
+        var finishCount = 0
+        var errors: [Error] = []
+
+        init(_ request: URLRequest, onTerminal: (() -> Void)? = nil) {
+            self.request = request
+            self.onTerminal = onTerminal
+        }
+
+        func didReceive(_ response: URLResponse) { responses.append(response) }
+        func didReceive(_ data: Data) { body.append(data) }
+        func didFinish() {
+            finishCount += 1
+            onTerminal?()
+        }
+        func didFailWithError(_ error: Error) {
+            errors.append(error)
+            onTerminal?()
+        }
+    }
+
+    func testBundledFileRejectsEscapingSymlinksAndDirectoriesWhileServingRegularFiles() throws {
+        let fm = FileManager.default
+        let pagesDir = folder.appending(path: "Pages")
+        let assetsDir = pagesDir.appending(path: "assets")
+        let outsideDir = folder.appending(path: "outside-dir")
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try Data("outside-secret".utf8).write(to: outsideDir.appending(path: "leak.css"))
+        try Data("/*base*/".utf8).write(to: assetsDir.appending(path: "base.css"))
+        try Data().write(to: assetsDir.appending(path: "empty.css"))
+
+        // 1. Direct file symlink pointing outside bundled root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "escape.css").path,
+            withDestinationPath: folder.appending(path: "secret.css").path
+        )
+        // 2. Directory symlink pointing outside bundled root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "outside").path,
+            withDestinationPath: outsideDir.path
+        )
+        // 3. Un-fingerprinted fallback symlink pointing outside bundled root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "plain-escape.css").path,
+            withDestinationPath: folder.appending(path: "secret.css").path
+        )
+        // 4. Fingerprinted file symlink pointing outside bundled root when base.css exists inside root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "base-1a2b3c4d5e.css").path,
+            withDestinationPath: folder.appending(path: "secret.css").path
+        )
+        // 5. Dangling symlink inside bundled root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "dangling.css").path,
+            withDestinationPath: folder.appending(path: "does-not-exist.css").path
+        )
+        // 6. Regular symlink staying strictly inside bundled root.
+        try fm.createSymbolicLink(
+            atPath: assetsDir.appending(path: "alias.css").path,
+            withDestinationPath: "a.css"
+        )
+
+        let trailingSlashRoot = URL(fileURLWithPath: pagesDir.path + "/", isDirectory: true)
+        for root in [pagesDir, trailingSlashRoot] {
+            // Regular files and valid fingerprinted fallback inside temp-dir root still work.
+            let regular = try XCTUnwrap(pages.bundledFile("/assets/a.css", in: root))
+            XCTAssertEqual(String(decoding: regular.data, as: UTF8.self), "body{}")
+            let fingerprinted = try XCTUnwrap(pages.bundledFile("/assets/base-deadbeef01.css", in: root))
+            XCTAssertEqual(String(decoding: fingerprinted.data, as: UTF8.self), "/*base*/")
+            let internalAlias = try XCTUnwrap(pages.bundledFile("/assets/alias.css", in: root))
+            XCTAssertEqual(String(decoding: internalAlias.data, as: UTF8.self), "body{}")
+            let emptyFile = try XCTUnwrap(pages.bundledFile("/assets/empty.css", in: root))
+            XCTAssertTrue(emptyFile.data.isEmpty)
+
+            // Escaping symlinks (direct, directory, un-fingerprinted fallback, fingerprinted),
+            // dangling symlinks, and directories are all rejected.
+            XCTAssertNil(pages.bundledFile("/assets/escape.css", in: root))
+            XCTAssertNil(pages.bundledFile("/assets/outside/leak.css", in: root))
+            XCTAssertNil(pages.bundledFile("/assets/plain-escape-1a2b3c4d5e.css", in: root))
+            XCTAssertNil(pages.bundledFile("/assets/base-1a2b3c4d5e.css", in: root))
+            XCTAssertNil(pages.bundledFile("/assets/dangling.css", in: root))
+            XCTAssertNil(pages.bundledFile("/assets", in: root))
+        }
+    }
+
+    func testBundledFileRejectsFingerprintedDotfileFallbackBypass() throws {
+        let pagesDir = folder.appending(path: "Pages")
+        let assetsDir = pagesDir.appending(path: "assets")
+        try Data("SECRET=1".utf8).write(to: pagesDir.appending(path: ".env"))
+        try Data("ASSETS_SECRET=1".utf8).write(to: assetsDir.appending(path: ".env"))
+        try Data("ds-store".utf8).write(to: assetsDir.appending(path: ".DS_Store"))
+        try Data("/*hidden*/".utf8).write(to: pagesDir.appending(path: ".hidden.css"))
+        try Data("/*base*/".utf8).write(to: assetsDir.appending(path: "base.css"))
+        try Data("console.log(1)".utf8).write(to: pagesDir.appending(path: "app.js"))
+
+        XCTAssertNil(pages.bundledFile("/-12345678.env", in: pagesDir))
+        XCTAssertNil(pages.bundledFile("/assets/-12345678.env", in: pagesDir))
+        XCTAssertNil(pages.bundledFile("/assets/-12345678.DS_Store", in: pagesDir))
+        XCTAssertNil(pages.bundledFile("/.hidden-12345678.css", in: pagesDir))
+
+        let base = try XCTUnwrap(pages.bundledFile("/assets/base-1a2b3c4d5e.css", in: pagesDir))
+        XCTAssertEqual(String(decoding: base.data, as: UTF8.self), "/*base*/")
+        let appJS = try XCTUnwrap(pages.bundledFile("/app-1a2b3c4d5e.js", in: pagesDir))
+        XCTAssertEqual(String(decoding: appJS.data, as: UTF8.self), "console.log(1)")
+    }
+
+    func testLendRevokesLeaseTokenWhenTaskMissingFromRunningOrResponseInvalid() async throws {
+        let dbFile = folder.appending(path: "lend-revoke.sqlite3")
+        try Data("db".utf8).write(to: dbFile)
+        let thread = EngineThread()
+        let enginePages = CountingEnginePages()
+        let lender = DatabaseLender(run: thread.run, path: { dbFile.path }, open: { _ in enginePages }, idle: 5, most: 10)
+        defer {
+            lender.close()
+            thread.stop()
+            thread.wait()
+        }
+
+        let releaseFolder = folder.appending(path: "lend-revoke-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        let borrowPages = LocalPages(app: nil, server: server, bundled: nil, copies: folder.appending(path: "lend-revoke-copies"))
+        borrowPages.lender = lender
+        borrowPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: [], files: [:])), shares: true)
+
+        let web = WKWebView()
+        func makeBridgeRequest(_ path: String) -> URLRequest {
+            var request = URLRequest(url: URL(string: "instant-record://app/instant_record_database/\(path)")!)
+            request.httpMethod = "POST"
+            request.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+            return request
+        }
+
+        // Open once to learn the active database id.
+        let openedDone = expectation(description: "open database")
+        let openTask = MutableRequestSchemeTaskStub(makeBridgeRequest("open")) { openedDone.fulfill() }
+        borrowPages.webView(web, start: openTask)
+        await fulfillment(of: [openedDone], timeout: 5)
+        let databaseID = try XCTUnwrap(((try? JSONSerialization.jsonObject(with: openTask.body)) as? [String: Any])?["database"] as? String)
+
+        // 1. borrower.there stays true, but task is already absent from running when reply executes.
+        let missingTaskLeaseBegun = DispatchSemaphore(value: 0)
+        let missingTaskRolledBack = expectation(description: "lease revoked when task missing from running")
+        enginePages.onBegin { missingTaskLeaseBegun.signal() }
+        enginePages.onRollback { missingTaskRolledBack.fulfill() }
+
+        let missingTask = MutableRequestSchemeTaskStub(makeBridgeRequest("lease?database=\(databaseID)"))
+        borrowPages.webView(web, start: missingTask)
+        XCTAssertEqual(missingTaskLeaseBegun.wait(timeout: .now() + 5), .success)
+
+        // While the lease reply is still queued on main, remove `missingTask` from `running`
+        // via a non-own proxy request on the same task identity without touching the borrower.
+        var foreignProxy = URLRequest(url: URL(string: "instant-record://app/instant_record/sync")!)
+        foreignProxy.httpMethod = "POST"
+        missingTask.request = foreignProxy
+        borrowPages.webView(web, start: missingTask)
+
+        await fulfillment(of: [missingTaskRolledBack], timeout: 1.5)
+        await drainMainQueue()
+        XCTAssertEqual(enginePages.beginCount, 1)
+        XCTAssertEqual(enginePages.rollbackCount, 1)
+        XCTAssertTrue(missingTask.responses.isEmpty)
+
+        // 2. borrower.there is true and task is in running, but task.request.url is nil
+        //    so HTTPURLResponse cannot be constructed.
+        let nilURLLeaseBegun = DispatchSemaphore(value: 0)
+        let nilURLRolledBack = expectation(description: "lease revoked when HTTPURLResponse cannot be built")
+        enginePages.onBegin { nilURLLeaseBegun.signal() }
+        enginePages.onRollback { nilURLRolledBack.fulfill() }
+
+        let nilURLTask = MutableRequestSchemeTaskStub(makeBridgeRequest("lease?database=\(databaseID)"))
+        borrowPages.webView(web, start: nilURLTask)
+        XCTAssertEqual(nilURLLeaseBegun.wait(timeout: .now() + 5), .success)
+        nilURLTask.request.url = nil
+
+        await fulfillment(of: [nilURLRolledBack], timeout: 1.5)
+        await drainMainQueue()
+        XCTAssertEqual(enginePages.beginCount, 2)
+        XCTAssertEqual(enginePages.rollbackCount, 2)
+        XCTAssertTrue(nilURLTask.responses.isEmpty)
+
+        // 3. A legitimately delivered lease must NOT be revoked on delivery.
+        enginePages.onBegin(nil)
+        enginePages.onRollback(nil)
+        let deliveredDone = expectation(description: "valid lease delivered")
+        let validLeaseTask = MutableRequestSchemeTaskStub(makeBridgeRequest("lease?database=\(databaseID)")) { deliveredDone.fulfill() }
+        borrowPages.webView(web, start: validLeaseTask)
+        await fulfillment(of: [deliveredDone], timeout: 5)
+        let leaseJSON = try XCTUnwrap((try? JSONSerialization.jsonObject(with: validLeaseTask.body)) as? [String: Any])
+        let token = try XCTUnwrap(leaseJSON["token"] as? String)
+        XCTAssertEqual(enginePages.rollbackCount, 2, "delivered lease must remain active until ended")
+
+        let endedDone = expectation(description: "valid lease ended")
+        let endTask = MutableRequestSchemeTaskStub(makeBridgeRequest("end?token=\(token)")) { endedDone.fulfill() }
+        borrowPages.webView(web, start: endTask)
+        await fulfillment(of: [endedDone], timeout: 5)
+        XCTAssertEqual((endTask.responses.first as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(enginePages.rollbackCount, 3)
     }
 }

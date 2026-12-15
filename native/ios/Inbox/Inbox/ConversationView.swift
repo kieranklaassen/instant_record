@@ -11,6 +11,7 @@ struct ConversationView: View {
     let props: ConversationViewProps
     let actions: TypedActions<ConversationViewAction>
     @Environment(\.theme) private var theme
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         ScrollView {
@@ -40,8 +41,14 @@ struct ConversationView: View {
 
     private func bubble(_ message: ConversationViewProps.Message) -> some View {
         let mine = message.mine
+        // Who, their address and when do not fit on one line at the
+        // accessibility sizes, and side by side each was broken into
+        // syllables: there they go one under another.
+        let heading = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: mine ? .trailing : .leading, spacing: 2))
+            : AnyLayout(HStackLayout(spacing: 6))
         return VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
-            HStack(spacing: 6) {
+            heading {
                 Text(message.author).font(.footnote.weight(.semibold)).foregroundStyle(theme.ink)
                 if !message.address.isEmpty { Text(message.address).font(.footnote).foregroundStyle(theme.muted) }
                 Text(message.date, format: .dateTime.month(.abbreviated).day().hour().minute()).font(.footnote).foregroundStyle(theme.muted)
