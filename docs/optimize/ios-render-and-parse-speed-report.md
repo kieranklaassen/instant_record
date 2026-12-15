@@ -2,11 +2,11 @@
 
 Date: 2026-12-15.
 Initial optimization: `1fcbda74` (merged into `main` at `7abfb0f6`; original baseline comparison measured against `a395badd` prior to `e77a7027`).
-Follow-up array-capacity fix and refresh: branch `fix/ios-nodeparser-array-capacity-v2`, from `main` at `7abfb0f6`.
+Follow-up array-capacity fix and refresh: `a17f7fde` (merged into `main` at `ec0819f2`, from `main` at `7abfb0f6`).
 
-## Follow-up verification (`7abfb0f6` vs `fix/ios-nodeparser-array-capacity-v2`)
+## Follow-up verification (`7abfb0f6` vs `a17f7fde`)
 
-Measured via `IR_MEASURE=1 swift test --skip-build --filter ListSpeedTests` in `native/ios/InstantRecordNative` (25 turns, 20 warm turns per run, `CLOCK_THREAD_CPUTIME_ID`), 3 baseline runs on `7abfb0f6` vs 3 post-change runs on `fix/ios-nodeparser-array-capacity-v2` (each built with `swift build --build-tests` using matching flags).
+Measured via `IR_MEASURE=1 swift test --skip-build --filter ListSpeedTests` in `native/ios/InstantRecordNative` (25 turns, 20 warm turns per run, `CLOCK_THREAD_CPUTIME_ID`), 3 baseline runs on `7abfb0f6` vs 3 post-change runs on `a17f7fde` (each built with `swift build --build-tests` using matching flags).
 
 | Metric | `7abfb0f6` baseline (3 runs) | Baseline spread | Final (3 runs) | Final spread | Median delta | Notes |
 |---|---|---|---|---|---|---|
@@ -33,9 +33,9 @@ All three `read` benchmarks match or slightly improve on `7abfb0f6` (`read`: `0.
 
 ## Evidence quality
 
-- Confirmed by direct 3-vs-3 measurement on `7abfb0f6` vs `fix/ios-nodeparser-array-capacity-v2` (all 6 runs completed cleanly in 46.7–51.5 s each).
+- Confirmed by direct 3-vs-3 measurement on `7abfb0f6` vs `a17f7fde` (all 6 runs completed cleanly in 46.7–51.5 s each).
 - No holdout workload was configured, so selection and confirmation share `ListSpeedTests`.
-- Correctness verified on `fix/ios-nodeparser-array-capacity-v2`:
+- Correctness verified on `a17f7fde`:
   - `swift build -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors` (pass, 0 warnings)
   - `swift test -Xswiftc -strict-concurrency=complete` (1,072 tests, 0 failures, 11 skipped; `InstantRecordNative` and `NodeTests.swift` compiled with 0 warnings, while pre-existing Swift 6 concurrency warnings remain in untouched `ReleasesTests.swift` and `ReleaseStagesTests.swift`)
   - `xcodebuild build -scheme InstantRecordNative -destination 'generic/platform=iOS Simulator' OTHER_SWIFT_FLAGS='-strict-concurrency=complete -warnings-as-errors'` (`BUILD SUCCEEDED`)
@@ -50,7 +50,7 @@ All three `read` benchmarks match or slightly improve on `7abfb0f6` (`read`: `0.
    - Replaced `bytesEqual` with `memcmp(a, b, count) == 0`, added `"inbox"`, `"member"`, `"thread"`, `"letter"`, and `"archive"` to `internToken`, and unrolled 1-, 2-, and 3-entry `parseStringDict` without the `insertIfAbsent` closure while preserving first-wins duplicate-key semantics.
    - Added a zero-hash 3-entry fast path to `Node.sameDict` covering 3-key `row.params` and 3-prop text nodes during `Node.==` and row equality checks.
 
-2. **Bounded `NodeParser.parseNodeArray()` allocation (`fix/ios-nodeparser-array-capacity-v2` — `NodeParserValues.swift`, `NodeParser.swift`, `NodeTests.swift`).**
+2. **Bounded `NodeParser.parseNodeArray()` allocation (`a17f7fde` — `NodeParserValues.swift`, `NodeParser.swift`, `NodeTests.swift`).**
    - `1fcbda74` preallocated `min(512, max(4, (count - index) >> 8))` (`Node` stride 96 bytes; up to 512 requested slots, rounded by Swift's allocator to 682 slots / ~65 KB) on every `"list"`, `"section"`, and depth-1 `"stack"` using remaining bytes across the entire document. That caused sectioned `list` wrappers (`[section, section]`) and small leading `section`s before large sibling sections to allocate and retain large `[Node]` buffers for 1–3 elements.
    - Replaced the `parentKind` / remaining-byte heuristic with a single-child fast path (returning `[first]` with capacity 1 for single-element arrays such as `screen`, `navigation`, and 1-row sections) and `reserveCapacity(4)` with standard Swift geometric growth for 2+ elements, removing the unused `parentKind` parameter and per-array kind comparisons.
    - Retained capacity is now bounded proportionally to element count for every container shape (capacity `0` for empty arrays, `1` for 1-child arrays, `4` for 2–4 child arrays including sectioned lists and small sections, and `<= 512` for 250-row flat containers) with no regression on `read`, `inbox read`, and `styled read`.

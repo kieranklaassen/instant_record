@@ -150,6 +150,7 @@ public final class HybridSite {
     }
 
     func notifyDatabaseReplaced() {
+        Code.clearCache()
         tabs.forEach { $0.tab?.databaseReplaced() }
     }
 
@@ -168,6 +169,7 @@ public final class HybridSite {
     }
 
     func accountChanged() {
+        Code.clearCache()
         accountGeneration &+= 1
         local?.forget()
         // Records of a release's own are the account's it was taken for.

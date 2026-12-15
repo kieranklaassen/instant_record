@@ -95,19 +95,43 @@ struct Model: View {
         }
     }
 
-    static func load(from url: URL, session: URLSession = .shared) async throws -> SCNScene {
+    private struct SceneTransfer: @unchecked Sendable {
+        let scene: SCNScene
+    }
+
+    nonisolated static func load(
+        from url: URL,
+        session: URLSession = .shared,
+        parse: @escaping @Sendable (URL) throws -> SCNScene = { try SCNScene(url: $0) }
+    ) async throws -> sending SCNScene {
+        try Task.checkCancellation()
         let (file, response) = try await session.download(from: url)
-        var cleanup = file
-        defer { try? FileManager.default.removeItem(at: cleanup) }
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
+        do {
+            try Task.checkCancellation()
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
         }
-        let named = file.deletingLastPathComponent()
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension("usdz")
-        try FileManager.default.moveItem(at: file, to: named)
-        cleanup = named
-        return try SCNScene(url: named)
+        let work = Task.detached(priority: Task.currentPriority) { () throws -> SceneTransfer in
+            var cleanup = file
+            defer { try? FileManager.default.removeItem(at: cleanup) }
+            try Task.checkCancellation()
+            let named = file.deletingLastPathComponent()
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension("usdz")
+            try FileManager.default.moveItem(at: file, to: named)
+            cleanup = named
+            try Task.checkCancellation()
+            return SceneTransfer(scene: try parse(named))
+        }
+        return try await withTaskCancellationHandler {
+            try await work.value.scene
+        } onCancel: {
+            work.cancel()
+        }
     }
 }
 

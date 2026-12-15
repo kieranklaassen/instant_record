@@ -93,55 +93,60 @@ enum Picture {
 
 struct Code: View {
     @MainActor
-    private struct ImageCache {
+    private final class ImageCache {
+        private final class Entry {
+            let image: CGImage
+            init(_ image: CGImage) { self.image = image }
+        }
+
         let limit: Int
         let maxUTF8Bytes: Int
-        private var images: [String: CGImage] = [:]
-        private var order: [String] = []
+        private let storage: NSCache<NSString, Entry>
 
-        init(limit: Int, maxUTF8Bytes: Int) {
+        init(limit: Int, costLimit: Int, maxUTF8Bytes: Int) {
             self.limit = limit
             self.maxUTF8Bytes = maxUTF8Bytes
+            let cache = NSCache<NSString, Entry>()
+            cache.countLimit = max(0, limit)
+            cache.totalCostLimit = max(0, costLimit)
+            self.storage = cache
         }
 
-        mutating func get(_ key: String) -> CGImage? {
-            guard key.utf8.count <= maxUTF8Bytes, let image = images[key] else { return nil }
-            touch(key)
-            return image
+        func get(_ key: String) -> CGImage? {
+            guard limit > 0, key.utf8.count <= maxUTF8Bytes else { return nil }
+            return storage.object(forKey: key as NSString)?.image
         }
 
-        mutating func insert(_ image: CGImage, for key: String) {
+        func insert(_ image: CGImage, for key: String) {
             guard limit > 0, key.utf8.count <= maxUTF8Bytes else { return }
-            if images[key] != nil {
-                touch(key)
-                images[key] = image
-                return
-            }
-            while order.count >= limit {
-                let evicted = order.removeFirst()
-                images.removeValue(forKey: evicted)
-            }
-            images[key] = image
-            order.append(key)
+            let cost = max(1, image.bytesPerRow * image.height)
+            storage.setObject(Entry(image), forKey: key as NSString, cost: cost)
         }
 
-        private mutating func touch(_ key: String) {
-            if order.last != key, let index = order.firstIndex(of: key) {
-                order.remove(at: index)
-                order.append(key)
-            }
+        func clear() {
+            storage.removeAllObjects()
         }
     }
 
     static let cacheLimit = 32
+    static let cacheCostLimit = 4 * 1024 * 1024
     static let maxCachedTextBytes = 1024
 
     @MainActor private static let context = CIContext()
-    @MainActor private static var cache = ImageCache(limit: cacheLimit, maxUTF8Bytes: maxCachedTextBytes)
+    @MainActor private static let cache = ImageCache(
+        limit: cacheLimit,
+        costLimit: cacheCostLimit,
+        maxUTF8Bytes: maxCachedTextBytes
+    )
 
     let text: String
     var body: some View {
         if let image = Self.image(text) { Image(decorative: image, scale: 1).interpolation(.none).resizable().scaledToFit() }
+    }
+
+    @MainActor
+    static func clearCache() {
+        cache.clear()
     }
 
     @MainActor

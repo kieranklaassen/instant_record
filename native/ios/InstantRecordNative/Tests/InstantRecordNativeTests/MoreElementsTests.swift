@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import SceneKit
 import SwiftUI
 import XCTest
 @testable import InstantRecordNative
@@ -86,6 +87,9 @@ final class MoreElementsTests: XCTestCase {
 
     @MainActor
     func testCodeImageCachesRepeatedInputsSeparatesDistinctAndBoundsEviction() throws {
+        Code.clearCache()
+        defer { Code.clearCache() }
+
         XCTAssertNil(Code.image(""))
 
         let first = try XCTUnwrap(Code.image("qr-cache-hit-alpha"))
@@ -94,7 +98,9 @@ final class MoreElementsTests: XCTestCase {
         XCTAssertTrue(first === repeated, "Repeated Code.image calls must return the cached CGImage instance")
         XCTAssertFalse(first === distinct, "Distinct QR inputs must return distinct CGImage instances")
 
-        // Fill all cache slots deterministically so cache contents are known regardless of test order.
+        // Fill all cache slots then insert additional entries beyond cacheLimit.
+        // NSCache eviction order is implementation-defined, so assert bounded eviction
+        // rather than exact single-slot LRU ordering.
         let limit = Code.cacheLimit
         var filled: [CGImage] = []
         filled.reserveCapacity(limit)
@@ -102,24 +108,363 @@ final class MoreElementsTests: XCTestCase {
             filled.append(try XCTUnwrap(Code.image("qr-evict-\(index)")))
         }
 
-        // Touch entry 0 so it becomes most-recently-used; entry 1 is now the least-recently-used entry.
-        XCTAssertTrue(try XCTUnwrap(Code.image("qr-evict-0")) === filled[0], "Entry 0 must still be cached before overflow")
+        for index in 0..<limit {
+            let overflow = try XCTUnwrap(Code.image("qr-evict-overflow-\(index)"))
+            XCTAssertTrue(try XCTUnwrap(Code.image("qr-evict-overflow-\(index)")) === overflow)
+        }
 
-        // Adding one more entry evicts the LRU entry (entry 1) while preserving entry 0.
-        let overflow = try XCTUnwrap(Code.image("qr-evict-overflow"))
-        XCTAssertTrue(try XCTUnwrap(Code.image("qr-evict-overflow")) === overflow)
-        XCTAssertTrue(try XCTUnwrap(Code.image("qr-evict-0")) === filled[0], "Recently-used entry 0 must survive LRU eviction")
-        let reloaded1 = try XCTUnwrap(Code.image("qr-evict-1"))
-        XCTAssertFalse(reloaded1 === filled[1], "Least-recently-used entry 1 must have been evicted at cacheLimit")
+        let survivingCount = try (0..<limit).reduce(into: 0) { count, index in
+            let current = try XCTUnwrap(Code.image("qr-evict-\(index)"))
+            if current === filled[index] {
+                count += 1
+            }
+        }
+        XCTAssertLessThan(survivingCount, limit, "Inserting beyond cacheLimit must evict earlier cached entries")
 
-        // Reloading entry 1 re-cached it and evicted entry 2, leaving entry 3 as the LRU entry.
-        // Oversized inputs render without being cached and without evicting existing cache entries.
+        // Oversized inputs render without being cached and without disturbing a freshly cached entry.
+        let probeKey = "qr-oversized-probe"
+        let probe = try XCTUnwrap(Code.image(probeKey))
         let largeInput = String(repeating: "A", count: Code.maxCachedTextBytes + 64)
         let largeFirst = try XCTUnwrap(Code.image(largeInput))
         let largeSecond = try XCTUnwrap(Code.image(largeInput))
         XCTAssertGreaterThan(largeFirst.width, 0)
         XCTAssertFalse(largeFirst === largeSecond, "Inputs exceeding maxCachedTextBytes must not be cached")
-        XCTAssertTrue(try XCTUnwrap(Code.image("qr-evict-3")) === filled[3], "Uncached oversized inputs must not evict cached entries")
+        XCTAssertTrue(try XCTUnwrap(Code.image(probeKey)) === probe, "Uncached oversized inputs must not evict cached entries")
+    }
+
+    @MainActor
+    func testCodeClearCacheEvictsCachedImagesAndPreservesUTF8SizeGuard() throws {
+        Code.clearCache()
+        defer { Code.clearCache() }
+
+        XCTAssertNil(Code.image(""))
+
+        let token = "https://example.invalid/invite/qr-secret-token"
+        let first = try XCTUnwrap(Code.image(token))
+        XCTAssertTrue(try XCTUnwrap(Code.image(token)) === first, "Repeated payload must hit the QR cache")
+
+        // Exact UTF-8 byte boundary is cached; multi-byte UTF-8 exceeding maxCachedTextBytes is not.
+        let atLimit = String(repeating: "a", count: Code.maxCachedTextBytes)
+        let atLimitFirst = try XCTUnwrap(Code.image(atLimit))
+        XCTAssertTrue(try XCTUnwrap(Code.image(atLimit)) === atLimitFirst, "Payload at exact maxCachedTextBytes must be cached")
+
+        let overLimit = String(repeating: "é", count: (Code.maxCachedTextBytes / 2) + 1)
+        XCTAssertGreaterThan(overLimit.utf8.count, Code.maxCachedTextBytes)
+        let overFirst = try XCTUnwrap(Code.image(overLimit))
+        let overSecond = try XCTUnwrap(Code.image(overLimit))
+        XCTAssertFalse(overFirst === overSecond, "Payload exceeding maxCachedTextBytes UTF-8 bytes must not be cached")
+        XCTAssertTrue(try XCTUnwrap(Code.image(atLimit)) === atLimitFirst, "Uncached oversized payload must not evict cached entries")
+
+        Code.clearCache()
+
+        let regenerated = try XCTUnwrap(Code.image(token))
+        XCTAssertFalse(regenerated === first, "Code.clearCache() must evict cached QR images")
+        XCTAssertTrue(try XCTUnwrap(Code.image(token)) === regenerated, "Code.image must cache again after clearCache()")
+
+        let atLimitRegenerated = try XCTUnwrap(Code.image(atLimit))
+        XCTAssertFalse(atLimitRegenerated === atLimitFirst, "Code.clearCache() must evict all cached QR entries")
+    }
+
+    @MainActor
+    func testAccountAndDatabaseTransitionsClearCodeCache() throws {
+        Code.clearCache()
+        defer { Code.clearCache() }
+
+        func seedQR(_ label: String) throws -> (payload: String, image: CGImage) {
+            let payload = "https://example.invalid/qr/\(label)/\(UUID().uuidString)"
+            let image = try XCTUnwrap(Code.image(payload))
+            XCTAssertTrue(try XCTUnwrap(Code.image(payload)) === image)
+            return (payload, image)
+        }
+
+        // 1. AppHost.askerChanged() clears cached QR images.
+        let host = makeHost()
+        let beforeAsker = try seedQR("asker")
+        host.askerChanged()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeAsker.payload)) === beforeAsker.image,
+            "AppHost.askerChanged() must clear Code cache"
+        )
+
+        // 2. AppHost.start() clears when opening or switching to a different store,
+        //    and preserves cache when re-starting on the already-open store.
+        var activeDB = "account-a.sqlite"
+        let startHost = AppHost(
+            engine: FakeEngine(),
+            root: Route("home"),
+            views: Screens(),
+            store: { _ in AppHost.Store(database: activeDB, endpoint: "https://example.invalid") },
+            syncs: false,
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        let beforeFirstStart = try seedQR("start-open")
+        startHost.start()
+        startHost.settle()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeFirstStart.payload)) === beforeFirstStart.image,
+            "AppHost.start() opening a store must clear Code cache"
+        )
+
+        let beforeSameStart = try seedQR("start-same")
+        startHost.start()
+        startHost.settle()
+        XCTAssertTrue(
+            try XCTUnwrap(Code.image(beforeSameStart.payload)) === beforeSameStart.image,
+            "AppHost.start() on the already-open store must not spuriously evict Code cache"
+        )
+
+        activeDB = "account-b.sqlite"
+        let beforeSwitchedStart = try seedQR("start-switch")
+        startHost.start()
+        startHost.settle()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeSwitchedStart.payload)) === beforeSwitchedStart.image,
+            "AppHost.start() switching to a different store must clear Code cache"
+        )
+
+        // 3. AppHost.replace(with:) switching to another database clears Code cache,
+        //    while staying on the same database/store preserves it.
+        let switchHost = AppHost(
+            engine: FakeEngine(),
+            root: Route("account_a"),
+            views: Screens(),
+            store: { route in
+                let db = route.screen == "account_b" ? "switch-b.sqlite" : "switch-a.sqlite"
+                return AppHost.Store(database: db, endpoint: "https://example.invalid")
+            },
+            syncs: false,
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        switchHost.start()
+        switchHost.settle()
+
+        let beforeReplaceAnother = try seedQR("replace-another")
+        switchHost.replace(with: Route("account_b"))
+        switchHost.settle()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeReplaceAnother.payload)) === beforeReplaceAnother.image,
+            "AppHost.replace(with:) switching to another database must clear Code cache"
+        )
+
+        let beforeReplaceSame = try seedQR("replace-same")
+        switchHost.replace(with: Route("account_b", ["tab": "2"]))
+        switchHost.settle()
+        XCTAssertTrue(
+            try XCTUnwrap(Code.image(beforeReplaceSame.payload)) === beforeReplaceSame.image,
+            "AppHost.replace(with:) within the same store must not spuriously evict Code cache"
+        )
+
+        // 4. HybridSite.accountChanged() clears Code cache.
+        let site = HybridSite(server: URL(string: "https://example.invalid")!, data: .nonPersistent(), outside: { _ in })
+        let beforeAccountChanged = try seedQR("hybrid-account")
+        site.accountChanged()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeAccountChanged.payload)) === beforeAccountChanged.image,
+            "HybridSite.accountChanged() must clear Code cache"
+        )
+
+        // 5. HybridSite.notifyDatabaseReplaced() clears Code cache.
+        let beforeDBReplaced = try seedQR("hybrid-db-replaced")
+        site.notifyDatabaseReplaced()
+        XCTAssertFalse(
+            try XCTUnwrap(Code.image(beforeDBReplaced.payload)) === beforeDBReplaced.image,
+            "HybridSite.notifyDatabaseReplaced() must clear Code cache"
+        )
+    }
+
+    // MARK: - Model.load
+
+    @MainActor
+    func testModelLoadRunsOffMainThreadHandlesErrorsAndCleansUpTempFiles() async throws {
+        struct ParseFailure: Error {}
+
+        let host = "more-model-test-\(UUID().uuidString.lowercased()).invalid"
+        defer { MoreModelStubURLProtocol.unregister(host: host) }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MoreModelStubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let requestCount = LockedBox(0)
+        let hangingStarted = AsyncGate<Void>()
+        let hangingStopped = AsyncGate<Void>()
+
+        MoreModelStubURLProtocol.register(host: host) { request, protocolClient in
+            requestCount.set(requestCount.get() + 1)
+            switch request.url?.path {
+            case "/ok.usdz":
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                protocolClient.finish(response: response, data: Data("fake-usdz".utf8))
+            case "/not-found.usdz":
+                let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                protocolClient.finish(response: response, data: Data("Not Found".utf8))
+            case "/server-error.usdz":
+                let response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!
+                protocolClient.finish(response: response, data: Data("Server Error".utf8))
+            case "/non-http.usdz":
+                let response = URLResponse(url: request.url!, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)
+                protocolClient.finish(response: response, data: Data("nope".utf8))
+            case "/hanging.usdz":
+                protocolClient.onStop {
+                    hangingStopped.resume(returning: ())
+                }
+                hangingStarted.resume(returning: ())
+            default:
+                let response = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: "HTTP/1.1", headerFields: nil)!
+                protocolClient.finish(response: response, data: Data())
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+        func snapshotUSDZFiles() -> Set<String> {
+            Set(
+                (try? FileManager.default.contentsOfDirectory(atPath: tempDir.path))?
+                    .filter { $0.hasSuffix(".usdz") } ?? []
+            )
+        }
+        let usdzFilesBefore = snapshotUSDZFiles()
+
+        // 1. Successful load executes move + parse off the main thread and deletes temp .usdz file afterward.
+        let parseOnMain = LockedBox<Bool?>(nil)
+        let parsedURL = LockedBox<URL?>(nil)
+        let parsedFileExisted = LockedBox(false)
+        let okURL = URL(string: "https://\(host)/ok.usdz")!
+
+        let scene = try await Model.load(from: okURL, session: session) { url in
+            parseOnMain.set(Self.isMainThreadNow())
+            parsedURL.set(url)
+            parsedFileExisted.set(FileManager.default.fileExists(atPath: url.path))
+            let built = SCNScene()
+            let node = SCNNode()
+            node.name = "loaded-off-main"
+            built.rootNode.addChildNode(node)
+            return built
+        }
+        XCTAssertTrue(Self.isMainThreadNow(), "Caller resumes on @MainActor")
+        XCTAssertEqual(parseOnMain.get(), false, "Model.load must execute file move and USDZ parsing off the main thread")
+        XCTAssertTrue(parsedFileExisted.get(), "Moved .usdz temp file must exist during parse")
+        let movedURL = try XCTUnwrap(parsedURL.get())
+        XCTAssertEqual(movedURL.pathExtension, "usdz")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: movedURL.path), "Model.load must remove temp .usdz file after success")
+        XCTAssertNotNil(scene.rootNode.childNode(withName: "loaded-off-main", recursively: true))
+
+        // 2. Parse failure cleans up the moved .usdz temp file (custom parser and real SCNScene on corrupt bytes).
+        let failedURL = LockedBox<URL?>(nil)
+        do {
+            _ = try await Model.load(from: okURL, session: session) { url in
+                failedURL.set(url)
+                XCTAssertFalse(Self.isMainThreadNow())
+                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+                throw ParseFailure()
+            }
+            XCTFail("Expected ParseFailure")
+        } catch is ParseFailure {
+            let url = try XCTUnwrap(failedURL.get())
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "Model.load must remove temp .usdz file when parsing throws")
+        }
+
+        // 3. Non-2xx and non-HTTP responses reject with URLError.badServerResponse without invoking parse.
+        let rejectedParseCalls = LockedBox(0)
+        for path in ["/not-found.usdz", "/server-error.usdz", "/non-http.usdz"] {
+            let url = URL(string: "https://\(host)\(path)")!
+            do {
+                _ = try await Model.load(from: url, session: session) { _ in
+                    rejectedParseCalls.set(rejectedParseCalls.get() + 1)
+                    return SCNScene()
+                }
+                XCTFail("Expected URLError.badServerResponse for \(path)")
+            } catch let error as URLError {
+                XCTAssertEqual(error.code, .badServerResponse, "Wrong URLError code for \(path)")
+            }
+        }
+        XCTAssertEqual(rejectedParseCalls.get(), 0, "Non-2xx/non-HTTP responses must not invoke USDZ parser")
+
+        // 4. Pre-cancelled task throws CancellationError before touching network or parser.
+        let requestsBeforeCancel = requestCount.get()
+        let cancelledParseCalls = LockedBox(0)
+        let preCancelGate = AsyncGate<Void>()
+        let preCancelled = Task { () throws -> Void in
+            try? await preCancelGate.wait()
+            _ = try await Model.load(from: okURL, session: session) { _ in
+                cancelledParseCalls.set(cancelledParseCalls.get() + 1)
+                return SCNScene()
+            }
+        }
+        await preCancelGate.waitUntilStarted()
+        preCancelled.cancel()
+        await preCancelGate.waitUntilCancelled()
+        preCancelGate.resume(returning: ())
+        do {
+            try await preCancelled.value
+            XCTFail("Expected CancellationError for pre-cancelled Model.load")
+        } catch is CancellationError {
+            // Expected before download starts.
+        }
+        XCTAssertEqual(requestCount.get(), requestsBeforeCancel, "Pre-cancelled Model.load must not start a network download")
+        XCTAssertEqual(cancelledParseCalls.get(), 0, "Cancelled Model.load must not parse USDZ")
+
+        // 5. Cancelling an in-flight download aborts without invoking parse and cleans up temp files.
+        let hangingURL = URL(string: "https://\(host)/hanging.usdz")!
+        let inFlightTask = Task { () throws -> Void in
+            _ = try await Model.load(from: hangingURL, session: session) { _ in
+                cancelledParseCalls.set(cancelledParseCalls.get() + 1)
+                return SCNScene()
+            }
+        }
+        try await hangingStarted.wait()
+        inFlightTask.cancel()
+        try await hangingStopped.wait()
+        do {
+            try await inFlightTask.value
+            XCTFail("Expected cancellation error for in-flight Model.load")
+        } catch is CancellationError {
+            // Expected.
+        } catch let error as URLError where error.code == .cancelled {
+            // Expected.
+        }
+        XCTAssertEqual(cancelledParseCalls.get(), 0, "Cancelled in-flight Model.load must not parse USDZ")
+
+        // 6. Cancellation arriving just as download completes skips parsing and removes downloaded temp file.
+        let raceHost = "more-model-race-\(UUID().uuidString.lowercased()).invalid"
+        defer { MoreModelStubURLProtocol.unregister(host: raceHost) }
+        let raceTaskBox = LockedBox<Task<Void, Error>?>(nil)
+        let raceReady = AsyncGate<Void>()
+        let raceParseCalls = LockedBox(0)
+        MoreModelStubURLProtocol.register(host: raceHost) { request, protocolClient in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            Task {
+                try? await raceReady.wait()
+                raceTaskBox.get()?.cancel()
+                protocolClient.finish(response: response, data: Data("race-usdz".utf8))
+            }
+        }
+        let raceURL = URL(string: "https://\(raceHost)/race.usdz")!
+        let raceTask = Task { () throws -> Void in
+            _ = try await Model.load(from: raceURL, session: session) { _ in
+                raceParseCalls.set(raceParseCalls.get() + 1)
+                return SCNScene()
+            }
+        }
+        raceTaskBox.set(raceTask)
+        raceReady.resume(returning: ())
+        do {
+            try await raceTask.value
+            XCTFail("Expected cancellation error when cancelled at download completion")
+        } catch is CancellationError {
+            // Expected from post-download Task.checkCancellation().
+        } catch let error as URLError where error.code == .cancelled {
+            // Expected when URLSession observes cancellation first.
+        }
+        XCTAssertEqual(raceParseCalls.get(), 0, "Post-download cancelled Model.load must not parse USDZ")
+
+        XCTAssertEqual(
+            snapshotUSDZFiles().subtracting(usdzFilesBefore),
+            [],
+            "Model.load must not leak temporary .usdz files across success, error, or cancellation"
+        )
     }
 
     // MARK: - Signature
@@ -2960,5 +3305,112 @@ final class MoreElementsTests: XCTestCase {
             entries.append(entry)
             return { entry.cancel() }
         }
+    }
+}
+
+private final class MoreModelStubResponder: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var proto: MoreModelStubURLProtocol?
+    private var stopHandler: (@Sendable () -> Void)?
+    private var stopped = false
+
+    init(_ proto: MoreModelStubURLProtocol) {
+        self.proto = proto
+    }
+
+    func finish(response: URLResponse, data: Data) {
+        let target = lock.withLock { () -> MoreModelStubURLProtocol? in
+            guard !stopped else { return nil }
+            return proto
+        }
+        guard let target, let client = target.client else { return }
+        client.urlProtocol(target, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !data.isEmpty {
+            client.urlProtocol(target, didLoad: data)
+        }
+        client.urlProtocolDidFinishLoading(target)
+    }
+
+    func onStop(_ handler: @escaping @Sendable () -> Void) {
+        let alreadyStopped = lock.withLock { () -> Bool in
+            if stopped { return true }
+            stopHandler = handler
+            return false
+        }
+        if alreadyStopped { handler() }
+    }
+
+    func markStopped() {
+        let handler = lock.withLock { () -> (@Sendable () -> Void)? in
+            stopped = true
+            let pending = stopHandler
+            stopHandler = nil
+            return pending
+        }
+        handler?()
+    }
+}
+
+private final class MoreModelStubRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handlers: [String: MoreModelStubURLProtocol.Handler] = [:]
+
+    func register(host: String, handler: @escaping MoreModelStubURLProtocol.Handler) {
+        lock.withLock { handlers[host] = handler }
+    }
+
+    func unregister(host: String) {
+        _ = lock.withLock { handlers.removeValue(forKey: host) }
+    }
+
+    func hasHandler(for host: String) -> Bool {
+        lock.withLock { handlers[host] != nil }
+    }
+
+    func handler(for host: String) -> MoreModelStubURLProtocol.Handler? {
+        lock.withLock { handlers[host] }
+    }
+}
+
+private final class MoreModelStubURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest, MoreModelStubResponder) -> Void
+
+    private static let registry = MoreModelStubRegistry()
+    private let lock = NSLock()
+    private var responder: MoreModelStubResponder?
+
+    static func register(host: String, handler: @escaping Handler) {
+        registry.register(host: host, handler: handler)
+    }
+
+    static func unregister(host: String) {
+        registry.unregister(host: host)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host else { return false }
+        return registry.hasHandler(for: host)
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let host = request.url?.host,
+              let handler = Self.registry.handler(for: host) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+            return
+        }
+        let responder = MoreModelStubResponder(self)
+        lock.withLock { self.responder = responder }
+        handler(request, responder)
+    }
+
+    override func stopLoading() {
+        let active = lock.withLock { () -> MoreModelStubResponder? in
+            let current = responder
+            responder = nil
+            return current
+        }
+        active?.markStopped()
     }
 }
