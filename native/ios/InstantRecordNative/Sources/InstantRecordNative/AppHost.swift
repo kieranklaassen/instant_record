@@ -42,7 +42,11 @@ import Foundation
 ///   publication fence so superseded `start()` and `arrive(at:)` main-thread
 ///   completions do not clobber the active store while preserving consistency
 ///   when a subsequent `replace(with:)` fails `engine.open` and carrying
-///   forward unapplied store-switch metadata). Lock ordering is strictly
+///   forward unapplied store-switch metadata), and `nativeTasks` (active
+///   `performNativeTask` capability tasks keyed by UUID with their bound
+///   `storeEpoch`, drained under `lock` and cancelled outside `lock` on store
+///   transitions and in `deinit`, never cancelled by same-store
+///   `askerChanged()`). Lock ordering is strictly
 ///   `AppHost.lock` -> `LocalState.lock` / `LocalState.Box.lock`, never
 ///   inverted.
 /// - Engine-thread-only (`thread`, plus `deinit` for `retainedStagedShell`):
@@ -152,6 +156,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     var pagingFence = PagingFence()
     var syncEpoch: UInt64 = 0
     var storeEpoch: UInt64 = 0
+    var nativeTasks: [UUID: NativeTaskEntry] = [:]
     var replaceGeneration: UInt64 = 0
     var storePublicationFence = StorePublicationFence()
     // Main-thread-only flag set while flushing a versioned off-main delta to `typed`.
@@ -210,6 +215,12 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         passing = []
         for waiter in pendingRefresh { waiter.resume() }
         for waiter in pendingPass { waiter.resume() }
+        let pendingNativeTasks = lock.withLock { () -> [Task<Void, Never>] in
+            let tasks = nativeTasks.values.compactMap(\.task)
+            nativeTasks = [:]
+            return tasks
+        }
+        for task in pendingNativeTasks { task.cancel() }
         if let lender {
             lender.close()
             thread.stop(finishing: { lender.letGo() })

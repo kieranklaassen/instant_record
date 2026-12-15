@@ -4785,4 +4785,347 @@ final class AppHostTests: XCTestCase {
         }
         await fulfillment(of: [postDoneOpen], timeout: 2)
     }
+
+    private final class NativeCapabilityGate: @unchecked Sendable {
+        private let enteredWaiter = AppHost.OneShotWaiter<Void>()
+        private let cancelledWaiter = AppHost.OneShotWaiter<Void>()
+        private let releaseWaiter = AppHost.OneShotWaiter<[String: String]>()
+        private let state = OSAllocatedUnfairLock(initialState: (entered: 0, onCancelFired: false, sawTaskCancelled: false))
+
+        var enteredCount: Int { state.withLock { $0.entered } }
+        var onCancelFired: Bool { state.withLock { $0.onCancelFired } }
+        var sawTaskCancelled: Bool { state.withLock { $0.sawTaskCancelled } }
+
+        func awaitResult(throwOnCancel: Bool = true) async throws -> [String: Any] {
+            state.withLock { $0.entered += 1 }
+            enteredWaiter.resolve(())
+            let result = await withTaskCancellationHandler {
+                await withCheckedContinuation { done in
+                    releaseWaiter.attach(done)
+                }
+            } onCancel: {
+                self.state.withLock { $0.onCancelFired = true }
+                self.cancelledWaiter.resolve(())
+                if throwOnCancel {
+                    self.releaseWaiter.resolve([:], cancelling: true)
+                }
+            }
+            if Task.isCancelled {
+                state.withLock { $0.sawTaskCancelled = true }
+                if throwOnCancel {
+                    throw CancellationError()
+                }
+            }
+            return result.mapValues { $0 as Any }
+        }
+
+        func waitUntilEntered() async {
+            await withCheckedContinuation { enteredWaiter.attach($0) }
+        }
+
+        func waitUntilCancelled() async {
+            await withCheckedContinuation { cancelledWaiter.attach($0) }
+        }
+
+        func release(_ values: [String: String] = [:]) {
+            releaseWaiter.resolve(values)
+        }
+    }
+
+    @MainActor
+    func testPerformNativeDeinitReleasesHostAndCancelsInFlightCapability() async {
+        let localEngine = FakeEngine()
+        let gate = NativeCapabilityGate()
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("prompt.hang") { _ in
+            try await gate.awaitResult(throwOnCancel: true)
+        }
+
+        weak var weakHost: AppHost?
+        let engineThread: EngineThread
+        let nativeTask: Task<Void, Never>
+
+        do {
+            let host = AppHost(
+                engine: localEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/native-deinit.sqlite3", endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            engineThread = host.thread
+            host.capabilities = capabilities
+            host.start()
+            host.settle()
+            localEngine.calls = []
+
+            nativeTask = host.performNativeTask("native:prompt.hang", on: mailbox)
+            await gate.waitUntilEntered()
+            XCTAssertEqual(host.activeNativeTaskCount, 1)
+        }
+
+        XCTAssertNil(weakHost, "AppHost must deallocate promptly while performNativeTask is suspended in capabilities.call")
+        await gate.waitUntilCancelled()
+        await nativeTask.value
+        engineThread.wait()
+
+        XCTAssertTrue(gate.onCancelFired, "AppHost.deinit must cancel in-flight performNativeTask capability")
+        XCTAssertTrue(gate.sawTaskCancelled, "in-flight capability must observe Task.isCancelled on AppHost.deinit")
+        XCTAssertTrue(engineThread.hasFinished)
+        XCTAssertFalse(localEngine.calls.contains(where: { $0.contains("native:prompt.hang") }))
+    }
+
+    @MainActor
+    func testPerformNativeStoreSwitchCancelsInFlightCapabilityAndDropsResultOnABA() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/native-switch-\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+
+        // Case 1: Capability suspended on Store A is cancelled immediately on switch to Store B,
+        // and even if it ignores cancellation and returns after A -> B -> A, its result is dropped.
+        let ignoringGate = NativeCapabilityGate()
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("prompt.pick") { _ in
+            try await ignoringGate.awaitResult(throwOnCancel: false)
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+
+        let nativeTask = host.performNativeTask("native:prompt.pick", on: mailbox)
+        await ignoringGate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        host.replace(with: billing)
+        await ignoringGate.waitUntilCancelled()
+        XCTAssertTrue(ignoringGate.onCancelFired, "replace(with:) to a different database must cancel in-flight performNativeTask promptly")
+        host.settle()
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        // Return to Store A before releasing the cancelled capability to prove A -> B -> A drops stale output.
+        host.replace(with: mailbox)
+        host.settle()
+        localEngine.calls = []
+
+        ignoringGate.release(["picked": "stale-after-aba"])
+        await nativeTask.value
+        host.settle()
+
+        XCTAssertTrue(ignoringGate.sawTaskCancelled)
+        XCTAssertFalse(
+            localEngine.calls.contains(where: { $0.contains("native:prompt.pick") }),
+            "cancelled performNativeTask must not deliver stale values after A->B->A; calls: \(localEngine.calls)"
+        )
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        // Case 2: performNativeTask queued right before replace(with:) is cancelled on EngineThread before @MainActor yields to invoke capabilities.
+        let preSwitchGate = NativeCapabilityGate()
+        capabilities.add("prompt.queued") { _ in
+            try await preSwitchGate.awaitResult(throwOnCancel: true)
+        }
+        localEngine.calls = []
+        let queuedTask = host.performNativeTask("native:prompt.queued", on: mailbox)
+        host.replace(with: billing)
+        host.thread.wait()
+        await queuedTask.value
+        host.settle()
+
+        XCTAssertEqual(preSwitchGate.enteredCount, 0, "performNativeTask superseded by immediate replace(with:) must not invoke capability")
+        XCTAssertFalse(localEngine.calls.contains(where: { $0.contains("native:prompt.queued") }))
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+    }
+
+    @MainActor
+    func testPerformNativeSameStoreAskerChangedDoesNotCancelAndDeliversResult() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/native-asker-same-store.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        let gate = NativeCapabilityGate()
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("session.sign_in") { _ in
+            try await gate.awaitResult(throwOnCancel: true)
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+
+        let nativeTask = host.performNativeTask("native:session.sign_in", on: mailbox)
+        await gate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        host.askerChanged()
+        host.settle()
+
+        XCTAssertFalse(gate.onCancelFired, "same-store askerChanged() must not cancel an in-flight performNativeTask")
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        // Drain the sync requested by askerChanged() so we can also confirm post-act schedule.request().
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+        XCTAssertFalse(localClock.waiting)
+
+        gate.release(["person": "bob"])
+        await nativeTask.value
+        host.settle()
+
+        XCTAssertFalse(gate.sawTaskCancelled)
+        XCTAssertTrue(
+            localEngine.calls.contains("action mailbox inbox=support,member=maya native:session.sign_in  values person=bob")
+                || localEngine.calls.contains("action mailbox inbox=support,member=maya native:session.sign_in values person=bob"),
+            "same-store askerChanged() must preserve performNativeTask act delivery; calls: \(localEngine.calls)"
+        )
+        XCTAssertTrue(localEngine.calls.contains(where: { $0.hasPrefix("render mailbox ") }), "performNativeTask must redraw after delivering result")
+        XCTAssertTrue(localClock.waiting, "performNativeTask must request sync after delivering result")
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+    }
+
+    @MainActor
+    func testPerformNativeCallerCancellationPropagatesAndSkipsActAndSchedule() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/native-caller-cancel.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        let throwingGate = NativeCapabilityGate()
+        let returningGate = NativeCapabilityGate()
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("prompt.throw_on_cancel") { _ in
+            try await throwingGate.awaitResult(throwOnCancel: true)
+        }
+        capabilities.add("prompt.return_on_cancel") { _ in
+            try await returningGate.awaitResult(throwOnCancel: false)
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+        localEngine.calls = []
+        XCTAssertFalse(localClock.waiting)
+
+        // Subcase 1: Capability throws CancellationError when caller cancels.
+        let throwingTask = host.performNativeTask("native:prompt.throw_on_cancel", on: mailbox)
+        await throwingGate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        throwingTask.cancel()
+        await throwingGate.waitUntilCancelled()
+        await throwingTask.value
+        host.settle()
+
+        XCTAssertTrue(throwingGate.onCancelFired)
+        XCTAssertTrue(throwingGate.sawTaskCancelled)
+        XCTAssertFalse(localEngine.calls.contains(where: { $0.contains("native:prompt.throw_on_cancel") }))
+        XCTAssertFalse(localClock.waiting, "cancelled performNativeTask must not call schedule.request()")
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        // Subcase 2: Capability ignores cancellation and returns a value after caller cancels.
+        let returningTask = host.performNativeTask("native:prompt.return_on_cancel", on: mailbox)
+        await returningGate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        returningTask.cancel()
+        await returningGate.waitUntilCancelled()
+        returningGate.release(["picked": "late"])
+        await returningTask.value
+        host.settle()
+
+        XCTAssertTrue(returningGate.onCancelFired)
+        XCTAssertTrue(returningGate.sawTaskCancelled)
+        XCTAssertFalse(localEngine.calls.contains(where: { $0.contains("native:prompt.return_on_cancel") }))
+        XCTAssertFalse(localClock.waiting, "cancelled performNativeTask must not call schedule.request()")
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+    }
+
+    @MainActor
+    func testPerformNativeRemovesCompletedTasksFromTrackingBagAndHandlesStoppedThread() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/native-tracking-cleanup.sqlite3", endpoint: self.support) },
+            follows: false,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+        let capabilities = Capabilities(standard: false)
+        capabilities.add("echo") { args in
+            ["said": args["word"] ?? ""]
+        }
+        capabilities.add("fail") { _ in
+            throw Capabilities.Failure("nope")
+        }
+        host.capabilities = capabilities
+        host.start()
+        host.settle()
+        localClock.fire()
+        host.settle()
+
+        for i in 0..<5 {
+            let okTask = host.performNativeTask("native:echo", args: ["word": "v\(i)"], on: mailbox)
+            await okTask.value
+        }
+        XCTAssertEqual(host.activeNativeTaskCount, 0, "completed performNativeTask entries must be removed from tracking bag")
+
+        let failTask = host.performNativeTask("native:fail", on: mailbox)
+        await failTask.value
+        XCTAssertEqual(host.activeNativeTaskCount, 0, "failed capability performNativeTask entries must be removed from tracking bag")
+
+        // Stopping EngineThread before or during performNativeTask exits cleanly without trapping or leaking continuations.
+        let gate = NativeCapabilityGate()
+        capabilities.add("during_stop") { _ in
+            try await gate.awaitResult(throwOnCancel: false)
+        }
+        let duringStopTask = host.performNativeTask("native:during_stop", on: mailbox)
+        await gate.waitUntilEntered()
+        XCTAssertEqual(host.activeNativeTaskCount, 1)
+
+        host.thread.stop()
+        host.thread.wait()
+        gate.release(["value": "after-stop"])
+        await duringStopTask.value
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+
+        let postStopTask = host.performNativeTask("native:echo", args: ["word": "post-stop"], on: mailbox)
+        await postStopTask.value
+        XCTAssertEqual(host.activeNativeTaskCount, 0)
+    }
 }

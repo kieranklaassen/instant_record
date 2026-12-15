@@ -42,42 +42,87 @@ extension AppHost {
 
     @discardableResult
     func performNativeTask(_ action: String, args: [String: String] = [:], on route: Route) -> Task<Void, Never> {
-        Task { @MainActor in
-            let before: (state: DatabaseState, storeEpoch: UInt64) = await withCheckedContinuation { done in
-                let enqueued = self.thread.run { done.resume(returning: (self.databaseState, self.currentStoreEpoch())) }
-                precondition(enqueued, "EngineThread stopped while AppHost is still alive")
+        let id = reserveNativeTask()
+        let beforeWaiter = OneShotWaiter<(state: DatabaseState, storeEpoch: UInt64)?>()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.finishNativeTask(id) }
+            guard !Task.isCancelled else { return }
+            guard let before = await beforeWaiter.wait(cancellingWith: nil), !Task.isCancelled else { return }
+
+            enum BeforeCheck {
+                case proceed(Capabilities?)
+                case stop
             }
-            if case .unavailable(let message) = before.state {
-                guard self.isCurrentStoreEpoch(before.storeEpoch) else { return }
-                self.say(message)
-                return
-            }
+            let check: BeforeCheck = {
+                guard let host = self, !Task.isCancelled, host.isCurrentStoreEpoch(before.storeEpoch) else {
+                    return .stop
+                }
+                if case .unavailable(let message) = before.state {
+                    host.say(message)
+                    return .stop
+                }
+                return .proceed(host.capabilities)
+            }()
+            guard case .proceed(let capabilities) = check else { return }
+
             var values: [String: String]
             do {
                 guard let capabilities else { throw Capabilities.Failure("This app was given no capabilities") }
                 values = Capabilities.strings(try await capabilities.call(String(action.dropFirst("native:".count)), args))
             } catch {
+                if Task.isCancelled { return }
                 values = ["error": error.localizedDescription]
             }
+            guard !Task.isCancelled else { return }
+
             let answer = values
-            let acted = await withCheckedContinuation { done in
-                let enqueued = self.thread.run {
-                    // Another account was opened while the person was asked.
-                    guard self.databaseState == before.state, self.isCurrentStoreEpoch(before.storeEpoch) else {
-                        return done.resume(returning: false)
-                    }
-                    if case .unavailable(let message) = self.databaseState {
-                        self.report(message)
-                        return done.resume(returning: false)
-                    }
-                    self.act(action, args, answer, on: route)
-                    self.draw()
-                    done.resume(returning: true)
+            let actWaiter = OneShotWaiter<Bool>()
+            let actEnqueued: Bool = {
+                guard let host = self, !Task.isCancelled, host.isCurrentStoreEpoch(before.storeEpoch) else {
+                    return false
                 }
-                precondition(enqueued, "EngineThread stopped while AppHost is still alive")
+                return host.thread.run { [weak host] in
+                    guard let host, !actWaiter.isCancelled else {
+                        actWaiter.resolve(false)
+                        return
+                    }
+                    // Another account was opened while the person was asked.
+                    guard host.databaseState == before.state, host.isCurrentStoreEpoch(before.storeEpoch) else {
+                        actWaiter.resolve(false)
+                        return
+                    }
+                    if case .unavailable(let message) = host.databaseState {
+                        host.report(message)
+                        actWaiter.resolve(false)
+                        return
+                    }
+                    host.act(action, args, answer, on: route)
+                    host.draw()
+                    actWaiter.resolve(true)
+                }
+            }()
+            let acted = actEnqueued ? await actWaiter.wait(cancellingWith: false) : false
+            if acted, !Task.isCancelled, let host = self, host.isCurrentStoreEpoch(before.storeEpoch) {
+                host.schedule.request()
             }
-            if acted, self.isCurrentStoreEpoch(before.storeEpoch) { self.schedule.request() }
         }
+        attachNativeTask(task, id: id)
+        let enqueued = thread.run { [weak self] in
+            guard let self, !beforeWaiter.isCancelled else {
+                beforeWaiter.resolve(nil)
+                return
+            }
+            let state = self.databaseState
+            guard let epoch = self.bindNativeTaskStoreEpoch(id) else {
+                beforeWaiter.resolve(nil)
+                return
+            }
+            beforeWaiter.resolve((state, epoch))
+        }
+        if !enqueued {
+            beforeWaiter.resolve(nil)
+        }
+        return task
     }
 
     @discardableResult

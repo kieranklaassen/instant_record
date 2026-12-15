@@ -72,6 +72,68 @@ extension AppHost {
         }
     }
 
+    /// One-shot continuation box carrying a `Sendable` value so task
+    /// cancellation, engine-thread completion, and host teardown can each
+    /// resolve a waiter from any thread at most once without leaking or
+    /// double-resuming.
+    final class OneShotWaiter<Value: Sendable>: @unchecked Sendable {
+        private enum State {
+            case pending(CheckedContinuation<Value, Never>?)
+            case resolved(Value)
+        }
+
+        private let lock = NSLock()
+        private var state: State = .pending(nil)
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.withLock { cancelled }
+        }
+
+        func attach(_ continuation: CheckedContinuation<Value, Never>) {
+            let resume: (() -> Void)? = lock.withLock {
+                switch state {
+                case .pending:
+                    state = .pending(continuation)
+                    return nil
+                case .resolved(let value):
+                    return { continuation.resume(returning: value) }
+                }
+            }
+            resume?()
+        }
+
+        func resolve(_ value: Value, cancelling: Bool = false) {
+            let pending: CheckedContinuation<Value, Never>? = lock.withLock {
+                if cancelling {
+                    cancelled = true
+                }
+                switch state {
+                case .pending(let continuation):
+                    state = .resolved(value)
+                    return continuation
+                case .resolved:
+                    return nil
+                }
+            }
+            pending?.resume(returning: value)
+        }
+        func wait(cancellingWith fallback: Value) async -> Value {
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { done in
+                    attach(done)
+                }
+            } onCancel: {
+                resolve(fallback, cancelling: true)
+            }
+        }
+    }
+
+    struct NativeTaskEntry {
+        var task: Task<Void, Never>?
+        var storeEpoch: UInt64?
+    }
+
     /// Where a first screen keeps its data: the SQLite file, the sync endpoint,
     /// and any per-store headers (e.g. X-Instant-Record-Partition).
     public struct Store: Equatable, Sendable {
