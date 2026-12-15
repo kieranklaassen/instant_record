@@ -43,10 +43,11 @@ import Foundation
 ///   completions do not clobber the active store while preserving consistency
 ///   when a subsequent `replace(with:)` fails `engine.open` and carrying
 ///   forward unapplied store-switch metadata), and `nativeTasks` (active
-///   `performNativeTask` capability tasks keyed by UUID with their bound
-///   `storeEpoch`, drained under `lock` and cancelled outside `lock` on store
-///   transitions and in `deinit`, never cancelled by same-store
-///   `askerChanged()`). Lock ordering is strictly
+///   `performNativeTask` and `performClipboardWrite` capability tasks keyed by
+///   UUID with their optional bound `storeEpoch`; store-bound tasks are
+///   drained under `lock` and cancelled outside `lock` on store transitions,
+///   all active tasks are cancelled in `deinit`, and none are cancelled by
+///   same-store `askerChanged()`). Lock ordering is strictly
 ///   `AppHost.lock` -> `LocalState.lock` / `LocalState.Box.lock`, never
 ///   inverted.
 /// - Engine-thread-only (`thread`, plus `deinit` for `retainedStagedShell`):
@@ -250,7 +251,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
         self.transport = transport
         self.follows = follows && syncs
         syncsWithServer = syncs
-        self.leaveWithin = leaveWithin
+        self.leaveWithin = leaveWithin.isFinite && leaveWithin >= 0 ? leaveWithin : 1
         self.exchange = exchange ?? transport.exchange
         self.download = download ?? transport.download
         self.shellFingerprint = shellFingerprint
