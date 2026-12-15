@@ -45,11 +45,36 @@ public actor FileStore {
         var waiters: [UUID: DownloadWaiter]
     }
 
+    struct ActiveSync {
+        let token: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<FileSyncResult, Never>]
+        var hasAutoSync: Bool
+        var syncAgain: Bool
+        var sent: Int
+    }
+
+    enum UploadOutcome: Sendable {
+        case uploaded
+        case waiting
+        case invalidated
+    }
+
+    struct ActiveUpload {
+        let token: UUID
+        let syncToken: UUID
+        let key: String
+        let type: String
+        let id: String
+        let task: Task<UploadOutcome, Error>
+    }
+
     private var listeners: [UUID: @Sendable (FileEvent) -> Void] = [:]
     var downloads: [String: ActiveDownload] = [:]
     var invalidatedDownloadTokens: Set<UUID> = []
-    private var syncTask: Task<FileSyncResult, Never>?
-    private var syncAgain = false
+    var activeSync: ActiveSync?
+    var activeUpload: ActiveUpload?
+    var invalidatedUploadTokens: Set<UUID> = []
     private var lockedKeys: Set<String> = []
     private var lockWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
 
@@ -80,6 +105,14 @@ public actor FileStore {
         self.client = client ?? TransportFileHTTPClient(transport: transport)
         self.touchInterval = touchInterval
         self.now = now
+    }
+
+    deinit {
+        activeSync?.task.cancel()
+        activeUpload?.task.cancel()
+        for active in downloads.values {
+            active.task.cancel()
+        }
     }
 
     // MARK: - Writing
@@ -207,7 +240,7 @@ public actor FileStore {
 
         emit(.added(type: type, id: id))
         if autoSync {
-            Task { _ = await self.sync() }
+            scheduleAutoSync()
         }
         return attached
     }
@@ -361,8 +394,10 @@ public actor FileStore {
     public func remove(type: String, id: String) async {
         guard let key = Self.recordKey(type, id) else { return }
         cancelDownload(forKey: key)
+        cancelUpload(forKey: key)
         await withRecordLock(key) {
             cancelDownload(forKey: key)
+            cancelUpload(forKey: key)
             dropRecord(type: type, id: id)
         }
         emit(.removed(type: type, id: id))
@@ -410,28 +445,7 @@ public actor FileStore {
     /// first. Concurrent calls coalesce into one pass and loop again if called
     /// mid-pass.
     public func sync() async -> FileSyncResult {
-        if let existing = syncTask {
-            syncAgain = true
-            return await existing.value
-        }
-        let task = Task<FileSyncResult, Never> {
-            await self.runSyncLoop()
-        }
-        syncTask = task
-        return await task.value
-    }
-
-    private func runSyncLoop() async -> FileSyncResult {
-        var totalSent = 0
-        var lastWaiting = 0
-        repeat {
-            syncAgain = false
-            let pass = await drain()
-            totalSent += pass.sent
-            lastWaiting = pass.waiting
-        } while syncAgain
-        syncTask = nil
-        return FileSyncResult(sent: totalSent, waiting: lastWaiting)
+        await joinOrStartSync()
     }
 
     // MARK: - Events & URLs

@@ -1,27 +1,6 @@
 import Foundation
 
 extension FileStore {
-    private struct UploadStanding: Decodable {
-        let complete: Bool
-        let offset: Int64
-        let chunkSize: Int?
-
-        enum CodingKeys: String, CodingKey {
-            case complete, offset
-            case chunkSize = "chunk_size"
-        }
-    }
-
-    private struct ErrorPayload: Decodable {
-        let error: String?
-        let chunkSize: Int?
-
-        enum CodingKeys: String, CodingKey {
-            case error
-            case chunkSize = "chunk_size"
-        }
-    }
-
     // MARK: - Downloading
 
     private enum DownloadStart {
@@ -335,129 +314,9 @@ extension FileStore {
         return downloads[key]?.waiters.values.filter { $0.onProgress != nil }.count ?? 0
     }
 
-    // MARK: - Uploading
-
-    func drain() async -> FileSyncResult {
-        let waiting = allMetas()
-            .filter { $0.complete && !$0.uploaded && $0.failed == nil }
-            .sorted { $0.addedAt < $1.addedAt }
-        var sent = 0
-        var left = 0
-        for meta in waiting {
-            do {
-                if try await sendFile(meta) {
-                    sent += 1
-                } else {
-                    left += 1
-                }
-            } catch {
-                // Offline or transient server failure: stop this pass and leave
-                // this file plus the remainder waiting.
-                left = waiting.count - sent
-                break
-            }
-        }
-        return FileSyncResult(sent: sent, waiting: left)
-    }
-
-    /// Answers whether the server now holds the file. A file removed on the way,
-    /// or replaced by another attached to the same record, is let go of: what
-    /// comes of it says nothing about the file that is here now.
-    private func sendFile(_ meta: StoredMeta) async throws -> Bool {
-        guard let contentURL = fileURL(forType: meta.type, id: meta.id, touch: false),
-              let uploadToken = meta.upload else {
-            return false
-        }
-        guard meta.size > 0 else {
-            throw FileStoreError.emptyFile
-        }
-        guard let initial = try await fetchUploadStanding(for: meta, uploadToken: uploadToken) else {
-            return false
-        }
-        var complete = initial.complete
-        var offset = initial.offset
-        var step = Self.narrowed(chunkSize, to: initial.chunkSize)
-
-        var turns = 0
-        while !complete {
-            guard isCurrent(meta) else { return false }
-            let maxTurns = Int(ceil(Double(meta.size) / Double(step))) + 8
-            guard turns <= maxTurns else { throw FileStoreError.uploadStalled }
-            turns += 1
-
-            let length = Int(min(Int64(step), meta.size - offset))
-            let pieceData = try readSlice(from: contentURL, offset: offset, length: length)
-            var putRequest = try request(
-                "PUT",
-                type: meta.type,
-                id: meta.id,
-                query: [("upload", uploadToken), ("offset", String(offset)), ("size", String(meta.size))]
-            )
-            putRequest.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            putRequest.httpBody = pieceData
-
-            let (replyData, replyResponse) = try await client.send(putRequest)
-            switch replyResponse.statusCode {
-            case 404:
-                return false
-            case 400, 413, 415, 422:
-                let payload = try? JSONDecoder().decode(ErrorPayload.self, from: replyData)
-                if replyResponse.statusCode == 413 {
-                    let smaller = Self.narrowed(step, to: payload?.chunkSize)
-                    if smaller < step {
-                        step = smaller
-                        continue
-                    }
-                }
-                let reason = payload?.error ?? "refused (\(replyResponse.statusCode))"
-                if try await mark(type: meta.type, id: meta.id, upload: uploadToken, mutate: { $0.failed = reason }) {
-                    emit(.failed(type: meta.type, id: meta.id, reason: reason))
-                }
-                return false
-            case 409, 200..<300:
-                let standing = try JSONDecoder().decode(UploadStanding.self, from: replyData)
-                let nextComplete = replyResponse.statusCode == 409 ? false : standing.complete
-                try Self.validateUploadOffset(standing.offset, fileSize: meta.size, complete: nextComplete)
-                offset = standing.offset
-                step = Self.narrowed(step, to: standing.chunkSize)
-                if replyResponse.statusCode == 409 { continue }
-                complete = nextComplete
-                if isCurrent(meta) {
-                    emit(.progress(type: meta.type, id: meta.id, transferred: min(offset, meta.size), size: meta.size))
-                }
-            default:
-                throw FileStoreError.httpError(status: replyResponse.statusCode, message: nil)
-            }
-        }
-
-        guard try await mark(type: meta.type, id: meta.id, upload: uploadToken, mutate: { $0.uploaded = true }) else {
-            return false
-        }
-        emit(.uploaded(type: meta.type, id: meta.id))
-        return true
-    }
-
-    private func fetchUploadStanding(for meta: StoredMeta, uploadToken: String) async throws -> UploadStanding? {
-        let standingRequest = try request(
-            "GET",
-            type: meta.type,
-            id: meta.id,
-            query: [("upload", uploadToken)],
-            suffix: "/upload"
-        )
-        let (standingData, standingResponse) = try await client.send(standingRequest)
-        if standingResponse.statusCode == 404 {
-            return nil
-        }
-        try requireSuccess(standingResponse)
-        let standing = try JSONDecoder().decode(UploadStanding.self, from: standingData)
-        try Self.validateUploadOffset(standing.offset, fileSize: meta.size, complete: standing.complete)
-        return standing
-    }
-
     // MARK: - HTTP & Transfer Helpers
 
-    private func request(
+    func request(
         _ method: String,
         type: String,
         id: String,
@@ -472,7 +331,7 @@ extension FileStore {
         return request
     }
 
-    private func requireSuccess(_ response: HTTPURLResponse) throws {
+    func requireSuccess(_ response: HTTPURLResponse) throws {
         guard (200..<300).contains(response.statusCode) else {
             throw FileStoreError.httpError(status: response.statusCode, message: nil)
         }
@@ -486,7 +345,7 @@ extension FileStore {
     }
 
     /// The server may ask for smaller pieces, never larger ones.
-    private static func narrowed(_ step: Int, to advertised: Int?) -> Int {
+    static func narrowed(_ step: Int, to advertised: Int?) -> Int {
         guard let advertised, advertised > 0 else { return step }
         return min(step, advertised)
     }
