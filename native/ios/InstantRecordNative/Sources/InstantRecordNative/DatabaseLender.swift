@@ -54,11 +54,11 @@ final class DatabaseLender: @unchecked Sendable {
         let pages: EnginePages
     }
 
-    private let run: (@escaping @Sendable () -> Void) -> Bool
+    let run: (@escaping @Sendable () -> Void) -> Bool
     private let path: @Sendable () -> String?
     private let open: @Sendable (String) -> EnginePages?
-    private let idle: TimeInterval
-    private let most: TimeInterval
+    let idle: TimeInterval
+    let most: TimeInterval
     private var wroteCallback: (@Sendable (ClientHandle?) -> Void)?
     /// Told on the engine's thread, with who asked for the lease.
     var wrote: (@Sendable (ClientHandle?) -> Void)? {
@@ -67,17 +67,17 @@ final class DatabaseLender: @unchecked Sendable {
     }
 
     // On the engine's thread.
-    private var pages: EnginePages?
+    var pages: EnginePages?
     private var opened: (path: String, file: UInt64)?
     private var known: (path: String, file: UInt64, id: String)?
-    private var generation = 0
+    var generation = 0
 
-    private let lock = NSCondition()
+    let lock = NSCondition()
     private var id: String?
-    private var token: String?
-    private var holder: ObjectIdentifier?
-    private var closed = false
-    private var asked: [(ask: Ask, reply: Reply)] = []
+    var token: String?
+    var holder: ObjectIdentifier?
+    var closed = false
+    var asked: [(ask: Ask, reply: Reply)] = []
 
     /// - run: runs a block on the engine's thread, returning `false` if the thread has stopped.
     /// - path: the database open now, on that thread.
@@ -113,7 +113,7 @@ final class DatabaseLender: @unchecked Sendable {
     /// The database on loan now. A page that says another is not answered.
     var database: String? { lock.withLock { id } }
 
-    private var isClosed: Bool { lock.withLock { closed } }
+    var isClosed: Bool { lock.withLock { closed } }
 
     /// Which database a page is to use.
     func open(_ reply: @escaping Reply) {
@@ -126,31 +126,6 @@ final class DatabaseLender: @unchecked Sendable {
 
     /// Whether the engine can lend at all, on its thread.
     func able() -> Bool { ensure() }
-
-    /// `wanted` says whether whoever asked is still there when its turn comes.
-    func lease(_ database: String, for client: ClientHandle? = nil, wanted: @escaping @Sendable () -> Bool = { true }, _ reply: @escaping Reply) {
-        let enqueued = run {
-            guard wanted() else { return }
-            guard !self.isClosed else { return reply(.gone) }
-            guard self.ensure(), self.database == database else { return reply(.gone) }
-            guard let pages = self.pages, let state = pages.begin() else { return reply(.busy) }
-            let token = UUID().uuidString
-            let installed: Bool = self.lock.withLock {
-                guard !self.closed else { return false }
-                (self.token, self.holder) = (token, client?.id)
-                return true
-            }
-            guard installed else {
-                pages.rollback()
-                return reply(.gone)
-            }
-            var lent = Answer.json(["token": token, "size": state.size, "count": state.count, "version": "\(state.version).\(self.generation)"])
-            lent.token = token
-            reply(lent)
-            if self.serve(pages, state) { self.wrote?(client) }
-        }
-        if !enqueued, wanted() { reply(.gone) }
-    }
 
     /// What the worker asks of its lease.
     func ask(_ token: String, _ ask: Ask, _ reply: @escaping Reply) {
@@ -227,7 +202,7 @@ final class DatabaseLender: @unchecked Sendable {
     }
 
     // The file open now, which may be another than at the last lease.
-    private func ensure() -> Bool {
+    func ensure() -> Bool {
         guard let now = path(), let file = Self.file(now) else {
             letGo()
             return false
@@ -246,165 +221,11 @@ final class DatabaseLender: @unchecked Sendable {
         return true
     }
 
-    // True when something was written. The lease is over when this returns.
-    private func serve(_ pages: EnginePages, _ state: (size: Int, count: Int, version: Int)) -> Bool {
-        enum Next {
-            case work(Ask, Reply)
-            case expired([(ask: Ask, reply: Reply)])
-        }
-        let last = ProcessInfo.processInfo.systemUptime + most
-        while true {
-            let next: Next = lock.withLock {
-                let until = min(last, ProcessInfo.processInfo.systemUptime + idle)
-                while asked.isEmpty, token != nil {
-                    let remaining = until - ProcessInfo.processInfo.systemUptime
-                    guard remaining > 0 else { break }
-                    if !lock.wait(until: Date(timeIntervalSinceNow: remaining)),
-                       ProcessInfo.processInfo.systemUptime >= until {
-                        break
-                    }
-                }
-                guard token != nil, !asked.isEmpty, ProcessInfo.processInfo.systemUptime < last else {
-                    return .expired(clearLeaseLocked())
-                }
-                let item = asked.removeFirst()
-                return .work(item.ask, item.reply)
-            }
-            switch next {
-            case let .expired(left):
-                pages.rollback()
-                left.forEach { $0.reply(.refused) }
-                return false
-            case let .work(ask, reply):
-                switch ask {
-                case let .read(first, count):
-                    reply(Self.validRead(first: first, count: count) ? pages.read(first: first, count: count).map { Answer(status: 200, body: $0) } ?? .refused : .wrong)
-                case let .commit(numbers, data, count):
-                    let whole = Self.validCommit(numbers: numbers, data: data, count: count, pageSize: state.size)
-                    let done = whole && pages.commit(numbers, data, count: count)
-                    if !done { pages.rollback() } else { generation += 1 }
-                    let version = "\(state.version).\(generation)"
-                    let left = lock.withLock { clearLeaseLocked() }
-                    reply(done ? .json(["version": version]) : .refused)
-                    left.forEach { $0.reply(.refused) }
-                    return done
-                case .end:
-                    pages.rollback()
-                    let left = lock.withLock { clearLeaseLocked() }
-                    reply(Answer(status: 200))
-                    left.forEach { $0.reply(.refused) }
-                    return false
-                }
-            }
-        }
-    }
-
-    private func clearLeaseLocked() -> [(ask: Ask, reply: Reply)] {
+    func clearLeaseLocked() -> [(ask: Ask, reply: Reply)] {
         token = nil
         holder = nil
         let left = asked
         asked = []
         return left
-    }
-
-    private static func validCommit(numbers: [UInt32], data: Data, count: Int, pageSize: Int) -> Bool {
-        guard pageSize > 0,
-              (1...Int(UInt32.max)).contains(count),
-              !numbers.isEmpty,
-              numbers.count <= count else { return false }
-        let expected = numbers.count.multipliedReportingOverflow(by: pageSize)
-        guard !expected.overflow, data.count == expected.partialValue else { return false }
-        var seen = Set<UInt32>(minimumCapacity: numbers.count)
-        for number in numbers {
-            guard number >= 1, Int(number) <= count, seen.insert(number).inserted else { return false }
-        }
-        return true
-    }
-}
-
-/// The lender as a release's worker speaks to it: POST, at paths of the
-/// device's scheme that only this app's own pages may use.
-extension DatabaseLender {
-    static let bridge = "/instant_record_database/"
-
-    /// The literal route segment after `bridge`, rejecting percent-encoded
-    /// bridge prefixes and preserving trailing slashes or encoded route names.
-    static func route(for url: URL) -> Substring? {
-        guard let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
-              path.hasPrefix(bridge) else { return nil }
-        return path.dropFirst(bridge.count)
-    }
-
-    /// What a commit carries: the database's length in pages, how many are
-    /// written, and for each its number and its bytes, in network order.
-    static func pages(_ body: Data) -> (numbers: [UInt32], data: Data, count: Int)? {
-        guard body.count >= 8 else { return nil }
-        return body.withUnsafeBytes { raw -> (numbers: [UInt32], data: Data, count: Int)? in
-            func word(_ at: Int) -> UInt32 { UInt32(bigEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt32.self)) }
-            guard let count = Int(exactly: word(0)), let written = Int(exactly: word(4)),
-                  count > 0, written > 0, written <= count, (body.count - 8) % written == 0 else { return nil }
-            let step = (body.count - 8) / written
-            guard step > 4 else { return nil }
-            let expectedBytes = written.multipliedReportingOverflow(by: step - 4)
-            guard !expectedBytes.overflow else { return nil }
-            var numbers: [UInt32] = []
-            var seen = Set<UInt32>(minimumCapacity: written)
-            var data = Data(capacity: expectedBytes.partialValue)
-            numbers.reserveCapacity(written)
-            for at in stride(from: 8, to: body.count, by: step) {
-                let number = word(at)
-                guard number >= 1, Int(number) <= count, seen.insert(number).inserted else { return nil }
-                numbers.append(number)
-                data.append(contentsOf: raw[(at + 4)..<(at + step)])
-            }
-            return (numbers, data, count)
-        }
-    }
-
-    private static func validRead(first: Int, count: Int) -> Bool {
-        (1...Int(UInt32.max)).contains(first) && (1...256).contains(count) && first <= Int(UInt32.max) - count + 1
-    }
-
-    /// False when it is nothing of the lender's.
-    func answer(_ url: URL, body: Data, from client: ClientHandle?, wanted: @escaping @Sendable () -> Bool, _ reply: @escaping Reply) -> Bool {
-        guard let route = Self.route(for: url) else { return false }
-        if route == "open" {
-            open(reply)
-            return true
-        }
-        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        func singleValue(_ name: String) -> String? {
-            var found: String?
-            for item in query where item.name == name {
-                guard found == nil, let value = item.value, !value.isEmpty else { return nil }
-                found = value
-            }
-            return found
-        }
-        switch route {
-        case "lease":
-            guard let database = singleValue("database") else { reply(.wrong); break }
-            lease(database, for: client, wanted: wanted, reply)
-        case "read":
-            guard let firstText = singleValue("first"), let countText = singleValue("count"),
-                  let first = Int(firstText), let count = Int(countText),
-                  Self.validRead(first: first, count: count) else { reply(.wrong); break }
-            guard let token = singleValue("token") else { reply(.refused); break }
-            ask(token, .read(first: first, count: count), reply)
-        case "commit":
-            guard let token = singleValue("token") else { reply(.refused); break }
-            // What cannot be read is no commit, and the lease is over.
-            guard let said = Self.pages(body) else {
-                ask(token, .end) { _ in reply(.refused) }
-                break
-            }
-            ask(token, .commit(said.numbers, said.data, count: said.count), reply)
-        case "end":
-            guard let token = singleValue("token") else { reply(.refused); break }
-            ask(token, .end, reply)
-        default:
-            return false
-        }
-        return true
     }
 }
