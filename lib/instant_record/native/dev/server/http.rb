@@ -7,7 +7,7 @@ module InstantRecord
         def read(peer)
           line = read_line(peer, too_long: 400) or return
           match = REQUEST_LINE.match(line.chomp("\n").chomp("\r")) or return reject(peer, 400)
-          method, path = match[1], match[2]
+          method, path, version = match[1], match[2], match[3]
 
           headers = {}
           taken = 0
@@ -56,7 +56,7 @@ module InstantRecord
           body = size.zero? ? "" : peer.read(size)
           return if body.nil? || body.bytesize < size
 
-          [method, path, headers, body]
+          [method, path, version, headers, body]
         end
 
         def read_line(peer, too_long:)
@@ -90,39 +90,62 @@ module InstantRecord
         end
 
         # False when the connection ends with this answer.
-        def respond(peer, method, path, headers, body)
+        def respond(peer, method, path, version, headers, body)
           return listen(peer) && false if method == "GET" && path == "/events"
-          return write(peer, 404, {}) unless method == "POST"
-          return write(peer, 415, {}) unless headers["content-type"].to_s.split(";").first.to_s.strip.downcase == "application/json"
+
+          status, payload = dispatch(method, path, headers, body)
+          write(peer, status, payload, close: close_connection?(version, headers))
+        end
+
+        def dispatch(method, path, headers, body)
+          return [404, {}] unless method == "POST"
+          return [415, {}] unless headers["content-type"].to_s.split(";").first.to_s.strip.downcase == "application/json"
 
           input = JSON.parse(body)
-          return write(peer, 400, {}) unless input.is_a?(Hash)
+          return [400, {}] unless input.is_a?(Hash)
 
           case path
-          when "/call" then write(peer, 200, begin_call(input))
-          when "/answer" then write(peer, 200, continue(input))
-          when "/drawn"
-            @drawn.call(input["redraw"].to_i)
-            write(peer, 200, {})
+          when "/call" then [200, begin_call(input)]
+          when "/answer" then [200, continue(input)]
+          when "/drawn" then [200, record_drawn(input)]
           when "/switch"
             self.offline = input["offline"] == true
-            write(peer, 200, "offline" => offline, "listening" => listening)
-          else write(peer, 404, {})
+            [200, { "offline" => offline, "listening" => listening }]
+          else [404, {}]
           end
         rescue JSON::ParserError
-          write(peer, 400, {})
+          [400, {}]
+        end
+
+        def close_connection?(version, headers)
+          connection = headers["connection"]
+          return version == "1.0" if connection.nil? || connection.empty?
+
+          tokens = connection.split(",").map { |token| token.strip.downcase }
+          tokens.include?("close") || (version == "1.0" && !tokens.include?("keep-alive"))
+        end
+
+        def record_drawn(input)
+          @drawn.call(input["redraw"].to_i)
+          {}
+        rescue StandardError => error
+          { "ok" => false, "error" => "#{error.class}: #{error.message}" }
         end
 
         def listen(peer)
           queue = Queue.new
-          stopped = @lock.synchronize do
-            @listeners << queue unless @stopped
-            @stopped
+          stopped, initial_offline = @lock.synchronize do
+            if @stopped
+              [true, false]
+            else
+              @listeners << queue
+              [false, @offline]
+            end
           end
           return true if stopped
 
           peer.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
-          peer.write("data: #{JSON.generate("type" => "hello", "offline" => @offline)}\n\n")
+          peer.write("data: #{JSON.generate("type" => "hello", "offline" => initial_offline)}\n\n")
           loop do
             news = queue.pop(timeout: BEAT)
             break if news.nil? && (stopped? || @socket.closed?)
