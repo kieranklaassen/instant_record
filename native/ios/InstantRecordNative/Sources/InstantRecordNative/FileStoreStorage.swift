@@ -5,7 +5,7 @@ extension FileStore {
     private static let contentFileName = "content"
     private static let partialFileName = "partial"
 
-    struct StoredMeta: Codable {
+    struct StoredMeta: Codable, Sendable {
         var type: String
         var id: String
         var name: String
@@ -23,6 +23,8 @@ extension FileStore {
 
         /// An `attach` that never finished.
         var torn: Bool { !complete && !uploaded }
+
+        var awaitingUpload: Bool { complete && !uploaded && failed == nil }
 
         func isSameRecord(as other: StoredMeta) -> Bool {
             type == other.type && id == other.id
@@ -51,6 +53,7 @@ extension FileStore {
 
     func removeAll(where isGone: (String, String) -> Bool) async -> Int {
         cancelDownloads(where: isGone)
+        cancelUploads(where: isGone)
 
         let gone = allMetas(includeTorn: true).filter { isGone($0.type, $0.id) }
         var removed = 0
@@ -88,6 +91,9 @@ extension FileStore {
             let dropped: StoredMeta? = await withRecordLock(key) {
                 if let active = downloads[key], isGone(active.type, active.id) {
                     invalidateDownload(key: key, active: active)
+                }
+                if let active = activeUpload, active.key == key, isGone(active.type, active.id) {
+                    invalidateUpload(active)
                 }
                 guard let current = readMeta(type: meta.type, id: meta.id, includeTorn: true),
                       isGone(current.type, current.id) else {
@@ -172,6 +178,7 @@ extension FileStore {
         type: String,
         id: String,
         upload: String? = nil,
+        attemptToken: UUID? = nil,
         mutate: (inout StoredMeta) -> Void
     ) async throws -> Bool {
         guard let key = Self.recordKey(type, id),
@@ -179,12 +186,33 @@ extension FileStore {
             return false
         }
         return try await withRecordLock(key) {
+            if let attemptToken, !isUploadActive(token: attemptToken) {
+                return false
+            }
             guard var meta = readMeta(in: folder, includeTorn: false),
                   upload == nil || meta.upload == upload else { return false }
             mutate(&meta)
             try writeMeta(meta, in: folder)
             return true
         }
+    }
+
+    func waitingMetas() -> [StoredMeta] {
+        allMetas()
+            .filter(\.awaitingUpload)
+            .sorted { $0.addedAt < $1.addedAt }
+    }
+
+    func waitingUploadCount() -> Int {
+        allMetas().reduce(into: 0) { count, meta in
+            if meta.awaitingUpload {
+                count += 1
+            }
+        }
+    }
+
+    func hasWaitingRecord(type: String, id: String) -> Bool {
+        readMeta(type: type, id: id)?.awaitingUpload == true
     }
 
     func recordFolderURL(type: String, id: String) -> URL? {

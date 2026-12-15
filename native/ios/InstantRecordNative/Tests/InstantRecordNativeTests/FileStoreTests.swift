@@ -2976,6 +2976,665 @@ final class FileStoreTests: XCTestCase {
         guard let key = FileStore.recordKey(type, id) else { return 0 }
         return await store.downloads[key]?.waiters.count ?? 0
     }
+
+    private func syncWaiterCount(in store: FileStore) async -> Int {
+        await store.activeSync?.waiters.count ?? 0
+    }
+
+    func testSyncFromAlreadyCancelledTaskReturnsImmediatelyWithoutNetwork() async throws {
+        let server = FakeFilesServer(records: ["Clip/one", "Clip/two"])
+        let store = try makeStore(server: server, chunkSize: 4)
+        try await store.attach(type: "Clip", id: "one", data: Data("01234567".utf8))
+        try await store.attach(type: "Clip", id: "two", data: Data("89abcdef".utf8))
+
+        let cancelledSync = Task<FileSyncResult, Never> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await store.sync()
+        }
+        let result = await cancelledSync.value
+
+        XCTAssertEqual(result, FileSyncResult(sent: 0, waiting: 2))
+        XCTAssertTrue(server.requests.isEmpty)
+        let activeSync = await store.activeSync
+        let activeUpload = await store.activeUpload
+        XCTAssertNil(activeSync)
+        XCTAssertNil(activeUpload)
+        let statOne = await store.stat(type: "Clip", id: "one")
+        let statTwo = await store.stat(type: "Clip", id: "two")
+        XCTAssertEqual(statOne?.uploaded, false)
+        XCTAssertEqual(statTwo?.uploaded, false)
+    }
+
+    func testSoleSyncCallerCancellationCancelsInFlightUploadPromptlyAndResumesCleanly() async throws {
+        // Part 1: Cancel during GET /upload stops immediately before any PUT.
+        do {
+            let server = FakeFilesServer(records: ["Clip/get-cancel"])
+            let standingGate = CancellableGate()
+            let pausedOnce = LockedFlag()
+            let client = ScriptedFileHTTPClient { request in
+                if request.httpMethod == "GET", pausedOnce.testAndSet() {
+                    try await standingGate.enterAndWait()
+                }
+                return try await server.send(request)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("sync-cancel-get"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+            try await store.attach(type: "Clip", id: "get-cancel", data: Data("01234567".utf8))
+
+            let syncTask = Task { await store.sync() }
+            await standingGate.waitUntilEntered()
+            syncTask.cancel()
+
+            let result = await syncTask.value
+            XCTAssertEqual(result, FileSyncResult(sent: 0, waiting: 1))
+            await standingGate.waitUntilCancelled()
+            while await !store.invalidatedUploadTokens.isEmpty {
+                await Task.yield()
+            }
+            let activeSync = await store.activeSync
+            let activeUpload = await store.activeUpload
+            XCTAssertNil(activeSync)
+            XCTAssertNil(activeUpload)
+            XCTAssertTrue(server.asked("PUT").isEmpty)
+
+            let resumed = await store.sync()
+            XCTAssertEqual(resumed, FileSyncResult(sent: 1, waiting: 0))
+            XCTAssertEqual(server.fileData(for: "Clip/get-cancel"), Data("01234567".utf8))
+        }
+
+        // Part 2: Cancel mid-chunk PUT after first file finishes and first chunk of second file succeeds.
+        do {
+            let clock = TestClock()
+            let server = FakeFilesServer(records: ["Clip/first", "Clip/second"])
+            let chunk2Gate = CancellableGate()
+            let pausedOnce = LockedFlag()
+            let client = ScriptedFileHTTPClient { request in
+                if request.httpMethod == "PUT",
+                   request.url?.path.contains("/Clip/second") == true,
+                   URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "offset" })?.value == "4",
+                   pausedOnce.testAndSet() {
+                    try await chunk2Gate.enterAndWait()
+                }
+                return try await server.send(request)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("sync-cancel-put"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client,
+                now: { clock.now() }
+            )
+            try await store.attach(type: "Clip", id: "first", data: Data("1234".utf8))
+            clock.advance(by: 1)
+            try await store.attach(type: "Clip", id: "second", data: Data("0123456789abcdef".utf8))
+
+            let syncTask = Task { await store.sync() }
+            await chunk2Gate.waitUntilEntered()
+            syncTask.cancel()
+
+            let partial = await syncTask.value
+            XCTAssertEqual(partial, FileSyncResult(sent: 1, waiting: 1))
+            await chunk2Gate.waitUntilCancelled()
+            while await !store.invalidatedUploadTokens.isEmpty {
+                await Task.yield()
+            }
+            let activeSync = await store.activeSync
+            let activeUpload = await store.activeUpload
+            XCTAssertNil(activeSync)
+            XCTAssertNil(activeUpload)
+            let firstStat = await store.stat(type: "Clip", id: "first")
+            let secondStat = await store.stat(type: "Clip", id: "second")
+            XCTAssertEqual(firstStat?.uploaded, true)
+            XCTAssertEqual(secondStat?.uploaded, false)
+
+            // Subsequent sync resumes Clip/second from offset 4 without resending chunk 0.
+            server.clearRequests()
+            let resumed = await store.sync()
+            XCTAssertEqual(resumed, FileSyncResult(sent: 1, waiting: 0))
+            XCTAssertEqual(server.asked("PUT").compactMap(\.offset), ["4", "8", "12"])
+            XCTAssertEqual(server.fileData(for: "Clip/second"), Data("0123456789abcdef".utf8))
+        }
+    }
+
+    func testSharedSyncCancelsUnderlyingUploadOnlyWhenLastWaiterCancels() async throws {
+        // Part 1: Two concurrent sync() callers; cancelling one resumes only that caller while the other completes.
+        do {
+            let server = FakeFilesServer(records: ["Clip/shared"])
+            let chunk2Gate = CancellableGate()
+            let pausedOnce = LockedFlag()
+            let client = ScriptedFileHTTPClient { request in
+                if request.httpMethod == "PUT",
+                   URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "offset" })?.value == "4",
+                   pausedOnce.testAndSet() {
+                    try await chunk2Gate.enterAndWait()
+                }
+                return try await server.send(request)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("sync-shared-one-cancels"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+            try await store.attach(type: "Clip", id: "shared", data: Data("0123456789abcdef".utf8))
+
+            let callerA = Task { await store.sync() }
+            await chunk2Gate.waitUntilEntered()
+            let callerB = Task { await store.sync() }
+            while await syncWaiterCount(in: store) < 2 {
+                await Task.yield()
+            }
+
+            callerA.cancel()
+            let resultA = await callerA.value
+            XCTAssertEqual(resultA, FileSyncResult(sent: 0, waiting: 1))
+
+            let waitersAfterA = await syncWaiterCount(in: store)
+            XCTAssertEqual(waitersAfterA, 1)
+            let gateCancelledAfterA = await chunk2Gate.isCancelled
+            XCTAssertFalse(gateCancelledAfterA)
+
+            await chunk2Gate.release()
+            let resultB = await callerB.value
+            XCTAssertEqual(resultB, FileSyncResult(sent: 1, waiting: 0))
+            XCTAssertEqual(server.fileData(for: "Clip/shared"), Data("0123456789abcdef".utf8))
+            let activeAfterB = await store.activeSync
+            XCTAssertNil(activeAfterB)
+        }
+
+        // Part 2: Cancelling both callers cancels the underlying upload only on the second cancellation.
+        do {
+            let server = FakeFilesServer(records: ["Clip/both"])
+            let chunk2Gate = CancellableGate()
+            let pausedOnce = LockedFlag()
+            let client = ScriptedFileHTTPClient { request in
+                if request.httpMethod == "PUT",
+                   URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "offset" })?.value == "4",
+                   pausedOnce.testAndSet() {
+                    try await chunk2Gate.enterAndWait()
+                }
+                return try await server.send(request)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("sync-shared-both-cancel"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client
+            )
+            try await store.attach(type: "Clip", id: "both", data: Data("0123456789abcdef".utf8))
+
+            let callerA = Task { await store.sync() }
+            await chunk2Gate.waitUntilEntered()
+            let callerB = Task { await store.sync() }
+            while await syncWaiterCount(in: store) < 2 {
+                await Task.yield()
+            }
+
+            callerA.cancel()
+            let resultA = await callerA.value
+            XCTAssertEqual(resultA, FileSyncResult(sent: 0, waiting: 1))
+            let gateCancelledAfterA = await chunk2Gate.isCancelled
+            XCTAssertFalse(gateCancelledAfterA)
+
+            callerB.cancel()
+            let resultB = await callerB.value
+            XCTAssertEqual(resultB, FileSyncResult(sent: 0, waiting: 1))
+            await chunk2Gate.waitUntilCancelled()
+            while await !store.invalidatedUploadTokens.isEmpty {
+                await Task.yield()
+            }
+            let activeSync = await store.activeSync
+            let activeUpload = await store.activeUpload
+            XCTAssertNil(activeSync)
+            XCTAssertNil(activeUpload)
+
+            // Subsequent sync resumes cleanly from offset 4.
+            server.clearRequests()
+            let resumed = await store.sync()
+            XCTAssertEqual(resumed, FileSyncResult(sent: 1, waiting: 0))
+            XCTAssertEqual(server.asked("PUT").compactMap(\.offset), ["4", "8", "12"])
+            XCTAssertEqual(server.fileData(for: "Clip/both"), Data("0123456789abcdef".utf8))
+        }
+    }
+
+    func testRemoveDuringActiveUploadCancelsInFlightHTTPWithoutBlockingOtherQueuedFiles() async throws {
+        // Case 1: remove() during GET /upload cancels immediately and continues draining the next file.
+        do {
+            let clock = TestClock()
+            let server = FakeFilesServer(records: ["Clip/drop-get", "Clip/keep-get"])
+            let standingGate = CancellableGate()
+            let client = ScriptedFileHTTPClient { request in
+                if request.httpMethod == "GET",
+                   request.url?.path.contains("/Clip/drop-get") == true {
+                    try await standingGate.enterAndWait()
+                }
+                return try await server.send(request)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("remove-during-get"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client,
+                now: { clock.now() }
+            )
+            let recorder = EventRecorder()
+            _ = await store.subscribe { recorder.record($0) }
+
+            try await store.attach(type: "Clip", id: "drop-get", data: Data("01234567".utf8))
+            clock.advance(by: 1)
+            try await store.attach(type: "Clip", id: "keep-get", data: Data("keptdata".utf8))
+
+            let syncTask = Task { await store.sync() }
+            await standingGate.waitUntilEntered()
+
+            await store.remove(type: "Clip", id: "drop-get")
+            await standingGate.waitUntilCancelled()
+
+            let result = await syncTask.value
+            XCTAssertEqual(result, FileSyncResult(sent: 1, waiting: 0))
+            XCTAssertEqual(server.fileData(for: "Clip/keep-get"), Data("keptdata".utf8))
+            XCTAssertNil(server.fileData(for: "Clip/drop-get"))
+            let dropStat = await store.stat(type: "Clip", id: "drop-get")
+            XCTAssertNil(dropStat)
+            let keepStat = await store.stat(type: "Clip", id: "keep-get")
+            XCTAssertEqual(keepStat?.uploaded, true)
+            XCTAssertFalse(recorder.events.contains { event in
+                switch event {
+                case .progress(type: "Clip", id: "drop-get", _, _),
+                     .uploaded(type: "Clip", id: "drop-get"),
+                     .failed(type: "Clip", id: "drop-get", _):
+                    return true
+                default:
+                    return false
+                }
+            })
+            XCTAssertTrue(recorder.events.contains(.uploaded(type: "Clip", id: "keep-get")))
+        }
+
+        // Case 2: remove() mid-chunk PUT cancels immediately, skips remaining chunks, and uploads next queued file.
+        do {
+            let clock = TestClock()
+            let server = FakeFilesServer(records: ["Clip/drop-put", "Clip/keep-put"])
+            let chunk2Gate = CancellableGate()
+            let dropPutOffsets = LockedBox<[String]>([])
+            let client = ScriptedFileHTTPClient { request in
+                if request.httpMethod == "PUT",
+                   request.url?.path.contains("/Clip/drop-put") == true {
+                    let offset = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                        .queryItems?.first(where: { $0.name == "offset" })?.value ?? ""
+                    dropPutOffsets.mutate { $0.append(offset) }
+                    if offset == "4" {
+                        try await chunk2Gate.enterAndWait()
+                    }
+                }
+                return try await server.send(request)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("remove-during-put"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client,
+                now: { clock.now() }
+            )
+            let recorder = EventRecorder()
+            _ = await store.subscribe { recorder.record($0) }
+
+            try await store.attach(type: "Clip", id: "drop-put", data: Data("0123456789abcdef".utf8))
+            clock.advance(by: 1)
+            try await store.attach(type: "Clip", id: "keep-put", data: Data("survivor".utf8))
+
+            let syncTask = Task { await store.sync() }
+            await chunk2Gate.waitUntilEntered()
+
+            await store.remove(type: "Clip", id: "drop-put")
+            await chunk2Gate.waitUntilCancelled()
+
+            let result = await syncTask.value
+            XCTAssertEqual(result, FileSyncResult(sent: 1, waiting: 0))
+            XCTAssertEqual(dropPutOffsets.get(), ["0", "4"])
+            XCTAssertEqual(server.fileData(for: "Clip/keep-put"), Data("survivor".utf8))
+            XCTAssertNil(server.fileData(for: "Clip/drop-put"))
+            let dropStat = await store.stat(type: "Clip", id: "drop-put")
+            XCTAssertNil(dropStat)
+            let dropEventsAfterRemove = recorder.events
+                .drop(while: { $0 != .removed(type: "Clip", id: "drop-put") })
+                .dropFirst()
+                .filter { event in
+                    switch event {
+                    case .progress(type: "Clip", id: "drop-put", _, _),
+                         .uploaded(type: "Clip", id: "drop-put"),
+                         .failed(type: "Clip", id: "drop-put", _):
+                        return true
+                    default:
+                        return false
+                    }
+                }
+            XCTAssertTrue(dropEventsAfterRemove.isEmpty)
+            XCTAssertTrue(recorder.events.contains(.uploaded(type: "Clip", id: "keep-put")))
+        }
+
+        // Case 3: Non-cooperative HTTP response arriving after remove() never resurrects metadata or emits events.
+        do {
+            let clock = TestClock()
+            let server = FakeFilesServer(records: ["Clip/late", "Clip/next"])
+            let latePutGate = AsyncGate()
+            let client = ScriptedFileHTTPClient { request in
+                let reply = try await server.send(request)
+                if request.httpMethod == "PUT",
+                   request.url?.path.contains("/Clip/late") == true {
+                    await latePutGate.enterAndWait()
+                }
+                return reply
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("remove-late-reply"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 8,
+                client: client,
+                now: { clock.now() }
+            )
+            let recorder = EventRecorder()
+            _ = await store.subscribe { recorder.record($0) }
+
+            try await store.attach(type: "Clip", id: "late", data: Data("1234".utf8))
+            clock.advance(by: 1)
+            try await store.attach(type: "Clip", id: "next", data: Data("5678".utf8))
+
+            let syncTask = Task { await store.sync() }
+            await latePutGate.waitUntilEntered()
+
+            await store.remove(type: "Clip", id: "late")
+            await latePutGate.release()
+
+            let result = await syncTask.value
+            XCTAssertEqual(result, FileSyncResult(sent: 1, waiting: 0))
+            let lateStat = await store.stat(type: "Clip", id: "late")
+            XCTAssertNil(lateStat)
+            XCTAssertEqual(server.fileData(for: "Clip/next"), Data("5678".utf8))
+            XCTAssertFalse(recorder.events.contains(.uploaded(type: "Clip", id: "late")))
+            XCTAssertFalse(recorder.events.contains { event in
+                if case .progress(type: "Clip", id: "late", _, _) = event { return true }
+                return false
+            })
+            XCTAssertTrue(recorder.events.contains(.uploaded(type: "Clip", id: "next")))
+        }
+    }
+
+    func testPruneCancelsActiveNonKeptUploadWhileUploadingKeptRecords() async throws {
+        let clock = TestClock()
+        let server = FakeFilesServer(records: ["Clip/drop-active", "Clip/drop-queued", "Clip/keep", "Cover/other"])
+        let dropGate = CancellableGate()
+        let dropQueuedRequests = LockedCounter()
+        let client = ScriptedFileHTTPClient { request in
+            if request.url?.path.contains("/Clip/drop-queued") == true {
+                _ = dropQueuedRequests.increment()
+            }
+            if request.httpMethod == "PUT",
+               request.url?.path.contains("/Clip/drop-active") == true,
+               URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "offset" })?.value == "4" {
+                try await dropGate.enterAndWait()
+            }
+            return try await server.send(request)
+        }
+        let store = try FileStore(
+            directory: root.appendingPathComponent("prune-active-upload"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: client,
+            now: { clock.now() }
+        )
+        let recorder = EventRecorder()
+        _ = await store.subscribe { recorder.record($0) }
+
+        try await store.attach(type: "Clip", id: "drop-active", data: Data("0123456789abcdef".utf8))
+        clock.advance(by: 1)
+        try await store.attach(type: "Clip", id: "drop-queued", data: Data("queued!!".utf8))
+        clock.advance(by: 1)
+        try await store.attach(type: "Clip", id: "keep", data: Data("keptfile".utf8))
+        clock.advance(by: 1)
+        try await store.attach(type: "Cover", id: "other", data: Data("coverimg".utf8))
+
+        let syncTask = Task { await store.sync() }
+        await dropGate.waitUntilEntered()
+
+        let pruned = await store.prune(type: "Clip", keepingIds: ["keep"])
+        XCTAssertEqual(pruned, 2)
+        await dropGate.waitUntilCancelled()
+
+        let result = await syncTask.value
+        XCTAssertEqual(result, FileSyncResult(sent: 2, waiting: 0))
+        XCTAssertEqual(dropQueuedRequests.value, 0)
+        XCTAssertNil(server.fileData(for: "Clip/drop-active"))
+        XCTAssertNil(server.fileData(for: "Clip/drop-queued"))
+        XCTAssertEqual(server.fileData(for: "Clip/keep"), Data("keptfile".utf8))
+        XCTAssertEqual(server.fileData(for: "Cover/other"), Data("coverimg".utf8))
+        let dropActiveStat = await store.stat(type: "Clip", id: "drop-active")
+        let dropQueuedStat = await store.stat(type: "Clip", id: "drop-queued")
+        let keepStat = await store.stat(type: "Clip", id: "keep")
+        let otherStat = await store.stat(type: "Cover", id: "other")
+        XCTAssertNil(dropActiveStat)
+        XCTAssertNil(dropQueuedStat)
+        XCTAssertEqual(keepStat?.uploaded, true)
+        XCTAssertEqual(otherStat?.uploaded, true)
+        XCTAssertFalse(recorder.events.contains(.uploaded(type: "Clip", id: "drop-active")))
+        XCTAssertFalse(recorder.events.contains(.uploaded(type: "Clip", id: "drop-queued")))
+        XCTAssertTrue(recorder.events.contains(.uploaded(type: "Clip", id: "keep")))
+        XCTAssertTrue(recorder.events.contains(.uploaded(type: "Cover", id: "other")))
+    }
+
+    func testClearAndClearByTypeCancelActiveUploadsForClearedTypesOnly() async throws {
+        // Part 1: clear(type:) cancels active and queued uploads of that type while preserving other types.
+        do {
+            let clock = TestClock()
+            let server = FakeFilesServer(records: ["Clip/a", "Clip/b", "Cover/c"])
+            let clipAGate = CancellableGate()
+            let clipBRequests = LockedCounter()
+            let client = ScriptedFileHTTPClient { request in
+                if request.url?.path.contains("/Clip/b") == true {
+                    _ = clipBRequests.increment()
+                }
+                if request.httpMethod == "PUT",
+                   request.url?.path.contains("/Clip/a") == true,
+                   URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "offset" })?.value == "4" {
+                    try await clipAGate.enterAndWait()
+                }
+                return try await server.send(request)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("clear-type-upload"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client,
+                now: { clock.now() }
+            )
+            let recorder = EventRecorder()
+            _ = await store.subscribe { recorder.record($0) }
+
+            try await store.attach(type: "Clip", id: "a", data: Data("0123456789abcdef".utf8))
+            clock.advance(by: 1)
+            try await store.attach(type: "Clip", id: "b", data: Data("bbbbbbbb".utf8))
+            clock.advance(by: 1)
+            try await store.attach(type: "Cover", id: "c", data: Data("cccccccc".utf8))
+
+            let syncTask = Task { await store.sync() }
+            await clipAGate.waitUntilEntered()
+
+            let cleared = await store.clear(type: "Clip")
+            XCTAssertEqual(cleared, 2)
+            await clipAGate.waitUntilCancelled()
+
+            let result = await syncTask.value
+            XCTAssertEqual(result, FileSyncResult(sent: 1, waiting: 0))
+            XCTAssertEqual(clipBRequests.value, 0)
+            XCTAssertNil(server.fileData(for: "Clip/a"))
+            XCTAssertNil(server.fileData(for: "Clip/b"))
+            XCTAssertEqual(server.fileData(for: "Cover/c"), Data("cccccccc".utf8))
+            XCTAssertFalse(recorder.events.contains(.uploaded(type: "Clip", id: "a")))
+            XCTAssertFalse(recorder.events.contains(.uploaded(type: "Clip", id: "b")))
+            XCTAssertTrue(recorder.events.contains(.uploaded(type: "Cover", id: "c")))
+        }
+
+        // Part 2: clear() cancels all active and queued uploads across all types.
+        do {
+            let clock = TestClock()
+            let server = FakeFilesServer(records: ["Clip/x", "Cover/y"])
+            let clipXGate = CancellableGate()
+            let coverYRequests = LockedCounter()
+            let client = ScriptedFileHTTPClient { request in
+                if request.url?.path.contains("/Cover/y") == true {
+                    _ = coverYRequests.increment()
+                }
+                if request.httpMethod == "PUT",
+                   request.url?.path.contains("/Clip/x") == true {
+                    try await clipXGate.enterAndWait()
+                }
+                return try await server.send(request)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("clear-all-upload"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                client: client,
+                now: { clock.now() }
+            )
+            let recorder = EventRecorder()
+            _ = await store.subscribe { recorder.record($0) }
+
+            try await store.attach(type: "Clip", id: "x", data: Data("xxxxxxxx".utf8))
+            clock.advance(by: 1)
+            try await store.attach(type: "Cover", id: "y", data: Data("yyyyyyyy".utf8))
+
+            let syncTask = Task { await store.sync() }
+            await clipXGate.waitUntilEntered()
+
+            let cleared = await store.clear()
+            XCTAssertEqual(cleared, 2)
+            await clipXGate.waitUntilCancelled()
+
+            let result = await syncTask.value
+            XCTAssertEqual(result, FileSyncResult(sent: 0, waiting: 0))
+            XCTAssertEqual(coverYRequests.value, 0)
+            let remaining = await store.list()
+            XCTAssertTrue(remaining.isEmpty)
+            XCTAssertFalse(recorder.events.contains(.uploaded(type: "Clip", id: "x")))
+            XCTAssertFalse(recorder.events.contains(.uploaded(type: "Cover", id: "y")))
+        }
+    }
+
+    func testAutoSyncDoesNotPinFileStoreAndCancelsInFlightUploadOnDeinit() async throws {
+        // Part 1: Dropping FileStore while autoSync is mid-upload deinits immediately and cancels HTTP.
+        do {
+            let server = FakeFilesServer(records: ["Clip/auto"])
+            let uploadGate = CancellableGate()
+            let client = ScriptedFileHTTPClient { request in
+                if request.httpMethod == "PUT" {
+                    try await uploadGate.enterAndWait()
+                }
+                return try await server.send(request)
+            }
+            var store: FileStore? = try FileStore(
+                directory: root.appendingPathComponent("autosync-deinit"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                autoSync: true,
+                client: client
+            )
+            weak let weakStore = store
+            try await store!.attach(type: "Clip", id: "auto", data: Data("01234567".utf8))
+            await uploadGate.waitUntilEntered()
+
+            store = nil
+            await uploadGate.waitUntilCancelled()
+            XCTAssertNil(weakStore)
+        }
+
+        // Part 2: Cancelling an explicit sync() waiter during autoSync resumes only that waiter while autoSync finishes.
+        do {
+            let server = FakeFilesServer(records: ["Clip/auto-live"])
+            let uploadGate = CancellableGate()
+            let pausedOnce = LockedFlag()
+            let client = ScriptedFileHTTPClient { request in
+                if request.httpMethod == "PUT", pausedOnce.testAndSet() {
+                    try await uploadGate.enterAndWait()
+                }
+                return try await server.send(request)
+            }
+            let store = try FileStore(
+                directory: root.appendingPathComponent("autosync-waiter-cancel"),
+                endpoint: "http://rails.test/instant_record",
+                chunkSize: 4,
+                autoSync: true,
+                client: client
+            )
+            let uploadedGate = AsyncGate()
+            _ = await store.subscribe { event in
+                if event == .uploaded(type: "Clip", id: "auto-live") {
+                    Task { await uploadedGate.release() }
+                }
+            }
+            try await store.attach(type: "Clip", id: "auto-live", data: Data("01234567".utf8))
+            await uploadGate.waitUntilEntered()
+
+            let explicitSync = Task { await store.sync() }
+            while await syncWaiterCount(in: store) < 1 {
+                await Task.yield()
+            }
+            explicitSync.cancel()
+            let cancelledResult = await explicitSync.value
+            XCTAssertEqual(cancelledResult, FileSyncResult(sent: 0, waiting: 1))
+            let gateCancelled = await uploadGate.isCancelled
+            XCTAssertFalse(gateCancelled)
+
+            await uploadGate.release()
+            await uploadedGate.enterAndWait()
+            XCTAssertEqual(server.fileData(for: "Clip/auto-live"), Data("01234567".utf8))
+        }
+    }
+
+    func testSyncCancellationRaceInterleavingsNeverLeakOrDoubleResumeContinuations() async throws {
+        let server = FakeFilesServer()
+        let store = try makeStore(server: server, chunkSize: 4)
+
+        for iteration in 0..<40 {
+            let id = "sync-race-\(iteration)"
+            server.records.insert("Clip/\(id)")
+            try await store.attach(type: "Clip", id: id, data: Data("0123456789abcdef".utf8))
+
+            let tasks = (0..<4).map { _ in
+                Task { await store.sync() }
+            }
+            tasks[0].cancel()
+            await Task.yield()
+            tasks[1].cancel()
+            if iteration % 2 == 0 {
+                tasks[2].cancel()
+                tasks[3].cancel()
+            }
+
+            for task in tasks {
+                _ = await task.value
+            }
+
+            while await hasPendingUploadState(in: store) {
+                await Task.yield()
+            }
+
+            let finalResult = await store.sync()
+            XCTAssertEqual(finalResult.waiting, 0, "iter \(iteration)")
+            XCTAssertEqual(server.fileData(for: "Clip/\(id)"), Data("0123456789abcdef".utf8), "iter \(iteration)")
+        }
+    }
+
+    private func hasPendingUploadState(in store: FileStore) async -> Bool {
+        let syncActive = await store.activeSync != nil
+        let uploadActive = await store.activeUpload != nil
+        let hasInvalidated = await !store.invalidatedUploadTokens.isEmpty
+        return syncActive || uploadActive || hasInvalidated
+    }
 }
 
 private func rangeResponse(url: URL, request: URLRequest, payload: Data) -> (Data, HTTPURLResponse) {
