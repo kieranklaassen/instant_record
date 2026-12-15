@@ -62,8 +62,9 @@ extension LocalPages {
             break
         }
         // A page names base-1a2b3c4d5e.css, and the build keeps base.css.
-        let plainRelative = relative.replacingOccurrences(of: #"-[0-9a-f]{8,64}(\.\w+)$"#, with: "$1", options: .regularExpression)
-        guard plainRelative != relative else { return nil }
+        let plainRelative = relative.replacingOccurrences(of: #"(?<=[^/])-[0-9a-f]{8,64}(\.\w+)$"#, with: "$1", options: .regularExpression)
+        guard plainRelative != relative,
+              !plainRelative.split(separator: "/").contains(where: { $0.hasPrefix(".") }) else { return nil }
         let plain = root.appending(path: plainRelative).standardizedFileURL
         guard case .file(let data) = Self.readConfinedFile(at: plain, inside: rootPath) else { return nil }
         return File(data: data, type: File.type(path))
