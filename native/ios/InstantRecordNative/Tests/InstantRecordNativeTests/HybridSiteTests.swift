@@ -142,6 +142,48 @@ private final class ReleaseFixtureStore: @unchecked Sendable {
     }
 }
 
+private final class BlockingRequestEngine: Engine, @unchecked Sendable {
+    let requestEntered = AppHost.OneShotWaiter<Void>()
+    let releaseRequest = DispatchSemaphore(value: 0)
+    private let routesReply: String
+
+    init(routes: String) {
+        routesReply = routes
+    }
+
+    func boot(database: String) -> Bool { true }
+    func open(database: String) -> Bool { true }
+    func notice() -> String { "" }
+    func error() -> String { "" }
+    func onExchange(_ answer: @escaping (String) -> String) {}
+
+    func call(_ entry: String, _ input: String) -> String? {
+        if entry == "routes" { return routesReply }
+        if entry == "request" {
+            requestEntered.resolve(())
+            releaseRequest.wait()
+            return "200\nContent-Type: text/html; charset=utf-8\n\n<p>ok</p>"
+        }
+        return ""
+    }
+}
+
+private final class SiteSchemeTaskStub: NSObject, WKURLSchemeTask {
+    let request: URLRequest
+    var errors: [Error] = []
+
+    init(_ request: URLRequest) {
+        self.request = request
+    }
+
+    func didReceive(_ response: URLResponse) {}
+    func didReceive(_ data: Data) {}
+    func didFinish() {}
+    func didFailWithError(_ error: Error) {
+        errors.append(error)
+    }
+}
+
 @MainActor
 final class HybridSiteTests: XCTestCase {
     private let server = URL(string: "http://localhost:3999")!
@@ -1387,5 +1429,83 @@ final class HybridSiteTests: XCTestCase {
         newerGate.resolve(())
         await newerBlocker.value
         site.seeingTask = nil
+    }
+
+    func testDrawReplacingLocalPagesForgetsSupersededPagesAndPreservesSamePages() async throws {
+        let oldEngine = BlockingRequestEngine(routes: "GET /old")
+        var released = false
+        defer { if !released { oldEngine.releaseRequest.signal() } }
+        let oldApp = AppHost(
+            engine: oldEngine,
+            root: Route("mailbox"),
+            store: { _ in AppHost.Store(database: "d1", endpoint: "e1") },
+            exchange: { _ in "0\n" },
+            reachability: ManualReachability()
+        )
+        oldApp.start()
+
+        let newEngine = SequencedRoutesEngine(responses: ["GET /new"])
+        let newApp = AppHost(
+            engine: newEngine,
+            root: Route("mailbox"),
+            store: { _ in AppHost.Store(database: "d2", endpoint: "e2") },
+            exchange: { _ in "0\n" },
+            reachability: ManualReachability()
+        )
+        newApp.start()
+
+        let copiesDir = FileManager.default.temporaryDirectory.appending(path: "hybrid-site-copies-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: copiesDir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: copiesDir) }
+        let cachedAsset = copiesDir.appending(path: "cached.js")
+        try Data("console.log(1)".utf8).write(to: cachedAsset)
+
+        let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+        let oldPages = LocalPages(app: oldApp, server: server, bundled: nil, copies: copiesDir)
+        oldPages.keep(["session=old"])
+        site.draw(with: oldApp, pages: oldPages)
+        try await wait("old routes learned") { oldPages.routes == LocalRoute.all("GET /old") }
+
+        let webView = WKWebView()
+        let stubTask = SiteSchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/old")!))
+        oldPages.webView(webView, start: stubTask)
+        await withCheckedContinuation { oldEngine.requestEntered.attach($0) }
+
+        let inFlightSchemeTask = try XCTUnwrap(oldPages.schemeTasks[ObjectIdentifier(stubTask)]?.task)
+        XCTAssertEqual(oldPages.running.count, 1)
+        XCTAssertEqual(oldPages.cacheEpoch, 0)
+        XCTAssertEqual(oldPages.cookies, ["session": "old"])
+        XCTAssertTrue(stubTask.errors.isEmpty)
+
+        // Calling draw(with:pages:) with the same LocalPages instance must NOT forget it.
+        site.draw(with: oldApp, pages: oldPages)
+        XCTAssertEqual(oldPages.running.count, 1)
+        XCTAssertEqual(oldPages.cacheEpoch, 0)
+        XCTAssertEqual(oldPages.cookies, ["session": "old"])
+        XCTAssertFalse(inFlightSchemeTask.isCancelled)
+        XCTAssertTrue(stubTask.errors.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cachedAsset.path))
+
+        // Replacing with a distinct LocalPages instance must forget the superseded LocalPages promptly.
+        let newPages = LocalPages(app: newApp, server: server, bundled: nil)
+        site.draw(with: newApp, pages: newPages)
+
+        XCTAssertTrue(oldPages.running.isEmpty, "superseded LocalPages must fail and clear running scheme tasks")
+        XCTAssertTrue(oldPages.schemeTasks.isEmpty, "superseded LocalPages must drain tracked scheme tasks")
+        XCTAssertTrue(inFlightSchemeTask.isCancelled, "superseded LocalPages must cancel in-flight scheme task")
+        XCTAssertEqual(stubTask.errors.count, 1)
+        XCTAssertEqual((stubTask.errors.first as? URLError)?.code, .cancelled)
+        XCTAssertTrue(oldPages.cookies.isEmpty, "superseded LocalPages must clear cookies")
+        XCTAssertEqual(oldPages.cacheEpoch, 1, "superseded LocalPages must advance cacheEpoch")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cachedAsset.path), "superseded LocalPages must remove cached copies")
+
+        released = true
+        oldEngine.releaseRequest.signal()
+        await inFlightSchemeTask.value
+
+        try await wait("new LocalPages learned routes cleanly") {
+            newPages.routes == LocalRoute.all("GET /new")
+        }
+        XCTAssertEqual(newPages.cacheEpoch, 0)
     }
 }

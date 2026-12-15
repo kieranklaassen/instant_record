@@ -18,6 +18,14 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
         }
     }
 
+    private static func allowsLocalNavigation(_ url: URL, method: String, mainFrame: Bool, for action: WKNavigationAction) -> Bool {
+        guard url.scheme == LocalPages.scheme else { return true }
+        // A frame shows no page of the device, and only a page of its own sends one a form.
+        let source = action.sourceFrame.securityOrigin
+        let own = source.protocol == LocalPages.scheme && source.host == "app" && action.sourceFrame.isMainFrame
+        return mainFrame && (method == "GET" || own)
+    }
+
     public func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { return decisionHandler(.cancel) }
         // No target frame is a new window, which this app has none of.
@@ -29,13 +37,10 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
         let method = (action.request.httpMethod ?? "GET").uppercased()
         switch decide(url, mainFrame: mainFrame, method: method) {
         case .stay:
-            if url.scheme == LocalPages.scheme {
-                // A frame shows no page of the device, and only a page of its own sends one a form.
-                let source = action.sourceFrame.securityOrigin
-                let own = source.protocol == LocalPages.scheme && source.host == "app" && action.sourceFrame.isMainFrame
-                guard mainFrame, method == "GET" || own else { return decisionHandler(.cancel) }
+            guard Self.allowsLocalNavigation(url, method: method, mainFrame: mainFrame, for: action) else {
+                return decisionHandler(.cancel)
             }
-            if mainFrame {
+            if action.targetFrame?.isMainFrame == true {
                 if userInitiated { beginNavigation() }
                 asked = url
             }
@@ -49,10 +54,18 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
 
     public func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         // decidePolicyFor has sent an address of another server outside.
-        guard let url = action.request.url, decide(url, method: action.request.httpMethod ?? "GET") == .stay else { return nil }
+        guard let url = action.request.url else { return nil }
+        let method = (action.request.httpMethod ?? "GET").uppercased()
+        guard decide(url, method: method) == .stay,
+              Self.allowsLocalNavigation(url, method: method, mainFrame: true, for: action) else { return nil }
         let userInitiated = Self.isUserInitiated(action.navigationType)
         guard pendingNavigation == nil || userInitiated else { return nil }
+        if method == "GET", site.place(at: url) != nil {
+            visit(url.absoluteString)
+            return nil
+        }
         if userInitiated { beginNavigation() }
+        asked = url
         webView.load(action.request)
         return nil
     }
@@ -119,6 +132,7 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
     /// Ensures a WebKit dialog completion handler is called exactly once, even
     /// when a presented alert is declined or dismissed without a button tap.
     final class OnceAnswer: @unchecked Sendable {
+        private let lock = NSLock()
         private var fallback: (@MainActor @Sendable () -> Void)?
 
         @MainActor
@@ -128,13 +142,19 @@ extension HybridTab: WKNavigationDelegate, WKUIDelegate {
 
         @MainActor
         func answer(_ perform: () -> Void) {
-            guard fallback != nil else { return }
-            fallback = nil
+            guard takeFallback() != nil else { return }
             perform()
         }
 
+        private func takeFallback() -> (@MainActor @Sendable () -> Void)? {
+            lock.withLock {
+                defer { fallback = nil }
+                return fallback
+            }
+        }
+
         deinit {
-            guard let fallback else { return }
+            guard let fallback = takeFallback() else { return }
             Task { @MainActor in fallback() }
         }
     }
