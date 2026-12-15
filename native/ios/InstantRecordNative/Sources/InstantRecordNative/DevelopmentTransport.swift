@@ -14,6 +14,8 @@ extension DevelopmentEngine {
 
     func listen() {
         let delay = reconnectDelay
+        let find = find
+        let server = server
         replaceListener { [weak self] next in
             Task.detached { [weak self] in
                 var was = true
@@ -36,18 +38,29 @@ extension DevelopmentEngine {
                     } catch {
                         return
                     }
+                    if Task.isCancelled || self == nil { return }
+                    let found = await Self.findAgain(find: find, server: server)
                     if Task.isCancelled { return }
-                    await self?.findAgain(generation: next)
+                    if let found {
+                        self?.keep(found, generation: next)
+                    }
                 }
             }
         }
     }
 
-    private func findAgain(generation: UInt64) async {
-        let (find, server) = (find, server)
+    static func findAgain(find: @escaping @Sendable (String) -> Link?, server: String) async -> Link? {
+        guard !Task.isCancelled else { return nil }
+        let waiter = AppHost.OneShotWaiter<Link?>()
         // It waits, and tasks have few threads.
-        let found = await withCheckedContinuation { done in DispatchQueue.global().async { done.resume(returning: find(server)) } }
-        guard let found else { return }
+        DispatchQueue.global().async {
+            guard !waiter.isCancelled else { return }
+            waiter.resolve(find(server))
+        }
+        return await waiter.wait(cancellingWith: nil)
+    }
+
+    private func keep(_ found: Link, generation: UInt64) {
         lock.withLock {
             guard !Task.isCancelled, listenGeneration == generation else { return }
             kept = found

@@ -953,4 +953,105 @@ final class DevelopmentTests: XCTestCase {
         XCTAssertEqual(newerEngine.call("render", "{}"), "ok")
         XCTAssertEqual(newerState.withLock { $0.renderLinks }, [newerLink], "subsequent calls must use only the newer Link")
     }
+
+    func testFindAgainSkipsDispatchWhenAlreadyCancelled() async {
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let task = Task<DevelopmentEngine.Link?, Never> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await DevelopmentEngine.findAgain(
+                find: { _ in
+                    calls.withLock { $0 += 1 }
+                    return .init(url: "http://127.0.0.1:42", key: "k")
+                },
+                server: "http://localhost:3000/instant_record"
+            )
+        }
+        let found = await task.value
+        XCTAssertNil(found)
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+    }
+
+    func testCancellingListenerWhileFindAgainIsBlockedWakesPromptlyAndIgnoresLateLink() async throws {
+        // Use a link URL whose `/events` endpoint is nil so `follow` returns without network I/O
+        // and `listen()` enters `findAgain` immediately with `reconnectDelay: 0`.
+        let initialLink = DevelopmentEngine.Link(url: "http://[invalid", key: "k1")
+        let lateLink = DevelopmentEngine.Link(url: "http://127.0.0.1:99", key: "late")
+        let ok = DevelopmentEngine.Sent.answered(200, try! JSONSerialization.data(withJSONObject: ["ok": true, "out": "ok", "notice": "", "error": ""]))
+
+        // 1. replaceListener() cancels a blocked findAgain immediately and ignores its late Link.
+        let findEntered = DispatchSemaphore(value: 0)
+        let findRelease = DispatchSemaphore(value: 0)
+        let findReturned = DispatchSemaphore(value: 0)
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let engine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in
+                let call = calls.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if call == 1 { return initialLink }
+                findEntered.signal()
+                _ = findRelease.wait(timeout: .now() + 5)
+                defer { findReturned.signal() }
+                return lateLink
+            },
+            post: { _, _, _ in ok },
+            listens: true,
+            reconnectDelay: 0
+        )
+
+        XCTAssertTrue(engine.boot(database: folder + "/cancel-find.sqlite3"))
+        XCTAssertEqual(findEntered.wait(timeout: .now() + 3), .success, "listener must enter findAgain")
+
+        let cancelledListener = try XCTUnwrap(engine.replaceListener())
+        await cancelledListener.value
+        XCTAssertEqual(findReturned.wait(timeout: .now()), .timedOut, "cancelled listener must exit before blocked find(server) unblocks")
+
+        findRelease.signal()
+        XCTAssertEqual(findReturned.wait(timeout: .now() + 3), .success, "blocked find(server) closure must finish cleanly")
+        XCTAssertEqual(engine.link, initialLink, "late find(server) return must not overwrite kept")
+
+        // 2. deinit cancels a blocked findAgain immediately without retaining DevelopmentEngine.
+        let deinitFindEntered = DispatchSemaphore(value: 0)
+        let deinitFindRelease = DispatchSemaphore(value: 0)
+        let deinitFindReturned = DispatchSemaphore(value: 0)
+        let deinitCalls = OSAllocatedUnfairLock(initialState: 0)
+        weak var weakEngine: DevelopmentEngine?
+        let listenerTask: Task<Void, Never>
+        do {
+            let transient = DevelopmentEngine(
+                server: "http://localhost:3000/instant_record",
+                library: library,
+                looks: true,
+                find: { _ in
+                    let call = deinitCalls.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if call == 1 { return initialLink }
+                    deinitFindEntered.signal()
+                    _ = deinitFindRelease.wait(timeout: .now() + 5)
+                    defer { deinitFindReturned.signal() }
+                    return lateLink
+                },
+                post: { _, _, _ in ok },
+                listens: true,
+                reconnectDelay: 0
+            )
+            weakEngine = transient
+            XCTAssertTrue(transient.boot(database: folder + "/deinit-find.sqlite3"))
+            XCTAssertEqual(deinitFindEntered.wait(timeout: .now() + 3), .success, "transient listener must enter findAgain")
+            listenerTask = try XCTUnwrap(transient.currentListener)
+        }
+
+        XCTAssertNil(weakEngine, "listener waiting in findAgain must not retain DevelopmentEngine")
+        await listenerTask.value
+        XCTAssertEqual(deinitFindReturned.wait(timeout: .now()), .timedOut, "deinit must wake findAgain before blocked find(server) unblocks")
+
+        deinitFindRelease.signal()
+        XCTAssertEqual(deinitFindReturned.wait(timeout: .now() + 3), .success, "blocked find(server) closure must finish cleanly")
+    }
 }
