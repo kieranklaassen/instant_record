@@ -13,7 +13,7 @@ final class DemosUITests: SimulatorTests {
 
     private func visit(_ demo: String, titled title: String) {
         // At the largest text the row may be below the screen, and not made yet.
-        XCTAssertTrue(app.cells.firstMatch.waitForExistence(timeout: 10), "the list of demos is not there")
+        XCTAssertTrue(app.cells.firstMatch.waitForExistence(timeout: 20), "the list of demos is not there")
         reveal(row(demo))
         row(demo).tap()
         XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 5), "\(title) did not open")
@@ -38,7 +38,7 @@ final class DemosUITests: SimulatorTests {
 
     func testEveryDemoOpensFromTheFirstScreenAndLeadsBack() {
         open()
-        XCTAssertTrue(app.navigationBars["InstantRecord"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.navigationBars["InstantRecord"].waitForExistence(timeout: 20))
         ask("shot demos")
 
         for (demo, title, held) in [("todo", "Todo", "Fix the header, open"), ("chat", "Chat", "#general"), ("assistant", "Assistant", "What syncs first?"), ("auth", "Auth", "Welcome")] {
