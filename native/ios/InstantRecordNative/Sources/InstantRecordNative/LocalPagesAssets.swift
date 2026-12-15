@@ -24,15 +24,48 @@ extension LocalPages {
         )
     }
 
+    private enum ConfinedFileRead {
+        case file(Data)
+        case missing
+        case rejected
+    }
+
+    private static func readConfinedFile(at candidate: URL, inside rootPath: String) -> ConfinedFileRead {
+        guard candidate.path.hasPrefix(rootPath) else { return .rejected }
+        let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
+        guard resolved.path.hasPrefix(rootPath) else { return .rejected }
+        let fd = open(resolved.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            return (errno == ENOENT || errno == ENOTDIR) ? .missing : .rejected
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return .rejected }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? (handle.readToEnd() ?? Data()) else { return .rejected }
+        return .file(data)
+    }
+
     func bundledFile(_ path: String, in bundled: URL?) -> File? {
-        guard let bundled, path.count > 1, !path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) else { return nil }
-        let file = bundled.appending(path: String(path.dropFirst())).standardizedFileURL
-        // A path with .. in it names nothing outside.
-        guard file.path.hasPrefix(bundled.standardizedFileURL.path + "/") else { return nil }
-        if let data = try? Data(contentsOf: file) { return File(data: data, type: File.type(path)) }
+        guard let bundled, path.count > 1, path.hasPrefix("/"), !path.hasSuffix("/"), !path.contains("\0"),
+              !path.split(separator: "/").contains(where: { $0.hasPrefix(".") }) else { return nil }
+        let root = bundled.resolvingSymlinksInPath().standardizedFileURL
+        let rootPath = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        let relative = String(path.dropFirst())
+        let candidate = root.appending(path: relative).standardizedFileURL
+        switch Self.readConfinedFile(at: candidate, inside: rootPath) {
+        case .file(let data):
+            return File(data: data, type: File.type(path))
+        case .rejected:
+            return nil
+        case .missing:
+            break
+        }
         // A page names base-1a2b3c4d5e.css, and the build keeps base.css.
-        let plain = file.path.replacingOccurrences(of: #"-[0-9a-f]{8,64}(\.\w+)$"#, with: "$1", options: .regularExpression)
-        guard plain != file.path, let data = FileManager.default.contents(atPath: plain) else { return nil }
+        let plainRelative = relative.replacingOccurrences(of: #"-[0-9a-f]{8,64}(\.\w+)$"#, with: "$1", options: .regularExpression)
+        guard plainRelative != relative else { return nil }
+        let plain = root.appending(path: plainRelative).standardizedFileURL
+        guard case .file(let data) = Self.readConfinedFile(at: plain, inside: rootPath) else { return nil }
         return File(data: data, type: File.type(path))
     }
 

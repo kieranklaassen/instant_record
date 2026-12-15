@@ -111,14 +111,39 @@ extension AppHost {
 
     @discardableResult
     func advanceReplaceGeneration() -> UInt64 {
-        lock.withLock {
+        let (generation, previous): (UInt64, DispatchWorkItem?) = lock.withLock {
             replaceGeneration &+= 1
-            return replaceGeneration
+            let prior = leaveTimeout?.item
+            leaveTimeout = nil
+            return (replaceGeneration, prior)
         }
+        previous?.cancel()
+        return generation
     }
 
     func isCurrentReplaceGeneration(_ generation: UInt64) -> Bool {
         lock.withLock { replaceGeneration == generation }
+    }
+
+    func installLeaveTimeout(_ item: DispatchWorkItem, for generation: UInt64) -> Bool {
+        let (installed, previous): (Bool, DispatchWorkItem?) = lock.withLock {
+            guard replaceGeneration == generation else { return (false, nil) }
+            let prior = leaveTimeout?.item
+            leaveTimeout = (generation: generation, item: item)
+            return (true, prior)
+        }
+        previous?.cancel()
+        return installed
+    }
+
+    func cancelLeaveTimeout(for generation: UInt64) {
+        let pending: DispatchWorkItem? = lock.withLock {
+            guard leaveTimeout?.generation == generation else { return nil }
+            let item = leaveTimeout?.item
+            leaveTimeout = nil
+            return item
+        }
+        pending?.cancel()
     }
 
     func currentStoreEpoch() -> UInt64 {

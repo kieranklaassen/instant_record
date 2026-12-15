@@ -5250,4 +5250,147 @@ final class AppHostTests: XCTestCase {
         XCTAssertTrue(deinitGate.onCancelFired, "AppHost.deinit must cancel in-flight clipboard.write task")
         XCTAssertTrue(deinitGate.sawTaskCancelled, "in-flight clipboard.write capability must observe Task.isCancelled on AppHost.deinit")
     }
+
+    func testReplaceWithPendingWritesReleasesHostPromptlyAfterFlushAndFallsBackWhenStalled() {
+        // 1. Quick flush with a long leaveWithin (30s) must cancel the leave
+        //    timeout and release AppHost immediately once the switch completes.
+        let quickEngine = FakeEngine()
+        let quickClock = ManualClock()
+        let quickNetwork = ManualReachability()
+        weak var weakQuickHost: AppHost?
+        do {
+            let candidate = AppHost(
+                engine: quickEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                leaveWithin: 30,
+                exchange: { _ in "200\n" },
+                clock: quickClock,
+                reachability: quickNetwork
+            )
+            weakQuickHost = candidate
+            candidate.start()
+            candidate.settle()
+            quickClock.fire()
+            candidate.settle()
+
+            candidate.perform("archive", args: ["id": "m2"], on: mailbox)
+            candidate.settle()
+            quickEngine.calls = []
+
+            candidate.replace(with: billing)
+            candidate.settle()
+
+            XCTAssertEqual(candidate.root, billing)
+            XCTAssertTrue(quickEngine.calls.contains("open /tmp/maya-billing.sqlite3"))
+        }
+
+        XCTAssertNil(weakQuickHost, "AppHost must be released promptly once replace(with:) completes instead of waiting for leaveWithin")
+
+        // 2. A newer replace(with:) that supersedes a pending leaveWithin flush
+        //    must cancel the prior timeout and also release AppHost promptly.
+        let supersededEngine = FakeEngine()
+        let supersededClock = ManualClock()
+        let supersededNetwork = ManualReachability()
+        let supersededEntered = DispatchSemaphore(value: 0)
+        let releaseSuperseded = DispatchSemaphore(value: 0)
+        let supersededDone = DispatchSemaphore(value: 0)
+        let holdSuperseded = Flag()
+        holdSuperseded.on = true
+        defer { releaseSuperseded.signal() }
+
+        weak var weakSupersededHost: AppHost?
+        do {
+            let candidate = AppHost(
+                engine: supersededEngine,
+                root: mailbox,
+                store: { route in
+                    let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                    return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+                },
+                leaveWithin: 30,
+                exchange: { request in
+                    if request.contains("/maya-support/mutations"), holdSuperseded.on {
+                        holdSuperseded.on = false
+                        supersededEntered.signal()
+                        releaseSuperseded.wait()
+                        supersededDone.signal()
+                    }
+                    return "200\n"
+                },
+                clock: supersededClock,
+                reachability: supersededNetwork
+            )
+            weakSupersededHost = candidate
+            candidate.start()
+            candidate.settle()
+            supersededClock.fire()
+            candidate.settle()
+
+            candidate.perform("archive", args: ["id": "m2"], on: mailbox)
+            candidate.settle()
+
+            candidate.replace(with: billing)
+            XCTAssertEqual(supersededEntered.wait(timeout: .now() + 2), .success)
+
+            candidate.replace(with: mailbox)
+            releaseSuperseded.signal()
+            XCTAssertEqual(supersededDone.wait(timeout: .now() + 2), .success)
+            candidate.settle()
+            XCTAssertEqual(candidate.root, mailbox)
+        }
+
+        XCTAssertNil(weakSupersededHost, "Superseded replace(with:) must cancel prior leaveWithin timeout and not retain AppHost")
+
+        // 3. When run(leaving) stalls while AppHost stays alive, leaveWithin
+        //    still fires and switches stores without waiting for the stalled flush.
+        let stalledEngine = FakeEngine()
+        let stalledClock = ManualClock()
+        let stalledNetwork = ManualReachability()
+        let stalledEntered = DispatchSemaphore(value: 0)
+        let releaseStalled = DispatchSemaphore(value: 0)
+        let holdStalled = Flag()
+        holdStalled.on = true
+        defer { releaseStalled.signal() }
+
+        let stalledHost = AppHost(
+            engine: stalledEngine,
+            root: mailbox,
+            store: { route in
+                let place = (route.params["member"] ?? "") + "-" + (route.params["inbox"] ?? "")
+                return AppHost.Store(database: "/tmp/\(place).sqlite3", endpoint: "http://example.test/" + place)
+            },
+            leaveWithin: 0.08,
+            exchange: { request in
+                if request.contains("/maya-support/mutations"), holdStalled.on {
+                    holdStalled.on = false
+                    stalledEntered.signal()
+                    releaseStalled.wait()
+                }
+                return "200\n"
+            },
+            clock: stalledClock,
+            reachability: stalledNetwork
+        )
+        stalledHost.start()
+        stalledHost.settle()
+        stalledClock.fire()
+        stalledHost.settle()
+
+        stalledHost.perform("archive", args: ["id": "m2"], on: mailbox)
+        stalledHost.settle()
+        stalledEngine.calls = []
+
+        stalledHost.replace(with: billing)
+        XCTAssertEqual(stalledEntered.wait(timeout: .now() + 2), .success)
+        until(timeout: 2) { stalledHost.root == billing && stalledEngine.calls.contains("open /tmp/maya-billing.sqlite3") }
+        XCTAssertEqual(stalledHost.root, billing)
+        XCTAssertTrue(stalledEngine.calls.contains("open /tmp/maya-billing.sqlite3"))
+
+        releaseStalled.signal()
+        stalledHost.settle()
+    }
 }
