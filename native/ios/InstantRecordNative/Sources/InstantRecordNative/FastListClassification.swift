@@ -149,18 +149,53 @@ enum FastListNode {
         let runStart: Int
         let runEnd: Int
         let isHomogeneous: Bool
+        let allSplitHeadersUnbounded: Bool
+        let styledSurface: StyledCardSurfaceKind
+
+        init(
+            runKind: VerticalListKind,
+            runStart: Int,
+            runEnd: Int,
+            isHomogeneous: Bool,
+            allSplitHeadersUnbounded: Bool = false,
+            styledSurface: StyledCardSurfaceKind = .clipped
+        ) {
+            self.runKind = runKind
+            self.runStart = runStart
+            self.runEnd = runEnd
+            self.isHomogeneous = isHomogeneous
+            self.allSplitHeadersUnbounded = allSplitHeadersUnbounded
+            self.styledSurface = styledSurface
+        }
+    }
+
+    @inline(__always)
+    static func propValue(_ props: [String: String], _ key: String) -> String? {
+        let count = props.count
+        if count == 0 { return nil }
+        if count == 1 {
+            let e = props[props.startIndex]
+            return e.key == key ? e.value : nil
+        }
+        if count == 2 {
+            let i0 = props.startIndex
+            let e0 = props[i0]
+            if e0.key == key { return e0.value }
+            let e1 = props[props.index(after: i0)]
+            return e1.key == key ? e1.value : nil
+        }
+        return props[key]
     }
 
     @inline(__always)
     static func isUnmodified(_ node: Node) -> Bool {
-        node.props.isEmpty || (node.props["with"] ?? "").isEmpty
+        (propValue(node.props, "with") ?? "").isEmpty
     }
 
     @inline(__always)
     static func isTextOrDate(_ node: Node) -> Bool {
         guard node.id.isEmpty, node.kind == "text" || node.kind == "date" else { return false }
-        let rawWith = node.props.isEmpty ? "" : (node.props["with"] ?? "")
-        if rawWith.isEmpty { return true }
+        guard let rawWith = propValue(node.props, "with"), !rawWith.isEmpty else { return true }
         let parsed = ParsedStyle.of(rawWith)
         return !parsed.hasMotion && parsed.textTailStart == parsed.entries.count
     }
@@ -168,8 +203,7 @@ enum FastListNode {
     @inline(__always)
     static func isTextOrOpacityText(_ node: Node) -> Bool {
         guard node.id.isEmpty, node.kind == "text" || node.kind == "date" else { return false }
-        let rawWith = node.props.isEmpty ? "" : (node.props["with"] ?? "")
-        if rawWith.isEmpty { return true }
+        guard let rawWith = propValue(node.props, "with"), !rawWith.isEmpty else { return true }
         let parsed = ParsedStyle.of(rawWith)
         guard !parsed.hasMotion else { return false }
         if parsed.textTailStart == parsed.entries.count { return true }
@@ -179,8 +213,7 @@ enum FastListNode {
     @inline(__always)
     static func isPillText(_ node: Node) -> Bool {
         guard node.id.isEmpty, node.kind == "text" || node.kind == "date" else { return false }
-        let rawWith = node.props.isEmpty ? "" : (node.props["with"] ?? "")
-        guard !rawWith.isEmpty else { return false }
+        guard let rawWith = propValue(node.props, "with"), !rawWith.isEmpty else { return false }
         let parsed = ParsedStyle.of(rawWith)
         return !parsed.hasMotion && parsed.textTailStart > 0 && parsed.textTailBoxSpec?.isPillBox == true
     }
@@ -188,8 +221,7 @@ enum FastListNode {
     @inline(__always)
     static func isTintedImage(_ node: Node, theme: Theme) -> Bool {
         guard node.id.isEmpty, node.kind == "image" else { return false }
-        let rawWith = node.props.isEmpty ? "" : (node.props["with"] ?? "")
-        if rawWith.isEmpty { return true }
+        guard let rawWith = propValue(node.props, "with"), !rawWith.isEmpty else { return true }
         let parsed = ParsedStyle.of(rawWith)
         guard !parsed.hasMotion, parsed.entries.count == 1, parsed.entries[0].name == "color" else { return false }
         return Modified.color(parsed.entries[0].value, theme: theme) != nil
@@ -203,7 +235,23 @@ enum FastListNode {
     @inline(__always)
     static func isTrailingIconSwipe(_ node: Node) -> Bool {
         guard node.kind == "swipe", !node.props.isEmpty else { return false }
-        return node.props["edge"] != "leading" && !(node.props["image"] ?? "").isEmpty
+        let props = node.props
+        if props.count == 1 {
+            let e = props[props.startIndex]
+            return e.key == "image" && !e.value.isEmpty
+        }
+        if props.count == 2 {
+            let i0 = props.startIndex
+            let e0 = props[i0]
+            let e1 = props[props.index(after: i0)]
+            if (e0.key == "edge" && e0.value == "leading") || (e1.key == "edge" && e1.value == "leading") {
+                return false
+            }
+            if e0.key == "image" { return !e0.value.isEmpty }
+            if e1.key == "image" { return !e1.value.isEmpty }
+            return false
+        }
+        return props["edge"] != "leading" && !(props["image"] ?? "").isEmpty
     }
 
     @inline(__always)
@@ -215,13 +263,17 @@ enum FastListNode {
 
     @inline(__always)
     static func isCardBoxRow(_ node: Node) -> Bool {
-        let rawWith = node.props.isEmpty ? "" : (node.props["with"] ?? "")
-        return isCardBoxWith(rawWith)
+        isCardBoxWith(propValue(node.props, "with") ?? "")
     }
 
     static func splitHeaderKind(_ node: Node, theme: Theme) -> SplitHeaderKind? {
-        guard node.kind == "stack", node.id.isEmpty, isUnmodified(node), node.props["axis"] == "horizontal" else {
-            return nil
+        guard node.kind == "stack", node.id.isEmpty else { return nil }
+        let props = node.props
+        if props.count == 1 {
+            let e = props[props.startIndex]
+            guard e.key == "axis" && e.value == "horizontal" else { return nil }
+        } else {
+            guard isUnmodified(node), propValue(props, "axis") == "horizontal" else { return nil }
         }
         let c = node.children
         switch c.count {
@@ -248,14 +300,39 @@ enum FastListNode {
         return true
     }
 
+    @inline(__always)
+    private static func rowLinkAndWith(_ props: [String: String]) -> (hasLink: Bool, rawWith: String) {
+        let count = props.count
+        if count == 0 { return (false, "") }
+        if count == 1 {
+            let e = props[props.startIndex]
+            if e.key == "link" { return (!e.value.isEmpty, "") }
+            if e.key == "with" { return (false, e.value) }
+            return (false, "")
+        }
+        if count == 2 {
+            let i0 = props.startIndex
+            let e0 = props[i0]
+            let e1 = props[props.index(after: i0)]
+            let hasLink = (e0.key == "link" && !e0.value.isEmpty) || (e1.key == "link" && !e1.value.isEmpty)
+            let rawWith = e0.key == "with" ? e0.value : (e1.key == "with" ? e1.value : "")
+            return (hasLink, rawWith)
+        }
+        return (!(props["link"] ?? "").isEmpty, props["with"] ?? "")
+    }
+
     static func isLinkedTwoTextRow(_ row: Node) -> Bool {
-        guard row.kind == "row", isUnmodified(row), !(row.props["link"] ?? "").isEmpty else { return false }
+        guard row.kind == "row" else { return false }
+        let (hasLink, rawWith) = rowLinkAndWith(row.props)
+        guard hasLink, rawWith.isEmpty else { return false }
         let c = row.children
         return c.count == 2 && isTextOrDate(c[0]) && isTextOrDate(c[1])
     }
 
     static func isLinkedHeaderTwoBodySwipeRow(_ row: Node, theme: Theme) -> Bool {
-        guard row.kind == "row", isUnmodified(row), !(row.props["link"] ?? "").isEmpty else { return false }
+        guard row.kind == "row" else { return false }
+        let (hasLink, rawWith) = rowLinkAndWith(row.props)
+        guard hasLink, rawWith.isEmpty else { return false }
         let c = row.children
         guard c.count == 4 else { return false }
         return splitHeaderKind(c[0], theme: theme) == .plain
@@ -265,7 +342,9 @@ enum FastListNode {
     }
 
     static func isStyledCardHeaderTwoBodySwipeRow(_ row: Node, theme: Theme) -> Bool {
-        guard row.kind == "row", !(row.props["link"] ?? "").isEmpty, isCardBoxRow(row) else { return false }
+        guard row.kind == "row" else { return false }
+        let (hasLink, rawWith) = rowLinkAndWith(row.props)
+        guard hasLink, isCardBoxWith(rawWith) else { return false }
         let c = row.children
         guard c.count == 4 else { return false }
         return splitHeaderKind(c[0], theme: theme) == .withPill
@@ -277,10 +356,9 @@ enum FastListNode {
     /// Classifies a single `row` node into its fastest concrete stateless view kind.
     static func classifyRow(_ row: Node, theme: Theme) -> VerticalListKind {
         guard row.kind == "row" else { return .general }
-        let rawWith = row.props.isEmpty ? "" : (row.props["with"] ?? "")
+        let (hasLink, rawWith) = rowLinkAndWith(row.props)
         let c = row.children
         if rawWith.isEmpty {
-            let hasLink = !row.props.isEmpty && !(row.props["link"] ?? "").isEmpty
             if hasLink {
                 if c.count == 2 && isTextOrDate(c[0]) && isTextOrDate(c[1]) {
                     return .linkedTwoTextRows
@@ -299,7 +377,7 @@ enum FastListNode {
             return .general
         } else {
             guard c.count == 4,
-                  !(row.props["link"] ?? "").isEmpty,
+                  hasLink,
                   isCardBoxWith(rawWith),
                   splitHeaderKind(c[0], theme: theme) == .withPill,
                   isTextOrDate(c[1]),
@@ -349,6 +427,84 @@ enum FastListNode {
         }
     }
 
+    @inline(__always)
+    private static func isSplitHeaderUnbounded(_ h: [Node]) -> Bool {
+        guard let last = h.last, !hasExplicitLines(last) else { return false }
+        let count = h.count
+        if count >= 4, h[0].kind == "image", Icons.spoken(h[0].text).isEmpty {
+            return false
+        }
+        if count >= 4 {
+            let beforeLast = h[count - 2]
+            if beforeLast.kind != "spacer", hasExplicitLines(beforeLast) { return false }
+        }
+        return true
+    }
+
+    @inline(__always)
+    private static func styledRowSurface(_ row: Node, theme: Theme) -> StyledCardSurfaceKind {
+        let rawWith = propValue(row.props, "with") ?? ""
+        guard let boxSpec = ParsedStyle.of(rawWith).boxSpec,
+              boxSpec.insetsCoverCorner,
+              boxSpec.hasUniformCorner else {
+            return .clipped
+        }
+        let h = row.children[0].children
+        let pillNode = h[h.count - 2]
+        guard let pillBox = ParsedStyle.of(propValue(pillNode.props, "with") ?? "").textTailBoxSpec,
+              pillBox.pillPaddingCoversCorner else {
+            return .clipped
+        }
+        if h.count == 5, Icons.spoken(h[0].text).isEmpty {
+            return .clipped
+        }
+        if let token = boxSpec.backgroundToken, Modified.color(token, theme: theme) != nil {
+            return .paddedBackground
+        }
+        return .noBackground
+    }
+
+    @inline(__always)
+    private static func combineSurface(_ a: StyledCardSurfaceKind, _ b: StyledCardSurfaceKind) -> StyledCardSurfaceKind {
+        if a == .clipped || b == .clipped { return .clipped }
+        if a == .paddedBackground || b == .paddedBackground { return .paddedBackground }
+        return .noBackground
+    }
+
+    @inline(__always)
+    private static func initialRunTraits(
+        for row: Node,
+        kind: VerticalListKind,
+        theme: Theme
+    ) -> (unbounded: Bool, surface: StyledCardSurfaceKind) {
+        switch kind {
+        case .linkedHeaderTwoBodySwipeRows:
+            return (isSplitHeaderUnbounded(row.children[0].children), .clipped)
+        case .styledCardHeaderTwoBodySwipeRows:
+            let unbounded = isSplitHeaderUnbounded(row.children[0].children)
+            return (unbounded, unbounded ? styledRowSurface(row, theme: theme) : .clipped)
+        default:
+            return (false, .clipped)
+        }
+    }
+
+    @inline(__always)
+    private static func updateRunTraits(
+        for row: Node,
+        kind: VerticalListKind,
+        theme: Theme,
+        unbounded: inout Bool,
+        surface: inout StyledCardSurfaceKind
+    ) {
+        guard unbounded else { return }
+        if !isSplitHeaderUnbounded(row.children[0].children) {
+            unbounded = false
+            surface = .clipped
+        } else if kind == .styledCardHeaderTwoBodySwipeRows, surface != .clipped {
+            surface = combineSurface(surface, styledRowSurface(row, theme: theme))
+        }
+    }
+
     /// Partitions a vertical child array into `[leading, fastRun, trailing]`.
     /// Any potentially stateful node (`swift`, `field`, `web`, `write`, `section`,
     /// motion-styled, etc.) is guaranteed to stay in `leading` so its SwiftUI
@@ -363,20 +519,36 @@ enum FastListNode {
         let firstKind = classifyRow(children[0], theme: theme)
         if firstKind != .general {
             var allMatch = true
+            var (allUnbounded, surface) = initialRunTraits(for: children[0], kind: firstKind, theme: theme)
             switch firstKind {
             case .linkedTwoTextRows:
                 for i in 1..<count where !isLinkedTwoTextRow(children[i]) { allMatch = false; break }
             case .linkedHeaderTwoBodySwipeRows:
-                for i in 1..<count where !isLinkedHeaderTwoBodySwipeRow(children[i], theme: theme) { allMatch = false; break }
+                for i in 1..<count {
+                    let row = children[i]
+                    if !isLinkedHeaderTwoBodySwipeRow(row, theme: theme) { allMatch = false; break }
+                    updateRunTraits(for: row, kind: firstKind, theme: theme, unbounded: &allUnbounded, surface: &surface)
+                }
             case .styledCardHeaderTwoBodySwipeRows:
-                for i in 1..<count where !isStyledCardHeaderTwoBodySwipeRow(children[i], theme: theme) { allMatch = false; break }
+                for i in 1..<count {
+                    let row = children[i]
+                    if !isStyledCardHeaderTwoBodySwipeRow(row, theme: theme) { allMatch = false; break }
+                    updateRunTraits(for: row, kind: firstKind, theme: theme, unbounded: &allUnbounded, surface: &surface)
+                }
             case .unrolledTextRows:
                 for i in 1..<count where classifyRow(children[i], theme: theme) != .unrolledTextRows { allMatch = false; break }
             case .general:
                 allMatch = false
             }
             if allMatch {
-                return VerticalPartition(runKind: firstKind, runStart: 0, runEnd: count, isHomogeneous: true)
+                return VerticalPartition(
+                    runKind: firstKind,
+                    runStart: 0,
+                    runEnd: count,
+                    isHomogeneous: true,
+                    allSplitHeadersUnbounded: allUnbounded,
+                    styledSurface: surface
+                )
             }
         }
 
@@ -385,8 +557,12 @@ enum FastListNode {
         var bestKind: VerticalListKind = .general
         var bestStart = count
         var bestEnd = count
+        var bestUnbounded = false
+        var bestSurface: StyledCardSurfaceKind = .clipped
         var curKind: VerticalListKind = .general
         var curEnd = count
+        var curUnbounded = false
+        var curSurface: StyledCardSurfaceKind = .clipped
 
         var i = count - 1
         while i >= 0 {
@@ -397,16 +573,19 @@ enum FastListNode {
             }
             if kind != .general {
                 if kind == curKind {
-                    // Extend current run backwards.
+                    updateRunTraits(for: child, kind: kind, theme: theme, unbounded: &curUnbounded, surface: &curSurface)
                 } else {
                     curKind = kind
                     curEnd = i + 1
+                    (curUnbounded, curSurface) = initialRunTraits(for: child, kind: kind, theme: theme)
                 }
                 let runLen = curEnd - i
                 if runLen > bestEnd - bestStart {
                     bestKind = curKind
                     bestStart = i
                     bestEnd = curEnd
+                    bestUnbounded = curUnbounded
+                    bestSurface = curSurface
                 }
             } else {
                 curKind = .general
@@ -416,7 +595,14 @@ enum FastListNode {
         }
 
         if bestKind != .general {
-            return VerticalPartition(runKind: bestKind, runStart: bestStart, runEnd: bestEnd, isHomogeneous: false)
+            return VerticalPartition(
+                runKind: bestKind,
+                runStart: bestStart,
+                runEnd: bestEnd,
+                isHomogeneous: false,
+                allSplitHeadersUnbounded: bestUnbounded,
+                styledSurface: bestSurface
+            )
         }
         return VerticalPartition(runKind: .general, runStart: count, runEnd: count, isHomogeneous: false)
     }
@@ -428,53 +614,43 @@ enum FastListNode {
     }
 
     static func hasExplicitLines(_ node: Node) -> Bool {
-        if !node.props.isEmpty {
-            if node.props["lines"] != nil { return true }
-            if let rawWith = node.props["with"], !rawWith.isEmpty, ParsedStyle.of(rawWith).scan.lines {
-                return true
-            }
+        let props = node.props
+        if props.isEmpty { return false }
+        if props.count == 1 {
+            let e = props[props.startIndex]
+            if e.key == "lines" { return true }
+            if e.key == "with", !e.value.isEmpty { return ParsedStyle.of(e.value).scan.lines }
+            return false
+        }
+        if props.count == 2 {
+            let i0 = props.startIndex
+            let e0 = props[i0]
+            let e1 = props[props.index(after: i0)]
+            if e0.key == "lines" || e1.key == "lines" { return true }
+            if e0.key == "with", !e0.value.isEmpty { return ParsedStyle.of(e0.value).scan.lines }
+            if e1.key == "with", !e1.value.isEmpty { return ParsedStyle.of(e1.value).scan.lines }
+            return false
+        }
+        if props["lines"] != nil { return true }
+        if let rawWith = props["with"], !rawWith.isEmpty, ParsedStyle.of(rawWith).scan.lines {
+            return true
         }
         return false
     }
 
     static func styledCardSurfaceKind(_ nodes: [Node], range: Range<Int>, theme: Theme) -> StyledCardSurfaceKind {
-        var allNoBg = true
+        var surface: StyledCardSurfaceKind = .noBackground
         for index in range {
-            let row = nodes[index]
-            let rawWith = row.props["with"] ?? ""
-            guard let boxSpec = ParsedStyle.of(rawWith).boxSpec,
-                  boxSpec.insetsCoverCorner,
-                  boxSpec.hasUniformCorner else {
-                return .clipped
-            }
-            let h = row.children[0].children
-            let pillNode = h[h.count - 2]
-            guard let pillBox = ParsedStyle.of(pillNode.props["with"] ?? "").textTailBoxSpec,
-                  pillBox.pillPaddingCoversCorner else {
-                return .clipped
-            }
-            if h.count == 5, Icons.spoken(h[0].text).isEmpty {
-                return .clipped
-            }
-            if let token = boxSpec.backgroundToken, Modified.color(token, theme: theme) != nil {
-                allNoBg = false
-            }
+            surface = combineSurface(surface, styledRowSurface(nodes[index], theme: theme))
+            if surface == .clipped { return .clipped }
         }
-        return allNoBg ? .noBackground : .paddedBackground
+        return surface
     }
 
     static func allSplitHeadersUnboundedTail(_ nodes: [Node], range: Range<Int>, context: RenderContext) -> Bool {
         guard context.lineLimit == nil else { return false }
-        for index in range {
-            let h = nodes[index].children[0].children
-            guard let last = h.last, !hasExplicitLines(last) else { return false }
-            if h.count >= 4, h[0].kind == "image", Icons.spoken(h[0].text).isEmpty {
-                return false
-            }
-            if h.count >= 4 {
-                let beforeLast = h[h.count - 2]
-                if beforeLast.kind != "spacer", hasExplicitLines(beforeLast) { return false }
-            }
+        for index in range where !isSplitHeaderUnbounded(nodes[index].children[0].children) {
+            return false
         }
         return true
     }
