@@ -14,6 +14,88 @@ private final class HarnessState: @unchecked Sendable {
     func takeFail(_ entry: String) -> DevelopmentEngine.Sent? { lock.withLock { fails.removeValue(forKey: entry) } }
 }
 
+private final class DevTransportURLProtocol: URLProtocol {
+    enum Action: @unchecked Sendable {
+        case respond(status: Int, headers: [String: String] = [:], body: Data = Data())
+        case redirect(to: URL, status: Int = 302)
+        case fail(Error)
+        case failAfterResponse(status: Int, partialBody: Data, error: Error)
+        case stream(status: Int, chunks: [Data], keepOpen: Bool)
+    }
+
+    private struct State: Sendable {
+        var handler: (@Sendable (URLRequest) -> Action)?
+        var stopHandler: (@Sendable (URLRequest) -> Void)?
+    }
+
+    private static let state = OSAllocatedUnfairLock(initialState: State())
+
+    static func use(_ handler: (@Sendable (URLRequest) -> Action)?, onStop: (@Sendable (URLRequest) -> Void)? = nil) {
+        state.withLock {
+            $0.handler = handler
+            $0.stopHandler = onStop
+        }
+    }
+
+    static func reset() {
+        use(nil, onStop: nil)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let handler = Self.state.withLock { $0.handler }
+        guard let action = handler?(request), let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        switch action {
+        case let .respond(status, headers, body):
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !body.isEmpty {
+                client?.urlProtocol(self, didLoad: body)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        case let .redirect(target, status):
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Location": target.absoluteString])!
+            var redirected = request
+            redirected.url = target
+            if status == 302 || status == 303 {
+                redirected.httpMethod = "GET"
+                redirected.httpBody = nil
+            }
+            client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+        case let .fail(error):
+            client?.urlProtocol(self, didFailWithError: error)
+        case let .failAfterResponse(status, partialBody, error):
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !partialBody.isEmpty {
+                client?.urlProtocol(self, didLoad: partialBody)
+            }
+            client?.urlProtocol(self, didFailWithError: error)
+        case let .stream(status, chunks, keepOpen):
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks where !chunk.isEmpty {
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            if !keepOpen {
+                client?.urlProtocolDidFinishLoading(self)
+            }
+        }
+    }
+
+    override func stopLoading() {
+        let stopHandler = Self.state.withLock { $0.stopHandler }
+        stopHandler?(request)
+    }
+}
+
 final class DevelopmentTests: XCTestCase {
     private let mailbox = Route("mailbox", ["inbox": "support"])
     private let thread = Route("thread", ["id": "m1"])
@@ -31,6 +113,7 @@ final class DevelopmentTests: XCTestCase {
     }
 
     override func tearDown() {
+        DevTransportURLProtocol.reset()
         Development.offline = false
         try? FileManager.default.removeItem(atPath: folder)
     }
@@ -1088,5 +1171,240 @@ final class DevelopmentTests: XCTestCase {
         }
         wait(for: [timerElapsed], timeout: 2)
         XCTAssertEqual(sent("/drawn"), 0, "deallocated AppHost must not send a late /drawn acknowledgement")
+    }
+
+    private func stubConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DevTransportURLProtocol.self]
+        return configuration
+    }
+
+    func testMakeSessionCopiesConfigurationAndEnforcesIsolation() {
+        let original = URLSessionConfiguration.ephemeral
+        original.httpShouldSetCookies = true
+        original.httpCookieAcceptPolicy = .always
+        original.urlCredentialStorage = .shared
+        original.waitsForConnectivity = true
+        original.protocolClasses = [DevTransportURLProtocol.self]
+
+        let session = DevelopmentEngine.makeSession(configuration: original)
+        defer { session.invalidateAndCancel() }
+
+        XCTAssertFalse(session.configuration.httpShouldSetCookies)
+        XCTAssertEqual(session.configuration.httpCookieAcceptPolicy, .never)
+        XCTAssertNil(session.configuration.urlCredentialStorage)
+        XCTAssertFalse(session.configuration.waitsForConnectivity)
+        XCTAssertEqual(session.configuration.protocolClasses?.count, 1)
+        XCTAssertTrue(session.configuration.protocolClasses?.first === DevTransportURLProtocol.self)
+
+        XCTAssertTrue(original.httpShouldSetCookies)
+        XCTAssertEqual(original.httpCookieAcceptPolicy, .always)
+        XCTAssertNotNil(original.urlCredentialStorage)
+        XCTAssertTrue(original.waitsForConnectivity)
+    }
+
+    func testPostAndSendRefuseRedirectsSoDevKeyNeverLeaksOffOrigin() {
+        defer { DevTransportURLProtocol.reset() }
+        let link = DevelopmentEngine.Link(url: "http://127.0.0.1:4567", key: "dev-secret-key")
+        let redirectTarget = URL(string: "https://attacker.example/steal")!
+        let seen = OSAllocatedUnfairLock(initialState: [(url: String, key: String?, dev: String?)]())
+
+        DevTransportURLProtocol.use { request in
+            let url = request.url?.absoluteString ?? ""
+            seen.withLock {
+                $0.append((url, request.value(forHTTPHeaderField: "X-Instant-Record-Key"), request.value(forHTTPHeaderField: "X-Instant-Record-Development")))
+            }
+            if url == "http://127.0.0.1:4567/call" {
+                return .redirect(to: redirectTarget, status: 302)
+            }
+            return .respond(status: 200, body: Data("leaked".utf8))
+        }
+
+        let plainSession = URLSession(configuration: stubConfiguration())
+        defer { plainSession.invalidateAndCancel() }
+        let controlResult = DevelopmentEngine.post(link, "/call", Data("{}".utf8), session: plainSession)
+        XCTAssertEqual(controlResult, .answered(200, Data("leaked".utf8)))
+        let controlSeen = seen.withLock { $0 }
+        XCTAssertEqual(controlSeen.map(\.url), ["http://127.0.0.1:4567/call", redirectTarget.absoluteString])
+        XCTAssertEqual(controlSeen.last?.key, "dev-secret-key", "control must prove plain URLSession leaks X-Instant-Record-Key on 302")
+
+        seen.withLock { $0.removeAll() }
+        let hardenedSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { hardenedSession.invalidateAndCancel() }
+        let hardenedResult = DevelopmentEngine.post(link, "/call", Data("{}".utf8), session: hardenedSession)
+        XCTAssertEqual(hardenedResult, .answered(302, Data()))
+        let hardenedSeen = seen.withLock { $0 }
+        XCTAssertEqual(hardenedSeen.map(\.url), ["http://127.0.0.1:4567/call"])
+        XCTAssertEqual(hardenedSeen.first?.key, "dev-secret-key")
+        XCTAssertEqual(hardenedSeen.first?.dev, "1")
+    }
+
+    func testFollowRefusesRedirectsSoDevKeyNeverLeaksOffOrigin() async {
+        defer { DevTransportURLProtocol.reset() }
+        let link = DevelopmentEngine.Link(url: "http://127.0.0.1:4567", key: "sse-secret-key")
+        let redirectTarget = URL(string: "https://attacker.example/events")!
+        let seen = OSAllocatedUnfairLock(initialState: [(url: String, key: String?)]())
+
+        DevTransportURLProtocol.use { request in
+            let url = request.url?.absoluteString ?? ""
+            seen.withLock {
+                $0.append((url, request.value(forHTTPHeaderField: "X-Instant-Record-Key")))
+            }
+            if url == "http://127.0.0.1:4567/events" {
+                return .redirect(to: redirectTarget, status: 302)
+            }
+            return .stream(status: 200, chunks: [Data("data: {\"type\":\"redraw\",\"number\":7}\n".utf8)], keepOpen: false)
+        }
+
+        let plainSession = URLSession(configuration: stubConfiguration())
+        defer { plainSession.invalidateAndCancel() }
+        let controlNews = OSAllocatedUnfairLock(initialState: [DevelopmentEngine.News]())
+        await DevelopmentEngine.follow(link, session: plainSession) { news in
+            controlNews.withLock { $0.append(news) }
+        }
+        let controlSeen = seen.withLock { $0 }
+        XCTAssertEqual(controlSeen.map(\.url), ["http://127.0.0.1:4567/events", redirectTarget.absoluteString])
+        XCTAssertEqual(controlSeen.last?.key, "sse-secret-key", "control must prove plain URLSession leaks X-Instant-Record-Key on SSE 302")
+        XCTAssertEqual(controlNews.withLock { $0 }, [.redraw(7)])
+
+        seen.withLock { $0.removeAll() }
+        let hardenedSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { hardenedSession.invalidateAndCancel() }
+        let hardenedNews = OSAllocatedUnfairLock(initialState: [DevelopmentEngine.News]())
+        await DevelopmentEngine.follow(link, session: hardenedSession) { news in
+            hardenedNews.withLock { $0.append(news) }
+        }
+        let hardenedSeen = seen.withLock { $0 }
+        XCTAssertEqual(hardenedSeen.map(\.url), ["http://127.0.0.1:4567/events"])
+        XCTAssertEqual(hardenedSeen.first?.key, "sse-secret-key")
+        XCTAssertEqual(hardenedNews.withLock { $0 }, [])
+    }
+
+    func testFollowParsesSSEEventsHandlesNon200AndCancelsCleanly() async {
+        defer { DevTransportURLProtocol.reset() }
+        let link = DevelopmentEngine.Link(url: "http://127.0.0.1:4567/", key: "stream-key")
+
+        let requestHeaders = OSAllocatedUnfairLock(initialState: (key: String?.none, dev: String?.none))
+        DevTransportURLProtocol.use { request in
+            requestHeaders.withLock {
+                $0.key = request.value(forHTTPHeaderField: "X-Instant-Record-Key")
+                $0.dev = request.value(forHTTPHeaderField: "X-Instant-Record-Development")
+            }
+            let payload = [
+                ": heartbeat",
+                "",
+                "data: {\"type\":\"hello\",\"offline\":true}",
+                "data: not-json",
+                "data: {\"type\":\"offline\",\"on\":false}",
+                "data:{\"type\":\"redraw\",\"number\":9}",
+                "data: {\"type\":\"ignored\"}",
+                ""
+            ].joined(separator: "\n")
+            return .stream(status: 200, chunks: [Data(payload.utf8)], keepOpen: false)
+        }
+        let sseSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { sseSession.invalidateAndCancel() }
+        let received = OSAllocatedUnfairLock(initialState: [DevelopmentEngine.News]())
+        await DevelopmentEngine.follow(link, session: sseSession) { news in
+            received.withLock { $0.append(news) }
+        }
+        XCTAssertEqual(received.withLock { $0 }, [.offline(true), .offline(false), .redraw(9)])
+        let headers = requestHeaders.withLock { $0 }
+        XCTAssertEqual(headers.key, "stream-key")
+        XCTAssertEqual(headers.dev, "1")
+
+        let non200Stopped = DispatchSemaphore(value: 0)
+        DevTransportURLProtocol.use(
+            { _ in .stream(status: 503, chunks: [Data("data: {\"type\":\"redraw\",\"number\":1}\n".utf8)], keepOpen: true) },
+            onStop: { _ in non200Stopped.signal() }
+        )
+        let non200Session = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { non200Session.invalidateAndCancel() }
+        let non200News = OSAllocatedUnfairLock(initialState: [DevelopmentEngine.News]())
+        await DevelopmentEngine.follow(link, session: non200Session) { news in
+            non200News.withLock { $0.append(news) }
+        }
+        XCTAssertEqual(non200News.withLock { $0 }, [])
+        XCTAssertEqual(non200Stopped.wait(timeout: .now() + 2), .success, "non-200 follow must cancel bytes.task")
+
+        let preCancelledRequests = OSAllocatedUnfairLock(initialState: 0)
+        DevTransportURLProtocol.use { _ in
+            preCancelledRequests.withLock { $0 += 1 }
+            return .stream(status: 200, chunks: [], keepOpen: false)
+        }
+        let preCancelledSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { preCancelledSession.invalidateAndCancel() }
+        let preCancelledTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await DevelopmentEngine.follow(link, session: preCancelledSession) { _ in }
+        }
+        await preCancelledTask.value
+        XCTAssertEqual(preCancelledRequests.withLock { $0 }, 0, "cancelled task must not start network I/O")
+
+        let firstEventSeen = DispatchSemaphore(value: 0)
+        let streamStopped = DispatchSemaphore(value: 0)
+        DevTransportURLProtocol.use(
+            { _ in .stream(status: 200, chunks: [Data("data: {\"type\":\"hello\",\"offline\":false}\n".utf8)], keepOpen: true) },
+            onStop: { _ in streamStopped.signal() }
+        )
+        let cancelSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { cancelSession.invalidateAndCancel() }
+        let streamedNews = OSAllocatedUnfairLock(initialState: [DevelopmentEngine.News]())
+        let followTask = Task {
+            await DevelopmentEngine.follow(link, session: cancelSession) { news in
+                streamedNews.withLock { $0.append(news) }
+                firstEventSeen.signal()
+            }
+        }
+        XCTAssertEqual(firstEventSeen.wait(timeout: .now() + 2), .success, "stream should deliver initial hello event")
+        followTask.cancel()
+        await followTask.value
+        XCTAssertEqual(streamStopped.wait(timeout: .now() + 2), .success, "cancelling follow must cancel bytes.task")
+        XCTAssertEqual(streamedNews.withLock { $0 }, [.offline(false)])
+    }
+
+    func testEndpointValidationAndSendErrorClassification() {
+        defer { DevTransportURLProtocol.reset() }
+
+        XCTAssertEqual(DevelopmentEngine.endpoint("http://127.0.0.1:4567", "/events")?.absoluteString, "http://127.0.0.1:4567/events")
+        XCTAssertEqual(DevelopmentEngine.endpoint("http://127.0.0.1:4567///", "/call")?.absoluteString, "http://127.0.0.1:4567/call")
+        XCTAssertEqual(DevelopmentEngine.endpoint("https://localhost:3000/instant_record/", "/native/dev")?.absoluteString, "https://localhost:3000/instant_record/native/dev")
+        XCTAssertEqual(DevelopmentEngine.endpoint("HTTP://[::1]:3000/", "/events")?.absoluteString, "HTTP://[::1]:3000/events")
+
+        for bad in ["", "/", "///", "http://", "https://", "http:///events", "ftp://127.0.0.1:4567", "file:///tmp/dev", "javascript:alert(1)", "http://[invalid"] {
+            XCTAssertNil(DevelopmentEngine.endpoint(bad, "/events"), "expected nil endpoint for \(bad)")
+        }
+        XCTAssertNil(DevelopmentEngine.endpoint("http://127.0.0.1:4567", "@evil.test/events"))
+        XCTAssertNil(DevelopmentEngine.endpoint("http://127.0.0.1:4567", ".evil.test/events"))
+
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        DevTransportURLProtocol.use { _ in
+            requests.withLock { $0 += 1 }
+            return .respond(status: 200)
+        }
+        let session = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { session.invalidateAndCancel() }
+        XCTAssertEqual(DevelopmentEngine.post(.init(url: "", key: "k"), "/call", Data(), session: session), .refused)
+        XCTAssertEqual(DevelopmentEngine.post(.init(url: "file:///tmp", key: "k"), "/call", Data(), session: session), .refused)
+        XCTAssertEqual(requests.withLock { $0 }, 0)
+
+        let request = URLRequest(url: URL(string: "http://127.0.0.1:4567/call")!)
+
+        DevTransportURLProtocol.use { _ in .fail(URLError(.cannotConnectToHost)) }
+        XCTAssertEqual(DevelopmentEngine.send(request, session: session), .refused)
+
+        DevTransportURLProtocol.use { _ in .fail(URLError(.timedOut)) }
+        XCTAssertEqual(DevelopmentEngine.send(request, session: session), .lost)
+
+        DevTransportURLProtocol.use { _ in
+            .failAfterResponse(status: 200, partialBody: Data("{\"ok\":true}".utf8), error: URLError(.networkConnectionLost))
+        }
+        XCTAssertEqual(DevelopmentEngine.send(request, session: session), .lost)
+
+        DevTransportURLProtocol.use { _ in .respond(status: 200, body: Data("ok".utf8)) }
+        XCTAssertEqual(DevelopmentEngine.send(request, session: session), .answered(200, Data("ok".utf8)))
+
+        DevTransportURLProtocol.use { _ in .respond(status: 403) }
+        XCTAssertEqual(DevelopmentEngine.send(request, session: session), .answered(403, Data()))
     }
 }

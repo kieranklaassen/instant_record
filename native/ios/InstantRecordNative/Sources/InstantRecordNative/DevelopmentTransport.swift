@@ -3,6 +3,18 @@ import Foundation
 import os
 
 extension DevelopmentEngine {
+    private final class NoDevRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
     private struct Event: Decodable {
         var type: String?
         var offline: Bool?
@@ -60,33 +72,34 @@ extension DevelopmentEngine {
         return await waiter.wait(cancellingWith: nil)
     }
 
-    private func keep(_ found: Link, generation: UInt64) {
-        lock.withLock {
-            guard !Task.isCancelled, listenGeneration == generation else { return }
-            kept = found
-        }
-    }
-
     static func endpoint(_ base: String, _ path: String) -> URL? {
+        guard let baseOrigin = URL(string: base).flatMap(Origin.init) else { return nil }
         var root = base
         while root.hasSuffix("/") { root.removeLast() }
-        return URL(string: root + path)
+        guard let url = URL(string: root + path), Origin(url) == baseOrigin else { return nil }
+        return url
     }
 
-    private static func follow(_ link: Link, _ tell: (News) -> Void) async {
-        guard let url = endpoint(link.url, "/events") else { return }
+    static func follow(_ link: Link, session: URLSession = DevelopmentEngine.session, _ tell: (News) -> Void) async {
+        guard !Task.isCancelled, let url = endpoint(link.url, "/events") else { return }
         var request = URLRequest(url: url)
         // It says something every few seconds.
         request.timeoutInterval = 20
         sign(&request, link)
-        guard let (bytes, response) = try? await session.bytes(for: request), (response as? HTTPURLResponse)?.statusCode == 200 else { return }
-        if Task.isCancelled { return }
-        do {
-            for try await line in bytes.lines {
-                if Task.isCancelled { return }
-                if let news = news(line) { tell(news) }
-            }
-        } catch {}
+        guard let (bytes, response) = try? await session.bytes(for: request) else { return }
+        let task = bytes.task
+        defer { task.cancel() }
+        guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+        await withTaskCancellationHandler {
+            do {
+                for try await line in bytes.lines {
+                    if Task.isCancelled { return }
+                    if let news = news(line) { tell(news) }
+                }
+            } catch {}
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     static func news(_ line: String) -> News? {
@@ -104,13 +117,16 @@ extension DevelopmentEngine {
 
     // MARK: sending
 
-    private static let session: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieAcceptPolicy = .never
-        configuration.waitsForConnectivity = false
-        return URLSession(configuration: configuration)
-    }()
+    static func makeSession(configuration: URLSessionConfiguration = .ephemeral) -> URLSession {
+        let copy = (configuration.copy() as? URLSessionConfiguration) ?? configuration
+        copy.httpShouldSetCookies = false
+        copy.httpCookieAcceptPolicy = .never
+        copy.urlCredentialStorage = nil
+        copy.waitsForConnectivity = false
+        return URLSession(configuration: copy, delegate: NoDevRedirects(), delegateQueue: nil)
+    }
+
+    private static let session: URLSession = makeSession()
 
     private static func sign(_ request: inout URLRequest, _ link: Link) {
         request.setValue("1", forHTTPHeaderField: "X-Instant-Record-Development")
@@ -119,7 +135,7 @@ extension DevelopmentEngine {
 
     static func json(_ object: [String: Any]) -> Data { (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8) }
 
-    static func post(_ link: Link, _ path: String, _ body: Data) -> Sent {
+    static func post(_ link: Link, _ path: String, _ body: Data, session: URLSession = DevelopmentEngine.session) -> Sent {
         guard let url = endpoint(link.url, path) else { return .refused }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -128,14 +144,14 @@ extension DevelopmentEngine {
         request.timeoutInterval = 120
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         sign(&request, link)
-        return send(request)
+        return send(request, session: session)
     }
 
-    static func send(_ request: URLRequest) -> Sent {
+    static func send(_ request: URLRequest, session: URLSession = DevelopmentEngine.session) -> Sent {
         let sent = OSAllocatedUnfairLock(initialState: Sent.lost)
         let done = DispatchSemaphore(value: 0)
         session.dataTask(with: request) { data, response, error in
-            if let response = response as? HTTPURLResponse, let data {
+            if error == nil, let response = response as? HTTPURLResponse, let data {
                 sent.withLock { $0 = .answered(response.statusCode, data) }
             } else if (error as? URLError)?.code == .cannotConnectToHost {
                 sent.withLock { $0 = .refused }

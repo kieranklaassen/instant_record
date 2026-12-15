@@ -34,7 +34,7 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
         let key: String
     }
 
-    enum Sent: Sendable {
+    enum Sent: Equatable, Sendable {
         case answered(Int, Data)
         /// Nothing was there to take it.
         case refused
@@ -74,14 +74,14 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
     let reconnectDelay: UInt64
     private let maxExchanges: Int
     private let session = UUID().uuidString
-    let lock = NSLock()
+    private let lock = NSLock()
     private let drawQueue = DispatchQueue(label: "instant-record.dev.drawn", qos: .utility)
-    var kept: Link?
+    private var kept: Link?
     private var pendingDraw: (link: Link, number: Int)?
     private var drawing = false
     private var onHeard: (News) -> Void = { _ in }
     private var listener: Task<Void, Never>?
-    var listenGeneration: UInt64 = 0
+    private var listenGeneration: UInt64 = 0
     // On the engine's thread only.
     private var database = ""
     private var exchange: (String) -> String = { _ in Transport.offline }
@@ -127,9 +127,16 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
         return previous
     }
 
-    var link: Link? {
+    private(set) var link: Link? {
         get { lock.withLock { kept } }
         set { lock.withLock { kept = newValue } }
+    }
+
+    func keep(_ found: Link, generation: UInt64) {
+        lock.withLock {
+            guard !Task.isCancelled, listenGeneration == generation else { return }
+            kept = found
+        }
     }
 
     /// Whether the Mac answers in the library's place.
