@@ -95,11 +95,15 @@ private struct BottomBarView: View {
         let childContext = context.withIdle(blank)
         // A field that grows tells no baseline, so the bar lines up bottoms. A
         // button as far in from the bottom as the field's words sits on their
-        // last line, and not under them.
+        // last line, and not under them. A button is given its room first and
+        // the field takes what is left: at the largest text the field took it
+        // all, and "Send" was broken into "Sen" and "d".
         HStack(alignment: .bottom, spacing: 10) {
             ForEach(KeyedIndices(nodes: under)) {
                 let one = under[$0.index]
-                NodeBodyView(node: one, context: childContext).padding(.vertical, fields.isEmpty || one.kind == "field" ? 0 : 8)
+                NodeBodyView(node: one, context: childContext)
+                    .padding(.vertical, fields.isEmpty || one.kind == "field" ? 0 : 8)
+                    .layoutPriority(one.kind == "field" ? 0 : 1)
             }
         }
         .padding(.horizontal)
