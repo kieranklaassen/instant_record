@@ -3,8 +3,8 @@ module InstantRecord
     class XcodeProject
       private
 
-      def font_build_files
-        numbered(fonts) { |file, n| build_file(:font_build, file, "Resources", ref: :font_file, index: n) }
+      def resource_build_files
+        numbered(resources) { |file, n| build_file(:resource_build, file, "Resources", ref: :resource_file, index: n) }
       end
 
       def source_build_files(target)
@@ -85,7 +85,7 @@ module InstantRecord
         end
         return listed unless target.prefix == :app
 
-        listed + fonts.each_with_index.map { |file, n| entry(id(:font_file, n), file) }
+        listed + resources.each_with_index.map { |file, n| entry(id(:resource_file, n), file) }
       end
 
       def group(kind, children:, comment: nil, path: nil, name: nil)

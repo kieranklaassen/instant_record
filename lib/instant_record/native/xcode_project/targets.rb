@@ -58,7 +58,7 @@ module InstantRecord
 
       def resources_phase
         entries = [(entry(id(:pages_build), "Pages in Resources") if @pages)]
-        entries += fonts.each_with_index.map { |file, n| entry(id(:font_build, n), "#{file} in Resources") }
+        entries += resources.each_with_index.map { |file, n| entry(id(:resource_build, n), "#{file} in Resources") }
         build_phase(:resources, "Resources", entries.compact.join("\n"))
       end
 
@@ -116,6 +116,7 @@ module InstantRecord
       end
 
       def project_object(targets)
+        regions = %w[en Base] | [development_region] | languages.map { |folder| File.basename(folder, ".lproj") }
         package_refs = numbered(package_paths) { |path, n| entry(id(:package, n), %(XCLocalSwiftPackageReference "#{path}")) }
         pbx_object(<<~PBX)
           #{id(:project)} /* Project object */ = {
@@ -126,11 +127,10 @@ module InstantRecord
           	};
           	buildConfigurationList = #{id(:project_configurations)} /* Build configuration list for PBXProject "#{pbx_comment(@name)}" */;
           	compatibilityVersion = "Xcode 15.0";
-          	developmentRegion = en;
+          	developmentRegion = #{pbx_string(development_region)};
           	hasScannedForEncodings = 0;
           	knownRegions = (
-          		en,
-          		Base,
+          #{regions.map { |region| "\t\t#{pbx_string(region)}," }.join("\n")}
           	);
           	mainGroup = #{id(:root_group)};
           	packageReferences = (

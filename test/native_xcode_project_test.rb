@@ -70,6 +70,36 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
     end
   end
 
+  test "a folder of one language in the app's folder is carried whole, beside the fonts" do
+    Dir.mktmpdir do |folder|
+      FileUtils.mkdir_p(File.join(folder, "Shop/nl.lproj"))
+      File.write(File.join(folder, "Shop/ShopApp.swift"), "")
+      File.write(File.join(folder, "Shop/nl.lproj/Localizable.strings"), %("Review" = "Bekijken";))
+      File.write(File.join(folder, "Shop/Display.ttf"), "not a real font")
+      project = InstantRecord::Native::XcodeProject.new(folder: folder, name: "Shop", bundle_id: "com.example.Shop", package: "../pkg")
+
+      assert_equal %w[nl.lproj], project.languages
+      assert_includes project.pbxproj, "lastKnownFileType = folder; path = nl.lproj;"
+      assert_match(/isa = PBXResourcesBuildPhase;.*Display.ttf in Resources.*nl.lproj in Resources/m, project.pbxproj)
+      assert_unique_object_ids(project.pbxproj)
+    end
+  end
+
+  test "the language an app falls back on is its Info.plist's" do
+    Dir.mktmpdir do |folder|
+      FileUtils.mkdir_p(File.join(folder, "Shop/nl.lproj"))
+      File.write(File.join(folder, "Shop/ShopApp.swift"), "")
+      project = InstantRecord::Native::XcodeProject.new(folder: folder, name: "Shop", bundle_id: "com.example.Shop", package: "../pkg")
+      assert_match(/developmentRegion = en;.*knownRegions = \(\s*en,\s*Base,\s*nl,\s*\);/m, project.pbxproj)
+
+      info = File.join(folder, "Shop/Info.plist")
+      File.write(info, "<dict>\n\t<key>CFBundleDevelopmentRegion</key>\n\t<string>$(DEVELOPMENT_LANGUAGE)</string>\n</dict>")
+      assert_includes project.pbxproj, "developmentRegion = en;"
+      File.write(info, "<dict>\n\t<key>CFBundleDevelopmentRegion</key>\n\t<string>nl</string>\n</dict>")
+      assert_match(/developmentRegion = nl;.*knownRegions = \(\s*en,\s*Base,\s*nl,\s*\);/m, project.pbxproj)
+    end
+  end
+
   test "an app with no libraries links none, and headers and libraries come together" do
     Dir.mktmpdir do |folder|
       FileUtils.mkdir_p(File.join(folder, "Shop"))

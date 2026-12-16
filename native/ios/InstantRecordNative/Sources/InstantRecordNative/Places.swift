@@ -31,6 +31,16 @@ struct Opens: Sendable {
     /// Puts a place in the top one's place. Without one, in the app's first.
     var replace: (@MainActor @Sendable (Route) -> Void)?
     var canReplace: (@MainActor @Sendable () -> Bool)?
+
+    /// Another place stands where this one was, and the button that did it is
+    /// gone. A page that slides in tells VoiceOver of itself. This one does not.
+    @MainActor static func tellReplaced() {
+        Task {
+            // Once it is drawn.
+            try? await Task.sleep(for: .milliseconds(300))
+            AccessibilityNotification.ScreenChanged().post()
+        }
+    }
 }
 
 private struct OpensKey: EnvironmentKey { static let defaultValue = Opens() }

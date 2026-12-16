@@ -1362,6 +1362,7 @@ final class MoreElementsTests: XCTestCase {
             node("split-content", children: [node("text", text: "Standalone Content")]),
             node("split-detail", children: [node("text", text: "Standalone Detail")]),
             node("fit", children: [node("text", text: "Long version"), node("text", text: "Short")]),
+            node("fit", props: ["axis": "horizontal"], children: [node("text", text: "Long across"), node("text", text: "Short across")]),
             node("controls", children: [node("button", text: "One", action: "a"), node("button", text: "Two", action: "b")]),
             node("form", children: [node("text", text: "Setting")]),
             node("photo", text: "Choose", props: ["name": "pic"]),
@@ -1411,6 +1412,7 @@ final class MoreElementsTests: XCTestCase {
             node("tab-sidebar-footer", children: [node("text", text: "Status"), node("text", text: "Online")]),
             node("tab-sidebar-bottom-bar", children: [node("button", text: "Settings", action: "settings")]),
             node("tab-bottom-accessory", children: [node("text", text: "Playing"), node("button", text: "Pause", action: "pause")]),
+            node("tab-bar", children: [node("button", text: "Menu", action: "menu")]),
             node("phase-animator", props: ["phases": "idle; pulse", "duration": "0.4", "animation": "spring"], children: [node("text", text: "Pulse")]),
             node("keyframe-animator", props: ["keyframes": "0.15 spring scale=1.2; 0.2 linear scale=1", "repeating": "true"], children: [node("text", text: "Keyframed")]),
             node("accessibility-children", children: [

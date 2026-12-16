@@ -93,6 +93,26 @@ module InstantRecord
         node
       end
 
+      # A bar of your own for a `tab_view`, in the place of the system's. What
+      # the block draws lies over the foot of the tabs, while a tab shows its
+      # first page. `room` is how many points of that page's foot are kept free
+      # for it. A `local_set` of the tab view's value switches tabs:
+      #
+      #   tab_bar room: 64 do
+      #     stack "horizontal" do
+      #       button "Inbox", action: local_set("tab", "inbox")
+      #       button "Sent", action: local_set("tab", "sent")
+      #     end
+      #   end
+      #
+      # A Swift view in it reads the tab on show as `\.shownTab`.
+      def tab_bar(room: 0)
+        node = add("tab-bar")
+        node.set("room", room.to_s)
+        inside(node) { yield } if block_given?
+        node
+      end
+
       # Two panes where there is room: an iPad, a Mac, an open iPhone Duo.
       # The block holds a `first_pane` and a `second_pane`.
       def two_panes

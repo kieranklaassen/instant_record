@@ -150,6 +150,17 @@ public struct Theme: Equatable, Sendable {
     }
 
     #if canImport(UIKit)
+    /// A face of the app's own for a title in the bar. It grows with the reader's
+    /// letters from the size it has at the usual one, and no further than a bar
+    /// has room for.
+    @MainActor
+    static func barFace(_ name: String, _ style: UIFont.TextStyle, compatibleWith traits: UITraitCollection? = nil) -> UIFont? {
+        let usual = UITraitCollection(preferredContentSizeCategory: .large)
+        let size = UIFontDescriptor.preferredFontDescriptor(withTextStyle: style, compatibleWith: usual).pointSize
+        guard let font = UIFont(name: name, size: size) else { return nil }
+        return UIFontMetrics(forTextStyle: style).scaledFont(for: font, maximumPointSize: style == .largeTitle ? 48 : 23, compatibleWith: traits)
+    }
+
     /// The navigation bar's titles are UIKit's to draw. Give them the
     /// theme's face and ink. The system theme leaves them alone.
     @MainActor
@@ -160,8 +171,7 @@ public struct Theme: Equatable, Sendable {
         guard ui != .default || title != nil || interface != nil else { return }
         let design: UIFontDescriptor.SystemDesign = ui == .rounded ? .rounded : ui == .serif ? .serif : .default
         func face(_ style: UIFont.TextStyle, named: String?) -> UIFont {
-            let size = UIFontDescriptor.preferredFontDescriptor(withTextStyle: style).pointSize
-            if let named, let font = UIFont(name: named, size: size) { return UIFontMetrics(forTextStyle: style).scaledFont(for: font) }
+            if let named, let font = Self.barFace(named, style) { return font }
             let plain = UIFontDescriptor.preferredFontDescriptor(withTextStyle: style).withSymbolicTraits(.traitBold)
             return UIFont(descriptor: plain?.withDesign(design) ?? plain ?? .preferredFontDescriptor(withTextStyle: style), size: 0)
         }

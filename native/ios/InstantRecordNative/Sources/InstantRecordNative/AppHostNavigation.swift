@@ -41,8 +41,62 @@ extension AppHost {
         if openingRoute != nil || showing != previousShowing { show() }
     }
 
+    /// Draws a screen before `place` puts it in another's place, so that the
+    /// one on show stays until there is something to see. What takes longer
+    /// than `patience` goes there undrawn, for a tap that does nothing reads
+    /// as a tap that was missed.
+    @MainActor
+    func ready(_ route: Route, patience: TimeInterval = 0.4, place: @escaping @MainActor @Sendable () -> Void) {
+        guard route.isScreen, screens[route] == nil else { return place() }
+        // A second tap on the same button.
+        guard coming != route else { return }
+        let from = (root: root, path: path, sheet: sheet, guests: guests)
+        coming = route
+        tellOpened(route)
+        let put: @MainActor @Sendable (Node?) -> Void = { [weak self] node in
+            guard let self, self.coming == route else { return }
+            self.coming = nil
+            // Who went elsewhere meanwhile is left there. A page or a view of
+            // Swift is elsewhere too, so the whole stacks are compared.
+            guard self.root == from.root, self.path == from.path, self.sheet == from.sheet, self.guests == from.guests else { return }
+            if let node {
+                self.locals.declare(node, on: route)
+                self.screens[route] = node
+            }
+            // Some stacks tell of a new screen only once SwiftUI has seen it.
+            self.told = route
+            place()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                if self?.told == route { self?.told = nil }
+            }
+        }
+        thread.run {
+            let epoch = self.currentSyncEpoch()
+            let open = self.databaseState.unavailableMessage == nil
+            // What opening it changed is asked before the next call to the
+            // engine, which forgets it.
+            if open, self.recordsChanged() {
+                self.widgetsChanged()
+                DispatchQueue.main.async {
+                    guard self.isCurrentSyncEpoch(epoch) else { return }
+                    self.changed?()
+                }
+            }
+            let node = open ? self.described(route) : nil
+            DispatchQueue.main.async {
+                // What was drawn for another account is not shown to this one.
+                MainActor.assumeIsolated { put(self.isCurrentSyncEpoch(epoch) ? node : nil) }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + patience) { MainActor.assumeIsolated { put(nil) } }
+    }
+
     func tellOpened(_ route: Route) {
         guard route.isScreen else { return }
+        if told == route {
+            told = nil
+            return
+        }
         if screens[route] == nil { locals.forget(route) }
         let args = linked == route ? ["from": "link"] : [:]
         linked = nil

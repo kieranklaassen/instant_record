@@ -51,7 +51,7 @@ struct WidgetNodeView: View {
                 LazyVGrid(columns: [item], spacing: 6) { children }
             }
         case "layers": ZStack(alignment: node.prop("align") == "bottom" ? .bottom : node.prop("align") == "top" ? .top : .center) { children }
-        case "fit": ViewThatFits { children }
+        case "fit": ViewThatFits(in: Fit.axes(node.prop("axis"))) { children }
         case "card", "group": VStack(alignment: .leading, spacing: 4) { children }.padding(8).background(.gray.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
         case "shape": shape.frame(width: side("width"), height: side("height"))
         case "gradient": WidgetColors(colors: node.prop("colors"), style: node.prop("style"), theme: theme).frame(height: side("height"))

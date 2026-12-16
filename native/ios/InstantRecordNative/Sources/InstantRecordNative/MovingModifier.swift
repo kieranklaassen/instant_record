@@ -84,7 +84,10 @@ struct Moving: ViewModifier {
 
     private func appearing(_ view: AnyView) -> AnyView {
         guard let effects = value("appear") else { return view }
-        return AnyView(view.modifier(Appears(away: Motion.Away(effects, reduced: reduced), curve: (curve ?? .spring).delay(staggered))))
+        // What waits for something that moves first has nothing to wait for with
+        // Reduce Motion.
+        let own: Animation = reduced ? .easeInOut(duration: 0.2) : (curve ?? .spring).delay(staggered)
+        return AnyView(view.modifier(Appears(away: Motion.Away(effects, reduced: reduced), curve: own)))
     }
 
     private func gestures(_ touches: [Node], _ view: AnyView) -> AnyView {

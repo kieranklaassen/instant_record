@@ -68,6 +68,8 @@ module InstantRecord
       def tab_sidebar_footer: () -> InstantRecord::Native::Node
       def tab_sidebar_bottom_bar: () -> InstantRecord::Native::Node
       def tab_bottom_accessory: () -> InstantRecord::Native::Node
+      def tab_bar: (?room: Integer) -> InstantRecord::Native::Node
+      def first_that_fits: (?axis: String) -> InstantRecord::Native::Node
       def row: (?id: String, ?link: String, ?params: Hash[String, String]) -> InstantRecord::Native::Node
       def button: (String label, ?action: String, ?args: Hash[String, String], ?link: String, ?replace: String, ?sheet: String, ?params: Hash[String, String], ?role: String, ?image: String, ?position: String) -> InstantRecord::Native::Node
       def item: (String title, ?action: String, ?args: Hash[String, String], ?link: String, ?replace: String, ?sheet: String, ?params: Hash[String, String], ?image: String, ?role: String, ?selected: bool) -> InstantRecord::Native::Node

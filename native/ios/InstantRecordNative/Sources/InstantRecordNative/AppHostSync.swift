@@ -151,7 +151,8 @@ extension AppHost {
                     break
                 }
                 if !reply.ok, outcome.error == nil {
-                    outcome.error = "Could not sync: \(request.prefix { $0 != "\n" }.replacingOccurrences(of: store.endpoint, with: "")) answered \(reply.status)"
+                    let asked = request.prefix { $0 != "\n" }.replacingOccurrences(of: store.endpoint, with: "")
+                    outcome.error = String(localized: "Could not sync: \(asked) answered \(reply.status)")
                 }
             }
             let fetchedReplies = replies

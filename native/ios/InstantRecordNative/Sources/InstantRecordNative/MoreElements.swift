@@ -5,7 +5,7 @@ struct MoreElementView: View {
     static let kinds: Set<String> = ["secure", "editor", "search", "context", "confirm", "alert", "popover", "full-screen", "inspector", "inspector-content", "empty", "group", "labeled", "web-link", "layers",
                                      "shape", "gradient", "mesh", "canvas", "path", "clock", "table", "days", "paste", "reorder", "split", "split-navigation", "split-sidebar", "split-content", "split-detail", "fit", "controls", "form",
                                      "photo", "code", "audio", "rating", "avatar", "chip", "banner", "skeleton", "countdown", "signature", "copy", "glass", "edit", "rename", "outline", "outline-branch",
-                                     "section-actions", "content-toolbar", "toolbar-overflow-menu", "safe-area-bar", "tab-sidebar-header", "tab-sidebar-footer", "tab-sidebar-bottom-bar", "tab-bottom-accessory",
+                                     "section-actions", "content-toolbar", "toolbar-overflow-menu", "safe-area-bar", "tab-sidebar-header", "tab-sidebar-footer", "tab-sidebar-bottom-bar", "tab-bottom-accessory", "tab-bar",
                                      "phase-animator", "keyframe-animator", "accessibility-children", "accessibility-representation", "accessibility-content"]
     let node: Node
     let route: Route
@@ -71,7 +71,7 @@ struct MoreElementView: View {
         case "reorder": Reorder(node: node, route: route, host: host)
         case "split": Split { part("primary") } secondary: { part("secondary") }
         case "split-navigation": SplitNavigation(node: node, route: route, host: host)
-        case "fit": ViewThatFits { children }
+        case "fit": ViewThatFits(in: Fit.axes(node.prop("axis"))) { children }
         case "controls": ControlGroup { children }
         case "form": Form { children }.formStyle(.grouped)
         case "photo": Photo(label: node.text, put: put)
@@ -123,7 +123,7 @@ struct MoreElementView: View {
             } else {
                 Label(node.text, systemImage: Icons.symbol(node.prop("image")))
             }
-        case "section-actions", "content-toolbar", "toolbar-overflow-menu", "accessibility-content": children
+        case "section-actions", "content-toolbar", "toolbar-overflow-menu", "accessibility-content", "tab-bar": children
         case "phase-animator": PhaseAnimatorNodeView(node: node, route: route, host: host)
         case "keyframe-animator": KeyframeAnimatorNodeView(node: node, route: route, host: host)
         case "accessibility-children": AccessibilityChildrenView(node: node, route: route, host: host)
@@ -348,5 +348,16 @@ struct MeshSpec: Equatable, Sendable {
             }
         }
         return MeshSpec(columns: cols, rows: rows, points: points, colors: gridColors, smooth: rawSmooth != "false")
+    }
+}
+
+/// What `fit` holds its children against: the width, the height, or both.
+enum Fit {
+    static func axes(_ name: String) -> Axis.Set {
+        switch name {
+        case "horizontal": .horizontal
+        case "vertical": .vertical
+        default: [.horizontal, .vertical]
+        }
     }
 }

@@ -82,7 +82,7 @@ struct ItemNodeView: View {
     @MainActor
     static func replace(_ target: Route, opens: Opens, host: AppHost) {
         if let replace = opens.replace, opens.canReplace?() ?? true {
-            replace(target)
+            host.ready(target) { replace(target) }
         } else {
             host.replace(with: target)
         }

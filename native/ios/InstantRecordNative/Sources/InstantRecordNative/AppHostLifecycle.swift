@@ -239,12 +239,17 @@ extension AppHost {
         }
     }
 
+    // On the engine's thread. Nil when it cannot be drawn.
+    func described(_ route: Route) -> Node? {
+        engine.call("render", route.input()).flatMap { try? Node(json: $0) }
+    }
+
     // The first screen changes. It is drawn here, on the engine's thread,
     // from the database now open, and shown together with the change, so
     // its rows are on screen before anything is fetched. Only a database
     // that has never synced has nothing to show yet.
     private func arrive(at route: Route, another: Bool, recovered: Bool = false, pagingStoreEpoch: UInt64? = nil) {
-        let drawn = engine.call("render", route.input()).flatMap { try? Node(json: $0) }
+        let drawn = described(route)
         let (pos, first) = opened()
         let pending = Int(pos["pending"] ?? "") ?? 0
         let notices = readNotices(from: pos)

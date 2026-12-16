@@ -15,10 +15,18 @@ struct RootTabs: View {
         let keys = items.map(\.key)
         let chrome = TabChrome.extract(from: tabs)
         let selection = Binding(get: { host.local(name, on: route) }, set: { host.write($0, to: name, on: route, moving: false) })
+        let shown = items.first { $0.node.prop("value") == host.local(name, on: route) } ?? items.first
         tabView(items: items, name: name, route: route, selection: selection)
+        .environment(\.ownTabBar, chrome.bar.map { TabBarRoom(points: $0.prop("room")) })
         .modifier(SidebarAdaptableTabs(chrome: chrome, route: route, host: host))
         .modifier(TabBottomAccessoryModifier(node: chrome.bottomAccessory, route: route, host: host))
         .modifier(MinimizedBar())
+        .overlay {
+            if let bar = chrome.bar, let shown {
+                OwnTabBar(bar: bar, route: route, host: host, token: tokens.entry(for: shown.key))
+                    .environment(\.shownTab, shown.node.prop("value"))
+            }
+        }
         .onAppear { tokens.restore(to: host) }
         .onChange(of: keys) { _, now in tokens.prune(keeping: Set(now), from: host) }
         .onDisappear { tokens.clear(from: host) }
@@ -156,6 +164,7 @@ private struct TabStack: View {
     @ObservedObject var token: TabTokens.Entry
     /// The tab on show takes what a link opens, which the host pushes.
     let shown: Bool
+    @Environment(\.ownTabBar) private var ownTabBar
 
     var body: some View {
         NavigationStack(path: $token.path) {
@@ -165,9 +174,12 @@ private struct TabStack: View {
                         .modifier(MotionScreen())
                 }
             }
-            .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views).modifier(ZoomArrival(route: $0)) }
+            .modifier(RoomForTabBar(room: ownTabBar))
+            .modifier(StatusLines(host: host))
+            .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views).modifier(StatusLines(host: host, route: $0)).modifier(ZoomArrival(route: $0)) }
         }
         .modifier(ZoomStack())
+        .modifier(SystemTabBar(hidden: ownTabBar != nil))
         .environment(\.opens, Opens(
             push: { token.path.append($0) },
             sheet: { host.sheet = $0 },
@@ -175,6 +187,7 @@ private struct TabStack: View {
                 guard !token.path.isEmpty, token.path[token.path.count - 1] != target else { return }
                 token.path[token.path.count - 1] = target
                 token.record(token.path, on: host, openingRoute: target.isScreen ? target : nil)
+                Opens.tellReplaced()
             },
             canReplace: { !token.path.isEmpty }
         ))
@@ -185,6 +198,77 @@ private struct TabStack: View {
             token.record(now, on: host, opening: false)
             host.path = []
         }
+    }
+}
+
+/// What a `tab_bar` draws, over the tabs and at their foot. It is there while the tab on show is
+/// at its first page: a page that was opened from it has the way back.
+private struct OwnTabBar: View {
+    let bar: Node
+    let route: Route
+    let host: AppHost
+    @ObservedObject var token: TabTokens.Entry
+    @Environment(\.accessibilityReduceMotion) private var still
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            if token.path.isEmpty {
+                ForEach(bar.keyed) { NodeView(node: $0.node, route: route, host: host) }
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        .ignoresSafeArea(.keyboard)
+        .animation(still ? nil : .easeInOut(duration: 0.22), value: token.path.isEmpty)
+    }
+}
+
+/// How much of the foot of a tab's first page a `tab_bar` asks to be kept free.
+struct TabBarRoom: Equatable, Sendable {
+    let height: CGFloat
+
+    init(points: String) {
+        let points = Double(points) ?? 0
+        height = points.isFinite ? max(points, 0) : 0
+    }
+}
+
+private struct OwnTabBarKey: EnvironmentKey { static let defaultValue: TabBarRoom? = nil }
+private struct ShownTabKey: EnvironmentKey { static let defaultValue = "" }
+
+extension EnvironmentValues {
+    /// Set where the app draws its own bar, and the system's is gone.
+    var ownTabBar: TabBarRoom? {
+        get { self[OwnTabBarKey.self] }
+        set { self[OwnTabBarKey.self] = newValue }
+    }
+}
+
+public extension EnvironmentValues {
+    /// In a view that a `tab_bar` holds: the value of the tab on show.
+    var shownTab: String {
+        get { self[ShownTabKey.self] }
+        set { self[ShownTabKey.self] = newValue }
+    }
+}
+
+private struct RoomForTabBar: ViewModifier {
+    let room: TabBarRoom?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let room { content.safeAreaPadding(.bottom, room.height) } else { content }
+    }
+}
+
+private struct SystemTabBar: ViewModifier {
+    let hidden: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(iOS)
+        if hidden { content.toolbar(.hidden, for: .tabBar) } else { content }
+        #else
+        content
+        #endif
     }
 }
 
@@ -226,12 +310,13 @@ private struct SidebarAdaptableTabs: ViewModifier {
     }
 }
 
-/// Optional sidebar chrome and bottom accessory slots attached to a `tab_view`.
+/// Optional sidebar chrome, bottom accessory and bar slots attached to a `tab_view`.
 struct TabChrome: Equatable, Sendable {
     let sidebarHeader: Node?
     let sidebarFooter: Node?
     let sidebarBottomBar: Node?
     let bottomAccessory: Node?
+    let bar: Node?
     let contentToolbarItems: [Node]
     let customizationStorageKey: String?
 
@@ -248,6 +333,7 @@ struct TabChrome: Equatable, Sendable {
             sidebarFooter: slot("tab-sidebar-footer"),
             sidebarBottomBar: slot("tab-sidebar-bottom-bar"),
             bottomAccessory: slot("tab-bottom-accessory"),
+            bar: slot("tab-bar"),
             contentToolbarItems: tabs.children(of: "content-toolbar").flatMap(\.children),
             customizationStorageKey: TabCustomizationSpec.storageKey(tabs.prop("customization"))
         )

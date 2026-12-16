@@ -61,7 +61,8 @@ import Foundation
 ///   `typed`, `root`, `path`, `sheet`, and DEBUG `screenTrouble`/`pageTrouble`),
 ///   `guests`, `site`, `schedule`, `refreshing` and `passing` (plus `deinit`
 ///   to drain pending `RefreshWaiter` continuations), `inFront`, `undrawn`,
-///   `changed`, `switched`, `replaced`, `shared`, `linked`, `capabilities`, and
+///   `changed`, `switched`, `replaced`, `shared`, `linked`, `coming`, `told`,
+///   `capabilities`, and
 ///   DEBUG `redrawn`/`heardOffline`. Public imperative entry points that touch
 ///   main-thread-only state (`start`, `sync`, `front`, `replace(with:)`,
 ///   `loadMore`, `askerChanged`, `dismissError`) run synchronously on main and marshal off-main
@@ -205,6 +206,11 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
 
     // A place a link opened is told so: a stranger may have written it.
     var linked: Route?
+
+    // The screen a button is putting in another's place, until it is drawn,
+    // and the one that was told it opened before it went there.
+    var coming: Route?
+    var told: Route?
 
     /// What the device can do, for this app's screens and pages.
     public var capabilities: Capabilities?

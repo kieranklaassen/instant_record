@@ -31,22 +31,25 @@ public struct AppView: View {
     }
 
     public var body: some View {
-        // The status line sits over the navigation bar, not on it: as an
-        // inset of the stack it was drawn across the bar's buttons.
-        VStack(spacing: 0) {
-            AppBanners(host: host, theme: theme)
+        // What the app has to say stands in each page, under its bar
+        // (StatusLines). Columns are beside each other, and have it over them.
+        ZStack {
             if let tabs = RootTabs.of(host.screens[host.root]) {
                 RootTabs(host: host, tabs: tabs).id(host.root)
             } else if SplitNavigation.isRoot(host.screens[host.root]) {
-                ScreenView(route: host.root, host: host, first: true, waiting: waiting)
-                    .id(host.root)
-                    .environment(\.splitNavigationConsumesHostPath, true)
+                VStack(spacing: 0) {
+                    AppBanners(host: host, theme: theme)
+                    ScreenView(route: host.root, host: host, first: true, waiting: waiting)
+                        .id(host.root)
+                        .environment(\.splitNavigationConsumesHostPath, true)
+                }
             } else {
                 NavigationStack(path: $host.path) {
                     // A first screen put in another's place starts afresh.
                     ScreenView(route: host.root, host: host, first: true, waiting: waiting)
                         .id(host.root)
-                        .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views).modifier(ZoomArrival(route: $0)) }
+                        .modifier(StatusLines(host: host))
+                        .navigationDestination(for: Route.self) { PlaceView(route: $0, host: host, site: host.site, views: host.views).modifier(StatusLines(host: host, route: $0)).modifier(ZoomArrival(route: $0)) }
                 }
                 .modifier(ZoomStack())
             }
@@ -67,6 +70,7 @@ public struct AppView: View {
             replace: { target in
                 if !host.path.isEmpty, host.path[host.path.count - 1] != target {
                     host.path[host.path.count - 1] = target
+                    Opens.tellReplaced()
                 }
             },
             canReplace: { !host.path.isEmpty }
@@ -94,7 +98,12 @@ struct BodyFace: ViewModifier {
 struct AppBanners: View {
     @ObservedObject var host: AppHost
     let theme: Theme
+    /// In a page, which scrolls behind it, and not over the whole app.
+    var inPage = false
     @State private var showingNotices = false
+
+    private var edges: Edge.Set { inPage ? [] : .top }
+    private var ground: AnyShapeStyle? { theme.page.map(AnyShapeStyle.init) ?? (inPage ? AnyShapeStyle(.background) : nil) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -119,8 +128,9 @@ struct AppBanners: View {
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
-            .background((failed ? AnyShapeStyle(.yellow.opacity(0.25)) : theme.fill.map(AnyShapeStyle.init) ?? AnyShapeStyle(.bar)), ignoresSafeAreaEdges: .top)
-            .background { theme.page?.ignoresSafeArea(edges: .top) }
+            .background((failed ? AnyShapeStyle(.yellow.opacity(0.25)) : theme.fill.map(AnyShapeStyle.init) ?? AnyShapeStyle(.bar)), ignoresSafeAreaEdges: edges)
+            .background { if let ground { Rectangle().fill(ground).ignoresSafeArea(edges: edges) } }
+            .transition(.move(edge: .top))
         }
     }
 
@@ -128,8 +138,8 @@ struct AppBanners: View {
         if !host.notices.isEmpty {
             let count = host.notices.count
             let summary = count == 1
-                ? (host.notices[0].isConflict ? "1 sync conflict needs review" : "1 rejected change needs review")
-                : "\(count) sync notices need review"
+                ? (host.notices[0].isConflict ? String(localized: "1 sync conflict needs review") : String(localized: "1 rejected change needs review"))
+                : String(localized: "\(count) sync notices need review")
             HStack(alignment: .firstTextBaseline) {
                 Label(summary, systemImage: "exclamationmark.bubble")
                     .font(.footnote)
@@ -145,7 +155,41 @@ struct AppBanners: View {
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
-            .background(Color.orange.opacity(0.18), ignoresSafeAreaEdges: host.status.message == nil ? .top : [])
+            .background(Color.orange.opacity(0.18), ignoresSafeAreaEdges: host.status.message == nil ? edges : [])
+            .background { if inPage, let ground { Rectangle().fill(ground) } }
+            .transition(.move(edge: .top))
+        }
+    }
+}
+
+/// The banners at the top of a page in a navigation stack, under its bar.
+///
+/// Not over the stack: a stack that does not reach the top of its window lays
+/// itself out for ever on the way back from a page with large text, between the
+/// scroll view's insets and the bar's (iOS 27.2). And not as an inset of the
+/// stack, which draws them across the bar's buttons.
+struct StatusLines: ViewModifier {
+    @ObservedObject var host: AppHost
+    var route: Route?
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    func body(content: Content) -> some View {
+        // The page makes room and takes it back, it does not jump. Only as a
+        // line comes or goes: other words in the same line move nothing.
+        page(content).animation(reduced ? nil : .smooth(duration: 0.35), value: [host.status.message == nil, host.notices.isEmpty])
+    }
+
+    @ViewBuilder private func page(_ content: Content) -> some View {
+        // A line slides out from under the bar, with the page at its lower edge.
+        // With no line the room is as wide as the page already, so that it only
+        // grows downward.
+        let lines = AppBanners(host: host, theme: theme, inPage: true).frame(maxWidth: .infinity, alignment: .topLeading).clipped()
+        // A web page knows nothing of the inset.
+        if route?.pagePath != nil {
+            VStack(spacing: 0) { lines; content }
+        } else {
+            content.safeAreaInset(edge: .top, spacing: 0) { lines }
         }
     }
 }

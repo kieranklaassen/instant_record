@@ -52,6 +52,20 @@ bin/rails "instant_record:native[iphonesimulator]"
 
 Run the generator again with the same options and `--force` after adding a Ruby screen or a Swift file. It writes the Xcode project and `RubyScreens.swift` again. It never writes over `ShopApp.swift`, which is yours.
 
+## In another language
+
+The gem says a few things itself: that there is no network, how many changes wait, that one was refused. It says them in English, and looks each up in the app's own strings first. Put them in a folder of the language beside the app's Swift files, and write the project again:
+
+```
+/* native/ios/Shop/Shop/nl.lproj/Localizable.strings */
+"Offline. Changes will send when you are back." = "Geen internet. Wat je doet, wordt later verstuurd.";
+"1 change waiting to send" = "1 wijziging wordt nog verstuurd";
+"%lld changes waiting to send" = "%lld wijzigingen worden nog verstuurd";
+"Could not sync: %@ answered %lld" = "Bijwerken lukt nu niet.";
+```
+
+The app's Info.plist names the language too, in `CFBundleLocalizations`, or iOS keeps to English. An app that speaks one language, whatever the phone is set to, names it there as `CFBundleDevelopmentRegion` as well. The project takes it from there, for Xcode writes the project's own over it.
+
 ## While developing
 
 ```sh

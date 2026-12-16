@@ -8,7 +8,7 @@ module InstantRecord
         app_file app_other app_build test_file test_build resources pages_file pages_build
         widget_target widget_group widget_product widget_file widget_build widget_other widget_sources widget_frameworks
         widget_package_product widget_package_build widget_embed widget_embed_build widget_proxy widget_dependency
-        widget_configurations widget_debug widget_release font_file font_build].freeze
+        widget_configurations widget_debug widget_release resource_file resource_build].freeze
       KIND_INDEX = KINDS.each_with_index.to_h.freeze
 
       MAX_OBJECT_INDEX = (1 << 80) - 1

@@ -129,6 +129,7 @@ class LettersScreen < InstantRecord::Native::Screen
           tab_sidebar_footer { text "Synced" }
           tab_sidebar_bottom_bar { button "Settings", action: "settings" }
           tab_bottom_accessory { text "Now Playing" }
+          tab_bar(room: 64) { button "Sent", action: local_set("tab", "sent") }
           tab("Inbox", value: "inbox", image: "inbox") { text "Inbox" }
         end
         phase_animator phases: "idle; pulse", trigger: "open", duration: "0.4", animation: "spring" do
@@ -152,6 +153,7 @@ class LettersScreen < InstantRecord::Native::Screen
           end
         end
         first_that_fits { text "Wide" }
+        first_that_fits(axis: "horizontal") { text "Across" }
         control_group { button "One", action: "one" }
         photo_picker "photo"
         qr_code "https://example.com"

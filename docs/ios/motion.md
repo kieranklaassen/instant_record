@@ -110,7 +110,7 @@ An app older than this sends `local_` actions to Ruby's `perform`, as any other,
 
 ## For everyone
 
-With Reduce Motion what enters, leaves and appears fades, the rest of what is above stands still, and a card fades where it would have flown. A finger is still followed. Each gesture is also an action VoiceOver offers, by its `label` or else its action's name. A pinch answers to VoiceOver's zoom. `carousel_dots` is adjustable. An element with gestures is read as one, unless it holds a control or what scrolls.
+With Reduce Motion what enters, leaves and appears fades, and what appears does not wait for a `delay`. The rest of what is above stands still, and a card fades where it would have flown. A finger is still followed. Each gesture is also an action VoiceOver offers, by its `label` or else its action's name. A pinch answers to VoiceOver's zoom. `carousel_dots` is adjustable. An element with gestures is read as one, unless it holds a control or what scrolls.
 
 ## Misspelt
 
