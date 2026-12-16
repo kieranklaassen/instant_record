@@ -696,6 +696,93 @@ final class DatabaseLenderTests: XCTestCase {
         }
         XCTAssertTrue(pages.closed, "deallocating DatabaseLender after EngineThread.stop() must still close open EnginePages")
     }
+
+    func testCloseClearsDatabaseAndDrainsQueuedAsksWithoutDoubleReply() {
+        // 1. close() clears lender.database immediately.
+        let id = opened()
+        XCTAssertEqual(lender.database, id)
+        lender.close()
+        XCTAssertNil(lender.database, "close() must clear database so callers do not observe a stale UUID")
+
+        // 2. close() drains asks queued before serve() starts and never double-replies when serve() exits or close() repeats.
+        let pages = MemoryPages()
+        let path = self.path
+        let firstReplies = OSAllocatedUnfairLock<[Int]>(initialState: [])
+        let secondReplies = OSAllocatedUnfairLock<[Int]>(initialState: [])
+        let observedBeforeServe = OSAllocatedUnfairLock<(first: [Int], second: [Int], dbAfterClose: String?)>(
+            initialState: ([], [], "unset")
+        )
+        do {
+            let target = DatabaseLender(run: thread.run, path: { path }, open: { _ in pages }, idle: 3, most: 15)
+            let activeId = fields(wait { target.open($0) })["database"] as? String ?? ""
+            XCTAssertEqual(target.database, activeId)
+
+            let leaseFinished = expectation(description: "lease callback completed")
+            target.lease(activeId) { answer in
+                // Runs synchronously on the engine thread BEFORE serve() starts.
+                guard let token = answer.token else {
+                    XCTFail("expected lease token")
+                    leaseFinished.fulfill()
+                    return
+                }
+                target.ask(token, .read(first: 1, count: 1)) { reply in
+                    firstReplies.withLock { $0.append(reply.status) }
+                }
+                target.ask(token, .read(first: 2, count: 1)) { reply in
+                    secondReplies.withLock { $0.append(reply.status) }
+                }
+                target.close()
+                observedBeforeServe.withLock {
+                    $0 = (firstReplies.withLock { $0 }, secondReplies.withLock { $0 }, target.database)
+                }
+                leaseFinished.fulfill()
+            }
+
+            wait(for: [leaseFinished], timeout: 3)
+            thread.wait()
+
+            // Idempotent second close must not double-reply.
+            target.close()
+        }
+        thread.wait()
+
+        let snapshot = observedBeforeServe.withLock { $0 }
+        XCTAssertNil(snapshot.dbAfterClose, "close() must clear database synchronously")
+        XCTAssertEqual(snapshot.first, [409], "close() must drain and refuse queued asks even before serve() runs")
+        XCTAssertEqual(snapshot.second, [409], "close() must drain and refuse every queued ask")
+        XCTAssertEqual(firstReplies.withLock { $0 }, [409], "serve() and deinit must not double-reply drained asks")
+        XCTAssertEqual(secondReplies.withLock { $0 }, [409], "serve() and deinit must not double-reply drained asks")
+        XCTAssertEqual(pages.rolled, 1)
+        XCTAssertFalse(pages.open)
+        XCTAssertTrue(pages.closed)
+
+        // 3. close() during in-flight ensure()/open() does not leave a stale database UUID or leaked pages.
+        let enteredOpen = DispatchSemaphore(value: 0)
+        let releaseOpen = DispatchSemaphore(value: 0)
+        let latePages = MemoryPages()
+        let racingLender = DatabaseLender(run: thread.run, path: { path }, open: { _ in
+            enteredOpen.signal()
+            _ = releaseOpen.wait(timeout: .now() + 2)
+            return latePages
+        }, idle: 0.3, most: 0.9)
+
+        let openDone = expectation(description: "racing open answered")
+        let openAnswer = Box()
+        racingLender.open { answer in
+            openAnswer.answer = answer
+            openDone.fulfill()
+        }
+        XCTAssertEqual(enteredOpen.wait(timeout: .now() + 2), .success)
+        racingLender.close()
+        XCTAssertNil(racingLender.database)
+        releaseOpen.signal()
+        wait(for: [openDone], timeout: 3)
+        thread.wait()
+
+        XCTAssertEqual(openAnswer.answer, .busy)
+        XCTAssertNil(racingLender.database, "in-flight ensure() must not republish database after close()")
+        XCTAssertTrue(latePages.closed, "in-flight ensure() must close newly opened pages when closed concurrently")
+    }
 }
 
 /// Who may reach the database through the device's scheme.

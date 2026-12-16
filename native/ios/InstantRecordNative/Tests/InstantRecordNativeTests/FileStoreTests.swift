@@ -4133,6 +4133,313 @@ final class FileStoreTests: XCTestCase {
         }
     }
 
+    func testKeepPartialReplacesContentAtomicallyAndPreservesExistingOnFailure() async throws {
+        let store = try makeStore()
+        let folder = try await store.createRecordFolder(type: "Clip", id: "atomic")
+        let contentURL = await store.contentURL(in: folder)
+        let partialURL = await store.partialURL(in: folder)
+
+        // Existing content must remain intact when partial is missing and keepPartial fails.
+        try Data("existing-content".utf8).write(to: contentURL)
+        do {
+            _ = try await store.keepPartial(partialURL, in: folder)
+            XCTFail("Expected keepPartial to fail when partial is missing")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .ENOENT)
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain {
+            XCTAssertEqual(error.code, Int(ENOENT))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: contentURL.path))
+        XCTAssertEqual(try Data(contentsOf: contentURL), Data("existing-content".utf8))
+
+        // When partial exists, keepPartial atomically replaces content and removes partial.
+        try Data("updated-content".utf8).write(to: partialURL)
+        let keptURL = try await store.keepPartial(partialURL, in: folder)
+        XCTAssertEqual(keptURL, contentURL)
+        XCTAssertEqual(try Data(contentsOf: contentURL), Data("updated-content".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialURL.path))
+    }
+
+    func testAttachFileURLResolvesSymlinksAndRejectsNonRegularFiles() async throws {
+        let server = FakeFilesServer(records: ["Clip/cached"])
+        let store = try makeStore(server: server, chunkSize: 4, budget: 15)
+
+        // Create a target file in a deeply nested folder so the symlink path string (> 40 bytes)
+        // exceeds the 15-byte budget while the actual target file (10 bytes) fits cleanly.
+        let deepDir = root.appendingPathComponent("deeply/nested/target/directory/for/symlink/size/test", isDirectory: true)
+        try FileManager.default.createDirectory(at: deepDir, withIntermediateDirectories: true)
+        let targetFile = deepDir.appendingPathComponent("real-target.bin")
+        try Data("0123456789".utf8).write(to: targetFile)
+        XCTAssertGreaterThan(targetFile.path.utf8.count, 15)
+
+        let symlinkURL = root.appendingPathComponent("alias-take.wav")
+        try FileManager.default.createSymbolicLink(atPath: symlinkURL.path, withDestinationPath: targetFile.path)
+
+        let attached = try await store.attach(type: "Clip", id: "sym-fit", fileURL: symlinkURL, contentType: "audio/wav")
+        XCTAssertEqual(attached.filename, "alias-take.wav")
+        XCTAssertEqual(attached.byteSize, 10)
+        let symBytes = try await store.get(type: "Clip", id: "sym-fit")
+        XCTAssertEqual(symBytes, Data("0123456789".utf8))
+        await store.remove(type: "Clip", id: "sym-fit")
+
+        // Explicit filename overrides the symlink's lastPathComponent.
+        let renamed = try await store.attach(type: "Clip", id: "sym-named", fileURL: symlinkURL, filename: "custom.wav")
+        XCTAssertEqual(renamed.filename, "custom.wav")
+        await store.remove(type: "Clip", id: "sym-named")
+
+        // Symlink whose target exceeds budget (20 bytes > 15) is rejected upfront even when the
+        // relative symlink path string ("b") is only 1 byte.
+        let bigTarget = root.appendingPathComponent("b")
+        try Data("01234567890123456789".utf8).write(to: bigTarget)
+        let shortSymlink = root.appendingPathComponent("short-link.bin")
+        try FileManager.default.createSymbolicLink(atPath: shortSymlink.path, withDestinationPath: "b")
+        do {
+            _ = try await store.attach(type: "Clip", id: "sym-big", fileURL: shortSymlink)
+            XCTFail("Expected noRoom for symlink targeting over-budget file")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .noRoom(needed: 20))
+        }
+        let bigStat = await store.stat(type: "Clip", id: "sym-big")
+        XCTAssertNil(bigStat)
+
+        // Symlink to an empty file is rejected upfront with .emptyFile without evicting cached files.
+        try await store.attach(type: "Clip", id: "cached", data: Data("0123456789".utf8))
+        _ = await store.sync()
+        let emptyTarget = deepDir.appendingPathComponent("empty-target.bin")
+        try Data().write(to: emptyTarget)
+        let emptySymlink = root.appendingPathComponent("empty-link.bin")
+        try FileManager.default.createSymbolicLink(atPath: emptySymlink.path, withDestinationPath: emptyTarget.path)
+        do {
+            _ = try await store.attach(type: "Clip", id: "sym-empty", fileURL: emptySymlink)
+            XCTFail("Expected emptyFile for symlink to empty file")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .emptyFile)
+        }
+        let cachedStillPresent = try await store.get(type: "Clip", id: "cached")
+        XCTAssertEqual(cachedStillPresent, Data("0123456789".utf8), "empty symlink must fail before evicting cached files")
+
+        // Direct directory and symlink-to-directory are both rejected cleanly without mutating the store.
+        let dirURL = root.appendingPathComponent("not-a-file", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        let dirSymlink = root.appendingPathComponent("dir-link")
+        try FileManager.default.createSymbolicLink(atPath: dirSymlink.path, withDestinationPath: dirURL.path)
+        for (id, url) in [("dir", dirURL), ("dir-sym", dirSymlink)] {
+            do {
+                _ = try await store.attach(type: "Clip", id: id, fileURL: url)
+                XCTFail("Expected directory rejection for \(id)")
+            } catch let error as POSIXError {
+                XCTAssertEqual(error.code, .EISDIR, id)
+            } catch let error as NSError where error.domain == NSPOSIXErrorDomain {
+                XCTAssertEqual(error.code, Int(EISDIR), id)
+            }
+            let dirStat = await store.stat(type: "Clip", id: id)
+            XCTAssertNil(dirStat, id)
+        }
+
+        // Dangling symlink fails cleanly and leaves no record behind.
+        let danglingSymlink = root.appendingPathComponent("dangling-link.bin")
+        try FileManager.default.createSymbolicLink(atPath: danglingSymlink.path, withDestinationPath: root.appendingPathComponent("missing-target.bin").path)
+        do {
+            _ = try await store.attach(type: "Clip", id: "dangling", fileURL: danglingSymlink)
+            XCTFail("Expected failure for dangling symlink")
+        } catch {
+            // Expected missing target error
+        }
+        let danglingStat = await store.stat(type: "Clip", id: "dangling")
+        XCTAssertNil(danglingStat)
+    }
+
+    func testStreamFileHardeningUnreadableSourceCreateFailureAndCancellation() async throws {
+        let store = try makeStore(chunkSize: 4)
+
+        // 1. Missing/unreadable source fails before creating partialURL, leaving no stray partial file.
+        let missingSource = root.appendingPathComponent("does-not-exist.bin")
+        let strayPartial = root.appendingPathComponent("stray-partial")
+        XCTAssertThrowsError(try store.streamFile(from: missingSource, to: strayPartial))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: strayPartial.path), "unreadable source must not leave a stray partial")
+
+        // 2. Directory source fails before creating partialURL.
+        let dirSource = root.appendingPathComponent("dir-source", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirSource, withIntermediateDirectories: true)
+        let dirPartial = root.appendingPathComponent("dir-partial")
+        XCTAssertThrowsError(try store.streamFile(from: dirSource, to: dirPartial))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dirPartial.path))
+
+        // 2b. Named FIFO source fails immediately without blocking (O_NONBLOCK before fstat) and leaves no partial.
+        let fifoSource = root.appendingPathComponent("named-pipe")
+        let fifoPartial = root.appendingPathComponent("fifo-partial")
+        XCTAssertEqual(mkfifo(fifoSource.path, 0o600), 0)
+        do {
+            _ = try store.streamFile(from: fifoSource, to: fifoPartial)
+            XCTFail("Expected POSIXError(.EINVAL) for FIFO source")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .EINVAL)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fifoPartial.path))
+
+        // 3. Failure to create partialURL (non-existent parent directory) throws cleanly.
+        let validSource = root.appendingPathComponent("valid-source.bin")
+        try Data("0123456789abcdef".utf8).write(to: validSource)
+        let badPartial = root.appendingPathComponent("missing-parent/partial")
+        XCTAssertThrowsError(try store.streamFile(from: validSource, to: badPartial))
+
+        // 4. Cancelled task throws CancellationError in streamFile and leaves no stray partial or record.
+        let cancelledPartial = root.appendingPathComponent("cancelled-partial")
+        let cancelledTask = Task { () throws -> Int64 in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try store.streamFile(from: validSource, to: cancelledPartial)
+        }
+        do {
+            _ = try await cancelledTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelledPartial.path))
+
+        let cancelledAttach = Task { () throws -> AttachedFile in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await store.attach(type: "Clip", id: "cancelled", fileURL: validSource)
+        }
+        do {
+            _ = try await cancelledAttach.value
+            XCTFail("Expected CancellationError from cancelled attach(fileURL:)")
+        } catch is CancellationError {
+            // Expected
+        }
+        let cancelledStat = await store.stat(type: "Clip", id: "cancelled")
+        XCTAssertNil(cancelledStat)
+    }
+
+    func testBudgetAndUsageMathClampsNegativeSizesAndAvoidsInt64Overflow() async throws {
+        // Helper to plant metadata directly on disk with arbitrary/corrupted sizes.
+        func plantMeta(
+            in store: FileStore,
+            type: String = "Clip",
+            id: String,
+            size: Int64,
+            complete: Bool = true,
+            uploaded: Bool = true,
+            pinned: Bool = false,
+            usedAt: TimeInterval = 1
+        ) throws {
+            let folder = store.root
+                .appendingPathComponent("type-\(type)", isDirectory: true)
+                .appendingPathComponent(id, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let json = """
+            {"type":"\(type)","id":"\(id)","name":"\(id)","contentType":"application/octet-stream","size":\(size),"piece":4,"received":\(max(0, size)),"complete":\(complete),"uploaded":\(uploaded),"pinned":\(pinned),"addedAt":\(usedAt),"usedAt":\(usedAt)}
+            """
+            try Data(json.utf8).write(to: folder.appendingPathComponent("meta.json"))
+            if complete {
+                try Data("x".utf8).write(to: folder.appendingPathComponent("content"))
+            }
+        }
+
+        // 1. Zero and negative budgets clamp safely and reject writes with .noRoom without overflowing.
+        for rawBudget in [Int64(0), -1, -100, Int64.min] {
+            let store = try makeStore(budget: rawBudget, name: "budget-\(rawBudget)")
+            XCTAssertEqual(store.budget, 0)
+            do {
+                _ = try await store.attach(type: "Clip", id: "one", data: Data("hello".utf8))
+                XCTFail("Expected noRoom for budget \(rawBudget)")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .noRoom(needed: 5), "budget \(rawBudget)")
+            }
+        }
+
+        // 2. Corrupted negative meta.size does not create phantom free budget or negative usage.
+        do {
+            let store = try makeStore(budget: 15, name: "neg-meta")
+            try plantMeta(in: store, id: "neg", size: -100, uploaded: true, pinned: true, usedAt: 1)
+            try plantMeta(in: store, id: "pin", size: 10, uploaded: true, pinned: true, usedAt: 2)
+
+            let usage = await store.usage()
+            XCTAssertEqual(usage, StorageUsage(files: 2, bytes: 10, waiting: 0, waitingBytes: 0))
+
+            do {
+                _ = try await store.attach(type: "Clip", id: "over", data: Data("0123456789".utf8))
+                XCTFail("Expected noRoom when pinned 10 + new 10 exceeds 15-byte budget")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .noRoom(needed: 10))
+            }
+        }
+
+        // 3. Extreme Int64.max-scale sizes saturate cleanly in usage() and evict/ensureRoom without trapping.
+        do {
+            let store = try makeStore(budget: 100, name: "overflow-pinned")
+            try plantMeta(in: store, id: "huge-evictable", size: Int64.max - 5, uploaded: true, pinned: false, usedAt: 1)
+            try plantMeta(in: store, id: "huge-pinned", size: Int64.max - 5, uploaded: false, pinned: true, usedAt: 2)
+
+            let usage = await store.usage()
+            XCTAssertEqual(usage.files, 2)
+            XCTAssertEqual(usage.bytes, Int64.max)
+            XCTAssertEqual(usage.waiting, 1)
+            XCTAssertEqual(usage.waitingBytes, Int64.max - 5)
+
+            // Evicting huge-evictable still leaves huge-pinned > budget, so attach must throw noRoom.
+            do {
+                _ = try await store.attach(type: "Clip", id: "new", data: Data("0123456789".utf8))
+                XCTFail("Expected noRoom when huge pinned record still exceeds budget")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .noRoom(needed: 10))
+            }
+        }
+
+        // 4. Overflowing evictable records can be reclaimed to fit a new file without dropping newer small cache entries.
+        do {
+            let store = try makeStore(budget: 100, name: "overflow-reclaim")
+            try plantMeta(in: store, id: "huge-1", size: Int64.max - 1, uploaded: true, pinned: false, usedAt: 1)
+            try plantMeta(in: store, id: "huge-2", size: Int64.max - 1, uploaded: true, pinned: false, usedAt: 2)
+            try plantMeta(in: store, id: "small", size: 10, uploaded: true, pinned: false, usedAt: 3)
+
+            let attached = try await store.attach(type: "Clip", id: "fits", data: Data("0123456789".utf8))
+            XCTAssertEqual(attached.byteSize, 10)
+            let huge1 = await store.stat(type: "Clip", id: "huge-1")
+            let huge2 = await store.stat(type: "Clip", id: "huge-2")
+            let small = await store.stat(type: "Clip", id: "small")
+            XCTAssertNil(huge1)
+            XCTAssertNil(huge2)
+            XCTAssertNotNil(small)
+        }
+
+        // 5. free(bytes:) saturates freed byte sum without trapping on Int64 overflow.
+        do {
+            let store = try makeStore(name: "overflow-free")
+            try plantMeta(in: store, id: "a", size: Int64.max - 1, uploaded: true, pinned: false, usedAt: 1)
+            try plantMeta(in: store, id: "b", size: 10, uploaded: true, pinned: false, usedAt: 2)
+            let freed = await store.free(bytes: Int64.max)
+            XCTAssertEqual(freed, Int64.max)
+        }
+
+        // 6. Unremovable overflowing evictable record terminates ensureRoom with .noRoom instead of spinning forever.
+        if geteuid() != 0 {
+            let store = try makeStore(budget: 100, name: "overflow-unremovable")
+            let recorder = EventRecorder()
+            _ = await store.subscribe { recorder.record($0) }
+            try plantMeta(in: store, id: "stuck-1", size: Int64.max - 1, uploaded: true, pinned: false, usedAt: 1)
+            try plantMeta(in: store, id: "stuck-2", size: Int64.max - 1, uploaded: true, pinned: false, usedAt: 2)
+            let typeFolder = store.root.appendingPathComponent("type-Clip", isDirectory: true)
+            let stuck1 = typeFolder.appendingPathComponent("stuck-1", isDirectory: true)
+            let stuck2 = typeFolder.appendingPathComponent("stuck-2", isDirectory: true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: stuck1.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: stuck2.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: typeFolder.path)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: typeFolder.path)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stuck1.path)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stuck2.path)
+            }
+            do {
+                _ = try await store.attach(type: "Other", id: "new", data: Data("0123456789".utf8))
+                XCTFail("Expected noRoom when overflowing records cannot be removed")
+            } catch let error as FileStoreError {
+                XCTAssertEqual(error, .noRoom(needed: 10))
+            }
+            XCTAssertTrue(recorder.events.isEmpty, "failed dropRecord must not emit .evicted")
+        }
+    }
+
     private func hasPendingDownloadState(in store: FileStore) async -> Bool {
         let hasActive = await !store.downloads.isEmpty
         let hasInvalidated = await !store.invalidatedDownloadTokens.isEmpty

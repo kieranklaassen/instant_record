@@ -91,13 +91,7 @@ final class DatabaseLender: @unchecked Sendable {
     }
 
     deinit {
-        let left: [(ask: Ask, reply: Reply)] = lock.withLock {
-            closed = true
-            id = nil
-            let drained = clearLeaseLocked()
-            lock.broadcast()
-            return drained
-        }
+        let left = closeAndDrain()
         if let openPages = pages {
             pages = nil
             opened = nil
@@ -193,12 +187,16 @@ final class DatabaseLender: @unchecked Sendable {
     /// Permanently closes this lender and revokes any active lease so the engine
     /// thread finishes serving immediately and no in-flight lease can start after teardown.
     func close() {
+        closeAndDrain().forEach { $0.reply(.refused) }
+    }
+
+    private func closeAndDrain() -> [(ask: Ask, reply: Reply)] {
         lock.withLock {
             closed = true
-            guard token != nil else { return }
-            token = nil
-            holder = nil
-            lock.signal()
+            id = nil
+            let drained = clearLeaseLocked()
+            lock.broadcast()
+            return drained
         }
     }
 
@@ -228,11 +226,15 @@ final class DatabaseLender: @unchecked Sendable {
 
     // The file open now, which may be another than at the last lease.
     private func ensure() -> Bool {
-        guard let now = path(), let file = Self.file(now) else {
+        guard !isClosed, let now = path(), let file = Self.file(now) else {
             letGo()
             return false
         }
-        if pages != nil, let opened, opened == (now, file) { return true }
+        if pages != nil, let opened, opened == (now, file) {
+            if lock.withLock({ !closed && id != nil }) { return true }
+            letGo()
+            return false
+        }
         letGo()
         guard let fresh = open(now) else { return false }
         pages = fresh
@@ -242,7 +244,15 @@ final class DatabaseLender: @unchecked Sendable {
         opened = (now, file)
         // The library may have let go of a file and taken it up again.
         if known?.path != now || known?.file != file { known = (now, file, UUID().uuidString) }
-        lock.withLock { id = known?.id }
+        let published: Bool = lock.withLock {
+            guard !closed else { return false }
+            id = known?.id
+            return true
+        }
+        guard published else {
+            letGo()
+            return false
+        }
         return true
     }
 

@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 extension FileStore {
     private static let metaFileName = "meta.json"
@@ -113,16 +118,52 @@ extension FileStore {
 
     // MARK: - Room & LRU Eviction
 
+    static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        if overflow {
+            return rhs >= 0 ? .max : .min
+        }
+        return sum
+    }
+
+    private func totalSize(excluding keep: StoredMeta, adding keepSize: Int64) -> (total: Int64, overflowed: Bool) {
+        var total = keepSize
+        var overflowed = false
+        for meta in allMetas(includeTorn: true) where !meta.isSameRecord(as: keep) {
+            let (next, didOverflow) = total.addingReportingOverflow(max(0, meta.size))
+            if didOverflow {
+                overflowed = true
+                total = .max
+            } else {
+                total = next
+            }
+        }
+        return (total, overflowed)
+    }
+
     func ensureRoom(for keep: StoredMeta, bytesToWrite: Int64) throws {
         guard bytesToWrite > 0, let budget else { return }
-        let others = allMetas(includeTorn: true)
-            .filter { !$0.isSameRecord(as: keep) }
-            .reduce(Int64(0)) { $0 + $1.size }
-        let over = others + keep.size - budget
-        guard over > 0 else { return }
-        let freed = evict(bytes: over, keeping: keep)
-        if freed < over {
+        let limit = max(0, budget)
+        let keepSize = max(0, keep.size)
+        guard keepSize <= limit else {
             throw FileStoreError.noRoom(needed: bytesToWrite)
+        }
+
+        while true {
+            let (total, overflowed) = totalSize(excluding: keep, adding: keepSize)
+            if !overflowed {
+                let over = total - limit
+                guard over > 0 else { return }
+                let freed = evict(bytes: over, keeping: keep)
+                if freed < over {
+                    throw FileStoreError.noRoom(needed: bytesToWrite)
+                }
+                return
+            }
+            let freed = evict(bytes: .max, keeping: keep)
+            if freed == 0 {
+                throw FileStoreError.noRoom(needed: bytesToWrite)
+            }
         }
     }
 
@@ -148,15 +189,15 @@ extension FileStore {
             guard tryLockRecord(key) else { continue }
             let dropped: StoredMeta?
             if let current = readMeta(type: meta.type, id: meta.id, includeTorn: true),
-               current.isEvictable(keeping: keep) {
-                dropRecord(type: meta.type, id: meta.id)
+               current.isEvictable(keeping: keep),
+               dropRecord(type: meta.type, id: meta.id) {
                 dropped = current
             } else {
                 dropped = nil
             }
             unlockRecord(key)
             guard let dropped else { continue }
-            freed += max(0, dropped.size)
+            freed = Self.saturatingAdd(freed, max(0, dropped.size))
             // Torn records were never added or visible to callers, so match
             // `tidy()` and reclaim their budget silently without `.evicted`.
             if !dropped.torn {
@@ -240,13 +281,18 @@ extension FileStore {
         folder.appendingPathComponent(Self.partialFileName)
     }
 
-    /// Makes the finished partial the record's content.
+    /// Makes the finished partial the record's content atomically.
     func keepPartial(_ partialURL: URL, in folder: URL) throws -> URL {
         let contentURL = contentURL(in: folder)
-        if fileManager.fileExists(atPath: contentURL.path) {
-            try fileManager.removeItem(at: contentURL)
+        let errorCode: Int32 = partialURL.withUnsafeFileSystemRepresentation { source in
+            contentURL.withUnsafeFileSystemRepresentation { destination in
+                guard let source, let destination else { return EINVAL }
+                return rename(source, destination) == 0 ? 0 : errno
+            }
         }
-        try fileManager.moveItem(at: partialURL, to: contentURL)
+        guard errorCode == 0 else {
+            throw Self.posixError(errorCode)
+        }
         return contentURL
     }
 
@@ -286,9 +332,19 @@ extension FileStore {
         return contents ?? []
     }
 
-    func dropRecord(type: String, id: String) {
-        guard let folder = recordFolderURL(type: type, id: id) else { return }
-        try? fileManager.removeItem(at: folder)
+    @discardableResult
+    func dropRecord(type: String, id: String) -> Bool {
+        guard let folder = recordFolderURL(type: type, id: id) else { return false }
+        do {
+            try fileManager.removeItem(at: folder)
+            return true
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+            return true
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return true
+        } catch {
+            return !fileManager.fileExists(atPath: folder.path)
+        }
     }
 
     // MARK: - File I/O
@@ -301,21 +357,90 @@ extension FileStore {
         return number.int64Value
     }
 
-    internal nonisolated func streamFile(from sourceURL: URL, to partialURL: URL) throws -> Int64 {
-        FileManager.default.createFile(atPath: partialURL.path, contents: nil)
-        let reader = try FileHandle(forReadingFrom: sourceURL)
-        let writer = try FileHandle(forWritingTo: partialURL)
-        defer {
-            try? reader.close()
-            try? writer.close()
+    static func posixError(_ code: Int32) -> Error {
+        if let posixCode = POSIXErrorCode(rawValue: code) {
+            return POSIXError(posixCode)
         }
+        return NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+
+    static func regularFileSize(at url: URL) throws -> Int64 {
+        guard url.isFileURL else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        var info = POSIXStat()
+        let errorCode: Int32 = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return EINVAL }
+            return fstatat(AT_FDCWD, path, &info, 0) == 0 ? 0 : errno
+        }
+        guard errorCode == 0 else {
+            throw posixError(errorCode)
+        }
+        try validateRegularFileMode(info.st_mode)
+        return max(0, Int64(info.st_size))
+    }
+
+    private static func validateRegularFileMode(_ mode: mode_t) throws {
+        let fileType = mode & S_IFMT
+        if fileType == S_IFDIR {
+            throw POSIXError(.EISDIR)
+        }
+        guard fileType == S_IFREG else {
+            throw POSIXError(.EINVAL)
+        }
+    }
+
+    internal nonisolated func streamFile(from sourceURL: URL, to partialURL: URL) throws -> Int64 {
+        try Task.checkCancellation()
+        guard sourceURL.isFileURL else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        let openOutcome: (fd: Int32, errorCode: Int32) = sourceURL.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return (-1, EINVAL) }
+            let fd = openReadOnlyNonBlocking(path)
+            return fd >= 0 ? (fd, 0) : (-1, errno)
+        }
+        guard openOutcome.fd >= 0 else {
+            throw Self.posixError(openOutcome.errorCode)
+        }
+
+        var info = POSIXStat()
+        let fstatError: Int32 = fstat(openOutcome.fd, &info) == 0 ? 0 : errno
+        guard fstatError == 0 else {
+            close(openOutcome.fd)
+            throw Self.posixError(fstatError)
+        }
+        do {
+            try Self.validateRegularFileMode(info.st_mode)
+        } catch {
+            close(openOutcome.fd)
+            throw error
+        }
+
+        let reader = FileHandle(fileDescriptor: openOutcome.fd, closeOnDealloc: true)
+        defer { try? reader.close() }
+
+        errno = 0
+        guard FileManager.default.createFile(atPath: partialURL.path, contents: nil) else {
+            let code = errno
+            throw Self.posixError(code != 0 ? code : EIO)
+        }
+        let writer = try FileHandle(forWritingTo: partialURL)
+        defer { try? writer.close() }
+
         var written: Int64 = 0
         while true {
-            let chunk = try reader.read(upToCount: chunkSize) ?? Data()
-            if chunk.isEmpty { break }
-            try writer.write(contentsOf: chunk)
-            written += Int64(chunk.count)
+            try Task.checkCancellation()
+            let count = try withStreamAutoreleasePool { () throws -> Int in
+                let chunk = try reader.read(upToCount: chunkSize) ?? Data()
+                if chunk.isEmpty { return 0 }
+                try writer.write(contentsOf: chunk)
+                return chunk.count
+            }
+            if count == 0 { break }
+            written = Self.saturatingAdd(written, Int64(count))
         }
+        try Task.checkCancellation()
         try writer.synchronize()
         return written
     }
@@ -375,4 +500,25 @@ extension FileStore {
     static func uploadToken() -> String {
         UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
+}
+
+#if canImport(Darwin)
+private typealias POSIXStat = Darwin.stat
+private func openReadOnlyNonBlocking(_ path: UnsafePointer<CChar>) -> Int32 {
+    Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+}
+#elseif canImport(Glibc)
+private typealias POSIXStat = Glibc.stat
+private func openReadOnlyNonBlocking(_ path: UnsafePointer<CChar>) -> Int32 {
+    Glibc.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+}
+#endif
+
+@inline(__always)
+private func withStreamAutoreleasePool<T>(_ body: () throws -> T) rethrows -> T {
+    #if canImport(Darwin)
+    try autoreleasepool(invoking: body)
+    #else
+    try body()
+    #endif
 }
