@@ -41,8 +41,7 @@ extension FileStore {
         pinned: Bool = false
     ) async throws -> AttachedFile {
         try Self.requireValidKey(type: type, id: id)
-        let attributes = try fileManager.attributesOfItem(atPath: sourceURL.path)
-        let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+        let size = try Self.regularFileSize(at: sourceURL)
         guard size > 0 else { throw FileStoreError.emptyFile }
         let resolvedName = filename ?? sourceURL.lastPathComponent
         return try await attachStream(
@@ -147,9 +146,9 @@ extension FileStore {
         let waiting = held.filter { !$0.uploaded }
         return StorageUsage(
             files: held.count,
-            bytes: metas.reduce(0) { $0 + $1.size },
+            bytes: metas.reduce(Int64(0)) { Self.saturatingAdd($0, max(0, $1.size)) },
             waiting: waiting.count,
-            waitingBytes: waiting.reduce(0) { $0 + $1.size }
+            waitingBytes: waiting.reduce(Int64(0)) { Self.saturatingAdd($0, max(0, $1.size)) }
         )
     }
 

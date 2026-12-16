@@ -100,7 +100,7 @@ public actor FileStore {
         self.endpoint = endpoint.hasSuffix("/") ? String(endpoint.dropLast()) : endpoint
         self.scope = scope?.isEmpty == true ? nil : scope
         self.chunkSize = chunkSize
-        self.budget = budget
+        self.budget = budget.map { max(0, $0) }
         self.autoSync = autoSync
         self.client = client ?? TransportFileHTTPClient(transport: transport)
         self.touchInterval = touchInterval.isFinite && touchInterval >= 0 ? touchInterval : Self.defaultTouchInterval
