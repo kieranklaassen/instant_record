@@ -274,7 +274,7 @@ extension AppHost {
         // What opening it changed is asked before the next call to the
         // engine, which forgets it.
         if open, recordsChanged(epoch: epoch) {
-            widgetsChanged()
+            widgetsChanged(epoch: epoch)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrentSyncEpoch(epoch), self.isCurrentPagingToken(fence) else { return }
                 self.changed?()

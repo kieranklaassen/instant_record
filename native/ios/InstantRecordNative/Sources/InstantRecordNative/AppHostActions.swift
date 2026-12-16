@@ -17,12 +17,12 @@ extension AppHost {
         thread.run {
             let epoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
-                self.report(message)
+                self.report(message, epoch: epoch)
                 return
             }
-            let performed = self.act(action, args, mergedValues, on: route)
-            if performed, !self.engine.syncs { self.widgetsChanged() }
-            self.draw()
+            let performed = self.act(action, args, mergedValues, on: route, epoch: epoch)
+            if performed, !self.engine.syncs { self.widgetsChanged(epoch: epoch) }
+            self.draw(epoch: epoch)
             guard performed else { return }
             // What was typed is forgotten once it has been handed over, unless
             // more was typed since.
@@ -44,7 +44,7 @@ extension AppHost {
     @discardableResult
     func performNativeTask(_ action: String, args: [String: String] = [:], on route: Route) -> Task<Void, Never> {
         let id = reserveNativeTask()
-        let beforeWaiter = OneShotWaiter<(state: DatabaseState, storeEpoch: UInt64)?>()
+        let beforeWaiter = OneShotWaiter<(state: DatabaseState, storeEpoch: UInt64, syncEpoch: UInt64)?>()
         let task = Task { @MainActor [weak self] in
             defer { self?.finishNativeTask(id) }
             guard !Task.isCancelled else { return }
@@ -59,7 +59,9 @@ extension AppHost {
                     return .stop
                 }
                 if case .unavailable(let message) = before.state {
-                    host.say(message)
+                    if host.isCurrentSyncEpoch(before.syncEpoch) {
+                        host.say(message)
+                    }
                     return .stop
                 }
                 return .proceed(host.capabilities)
@@ -77,34 +79,37 @@ extension AppHost {
             guard !Task.isCancelled else { return }
 
             let answer = values
-            let actWaiter = OneShotWaiter<Bool>()
+            let actWaiter = OneShotWaiter<UInt64?>()
             let actEnqueued: Bool = {
                 guard let host = self, !Task.isCancelled, host.isCurrentStoreEpoch(before.storeEpoch) else {
                     return false
                 }
                 return host.thread.run { [weak host] in
                     guard let host, !actWaiter.isCancelled else {
-                        actWaiter.resolve(false)
+                        actWaiter.resolve(nil)
                         return
                     }
                     // Another account was opened while the person was asked.
                     guard host.databaseState == before.state, host.isCurrentStoreEpoch(before.storeEpoch) else {
-                        actWaiter.resolve(false)
+                        actWaiter.resolve(nil)
                         return
                     }
+                    let syncEpoch = host.currentSyncEpoch()
                     if case .unavailable(let message) = host.databaseState {
-                        host.report(message)
-                        actWaiter.resolve(false)
+                        host.report(message, epoch: syncEpoch)
+                        actWaiter.resolve(nil)
                         return
                     }
-                    let performed = host.act(action, args, answer, on: route)
-                    if performed, !host.engine.syncs { host.widgetsChanged() }
-                    host.draw()
-                    actWaiter.resolve(performed)
+                    let performed = host.act(action, args, answer, on: route, epoch: syncEpoch)
+                    if performed, !host.engine.syncs { host.widgetsChanged(epoch: syncEpoch) }
+                    host.draw(epoch: syncEpoch)
+                    actWaiter.resolve(performed && host.isCurrentSyncEpoch(syncEpoch) ? syncEpoch : nil)
                 }
             }()
-            let acted = actEnqueued ? await actWaiter.wait(cancellingWith: false) : false
-            if acted, !Task.isCancelled, let host = self, host.isCurrentStoreEpoch(before.storeEpoch) {
+            let actedEpoch = actEnqueued ? await actWaiter.wait(cancellingWith: nil) : nil
+            if let actedEpoch, !Task.isCancelled, let host = self,
+               host.isCurrentStoreEpoch(before.storeEpoch),
+               host.isCurrentSyncEpoch(actedEpoch) {
                 host.schedule.request()
             }
         }
@@ -115,11 +120,12 @@ extension AppHost {
                 return
             }
             let state = self.databaseState
+            let syncEpoch = self.currentSyncEpoch()
             guard let epoch = self.bindNativeTaskStoreEpoch(id) else {
                 beforeWaiter.resolve(nil)
                 return
             }
-            beforeWaiter.resolve((state, epoch))
+            beforeWaiter.resolve((state, epoch, syncEpoch))
         }
         if !enqueued {
             beforeWaiter.resolve(nil)
@@ -174,7 +180,7 @@ extension AppHost {
         let onDone = done.map(MainThreadBox.init)
         let enqueued = thread.run {
             let epoch = self.currentSyncEpoch()
-            let problem = self.change(action, type: type, id: id, mutation: mutation, overrides: overrides)
+            let problem = self.change(action, type: type, id: id, mutation: mutation, overrides: overrides, epoch: epoch)
             let shouldSync = problem == nil && action.sends
             DispatchQueue.main.async {
                 if shouldSync && self.isCurrentSyncEpoch(epoch) { self.schedule.request() }
@@ -193,11 +199,11 @@ extension AppHost {
         let outcome: (problem: String?, shouldSync: Bool, epoch: UInt64) = await onThread {
             let epoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
-                self.report(message)
+                self.report(message, epoch: epoch)
                 return (message, false, epoch)
             }
             if self.left(database) { return ("Another account was opened.", false, epoch) }
-            let problem = self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides)
+            let problem = self.change(form.action, type: form.type, id: form.id, mutation: form.mutation, overrides: form.overrides, epoch: epoch)
             return (problem, problem == nil && form.action.sends, epoch)
         }
         if outcome.shouldSync {
@@ -211,16 +217,15 @@ extension AppHost {
 
     // On the engine's thread.
     @discardableResult
-    private func change(_ action: WriteAction, type: String, id: String, mutation: String, overrides: [String: String]) -> String? {
+    private func change(_ action: WriteAction, type: String, id: String, mutation: String, overrides: [String: String], epoch: UInt64) -> String? {
         if case .unavailable(let message) = databaseState {
-            report(message)
+            report(message, epoch: epoch)
             return message
         }
-        let epoch = currentSyncEpoch()
         let payload: [String: Any] = ["action": "write_" + action.rawValue, "type": type, "id": id, "mutation_id": mutation, "overrides": overrides]
         let input = Self.json(payload)
         guard let raw = engine.call("notices", input) else {
-            report()
+            report(epoch: epoch)
             return engine.error()
         }
         let response = Self.notices(raw)
@@ -230,7 +235,7 @@ extension AppHost {
             if let list = response?.notices { self.notices = list }
             if let problem { self.say(problem) }
         }
-        draw()
+        draw(epoch: epoch)
         return problem
     }
 
@@ -240,11 +245,11 @@ extension AppHost {
         thread.run {
             let epoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
-                self.report(message)
+                self.report(message, epoch: epoch)
                 return
             }
             guard let raw = self.engine.call("notices", input) else {
-                self.report()
+                self.report(epoch: epoch)
                 return
             }
             let response = Self.notices(raw)
@@ -255,7 +260,7 @@ extension AppHost {
                     if !response.ok, let message = response.error { self.say(message) }
                 }
             }
-            self.draw()
+            self.draw(epoch: epoch)
             if (action == "retry" || action == "fork"), response?.ok == true {
                 DispatchQueue.main.async {
                     guard self.isCurrentSyncEpoch(epoch) else { return }
@@ -273,11 +278,12 @@ extension AppHost {
         return response.notices
     }
 
-    func loadNoticesIfNeeded(from position: [String: String]) {
-        let epoch = currentSyncEpoch()
+    func loadNoticesIfNeeded(from position: [String: String], epoch: UInt64? = nil) {
+        if let epoch, !isCurrentSyncEpoch(epoch) { return }
+        let targetEpoch = epoch ?? currentSyncEpoch()
         guard let list = readNotices(from: position) else { return }
         DispatchQueue.main.async {
-            guard self.isCurrentSyncEpoch(epoch) else { return }
+            guard self.isCurrentSyncEpoch(targetEpoch) else { return }
             self.notices = list
         }
     }
@@ -343,7 +349,8 @@ extension AppHost {
     }
 
     // On the engine's thread, as the next two are. Many changes are one drawing.
-    func widgetsChanged() {
+    func widgetsChanged(epoch: UInt64? = nil) {
+        if let epoch, !isCurrentSyncEpoch(epoch) { return }
         guard let widgets else { return }
         guard !widgetsDue else { return }
         widgetsDue = true

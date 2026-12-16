@@ -37,17 +37,16 @@ extension AppHost {
             } else {
                 guard self.databaseState == .open(store) else { return }
             }
+            let targetEpoch = epoch ?? self.currentSyncEpoch()
             let heard = self.engine.call("stream", event)
-            if heard == nil { self.report() }
-            if self.recordsChanged() { self.draw(recordsChanged: true) }
+            if heard == nil { self.report(epoch: targetEpoch) }
+            if self.recordsChanged(epoch: targetEpoch) { self.draw(recordsChanged: true, epoch: targetEpoch) }
             // The event reset the database, which now starts over. Notices
             // went with the rows they were about.
             if heard?.hasSuffix(" bootstrap=needed") == true {
-                self.loadNoticesIfNeeded(from: self.position())
+                self.loadNoticesIfNeeded(from: self.position(), epoch: targetEpoch)
                 DispatchQueue.main.async {
-                    if let epoch {
-                        guard self.isCurrentSyncEpoch(epoch) else { return }
-                    }
+                    guard self.isCurrentSyncEpoch(targetEpoch) else { return }
                     self.schedule.request()
                 }
             }
@@ -169,13 +168,13 @@ extension AppHost {
                 let synced = self.engine.call("sync", store.endpoint)
                 self.prepared = nil
                 if synced == nil { outcome.error = self.engine.error() }
-                if self.recordsChanged() { self.draw(recordsChanged: true) } else if !push.isEmpty { self.followWrites() }
+                if self.recordsChanged(epoch: syncEpoch) { self.draw(recordsChanged: true, epoch: syncEpoch) } else if !push.isEmpty { self.followWrites(epoch: syncEpoch) }
                 let state = self.position()
                 outcome.pending = Int(state["pending"] ?? "") ?? 0
                 outcome.nextRelease = Self.releaseDelay(from: state)
                 let reset = !needsBootstrap && synced != nil && state["bootstrap"] == "needed"
                 // Notices went with the rows they were about.
-                if reset { self.loadNoticesIfNeeded(from: state) }
+                if reset { self.loadNoticesIfNeeded(from: state, epoch: syncEpoch) }
                 outcome.outdated = (self.unanswered && !outcome.offline) || reset
                 outcome.ok = synced != nil && !outcome.offline && outcome.error == nil
                 then(outcome)
@@ -189,8 +188,8 @@ extension AppHost {
     private func ended(_ outcome: Outcome, pagingToken: PagingToken, syncEpoch: UInt64) {
         let staleOnEngine = outcome.stale || !isCurrentSyncEpoch(syncEpoch)
         if !staleOnEngine {
-            draw(recordsChanged: false)
-            if widgetsRetryNeeded { drawDueWidgets() }
+            draw(recordsChanged: false, epoch: syncEpoch)
+            if widgetsRetryNeeded, isCurrentSyncEpoch(syncEpoch) { drawDueWidgets() }
         }
         DispatchQueue.main.async {
             let stale = staleOnEngine || !self.isCurrentSyncEpoch(syncEpoch)
@@ -254,27 +253,36 @@ extension AppHost {
 
     // A screen that cannot be drawn keeps the last one that could, and the
     // reason is shown.
-    func draw(recordsChanged: Bool? = nil, paged: PagingCompletion? = nil) {
-        let epoch = currentSyncEpoch()
+    func draw(recordsChanged: Bool? = nil, paged: PagingCompletion? = nil, epoch: UInt64? = nil) {
+        if let epoch, !isCurrentSyncEpoch(epoch) {
+            if let paged {
+                DispatchQueue.main.async {
+                    guard self.isCurrentPagingToken(paged.token) else { return }
+                    self.paging[paged.key] = paged.failed ? .failed : nil
+                }
+            }
+            return
+        }
+        let targetEpoch = epoch ?? currentSyncEpoch()
         if case .unavailable(let message) = databaseState {
             DispatchQueue.main.async {
                 if let paged, self.isCurrentPagingToken(paged.token) {
                     self.paging[paged.key] = paged.failed ? .failed : nil
                 }
-                guard self.isCurrentSyncEpoch(epoch) else { return }
+                guard self.isCurrentSyncEpoch(targetEpoch) else { return }
                 self.say(message)
             }
             return
         }
-        let changed = recordsChanged ?? self.recordsChanged()
+        let changed = recordsChanged ?? self.recordsChanged(epoch: targetEpoch)
         if changed {
             DispatchQueue.main.async {
-                guard self.isCurrentSyncEpoch(epoch) else { return }
+                guard self.isCurrentSyncEpoch(targetEpoch) else { return }
                 self.changed?()
             }
         }
         // An engine that keeps nothing on the phone does not say.
-        if changed { widgetsChanged() }
+        if changed { widgetsChanged(epoch: targetEpoch) }
         let routes = lock.withLock { visible }
         var drawn: [Route: Node] = [:]
         var problem: String?
@@ -291,7 +299,7 @@ extension AppHost {
             if let paged, self.isCurrentPagingToken(paged.token) {
                 self.paging[paged.key] = paged.failed ? .failed : nil
             }
-            guard self.isCurrentSyncEpoch(epoch) else { return }
+            guard self.isCurrentSyncEpoch(targetEpoch) else { return }
             let showing = self.showing
             var rootUpdated = false
             for (route, node) in rendered where showing.contains(route) && self.screens[route] != node {

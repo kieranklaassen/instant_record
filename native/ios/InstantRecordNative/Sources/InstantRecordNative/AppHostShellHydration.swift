@@ -97,8 +97,8 @@ extension AppHost {
                 switch self.promoteShell(staged: staged, to: store.database) {
                 case .promoted:
                     self.clearRetainedStagedShell()
-                    self.draw(recordsChanged: false)
-                    self.widgetsChanged()
+                    self.draw(recordsChanged: false, epoch: syncEpoch)
+                    self.widgetsChanged(epoch: syncEpoch)
                     DispatchQueue.main.async {
                         guard self.isCurrentSyncEpoch(syncEpoch) else { return }
                         MainActor.assumeIsolated { Code.clearCache() }
