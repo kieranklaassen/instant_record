@@ -30,8 +30,7 @@ extension LocalPages {
         guard task.request.httpMethod == "POST", Self.own(task.request), let url = task.request.url, let route = DatabaseLender.route(for: url) else { return reply(.init(status: 403)) }
         guard let lender, shares || route != "open" else { return reply(route == "open" ? .json(["shared": false]) : .init(status: 404)) }
         if route == "sync" {
-            let app = self.app
-            trackSchemeTask(id) { _ in
+            trackSchemeTask(id) { [weak app = self.app] _ in
                 guard !Task.isCancelled, borrower.there else { return }
                 // A release on trial has nobody to send to.
                 let said = await app?.passed() ?? ["pending": 0, "offline": true, "failed": false]

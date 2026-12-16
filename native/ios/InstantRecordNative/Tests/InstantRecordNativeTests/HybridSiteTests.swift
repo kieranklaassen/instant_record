@@ -1508,4 +1508,52 @@ final class HybridSiteTests: XCTestCase {
         }
         XCTAssertEqual(newPages.cacheEpoch, 0)
     }
+
+    func testSyncingAppHostAndSiteDeallocateWithoutExplicitDetach() async throws {
+        weak var weakApp: AppHost?
+        weak var weakSite: HybridSite?
+        weak var weakLocal: LocalPages?
+        weak var weakLender: DatabaseLender?
+        let engineThread: EngineThread
+
+        do {
+            let engine = SequencedRoutesEngine(responses: ["GET /orders"])
+            XCTAssertTrue(engine.syncs)
+            let app = AppHost(
+                engine: engine,
+                root: Route("mailbox"),
+                store: { _ in AppHost.Store(database: "d", endpoint: "e") },
+                exchange: { _ in "0\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            app.start()
+            app.settle()
+
+            let site = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+            app.site = site
+            site.draw(with: app)
+            let local = try XCTUnwrap(site.local)
+            try await wait("initial routes learned") {
+                local.routes == LocalRoute.all("GET /orders")
+            }
+            if let learnTask = site.learnTask {
+                await learnTask.value
+            }
+            XCTAssertTrue(local.app === app)
+            XCTAssertTrue(local.lender === app.lender)
+
+            weakApp = app
+            weakSite = site
+            weakLocal = local
+            weakLender = app.lender
+            engineThread = app.thread
+        }
+
+        try await wait("syncing AppHost, HybridSite, LocalPages, and DatabaseLender deallocate without site.draw(with: nil)") {
+            weakApp == nil && weakSite == nil && weakLocal == nil && weakLender == nil
+        }
+        engineThread.wait()
+        XCTAssertTrue(engineThread.hasFinished, "EngineThread must stop cleanly when syncing AppHost deallocates")
+    }
 }

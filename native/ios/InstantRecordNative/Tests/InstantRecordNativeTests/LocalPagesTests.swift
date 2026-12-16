@@ -2519,4 +2519,145 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path))
         #endif
     }
+
+    func testLocalPagesAnswersWhileAppIsAliveAndDegradesGracefullyAfterAppDeallocates() async throws {
+        let localEngine = PageEngine()
+        weak var weakApp: AppHost?
+        weak var weakLender: DatabaseLender?
+        let engineThread: EngineThread
+        let learnedPages: LocalPages
+        let unlearnedPages: LocalPages
+
+        do {
+            let localApp = AppHost(
+                engine: localEngine,
+                root: Route("mailbox"),
+                store: { _ in AppHost.Store(database: "d", endpoint: "e") },
+                exchange: { _ in "0\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            localApp.start()
+            localApp.settle()
+            weakApp = localApp
+            weakLender = localApp.lender
+            engineThread = localApp.thread
+
+            learnedPages = LocalPages(
+                app: localApp,
+                server: server,
+                bundled: nil,
+                copies: folder.appending(path: "weak-app-learned-copies")
+            )
+            unlearnedPages = LocalPages(
+                app: localApp,
+                server: server,
+                bundled: nil,
+                copies: folder.appending(path: "weak-app-unlearned-copies")
+            )
+
+            XCTAssertTrue(learnedPages.app === localApp)
+            XCTAssertTrue(learnedPages.lender === localApp.lender)
+
+            // Explicitly clearing lender overrides app?.lender while app is alive.
+            let explicitNilPages = LocalPages(
+                app: localApp,
+                server: server,
+                bundled: nil,
+                copies: folder.appending(path: "weak-app-explicit-nil-copies")
+            )
+            XCTAssertTrue(explicitNilPages.lender === localApp.lender)
+            explicitNilPages.lender = nil
+            XCTAssertNil(explicitNilPages.lender, "explicit nil lender must not fall back to app?.lender")
+
+            // While app is alive, routes, pages, and form writes answer normally.
+            await learnedPages.learn()
+            XCTAssertTrue(learnedPages.has(URL(string: "instant-record://app/orders")!))
+
+            let livePage = await learnedPages.answer(URLRequest(url: URL(string: "instant-record://app/orders")!))
+            XCTAssertEqual(livePage.status, 200)
+            XCTAssertTrue(String(decoding: livePage.body, as: UTF8.self).contains("two orders"))
+
+            var liveForm = URLRequest(url: URL(string: "instant-record://app/instant_record/sync_notices/writes/amend")!)
+            liveForm.httpMethod = "POST"
+            liveForm.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+            liveForm.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            liveForm.httpBody = Data("record_type=Order&record_id=o-1&return_to=%2Forders&overrides%5Btitle%5D=tea".utf8)
+            let formAnswer = await learnedPages.answer(liveForm)
+            XCTAssertEqual(formAnswer.status, 200)
+            XCTAssertTrue(String(decoding: formAnswer.body, as: UTF8.self).contains("two orders"))
+            XCTAssertTrue(localEngine.asked.contains { $0.hasPrefix("notices ") })
+        }
+
+        // Keeping LocalPages alive must not retain AppHost or AppHost.lender.
+        try await wait("AppHost and DatabaseLender deallocate while LocalPages remains alive") {
+            weakApp == nil && weakLender == nil
+        }
+        engineThread.wait()
+        XCTAssertTrue(engineThread.hasFinished)
+        XCTAssertNil(learnedPages.app)
+        XCTAssertNil(learnedPages.lender)
+        XCTAssertNil(unlearnedPages.app)
+        XCTAssertNil(unlearnedPages.lender)
+
+        // Route fetching and learning degrade cleanly once app is gone.
+        let fetchedRoutes = await learnedPages.fetchRoutes()
+        XCTAssertNil(fetchedRoutes)
+        let routesBefore = learnedPages.routes
+        await learnedPages.learn()
+        XCTAssertEqual(learnedPages.routes, routesBefore, "learn() after app deallocation must be a safe no-op")
+
+        // Previously learned routes fail gracefully with 500 rather than crashing.
+        let stalePage = await learnedPages.answer(URLRequest(url: URL(string: "instant-record://app/orders")!))
+        XCTAssertEqual(stalePage.status, 500)
+        XCTAssertEqual(String(decoding: stalePage.body, as: UTF8.self), "The app could not draw this page.")
+
+        var stalePatch = URLRequest(url: URL(string: "instant-record://app/orders")!)
+        stalePatch.httpMethod = "POST"
+        stalePatch.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        stalePatch.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        stalePatch.httpBody = Data("_method=patch&name=after".utf8)
+        let stalePatchAnswer = await learnedPages.answer(stalePatch)
+        XCTAssertEqual(stalePatchAnswer.status, 500)
+
+        // Write forms degrade to 404 once app is gone.
+        var staleForm = URLRequest(url: URL(string: "instant-record://app/instant_record/sync_notices/writes/amend")!)
+        staleForm.httpMethod = "POST"
+        staleForm.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        staleForm.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        staleForm.httpBody = Data("record_type=Order&record_id=o-1&return_to=%2Forders&overrides%5Btitle%5D=late".utf8)
+        let staleFormAnswer = await learnedPages.answer(staleForm)
+        XCTAssertEqual(staleFormAnswer.status, 404)
+
+        // Unlearned LocalPages falls back to remote redirect for GET and 404 for POST.
+        let unlearnedGet = await unlearnedPages.answer(URLRequest(url: URL(string: "instant-record://app/orders")!))
+        XCTAssertEqual(unlearnedGet.status, 200)
+        XCTAssertEqual(unlearnedGet.headers[LocalPages.elsewhere], "http://localhost:1/orders")
+
+        let unlearnedPost = await unlearnedPages.answer(stalePatch)
+        XCTAssertEqual(unlearnedPost.status, 404)
+
+        // Database lending and committed(_:) degrade cleanly once app and lender are gone.
+        let web = WKWebView()
+        learnedPages.committed(web)
+
+        let openDone = expectation(description: "lend open after app deallocates")
+        var openRequest = URLRequest(url: URL(string: "instant-record://app/instant_record_database/open")!)
+        openRequest.httpMethod = "POST"
+        openRequest.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        let openTask = SchemeTaskStub(openRequest) { openDone.fulfill() }
+        learnedPages.webView(web, start: openTask)
+        await fulfillment(of: [openDone], timeout: 3)
+        XCTAssertEqual((openTask.responses.first as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(String(decoding: openTask.body, as: UTF8.self), #"{"shared":false}"#)
+
+        let syncDone = expectation(description: "lend sync after app deallocates")
+        var syncRequest = URLRequest(url: URL(string: "instant-record://app/instant_record_database/sync")!)
+        syncRequest.httpMethod = "POST"
+        syncRequest.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        let syncTask = SchemeTaskStub(syncRequest) { syncDone.fulfill() }
+        learnedPages.webView(web, start: syncTask)
+        await fulfillment(of: [syncDone], timeout: 3)
+        XCTAssertEqual((syncTask.responses.first as? HTTPURLResponse)?.statusCode, 404)
+    }
 }

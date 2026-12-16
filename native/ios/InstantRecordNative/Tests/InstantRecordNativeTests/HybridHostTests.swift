@@ -1569,4 +1569,61 @@ final class HybridHostTests: XCTestCase {
         XCTAssertFalse(gate.ranOnMainThread, "fetchRaw exchange must run off the main thread")
         XCTAssertTrue(cooperativePoolAvailable, "blocking HybridHost.fetchRaw exchanges must not block Swift's cooperative thread pool")
     }
+
+    func testSyncingHybridHostDeallocatesAppSiteAndLocalPagesWithoutExplicitDetach() async throws {
+        weak var weakHost: HybridHost?
+        weak var weakApp: AppHost?
+        weak var weakSite: HybridSite?
+        weak var weakLocal: LocalPages?
+        weak var weakLender: DatabaseLender?
+        let engineThread: EngineThread
+
+        do {
+            let engine = FakeEngine()
+            engine.syncs = true
+            let app = makeApp(engine: engine)
+            XCTAssertTrue(app.drawsPages)
+
+            let site = makeSite()
+            let host = HybridHost(
+                site: site,
+                app: app,
+                screens: [],
+                views: Screens(),
+                defaults: makeDefaults(),
+                exchange: { _ in "0\n" }
+            )
+            XCTAssertTrue(app.site === site)
+            let local = try XCTUnwrap(site.local)
+            XCTAssertTrue(local.app === app)
+            XCTAssertTrue(local.lender === app.lender)
+            if let learnTask = site.learnTask {
+                await learnTask.value
+            }
+            if let navTask = host.shown.first?.page?.pendingNavigation {
+                await navTask.value
+            }
+
+            weakHost = host
+            weakApp = app
+            weakSite = site
+            weakLocal = local
+            weakLender = app.lender
+            engineThread = app.thread
+        }
+
+        for _ in 0..<200 {
+            if weakHost == nil && weakApp == nil && weakSite == nil && weakLocal == nil && weakLender == nil {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNil(weakHost, "HybridHost must deallocate without calling site.draw(with: nil)")
+        XCTAssertNil(weakApp, "syncing AppHost wired through HybridHost must deallocate without strong cycle")
+        XCTAssertNil(weakSite, "HybridSite wired through HybridHost must deallocate without strong cycle")
+        XCTAssertNil(weakLocal, "LocalPages wired through HybridHost must deallocate without strong cycle")
+        XCTAssertNil(weakLender, "DatabaseLender must deallocate with AppHost")
+        engineThread.wait()
+        XCTAssertTrue(engineThread.hasFinished, "EngineThread must stop cleanly when HybridHost tears down")
+    }
 }

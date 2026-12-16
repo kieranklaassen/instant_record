@@ -15,7 +15,12 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     nonisolated static let scheme = "instant-record"
     nonisolated static let root = URL(string: "instant-record://app/")!
 
-    let app: AppHost?
+    private enum LenderStorage {
+        case app
+        case explicit(DatabaseLender?)
+    }
+
+    private(set) weak var app: AppHost?
     let mount: String
     let prepare: (inout URLRequest) -> Void
     /// A release taken over the air, whose pages are drawn in the library's place.
@@ -23,8 +28,19 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     private(set) var before: URL?
     /// Whether the release uses the phone's database, and not one of its own.
     private(set) var shares = false
+    private var lenderStorage: LenderStorage = .app
     /// Lends that database to the release's pages, and to those of one before.
-    var lender: DatabaseLender?
+    var lender: DatabaseLender? {
+        get {
+            switch lenderStorage {
+            case .app: app?.lender
+            case .explicit(let lender): lender
+            }
+        }
+        set {
+            lenderStorage = .explicit(newValue)
+        }
+    }
     var proxies: [ObjectIdentifier: ServerStream] { active.proxies }
     let server: URL
     let bundled: URL?
@@ -60,7 +76,6 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         self.bundled = bundled
         self.assetCache = AssetDiskCache.shared(for: copies)
         self.session = session ?? Self.defaultAssetSession
-        lender = app?.lender
     }
 
     deinit {
@@ -163,7 +178,14 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         var body: Data
     }
 
-    nonisolated func fetchRoutes() async -> String? { await app?.routes() }
+    func fetchRoutes() async -> String? {
+        guard let app else { return nil }
+        return await Self.fetchRoutes(from: app)
+    }
+
+    private nonisolated static func fetchRoutes(from app: AppHost) async -> String? {
+        await app.routes()
+    }
 
     /// Ask the library once which pages it draws.
     func learn() async {
