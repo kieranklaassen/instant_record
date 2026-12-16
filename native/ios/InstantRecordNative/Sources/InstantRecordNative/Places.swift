@@ -32,15 +32,52 @@ struct Opens: Sendable {
     var replace: (@MainActor @Sendable (Route) -> Void)?
     var canReplace: (@MainActor @Sendable () -> Bool)?
 
+    private static let replaceAnnouncementSlot = CancellationSlot()
+    #if DEBUG
+    private static let defaultReplaceAnnouncementWait: @MainActor @Sendable (Duration) async throws -> Void = { duration in
+        try await Task.sleep(for: duration)
+    }
+    private static let defaultPostReplaceAnnouncement: @MainActor @Sendable () -> Void = {
+        AccessibilityNotification.ScreenChanged().post()
+    }
+    @MainActor static var replaceAnnouncementWait = defaultReplaceAnnouncementWait
+    @MainActor static var postReplaceAnnouncement = defaultPostReplaceAnnouncement
+    #endif
+
     /// Another place stands where this one was, and the button that did it is
     /// gone. A page that slides in tells VoiceOver of itself. This one does not.
     @MainActor static func tellReplaced() {
-        Task {
+        #if DEBUG
+        let wait = replaceAnnouncementWait
+        let post = postReplaceAnnouncement
+        #endif
+        _ = replaceAnnouncementSlot.start { slot in
             // Once it is drawn.
-            try? await Task.sleep(for: .milliseconds(300))
+            do {
+                #if DEBUG
+                try await wait(.milliseconds(300))
+                #else
+                try await Task.sleep(for: .milliseconds(300))
+                #endif
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, replaceAnnouncementSlot.finish(ifGeneration: slot) else { return }
+            #if DEBUG
+            post()
+            #else
             AccessibilityNotification.ScreenChanged().post()
+            #endif
         }
     }
+
+    #if DEBUG
+    @MainActor static func resetReplaceAnnouncementHooks() {
+        replaceAnnouncementSlot.cancel()
+        replaceAnnouncementWait = defaultReplaceAnnouncementWait
+        postReplaceAnnouncement = defaultPostReplaceAnnouncement
+    }
+    #endif
 }
 
 private struct OpensKey: EnvironmentKey { static let defaultValue = Opens() }

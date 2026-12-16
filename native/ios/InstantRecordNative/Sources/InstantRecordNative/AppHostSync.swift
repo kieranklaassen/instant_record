@@ -189,7 +189,7 @@ extension AppHost {
     private func ended(_ outcome: Outcome, pagingToken: PagingToken, syncEpoch: UInt64) {
         let staleOnEngine = outcome.stale || !isCurrentSyncEpoch(syncEpoch)
         if !staleOnEngine {
-            draw()
+            draw(recordsChanged: false)
             if widgetsRetryNeeded { drawDueWidgets() }
         }
         DispatchQueue.main.async {

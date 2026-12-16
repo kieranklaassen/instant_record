@@ -15,14 +15,14 @@ extension AppHost {
         undrawn = false
     }
 
-    func report() {
-        report(engine.error())
+    func report(epoch: UInt64? = nil) {
+        report(engine.error(), epoch: epoch)
     }
 
-    func report(_ message: String) {
-        let epoch = currentSyncEpoch()
+    func report(_ message: String, epoch: UInt64? = nil) {
+        let targetEpoch = epoch ?? currentSyncEpoch()
         DispatchQueue.main.async {
-            guard self.isCurrentSyncEpoch(epoch) else { return }
+            guard self.isCurrentSyncEpoch(targetEpoch) else { return }
             self.say(message)
         }
     }
@@ -127,7 +127,7 @@ extension AppHost {
                 self.pageTrouble = nil
                 self.thread.run { [weak self] in
                     guard let self else { return }
-                    self.draw()
+                    self.draw(recordsChanged: false)
                     self.widgetsChanged()
                     // What was drawn is published on the main queue by now,
                     // and is on the screen a frame or two later.

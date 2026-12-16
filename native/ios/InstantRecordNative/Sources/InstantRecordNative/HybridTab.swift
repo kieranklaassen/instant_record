@@ -145,7 +145,10 @@ public final class HybridTab: NSObject, ObservableObject {
                 if sheet != place.route { sheet = place.route }
             } else if replace {
                 if !path.isEmpty {
-                    if path[path.count - 1] != place.route { path[path.count - 1] = place.route }
+                    if path[path.count - 1] != place.route {
+                        path[path.count - 1] = place.route
+                        Opens.tellReplaced()
+                    }
                 } else if forwardsReplace {
                     pendingReplace = PendingReplace(route: place.route)
                 } else {

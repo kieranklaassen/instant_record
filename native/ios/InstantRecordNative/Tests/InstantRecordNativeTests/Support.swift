@@ -241,4 +241,163 @@ func hostInWindow<V: View>(
     hosting.layoutSubtreeIfNeeded()
     return (window, hosting)
 }
+
+@MainActor
+func tearDownHostedWindow(_ window: NSWindow, hosting: NSHostingView<AnyView>) {
+    hosting.rootView = AnyView(EmptyView())
+    hosting.layoutSubtreeIfNeeded()
+    window.contentView = nil
+    window.isReleasedWhenClosed = false
+    window.orderOut(nil)
+    window.close()
+}
+
+@MainActor
+func flushMainRunLoop(rounds: Int = 4) {
+    for _ in 0..<rounds {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+}
 #endif
+
+@MainActor
+func drainHost(_ host: AppHost) async {
+    for _ in 0..<3 {
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        host.thread.wait()
+        host.network.sync(flags: .barrier) {}
+    }
+    host.thread.wait()
+    await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+}
+
+/// Deterministic continuation-based controller for `Opens.tellReplaced()` tests.
+final class ReplaceAnnouncementGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuations: [Int: CheckedContinuation<Void, Error>] = [:]
+    private var nextID = 0
+    private var parkedTotal = 0
+    private var waitCallsTotal = 0
+    private var cancelledTotal = 0
+    private var announcedTotal = 0
+    private var requestedDurationsStorage: [Duration] = []
+    private var parkWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private var announceWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    var waitCalls: Int { lock.withLock { waitCallsTotal } }
+    var parkedCount: Int { lock.withLock { parkedTotal } }
+    var cancelledCount: Int { lock.withLock { cancelledTotal } }
+    var announcedCount: Int { lock.withLock { announcedTotal } }
+    var requestedDurations: [Duration] { lock.withLock { requestedDurationsStorage } }
+
+    @MainActor
+    func install() {
+        Opens.replaceAnnouncementWait = { [weak self] duration in
+            guard let self else { return }
+            try await self.park(duration: duration)
+        }
+        Opens.postReplaceAnnouncement = { [weak self] in
+            self?.recordAnnouncement()
+        }
+    }
+
+    @MainActor
+    func reset() {
+        Opens.resetReplaceAnnouncementHooks()
+        let (pending, pendingPark, pendingAnnounce) = lock.withLock {
+            () -> ([CheckedContinuation<Void, Error>], [CheckedContinuation<Void, Never>], [CheckedContinuation<Void, Never>]) in
+            let p = Array(continuations.values)
+            continuations.removeAll()
+            let pw = parkWaiters.map(\.continuation)
+            parkWaiters.removeAll()
+            let aw = announceWaiters.map(\.continuation)
+            announceWaiters.removeAll()
+            return (p, pw, aw)
+        }
+        for continuation in pending { continuation.resume(throwing: CancellationError()) }
+        for waiter in pendingPark { waiter.resume() }
+        for waiter in pendingAnnounce { waiter.resume() }
+    }
+
+    private func park(duration: Duration) async throws {
+        let id = lock.withLock { () -> Int in
+            waitCallsTotal += 1
+            requestedDurationsStorage.append(duration)
+            nextID += 1
+            return nextID
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let (cancelledNow, readyWaiters) = lock.withLock { () -> (Bool, [CheckedContinuation<Void, Never>]) in
+                    if Task.isCancelled {
+                        return (true, [])
+                    }
+                    continuations[id] = continuation
+                    parkedTotal += 1
+                    let ready = parkWaiters.filter { parkedTotal >= $0.target }.map(\.continuation)
+                    parkWaiters.removeAll { parkedTotal >= $0.target }
+                    return (false, ready)
+                }
+                for waiter in readyWaiters { waiter.resume() }
+                if cancelledNow {
+                    continuation.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let pending = lock.withLock { () -> CheckedContinuation<Void, Error>? in
+                cancelledTotal += 1
+                return continuations.removeValue(forKey: id)
+            }
+            pending?.resume(throwing: CancellationError())
+        }
+    }
+
+    private func recordAnnouncement() {
+        let readyWaiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            announcedTotal += 1
+            let ready = announceWaiters.filter { announcedTotal >= $0.target }.map(\.continuation)
+            announceWaiters.removeAll { announcedTotal >= $0.target }
+            return ready
+        }
+        for waiter in readyWaiters { waiter.resume() }
+    }
+
+    func waitUntilParked(count: Int) async {
+        await withCheckedContinuation { continuation in
+            let alreadyReady = lock.withLock { () -> Bool in
+                if parkedTotal >= count { return true }
+                parkWaiters.append((target: count, continuation: continuation))
+                return false
+            }
+            if alreadyReady { continuation.resume() }
+        }
+    }
+
+    func releaseAndAwaitAnnouncement(target: Int) async {
+        await withCheckedContinuation { continuation in
+            let (alreadyReady, pending) = lock.withLock { () -> (Bool, [CheckedContinuation<Void, Error>]) in
+                let all = Array(continuations.values)
+                continuations.removeAll()
+                if announcedTotal >= target {
+                    return (true, all)
+                }
+                announceWaiters.append((target: target, continuation: continuation))
+                return (false, all)
+            }
+            for parked in pending {
+                parked.resume(returning: ())
+            }
+            if alreadyReady {
+                continuation.resume()
+            }
+        }
+    }
+
+    @MainActor
+    func drainMainActor() async {
+        await Task { @MainActor in }.value
+        await withCheckedContinuation { done in
+            DispatchQueue.main.async { done.resume() }
+        }
+    }
+}

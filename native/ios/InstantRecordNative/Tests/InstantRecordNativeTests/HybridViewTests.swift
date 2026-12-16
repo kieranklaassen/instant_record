@@ -959,5 +959,268 @@ final class HybridViewTests: XCTestCase {
         XCTAssertNotNil(app.screens[replaced])
         XCTAssertEqual(engine.calls.filter { $0 == "action thread thread=78 open" }.count, 1, "\(engine.calls)")
     }
+
+    @MainActor
+    func testHybridViewAndTabInPlaceReplacementsAnnounceAndCoalesceVoiceOver() async throws {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        let engine = FakeEngine()
+        var pageOpens: Opens?
+        var pageOpensWaiter: CheckedContinuation<Opens, Never>?
+        var viewOpens: Opens?
+        var viewOpensWaiter: CheckedContinuation<Opens, Never>?
+        var views = Screens()
+        views.register("PageProbe") { _, _ in
+            OpensProbe { opens in
+                pageOpens = opens
+                if let waiter = pageOpensWaiter {
+                    pageOpensWaiter = nil
+                    waiter.resume(returning: opens)
+                }
+            }
+        }
+        views.register("ViewRoot") { _, _ in
+            OpensProbe { opens in
+                viewOpens = opens
+                if let waiter = viewOpensWaiter {
+                    viewOpensWaiter = nil
+                    waiter.resume(returning: opens)
+                }
+            }
+        }
+
+        let app = makeApp(engine: engine, views: views)
+        let defaults = makeDefaults()
+        _ = HybridConfigStore(
+            server: server,
+            defaults: defaults,
+            exchange: { _ in
+                "200\n" + #"{"tabs":[{"title":"Orders","path":"/orders","icon":"bag"},{"title":"Desk","path":"/desk","icon":"star","view":"ViewRoot"}],"routes":[{"path":"/inbox/:thread","screen":"thread"},{"path":"/probe","view":"PageProbe"}]}"#
+            }
+        ).fetch()
+        let host = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread"],
+            views: views,
+            defaults: defaults,
+            exchange: { _ in "0\n" }
+        )
+        let pageTab = try XCTUnwrap(host.shown[0].page)
+        let (window, hosting) = hostInWindow(HybridView(host: host), height: 500)
+        defer { tearDownHostedWindow(window, hosting: hosting) }
+        pump(hosting, app: app)
+
+        // 1. HybridTab.visit(..., replace: true) on non-empty path announces and coalesces;
+        //    identical replacement does not schedule an announcement.
+        pageTab.visit("/inbox/10")
+        pageTab.visit("/inbox/11", replace: true)
+        await gate.waitUntilParked(count: 1)
+        pageTab.visit("/inbox/12", replace: true)
+        await gate.waitUntilParked(count: 2)
+        XCTAssertEqual(gate.cancelledCount, 1, "second replace must cancel pending first announcement")
+        XCTAssertEqual(gate.announcedCount, 0, "announcement must wait for delay")
+        await gate.releaseAndAwaitAnnouncement(target: 1)
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.announcedCount, 1, "rapid HybridTab.visit replace calls must coalesce into one announcement")
+
+        let waitsAfterVisit = gate.waitCalls
+        pageTab.visit("/inbox/12", replace: true)
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, waitsAfterVisit, "identical HybridTab.visit replace must not schedule tellReplaced")
+        XCTAssertEqual(gate.announcedCount, 1)
+
+        // 2. PageStack Opens.replace announces and coalesces; empty-path and same-route no-ops stay silent.
+        pageTab.visit("/probe")
+        hosting.layoutSubtreeIfNeeded()
+        let capturedPageOpens: Opens = if let existing = pageOpens {
+            existing
+        } else {
+            await withCheckedContinuation { continuation in
+                pageOpensWaiter = continuation
+            }
+        }
+        let pageReplace = try XCTUnwrap(capturedPageOpens.replace)
+        pageReplace(Route("thread", ["thread": "13"]))
+        await gate.waitUntilParked(count: 3)
+        pageReplace(Route("thread", ["thread": "14"]))
+        await gate.waitUntilParked(count: 4)
+        XCTAssertEqual(gate.cancelledCount, 2)
+        await gate.releaseAndAwaitAnnouncement(target: 2)
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.announcedCount, 2, "rapid PageStack Opens.replace calls must coalesce into one announcement")
+
+        let waitsAfterPageReplace = gate.waitCalls
+        pageReplace(Route("thread", ["thread": "14"]))
+        pageTab.path = []
+        pageReplace(Route("thread", ["thread": "15"]))
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, waitsAfterPageReplace, "PageStack same-route and empty-path replace must not schedule tellReplaced")
+        XCTAssertEqual(gate.announcedCount, 2)
+
+        // 3. ViewStack Opens.replace announces and coalesces; empty-path and same-route no-ops stay silent.
+        host.selected = host.shown[1].id
+        hosting.layoutSubtreeIfNeeded()
+        let capturedViewOpens: Opens = if let existing = viewOpens {
+            existing
+        } else {
+            await withCheckedContinuation { continuation in
+                viewOpensWaiter = continuation
+            }
+        }
+        let viewReplace = try XCTUnwrap(capturedViewOpens.replace)
+
+        let waitsBeforeEmptyView = gate.waitCalls
+        viewReplace(Route("thread", ["id": "1"]))
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, waitsBeforeEmptyView, "ViewStack empty-path replace must not schedule tellReplaced")
+
+        try XCTUnwrap(capturedViewOpens.push)(Route("thread", ["id": "1"]))
+        viewReplace(Route("thread", ["id": "2"]))
+        await gate.waitUntilParked(count: 5)
+        viewReplace(Route("thread", ["id": "3"]))
+        await gate.waitUntilParked(count: 6)
+        XCTAssertEqual(gate.cancelledCount, 3)
+        await gate.releaseAndAwaitAnnouncement(target: 3)
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.announcedCount, 3, "rapid ViewStack Opens.replace calls must coalesce into one announcement")
+
+        let waitsAfterViewReplace = gate.waitCalls
+        viewReplace(Route("thread", ["id": "3"]))
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, waitsAfterViewReplace, "ViewStack same-route replace must not schedule tellReplaced")
+        XCTAssertEqual(gate.announcedCount, 3)
+    }
+
+    @MainActor
+    func testViewStackAndPageStackOpensDoNotRetainHostOrTabsAcrossTeardown() async throws {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        weak var weakApp: AppHost?
+        weak var weakViewTab: ViewTab?
+        weak var weakPageTab: HybridTab?
+        var retainedPageOpens: Opens?
+        var retainedViewOpens: Opens?
+
+        let blockEntered = DispatchSemaphore(value: 0)
+        let releaseBlock = DispatchSemaphore(value: 0)
+        defer { releaseBlock.signal() }
+
+        do {
+            var pageOpensWaiter: CheckedContinuation<Opens, Never>?
+            var viewOpensWaiter: CheckedContinuation<Opens, Never>?
+            var views = Screens()
+            views.register("PageRetainProbe") { _, _ in
+                OpensProbe { opens in
+                    retainedPageOpens = opens
+                    if let waiter = pageOpensWaiter {
+                        pageOpensWaiter = nil
+                        waiter.resume(returning: opens)
+                    }
+                }
+            }
+            views.register("ViewRetainProbe") { _, _ in
+                OpensProbe { opens in
+                    retainedViewOpens = opens
+                    if let waiter = viewOpensWaiter {
+                        viewOpensWaiter = nil
+                        waiter.resume(returning: opens)
+                    }
+                }
+            }
+
+            let engine = FakeEngine()
+            // Isolate ViewStack/PageStack Opens capture retention from LocalPages.
+            engine.syncs = false
+            let app = makeApp(engine: engine, views: views)
+            weakApp = app
+            let defaults = makeDefaults()
+            _ = HybridConfigStore(
+                server: server,
+                defaults: defaults,
+                exchange: { _ in
+                    "200\n" + #"{"tabs":[{"title":"Orders","path":"/orders","icon":"bag"},{"title":"Desk","path":"/desk","icon":"star","view":"ViewRetainProbe"}],"routes":[{"path":"/inbox/:thread","screen":"thread"},{"path":"/probe","view":"PageRetainProbe"}]}"#
+                }
+            ).fetch()
+            let host = HybridHost(
+                site: makeSite(),
+                app: app,
+                screens: ["thread"],
+                views: views,
+                defaults: defaults,
+                exchange: { _ in "0\n" }
+            )
+            let pageTab = try XCTUnwrap(host.shown[0].page)
+            let viewTab = try XCTUnwrap(host.shown[1].view)
+            weakPageTab = pageTab
+            weakViewTab = viewTab
+
+            let (window, hosting) = hostInWindow(HybridView(host: host), height: 500)
+            await drainHost(app)
+            pump(hosting, app: app)
+
+            pageTab.visit("/probe")
+            hosting.layoutSubtreeIfNeeded()
+            let capturedPageOpens: Opens = if let existing = retainedPageOpens {
+                existing
+            } else {
+                await withCheckedContinuation { continuation in
+                    pageOpensWaiter = continuation
+                }
+            }
+            retainedPageOpens = capturedPageOpens
+
+            host.selected = host.shown[1].id
+            hosting.layoutSubtreeIfNeeded()
+            let capturedViewOpens: Opens = if let existing = retainedViewOpens {
+                existing
+            } else {
+                await withCheckedContinuation { continuation in
+                    viewOpensWaiter = continuation
+                }
+            }
+            retainedViewOpens = capturedViewOpens
+
+            // Tear down the hosted view and drain any onDisappear engine work before
+            // blocking EngineThread for the pending ready() cycle check.
+            tearDownHostedWindow(window, hosting: hosting)
+            flushMainRunLoop()
+            await drainHost(app)
+
+            // Feed both ViewStack and PageStack replace closures into an in-flight AppHost.ready timer
+            // to ensure neither closure forms a retain cycle with AppHost.coming.
+            let pageReplace = try XCTUnwrap(capturedPageOpens.replace)
+            let viewReplace = try XCTUnwrap(capturedViewOpens.replace)
+            app.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+            app.ready(Route("hybrid_retain_target"), patience: 10) {
+                pageReplace(Route("thread", ["thread": "99"]))
+                viewReplace(Route("thread", ["thread": "99"]))
+            }
+        }
+
+        flushMainRunLoop()
+        await gate.drainMainActor()
+
+        XCTAssertNil(weakApp, "ViewStack and PageStack Opens closures must not retain AppHost")
+        XCTAssertNil(weakViewTab, "ViewStack Opens closures must not retain ViewTab")
+        XCTAssertNil(weakPageTab, "PageStack Opens closures must not retain HybridTab")
+
+        let pageOpens = try XCTUnwrap(retainedPageOpens)
+        let viewOpens = try XCTUnwrap(retainedViewOpens)
+        XCTAssertEqual(pageOpens.canReplace?(), false, "PageStack canReplace must return false after HybridTab deallocation")
+        XCTAssertEqual(viewOpens.canReplace?(), false, "ViewStack canReplace must return false after ViewTab deallocation")
+        pageOpens.replace?(Route("thread", ["thread": "100"]))
+        viewOpens.replace?(Route("thread", ["thread": "100"]))
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, 0, "deallocated PageStack/ViewStack replace must be a silent no-op")
+    }
     #endif
 }

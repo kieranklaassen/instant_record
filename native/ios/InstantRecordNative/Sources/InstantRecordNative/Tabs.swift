@@ -215,17 +215,21 @@ struct TabStack: View {
         }
         .modifier(ZoomStack())
         .modifier(SystemTabBar(hidden: ownTabBar != nil))
-        .environment(\.opens, Opens(
-            push: { token.path.append($0) },
-            sheet: { host.sheet = $0 },
-            replace: { target in
-                guard !token.path.isEmpty, token.path[token.path.count - 1] != target else { return }
-                token.path[token.path.count - 1] = target
-                token.record(token.path, on: host, openingRoute: target.isScreen ? target : nil)
-                Opens.tellReplaced()
-            },
-            canReplace: { !token.path.isEmpty }
-        ))
+        .environment(\.opens, {
+            let host = self.host
+            let token = self.token
+            return Opens(
+                push: { [weak token] in token?.path.append($0) },
+                sheet: { [weak host] in host?.sheet = $0 },
+                replace: { [weak token, weak host] target in
+                    guard let token, let host, !token.path.isEmpty, token.path[token.path.count - 1] != target else { return }
+                    token.path[token.path.count - 1] = target
+                    token.record(token.path, on: host, openingRoute: target.isScreen ? target : nil)
+                    Opens.tellReplaced()
+                },
+                canReplace: { [weak token] in !(token?.path.isEmpty ?? true) }
+            )
+        }())
         .onChange(of: token.path) { _, now in token.record(now, on: host) }
         .onChange(of: host.path, initial: true) { _, _ in absorbHostPath() }
         .onChange(of: shown) { _, isShown in if isShown { absorbHostPath() } }

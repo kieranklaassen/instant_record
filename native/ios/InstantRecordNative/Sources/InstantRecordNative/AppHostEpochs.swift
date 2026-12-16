@@ -60,6 +60,14 @@ extension AppHost {
         }
     }
 
+    func currentSyncEpochIfPagingCurrent(_ token: PagingToken) -> UInt64? {
+        lock.withLock {
+            guard pagingFence.generation == token.generation,
+                  pagingFence.storeEpoch == token.storeEpoch else { return nil }
+            return syncEpoch
+        }
+    }
+
     func advancePagingStoreEpoch() -> UInt64 {
         lock.withLock {
             pagingFence.storeEpoch &+= 1
@@ -75,10 +83,15 @@ extension AppHost {
         if !paging.isEmpty { paging = [:] }
     }
 
-    func resetPagingOnMain() {
+    func resetAccountEpochsOnMain() {
         lock.withLock {
+            syncEpoch &+= 1
             pagingFence.generation &+= 1
+            activeComingToken = nil
+            readyTokens.removeAll()
         }
+        coming.clear()
+        told.clear()
         if !paging.isEmpty { paging = [:] }
     }
 

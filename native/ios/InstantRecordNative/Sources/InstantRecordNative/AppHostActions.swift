@@ -140,13 +140,13 @@ extension AppHost {
     }
 
     @discardableResult
-    func act(_ action: String, _ args: [String: String], _ values: [String: String], on route: Route) -> Bool {
+    func act(_ action: String, _ args: [String: String], _ values: [String: String], on route: Route, epoch: UInt64? = nil) -> Bool {
         if case .unavailable(let message) = databaseState {
-            report(message)
+            report(message, epoch: epoch)
             return false
         }
         if engine.call("action", route.input(action: action, args: args, values: values)) != nil { return true }
-        report()
+        report(epoch: epoch)
         return false
     }
 
@@ -284,16 +284,16 @@ extension AppHost {
 
     // Whether the last call says records changed. The notices that came
     // with it are taken in.
-    func recordsChanged() -> Bool {
+    func recordsChanged(epoch: UInt64? = nil) -> Bool {
         let signal = NoticeSignal.parse(engine.notice())
-        if !signal.syncNotices.isEmpty { mergeNotices(signal.syncNotices) }
+        if !signal.syncNotices.isEmpty { mergeNotices(signal.syncNotices, epoch: epoch) }
         return signal.recordsChanged
     }
 
-    private func mergeNotices(_ incoming: [SyncNotice]) {
-        let epoch = currentSyncEpoch()
+    private func mergeNotices(_ incoming: [SyncNotice], epoch: UInt64? = nil) {
+        let targetEpoch = epoch ?? currentSyncEpoch()
         DispatchQueue.main.async {
-            guard self.isCurrentSyncEpoch(epoch) else { return }
+            guard self.isCurrentSyncEpoch(targetEpoch) else { return }
             var merged = incoming
             let incomingIds = Set(incoming.map(\.id))
             for existing in self.notices where !incomingIds.contains(existing.id) {
