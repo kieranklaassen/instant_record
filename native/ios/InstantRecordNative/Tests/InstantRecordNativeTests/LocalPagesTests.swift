@@ -2475,6 +2475,11 @@ final class LocalPagesTests: XCTestCase {
 
         // 2. Cached fingerprinted read on trialPages suspended behind AssetDiskCache.queue must
         //    also be fenced when primaryPages.forget() runs before the read completes.
+        #if DEBUG
+        StubURLProtocol.useAction { request in
+            XCTFail("fenced cached read must not fall through to network: \(request.url?.absoluteString ?? "")")
+            return .fail(URLError(.cancelled))
+        }
         let fingerprintedURL = URL(string: "instant-record://app/assets/app-1a2b3c4d.css")!
         let fingerprintedRemote = LocalPages.remote(fingerprintedURL, server: server)
         await trialPages.assetCache.write(Data("cached-account-a".utf8), for: fingerprintedRemote, epoch: trialPages.assetCache.currentEpoch)
@@ -2483,6 +2488,10 @@ final class LocalPagesTests: XCTestCase {
         let releaseQueue = DispatchSemaphore(value: 0)
         let diskEpoch = trialPages.assetCache.currentEpoch
         let sharedCache = trialPages.assetCache
+        defer {
+            sharedCache.setTestHooks(.init())
+            releaseQueue.signal()
+        }
         let blocker = Task.detached(priority: .userInitiated) {
             await sharedCache.perform(epoch: diskEpoch, fallback: ()) {
                 queueEntered.signal()
@@ -2491,12 +2500,16 @@ final class LocalPagesTests: XCTestCase {
         }
         XCTAssertEqual(queueEntered.wait(timeout: .now() + 2), .success)
 
+        let readEnqueued = expectation(description: "sibling cached read enqueued behind AssetDiskCache.queue")
+        sharedCache.setTestHooks(.init(
+            onReadEnqueued: { readEnqueued.fulfill() },
+            onResetEpochBumped: { releaseQueue.signal() }
+        ))
+
         let fingerprintedRequest = URLRequest(url: fingerprintedURL)
         let cachedReadTask = Task { await trialPages.answer(fingerprintedRequest) }
-        try? await Task.sleep(for: .milliseconds(25))
-        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(25)) {
-            releaseQueue.signal()
-        }
+        await fulfillment(of: [readEnqueued], timeout: 5)
+
         primaryPages.forget()
         await blocker.value
 
@@ -2504,5 +2517,6 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertEqual(fencedCachedAnswer.status, 404, "sibling fingerprinted cache read must be fenced by primary forget()")
         XCTAssertTrue(fencedCachedAnswer.body.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: copies.path))
+        #endif
     }
 }
