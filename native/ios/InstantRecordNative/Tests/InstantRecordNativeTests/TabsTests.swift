@@ -1702,5 +1702,339 @@ final class TabsTests: XCTestCase {
         await gate.drainMainActor()
         XCTAssertEqual(gate.waitCalls, 0, "deallocated TabStack replace must be a silent no-op")
     }
+
+    @MainActor
+    func testRootTabsLocalWriteAndOwnTabBarSwitchCancelInFlightReadyWithoutCancellingSameTabOrUnrelatedWrites() async throws {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        let engine = TabsEngine()
+        let json = Self.jsonNode("screen", props: ["local": "tab inbox"], [
+            Self.jsonNode("tabs", props: ["name": "tab"], [
+                Self.jsonNode("tab-bar", props: ["room": "56"], [
+                    Self.jsonNode("button", text: "Inbox", props: ["action": "local:set tab inbox"]),
+                    Self.jsonNode("button", text: "Sent", props: ["action": "local:set tab sent"]),
+                ]),
+                Self.jsonNode("tab", text: "Inbox", props: ["value": "inbox", "image": "inbox"], [
+                    Self.jsonNode("navigation", props: ["title": "Inbox"], [Self.jsonNode("swift", text: "InboxProbe")]),
+                ]),
+                Self.jsonNode("tab", text: "Sent", props: ["value": "sent", "image": "paperplane"], [
+                    Self.jsonNode("navigation", props: ["title": "Sent"], [Self.jsonNode("swift", text: "SentProbe")]),
+                ]),
+            ]),
+        ])
+        engine.serve("home", json: json)
+
+        var inboxOpens: Opens?
+        var sentOpens: Opens?
+        var views = Screens()
+        views.register("InboxProbe") { _, _ in OpensProbe { inboxOpens = $0 } }
+        views.register("SentProbe") { _, _ in OpensProbe { sentOpens = $0 } }
+
+        let host = makeHost(engine: engine, views: views)
+        let readyClock = ManualReadyClock()
+        readyClock.install(on: host)
+        host.start()
+        await drainHost(host)
+
+        let (window, hosting) = hostInWindow(AppView(host: host), width: 390, height: 700, fixedHeight: true)
+        defer { tearDownHostedWindow(window, hosting: hosting) }
+        pumpUntil(host) { inboxOpens != nil }
+
+        let firstOpens = try XCTUnwrap(inboxOpens, "initial tab should provide Opens")
+        let thread1 = Route("thread", ["id": "1"])
+        try XCTUnwrap(firstOpens.push)(thread1)
+        flushMainRunLoop()
+        await drainHost(host)
+        XCTAssertNotNil(host.screens[thread1])
+
+        // 1. Switching tabs via OwnTabBar / local:set cancels in-flight ready() so neither completion nor timeout
+        //    mutates Tab A's background stack or posts a VoiceOver announcement.
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            engine.calls = []
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let thread2 = Route("thread", ["id": "2"])
+            let beforeTimers = readyClock.entries.count
+            ItemNodeView.replace(thread2, opens: firstOpens, host: host)
+            XCTAssertEqual(readyClock.entries.count, beforeTimers + 1)
+            let timer = readyClock.entries[beforeTimers]
+
+            // Unrelated local write and re-selecting the already shown tab must NOT cancel ready().
+            host.perform("local:set filter unread", on: host.root)
+            host.perform("local:set tab inbox", on: host.root)
+            XCTAssertFalse(timer.cancelled, "unrelated local write and same-tab re-selection must not cancel ready()")
+            XCTAssertEqual(host.coming.route, thread2)
+
+            // Switch to Sent via OwnTabBar local action.
+            host.perform("local:set tab sent", on: host.root)
+            XCTAssertTrue(timer.cancelled, "switching tabs via OwnTabBar local write must cancel coming timer")
+            XCTAssertNil(host.coming.route)
+
+            timer.fireUnconditionally()
+            releaseBlock.signal()
+            pump(host)
+            await drainHost(host)
+            await gate.drainMainActor()
+
+            XCTAssertNotNil(host.screens[thread1], "Tab A's stack must keep thread1")
+            XCTAssertNil(host.screens[thread2], "cancelled replacement must not be cached or placed into background Tab A")
+            XCTAssertEqual(gate.waitCalls, 0, "cancelled replacement must not post VoiceOver announcement")
+            XCTAssertFalse(engine.calls.contains { $0.contains("thread id=2") }, "\(engine.calls)")
+        }
+
+        // 2. Starting a new ready() in Tab B right after switching (before SwiftUI pumps Tab A's shown=false)
+        //    must survive Tab A's delayed TabStack shown flip.
+        let secondOpens = try XCTUnwrap(sentOpens, "Sent tab should render and provide Opens")
+        let sentThread1 = Route("thread", ["id": "20"])
+        try XCTUnwrap(secondOpens.push)(sentThread1)
+        pump(host)
+
+        host.write("inbox", to: "tab", on: host.root, moving: false)
+        pump(host)
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            // Switch back to Sent and start a replacement in Sent before SwiftUI updates TabStack.shown.
+            host.write("sent", to: "tab", on: host.root, moving: false)
+            let sentThread2 = Route("thread", ["id": "21"])
+            let beforeTimers = readyClock.entries.count
+            ItemNodeView.replace(sentThread2, opens: secondOpens, host: host)
+            XCTAssertEqual(readyClock.entries.count, beforeTimers + 1)
+
+            // Let SwiftUI deliver Tab A's shown: true -> false while Sent's ready() is in flight.
+            flushMainRunLoop(rounds: 3)
+            XCTAssertFalse(readyClock.entries[beforeTimers].cancelled, "stale Tab A shown=false must not cancel Tab B's newer ready()")
+
+            releaseBlock.signal()
+            await drainHost(host)
+            flushMainRunLoop(rounds: 3)
+            await drainHost(host)
+
+            XCTAssertNotNil(host.screens[sentThread2], "Tab B's replacement must complete")
+            await gate.waitUntilParked(count: 1)
+            await gate.releaseAndAwaitAnnouncement(target: 1)
+            XCTAssertEqual(gate.announcedCount, 1)
+        }
+    }
+
+    @MainActor
+    func testTabStackShownFlipFromTrueToFalseCancelsInFlightReady() async throws {
+        final class ShownBox: ObservableObject {
+            @Published var shown = true
+        }
+        struct TabStackHarness: View {
+            @ObservedObject var box: ShownBox
+            let tab: Node
+            let host: AppHost
+            let token: TabTokens.Entry
+            var body: some View {
+                TabStack(tab: tab, host: host, token: token, shown: box.shown)
+            }
+        }
+
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        let engine = TabsEngine()
+        var capturedOpens: Opens?
+        var views = Screens()
+        views.register("StandaloneTabProbe") { _, _ in OpensProbe { capturedOpens = $0 } }
+
+        let host = makeHost(engine: engine, views: views)
+        let readyClock = ManualReadyClock()
+        readyClock.install(on: host)
+        host.start()
+        await drainHost(host)
+
+        let tabNode = makeNode("tab", text: "Inbox", props: ["value": "inbox"], children: [
+            makeNode("navigation", props: ["title": "Inbox"], children: [
+                makeNode("swift", text: "StandaloneTabProbe"),
+            ]),
+        ])
+        let token = TabTokens.Entry()
+        let box = ShownBox()
+        let (window, hosting) = hostInWindow(TabStackHarness(box: box, tab: tabNode, host: host, token: token), width: 390, height: 700)
+        defer { tearDownHostedWindow(window, hosting: hosting) }
+        pump(host)
+
+        let opens = try XCTUnwrap(capturedOpens, "TabStack must expose Opens")
+        let thread1 = Route("thread", ["id": "1"])
+        try XCTUnwrap(opens.push)(thread1)
+        pump(host)
+        XCTAssertEqual(token.path, [thread1])
+
+        let blockEntered = DispatchSemaphore(value: 0)
+        let releaseBlock = DispatchSemaphore(value: 0)
+        defer { releaseBlock.signal() }
+        engine.calls = []
+        host.thread.run {
+            blockEntered.signal()
+            _ = releaseBlock.wait(timeout: .now() + 5)
+        }
+        XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+        let thread2 = Route("thread", ["id": "2"])
+        let beforeTimers = readyClock.entries.count
+        ItemNodeView.replace(thread2, opens: opens, host: host)
+        XCTAssertEqual(readyClock.entries.count, beforeTimers + 1)
+        let timer = readyClock.entries[beforeTimers]
+
+        // Flip TabStack.shown from true -> false directly.
+        box.shown = false
+        flushMainRunLoop(rounds: 4)
+
+        XCTAssertTrue(timer.cancelled, "TabStack.shown flipping true -> false must cancel coming timer")
+        XCTAssertNil(host.coming.route)
+
+        timer.fireUnconditionally()
+        releaseBlock.signal()
+        await drainHost(host)
+        flushMainRunLoop(rounds: 2)
+        await gate.drainMainActor()
+
+        XCTAssertEqual(token.path, [thread1], "background TabStack path must stay unchanged")
+        XCTAssertNil(host.screens[thread2])
+        XCTAssertEqual(gate.waitCalls, 0, "cancelled TabStack replacement must not post VoiceOver announcement")
+        XCTAssertFalse(engine.calls.contains { $0.contains("thread id=2") }, "\(engine.calls)")
+    }
     #endif
+
+    @MainActor
+    func testRootTabsSelectionSwitchCancelsInFlightReadyWhileReselectAndUnrelatedWritePreserveIt() async throws {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        let engine = TabsEngine()
+        engine.serve("home", json: Self.jsonNode("screen", [Self.jsonNode("text", text: "Root")]))
+        let host = makeHost(engine: engine)
+        let readyClock = ManualReadyClock()
+        readyClock.install(on: host)
+        host.start()
+        await drainHost(host)
+
+        let route = host.root
+        let items = RootTabs.keyed([
+            makeNode("tab", id: "tab-inbox", text: "Inbox", props: ["value": "inbox"]),
+            makeNode("tab", id: "tab-sent", text: "Sent", props: ["value": "sent"]),
+            makeNode("tab", text: "Dup 1", props: ["value": "dup"]),
+            makeNode("tab", text: "Dup 2", props: ["value": "dup"]),
+        ])
+        let selection = RootTabs.selection(for: items, name: "tab", on: route, host: host)
+
+        // 1. Re-selecting already shown fallback tab (local == "" -> "tab-inbox"), unknown key,
+        //    and unrelated local write must NOT cancel in-flight ready().
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("thread", ["id": "reselect-1"])
+            let beforeTimers = readyClock.entries.count
+            var placed = 0
+            host.ready(target, patience: 0.4) {
+                placed += 1
+                Opens.tellReplaced()
+            }
+            let timer = readyClock.entries[beforeTimers]
+
+            selection.wrappedValue = "tab-inbox"
+            selection.wrappedValue = "nonexistent-key"
+            host.write("unread", to: "filter", on: route, moving: false)
+            XCTAssertFalse(timer.cancelled, "re-selecting already shown tab, unknown key, or unrelated local write must not cancel ready()")
+            XCTAssertEqual(host.coming.route, target)
+
+            releaseBlock.signal()
+            await drainHost(host)
+            XCTAssertEqual(placed, 1)
+            await gate.waitUntilParked(count: 1)
+            await gate.releaseAndAwaitAnnouncement(target: 1)
+            XCTAssertEqual(gate.announcedCount, 1)
+        }
+
+        // 2. Switching to a different shown tab via RootTabs.selection cancels in-flight ready() immediately.
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            engine.calls = []
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("thread", ["id": "switch-2"])
+            let beforeTimers = readyClock.entries.count
+            let announcesBefore = gate.waitCalls
+            var placed = 0
+            host.ready(target, patience: 0.4) {
+                placed += 1
+                Opens.tellReplaced()
+            }
+            let timer = readyClock.entries[beforeTimers]
+
+            selection.wrappedValue = "tab-sent"
+            XCTAssertTrue(timer.cancelled, "switching to a different tab via RootTabs.selection must cancel coming timer")
+            XCTAssertNil(host.coming.route)
+
+            timer.fireUnconditionally()
+            releaseBlock.signal()
+            await drainHost(host)
+            await gate.drainMainActor()
+
+            XCTAssertEqual(placed, 0)
+            XCTAssertNil(host.screens[target])
+            XCTAssertEqual(gate.waitCalls, announcesBefore)
+            XCTAssertFalse(engine.calls.contains { $0.contains("reselect") || $0.contains("switch-2") }, "\(engine.calls)")
+        }
+
+        // 3. Selecting a duplicate-value key whose resolved shown tab does not change preserves in-flight ready().
+        selection.wrappedValue = "dup"
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("thread", ["id": "dup-3"])
+            let beforeTimers = readyClock.entries.count
+            var placed = 0
+            host.ready(target, patience: 0.4) { placed += 1 }
+            let timer = readyClock.entries[beforeTimers]
+
+            selection.wrappedValue = "dup#2"
+            XCTAssertFalse(timer.cancelled, "selecting a duplicate-value key that resolves to the same shown tab must not cancel ready()")
+
+            releaseBlock.signal()
+            await drainHost(host)
+            XCTAssertEqual(placed, 1)
+        }
+    }
 }

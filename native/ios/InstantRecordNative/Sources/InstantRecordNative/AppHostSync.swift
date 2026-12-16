@@ -293,10 +293,13 @@ extension AppHost {
             }
             guard self.isCurrentSyncEpoch(epoch) else { return }
             let showing = self.showing
+            var rootUpdated = false
             for (route, node) in rendered where showing.contains(route) && self.screens[route] != node {
                 self.locals.declare(node, on: route)
                 self.screens[route] = node
+                if route == self.root { rootUpdated = true }
             }
+            if rootUpdated { self.clearComingIfRootTabChanged() }
             #if DEBUG
             if self.developing {
                 if self.screenTrouble != renderProblem { self.screenTrouble = renderProblem }

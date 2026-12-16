@@ -46,6 +46,7 @@ extension AppHost {
         typealias TimerScheduler = @MainActor @Sendable (TimeInterval, @escaping @MainActor @Sendable () -> Void) -> @Sendable () -> Void
 
         private(set) var route: Route?
+        private(set) var tab: String?
         private(set) var token: UInt64 = 0
         private var generation: UInt64 = 0
         private var cancelTimeout: (@Sendable () -> Void)?
@@ -86,10 +87,11 @@ extension AppHost {
         }
 
         @discardableResult
-        mutating func begin(_ route: Route) -> UInt64 {
+        mutating func begin(_ route: Route, tab: String? = nil) -> UInt64 {
             clear()
             generation &+= 1
             self.route = route
+            self.tab = tab
             token = generation
             return generation
         }
@@ -112,6 +114,7 @@ extension AppHost {
 
         mutating func clear() {
             route = nil
+            tab = nil
             token = 0
             let cancel = cancelTimeout
             cancelTimeout = nil
@@ -141,8 +144,20 @@ extension AppHost {
         return min(patience, maxReadyPatience)
     }
 
+    var shownRootTab: String? {
+        guard let tabs = RootTabs.of(screens[root]) else { return nil }
+        return shownRootTab(in: tabs)
+    }
+
+    private func shownRootTab(in tabs: Node) -> String? {
+        let items = RootTabs.keyed(tabs.children(of: "tab"))
+        let name = tabs.prop("name")
+        let value = typedValue(name, on: root) ?? locals.currentValue(name, on: root)
+        return RootTabs.shown(in: items, selecting: value)?.key
+    }
+
     private func beginComing(_ route: Route) -> UInt64 {
-        let token = coming.begin(route)
+        let token = coming.begin(route, tab: shownRootTab)
         lock.withLock {
             if let previous = activeComingToken {
                 readyTokens.remove(previous)
@@ -160,6 +175,24 @@ extension AppHost {
                 readyTokens.remove(previous)
                 activeComingToken = nil
             }
+        }
+    }
+
+    func clearComing(ifTab tab: String?) {
+        guard coming.route != nil else { return }
+        if let tab, let comingTab = coming.tab, comingTab != tab { return }
+        clearComing()
+    }
+
+    func clearComingIfRootTabChanged(forLocal name: String? = nil) {
+        guard coming.route != nil else { return }
+        guard let tabs = RootTabs.of(screens[root]) else {
+            if coming.tab != nil { clearComing() }
+            return
+        }
+        if let name, tabs.prop("name") != name { return }
+        if shownRootTab(in: tabs) != coming.tab {
+            clearComing()
         }
     }
 
@@ -274,7 +307,8 @@ extension AppHost {
             guard self.isCurrentSyncEpoch(startEpoch), self.isCurrentPagingToken(startFence),
                   // Who went elsewhere meanwhile is left there. A page or a view of
                   // Swift is elsewhere too, so the whole stacks are compared.
-                  self.root == from.root, self.path == from.path, self.sheet == from.sheet, self.guests == from.guests else {
+                  self.root == from.root, self.path == from.path, self.sheet == from.sheet, self.guests == from.guests,
+                  self.shownRootTab == self.coming.tab else {
                 self.clearComing()
                 return
             }

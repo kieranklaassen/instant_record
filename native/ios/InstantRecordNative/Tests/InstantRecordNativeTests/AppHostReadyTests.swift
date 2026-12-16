@@ -80,50 +80,6 @@ final class AppHostReadyTests: XCTestCase {
     }
 
     @MainActor
-    private final class ManualReadyClock {
-        final class Entry: @unchecked Sendable {
-            let delay: TimeInterval
-            private let lock = NSLock()
-            private var isCancelled = false
-            private let action: @MainActor @Sendable () -> Void
-
-            var cancelled: Bool { lock.withLock { isCancelled } }
-
-            init(delay: TimeInterval, action: @escaping @MainActor @Sendable () -> Void) {
-                self.delay = delay
-                self.action = action
-            }
-
-            func cancel() {
-                lock.withLock { isCancelled = true }
-            }
-
-            @MainActor
-            func fireIfActive() {
-                guard !cancelled else { return }
-                action()
-            }
-
-            /// Invokes the underlying action even if cancelled, simulating a main-queue callback
-            /// that was already dequeued right as cancellation ran.
-            @MainActor
-            func fireUnconditionally() {
-                action()
-            }
-        }
-
-        private(set) var entries: [Entry] = []
-
-        func install(on host: AppHost) {
-            host.scheduleReadyTimeout = { [weak self] delay, action in
-                let entry = Entry(delay: delay, action: action)
-                self?.entries.append(entry)
-                return { entry.cancel() }
-            }
-        }
-    }
-
-    @MainActor
     private func makeReadyHost(engine: Engine, clock: ManualClock = ManualClock()) async -> AppHost {
         let host = AppHost(
             engine: engine,
@@ -1465,6 +1421,350 @@ final class AppHostReadyTests: XCTestCase {
             await drainHost(host)
             XCTAssertEqual(placed, 1, "non-finite patience \(patience) must still complete cleanly on render")
             XCTAssertNotNil(host.screens[target])
+        }
+    }
+
+    @MainActor
+    func testReadyCancelledByRootTabLocalWriteTypedOverrideAndOffMainWriteWhilePreservingUnrelatedWrites() async throws {
+        final class RootTabsReadyEngine: Engine, @unchecked Sendable {
+            let base = FakeEngine()
+            private let lock = NSLock()
+            private var rootJSON: String
+
+            init(rootJSON: String) {
+                self.rootJSON = rootJSON
+            }
+
+            func setRootJSON(_ json: String) {
+                lock.withLock { rootJSON = json }
+            }
+
+            func boot(database: String) -> Bool { base.boot(database: database) }
+            func open(database: String) -> Bool { base.open(database: database) }
+            func notice() -> String { base.notice() }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+
+            func call(_ entry: String, _ input: String) -> String? {
+                if entry == "render",
+                   let data = input.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   obj["screen"] as? String == "mailbox" {
+                    return lock.withLock { rootJSON }
+                }
+                return base.call(entry, input)
+            }
+        }
+
+        let tabsJSON = """
+        {"kind":"screen","id":"","text":"","action":"","params":{},"args":{},"props":{"local":"tab inbox"},"children":[{"kind":"tabs","id":"","text":"","action":"","params":{},"args":{},"props":{"name":"tab"},"children":[{"kind":"tab","id":"tab-inbox","text":"Inbox","action":"","params":{},"args":{},"props":{"value":"inbox"},"children":[]},{"kind":"tab","id":"tab-sent","text":"Sent","action":"","params":{},"args":{},"props":{"value":"sent"},"children":[]}]}]}
+        """
+        let tabsEngine = RootTabsReadyEngine(rootJSON: tabsJSON)
+        let host = await makeReadyHost(engine: tabsEngine)
+        let readyClock = ManualReadyClock()
+        readyClock.install(on: host)
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        // 1. Writing an unrelated local key or re-writing the already shown tab must NOT cancel in-flight ready().
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("keep_same_tab", ["id": "1"])
+            let beforeTimers = readyClock.entries.count
+            var placed = 0
+            host.ready(target, patience: 0.4) {
+                placed += 1
+                Opens.tellReplaced()
+            }
+            XCTAssertEqual(readyClock.entries.count, beforeTimers + 1)
+
+            host.write("unread", to: "filter", on: host.root, moving: false)
+            host.write("inbox", to: "tab", on: host.root, moving: false)
+            host.typed[host.root] = ["draft": "hello"]
+            XCTAssertFalse(readyClock.entries[beforeTimers].cancelled, "unrelated writes and same-tab reselect must not cancel ready()")
+            XCTAssertEqual(host.coming.route, target)
+
+            releaseBlock.signal()
+            await drainHost(host)
+            XCTAssertEqual(placed, 1)
+            XCTAssertNotNil(host.screens[target])
+            await gate.waitUntilParked(count: 1)
+            await gate.releaseAndAwaitAnnouncement(target: 1)
+            XCTAssertEqual(gate.announcedCount, 1)
+        }
+
+        // 2. Writing a different root tab local cancels in-flight ready() immediately: neither timeout nor completion places or announces.
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            tabsEngine.base.calls = []
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("cancel_local_tab_switch", ["id": "2"])
+            let beforeTimers = readyClock.entries.count
+            let announcesBefore = gate.waitCalls
+            var placed = 0
+            host.ready(target, patience: 0.4) {
+                placed += 1
+                Opens.tellReplaced()
+            }
+            let timer = readyClock.entries[beforeTimers]
+            host.write("sent", to: "tab", on: host.root, moving: false)
+            XCTAssertTrue(timer.cancelled, "switching root tab via local write must cancel coming timer immediately")
+            XCTAssertNil(host.coming.route)
+
+            timer.fireUnconditionally()
+            releaseBlock.signal()
+            await drainHost(host)
+            await gate.drainMainActor()
+
+            XCTAssertEqual(placed, 0)
+            XCTAssertNil(host.screens[target])
+            XCTAssertEqual(gate.waitCalls, announcesBefore)
+            XCTAssertFalse(tabsEngine.base.calls.contains { $0.contains("cancel_local_tab_switch") }, "\(tabsEngine.base.calls)")
+        }
+
+        // 3. Switching root tab via typed override cancels in-flight ready().
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("cancel_typed_tab_switch", ["id": "3"])
+            let beforeTimers = readyClock.entries.count
+            var placed = 0
+            host.ready(target, patience: 0.4) { placed += 1 }
+            let timer = readyClock.entries[beforeTimers]
+
+            host.typed[host.root] = ["tab": "inbox"]
+            XCTAssertTrue(timer.cancelled, "typed override changing the shown root tab must cancel coming timer")
+            XCTAssertNil(host.coming.route)
+
+            timer.fireUnconditionally()
+            releaseBlock.signal()
+            await drainHost(host)
+            XCTAssertEqual(placed, 0)
+            XCTAssertNil(host.screens[target])
+            host.typed = [:]
+            host.write("inbox", to: "tab", on: host.root, moving: false)
+        }
+
+        // 4. Off-main local write switching the root tab aborts put() even if timeout fires before the main-queue notification runs.
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("cancel_offmain_tab_switch", ["id": "4"])
+            let beforeTimers = readyClock.entries.count
+            var placed = 0
+            host.ready(target, patience: 0.4) { placed += 1 }
+            let timer = readyClock.entries[beforeTimers]
+
+            DispatchQueue.global().sync {
+                host.write("sent", to: "tab", on: host.root, moving: false)
+            }
+            // Fire timeout synchronously before writeLocalOffMain's async main callback drains.
+            timer.fireIfActive()
+            XCTAssertEqual(placed, 0, "put(nil) must abort when shownRootTab changed off-main")
+            XCTAssertTrue(timer.cancelled)
+            XCTAssertNil(host.coming.route)
+
+            releaseBlock.signal()
+            await drainHost(host)
+            XCTAssertEqual(placed, 0)
+            XCTAssertNil(host.screens[target])
+        }
+
+        // 5. Redraw landing on main that drops the active root tab cancels in-flight ready() immediately.
+        do {
+            let oneTabJSON = """
+            {"kind":"screen","id":"","text":"","action":"","params":{},"args":{},"props":{"local":"tab inbox"},"children":[{"kind":"tabs","id":"","text":"","action":"","params":{},"args":{},"props":{"name":"tab"},"children":[{"kind":"tab","id":"tab-inbox","text":"Inbox","action":"","params":{},"args":{},"props":{"value":"inbox"},"children":[]}]}]}
+            """
+            tabsEngine.setRootJSON(oneTabJSON)
+            tabsEngine.base.calls = []
+
+            // Run draw() on EngineThread so its main-queue screen update is queued, while root still shows "tab-sent" on main.
+            host.show()
+            host.thread.wait()
+
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("cancel_redraw_tab_switch", ["id": "5"])
+            let beforeTimers = readyClock.entries.count
+            var placed = 0
+            host.ready(target, patience: 0.4) { placed += 1 }
+            let timer = readyClock.entries[beforeTimers]
+            XCTAssertFalse(timer.cancelled)
+
+            // Let draw()'s queued main-queue update apply the 1-tab root screen (switching shownRootTab to "tab-inbox").
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            XCTAssertTrue(timer.cancelled, "root redraw dropping the active tab must cancel coming timer")
+            XCTAssertNil(host.coming.route)
+
+            timer.fireUnconditionally()
+            releaseBlock.signal()
+            await drainHost(host)
+            XCTAssertEqual(placed, 0)
+            XCTAssertNil(host.screens[target])
+            XCTAssertFalse(tabsEngine.base.calls.contains { $0.contains("cancel_redraw_tab_switch") }, "\(tabsEngine.base.calls)")
+        }
+
+        // 6. Off-main write with an existing typed override updates synchronized typed snapshot before main flush,
+        //    so shownRootTab reflects the switch immediately and put(nil) aborts.
+        do {
+            tabsEngine.setRootJSON(tabsJSON)
+            host.show()
+            await drainHost(host)
+            host.typed[host.root] = ["tab": "inbox"]
+            XCTAssertEqual(host.shownRootTab, "tab-inbox")
+
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("cancel_offmain_existing_typed_override", ["id": "6"])
+            let beforeTimers = readyClock.entries.count
+            var placed = 0
+            host.ready(target, patience: 0.4) { placed += 1 }
+            let timer = readyClock.entries[beforeTimers]
+
+            DispatchQueue.global().sync {
+                host.write("sent", to: "tab", on: host.root, moving: false)
+            }
+            // Before writeLocalOffMain's async main flush drains, typed[root]["tab"] is still "inbox",
+            // but shownRootTab must read the synchronized typedState.snapshot ("sent").
+            XCTAssertEqual(host.shownRootTab, "tab-sent")
+            timer.fireIfActive()
+            XCTAssertEqual(placed, 0, "put(nil) must abort using synchronized typed snapshot before main flush")
+            XCTAssertTrue(timer.cancelled)
+            XCTAssertNil(host.coming.route)
+
+            releaseBlock.signal()
+            await drainHost(host)
+            XCTAssertEqual(placed, 0)
+            XCTAssertNil(host.screens[target])
+        }
+
+        // 7. Off-main holdTypedOffMain changing the root tab cancels coming eagerly on main flush (and aborts put() beforehand).
+        do {
+            host.typed[host.root] = ["tab": "inbox"]
+            XCTAssertEqual(host.shownRootTab, "tab-inbox")
+            tabsEngine.base.calls = []
+
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("cancel_offmain_hold_tab_switch", ["id": "7"])
+            let beforeTimers = readyClock.entries.count
+            var placed = 0
+            host.ready(target, patience: 0.4) { placed += 1 }
+            let timer = readyClock.entries[beforeTimers]
+
+            DispatchQueue.global().sync {
+                host.holdTypedOffMain("sent", for: "tab", on: host.root)
+            }
+            XCTAssertEqual(host.shownRootTab, "tab-sent")
+
+            // Drain holdTypedOffMain's main-queue flush: it must eagerly cancel coming and its timer.
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            XCTAssertTrue(timer.cancelled, "holdTypedOffMain changing root tab must eagerly cancel coming timer")
+            XCTAssertNil(host.coming.route)
+
+            timer.fireUnconditionally()
+            releaseBlock.signal()
+            await drainHost(host)
+            XCTAssertEqual(placed, 0)
+            XCTAssertNil(host.screens[target])
+            XCTAssertFalse(tabsEngine.base.calls.contains { $0.contains("cancel_offmain_hold_tab_switch") }, "\(tabsEngine.base.calls)")
+        }
+
+        // 8. Root redraw transitioning from a non-tabs screen (coming.tab == nil) into a tabs screen cancels coming eagerly.
+        do {
+            let nonTabsJSON = """
+            {"kind":"screen","id":"","text":"","action":"","params":{},"args":{},"props":{},"children":[{"kind":"text","id":"hello","text":"Plain","action":"","params":{},"args":{},"props":{},"children":[]}]}
+            """
+            tabsEngine.setRootJSON(nonTabsJSON)
+            host.show()
+            await drainHost(host)
+            XCTAssertNil(host.shownRootTab)
+
+            tabsEngine.setRootJSON(tabsJSON)
+            tabsEngine.base.calls = []
+            host.show()
+            host.thread.wait()
+
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let target = Route("cancel_non_tabs_to_tabs_redraw", ["id": "8"])
+            let beforeTimers = readyClock.entries.count
+            var placed = 0
+            host.ready(target, patience: 0.4) { placed += 1 }
+            let timer = readyClock.entries[beforeTimers]
+            XCTAssertNil(host.coming.tab)
+            XCTAssertFalse(timer.cancelled)
+
+            // Let draw()'s main-queue update apply the tabs root screen: coming must cancel eagerly.
+            await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            XCTAssertEqual(host.shownRootTab, "tab-sent")
+            XCTAssertTrue(timer.cancelled, "root redraw from non-tabs to tabs must eagerly cancel coming timer")
+            XCTAssertNil(host.coming.route)
+
+            timer.fireUnconditionally()
+            releaseBlock.signal()
+            await drainHost(host)
+            XCTAssertEqual(placed, 0)
+            XCTAssertNil(host.screens[target])
+            XCTAssertFalse(tabsEngine.base.calls.contains { $0.contains("cancel_non_tabs_to_tabs_redraw") }, "\(tabsEngine.base.calls)")
         }
     }
 }

@@ -1222,5 +1222,146 @@ final class HybridViewTests: XCTestCase {
         await gate.drainMainActor()
         XCTAssertEqual(gate.waitCalls, 0, "deallocated PageStack/ViewStack replace must be a silent no-op")
     }
+
+    func testHybridViewTabSwitchCancelsInFlightReadyAcrossRubyAndViewTabsWhileReselectPreservesIt() async throws {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        let engine = FakeEngine()
+        var viewOpens: Opens?
+        var views = Screens()
+        views.register("RootView") { _, _ in OpensProbe { viewOpens = $0 } }
+
+        let app = makeApp(engine: engine, views: views)
+        let readyClock = ManualReadyClock()
+        readyClock.install(on: app)
+
+        let json = #"""
+        {
+          "tabs": [
+            {"title": "Mail", "path": "/mail", "icon": "tray", "screen": "mailbox"},
+            {"title": "Orders", "path": "/orders", "icon": "bag"},
+            {"title": "Root", "path": "/root", "icon": "star", "view": "RootView"}
+          ]
+        }
+        """#
+        let host = makeHost(json: json, app: app, screens: ["thread"], views: views)
+        let screenTabID = host.shown[0].id
+        let pageTabID = host.shown[1].id
+        let viewTabID = host.shown[2].id
+        let viewTab = try XCTUnwrap(host.shown[2].view)
+
+        let (window, hosting) = hostInWindow(HybridView(host: host), height: 600)
+        defer { tearDownHostedWindow(window, hosting: hosting) }
+        pump(hosting, app: app)
+
+        // 1. In-flight ready() inside the SwiftUI ViewTab (with a pushed Ruby screen) is cancelled when switching to Mail tab.
+        host.selected = viewTabID
+        pump(hosting, app: app)
+        let capturedViewOpens = try XCTUnwrap(viewOpens, "ViewStack must expose Opens")
+        let viewThread1 = Route("thread", ["id": "10"])
+        try XCTUnwrap(capturedViewOpens.push)(viewThread1)
+        pump(hosting, app: app)
+        XCTAssertEqual(viewTab.path, [viewThread1])
+
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            engine.calls = []
+            app.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let viewThread2 = Route("thread", ["id": "11"])
+            let beforeTimers = readyClock.entries.count
+            ItemNodeView.replace(viewThread2, opens: capturedViewOpens, host: app)
+            XCTAssertEqual(readyClock.entries.count, beforeTimers + 1)
+            let timer = readyClock.entries[beforeTimers]
+
+            host.selected = screenTabID
+            XCTAssertTrue(timer.cancelled, "switching tabs in HybridView must cancel coming timer")
+            XCTAssertNil(app.coming.route)
+
+            timer.fireUnconditionally()
+            XCTAssertEqual(viewTab.path, [viewThread1], "cancelled patience timeout must not mutate background ViewTab stack")
+            releaseBlock.signal()
+            pump(hosting, app: app)
+            await drainHost(app)
+            await gate.drainMainActor()
+
+            XCTAssertFalse(viewTab.path.contains(viewThread2), "cancelled replacement must not place into background ViewTab")
+            XCTAssertNil(app.screens[viewThread2])
+            XCTAssertEqual(gate.waitCalls, 0, "cancelled HybridView replacement must not post VoiceOver announcement")
+            XCTAssertFalse(engine.calls.contains { $0.contains("thread id=11") }, "\(engine.calls)")
+        }
+
+        // 2. Re-selecting the active Mail tab preserves in-flight ready(), while switching to Orders cancels another.
+        let mailThread1 = Route("thread", ["id": "20"])
+        app.path = [mailThread1]
+        pump(hosting, app: app)
+
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            app.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let mailThread2 = Route("thread", ["id": "21"])
+            let beforeTimers = readyClock.entries.count
+            app.ready(mailThread2, patience: 0.4) {
+                app.path[app.path.count - 1] = mailThread2
+                Opens.tellReplaced()
+            }
+            host.selected = screenTabID
+            XCTAssertFalse(readyClock.entries[beforeTimers].cancelled)
+
+            releaseBlock.signal()
+            await drainHost(app)
+            XCTAssertEqual(app.path, [mailThread2])
+            await gate.waitUntilParked(count: 1)
+            await gate.releaseAndAwaitAnnouncement(target: 1)
+            XCTAssertEqual(gate.announcedCount, 1)
+        }
+
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            app.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let mailThread3 = Route("thread", ["id": "22"])
+            let beforeTimers = readyClock.entries.count
+            let announcesBefore = gate.waitCalls
+            app.ready(mailThread3, patience: 0.4) {
+                app.path[app.path.count - 1] = mailThread3
+                Opens.tellReplaced()
+            }
+            let timer = readyClock.entries[beforeTimers]
+            host.selected = pageTabID
+            XCTAssertTrue(timer.cancelled)
+
+            timer.fireUnconditionally()
+            releaseBlock.signal()
+            pump(hosting, app: app)
+            await drainHost(app)
+            await gate.drainMainActor()
+
+            XCTAssertEqual(app.path, [Route("thread", ["id": "21"])])
+            XCTAssertNil(app.screens[mailThread3])
+            XCTAssertEqual(gate.waitCalls, announcesBefore)
+        }
+    }
     #endif
 }

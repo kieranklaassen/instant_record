@@ -29,7 +29,11 @@ public final class HybridHost: ObservableObject {
 
     @Published private(set) var config: HybridConfig
     @Published private(set) var shown: [Shown] = []
-    @Published var selected = ""
+    @Published var selected = "" {
+        didSet {
+            if selected != oldValue { app?.clearComing() }
+        }
+    }
     @Published private(set) var accountGeneration: UInt64 = 0
     public let site: HybridSite
     /// The app whose Ruby draws screens, when there is one.

@@ -16,6 +16,7 @@ extension AppHost {
         }
         DispatchQueue.main.async {
             self.flushTypedToMain(value, for: name, on: route, epoch: token.epoch, sequence: token.seq)
+            if route == self.root { self.clearComingIfRootTabChanged(forLocal: name) }
         }
     }
 
@@ -57,6 +58,7 @@ extension AppHost {
                 if let token = pending.typedToken {
                     self.flushTypedToMain(value, for: name, on: route, epoch: token.epoch, sequence: token.seq)
                 }
+                if route == self.root { self.clearComingIfRootTabChanged(forLocal: name) }
             }
         }
     }
@@ -109,6 +111,9 @@ extension AppHost {
                     typedState.record(value, for: name, on: route)
                 }
             }
+        }
+        if current[root] != oldValue[root] {
+            clearComingIfRootTabChanged()
         }
     }
 }
