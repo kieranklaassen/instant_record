@@ -125,11 +125,19 @@ private struct ViewStack: View {
     @StateObject private var sheetHolder = ModalRouteState()
 
     private var opens: Opens {
-        Opens(
-            push: { tab.path.append($0) },
-            sheet: { if tab.sheet != $0 { tab.sheet = $0 } },
-            replace: { if !tab.path.isEmpty, tab.path[tab.path.count - 1] != $0 { tab.path[tab.path.count - 1] = $0 } },
-            canReplace: { !tab.path.isEmpty }
+        let tab = self.tab
+        return Opens(
+            push: { [weak tab] in tab?.path.append($0) },
+            sheet: { [weak tab] in
+                guard let tab, tab.sheet != $0 else { return }
+                tab.sheet = $0
+            },
+            replace: { [weak tab] target in
+                guard let tab, !tab.path.isEmpty, tab.path[tab.path.count - 1] != target else { return }
+                tab.path[tab.path.count - 1] = target
+                Opens.tellReplaced()
+            },
+            canReplace: { [weak tab] in !(tab?.path.isEmpty ?? true) }
         )
     }
 
@@ -187,11 +195,19 @@ private struct PageStack: View {
     private var bar: Bool { tabBarShows(tabs: tabs, screen: !page.path.isEmpty, signals: page.signals ?? latest) }
 
     private var opens: Opens {
-        Opens(
-            push: { page.path.append($0) },
-            sheet: { if page.sheet != $0 { page.sheet = $0 } },
-            replace: { if !page.path.isEmpty, page.path[page.path.count - 1] != $0 { page.path[page.path.count - 1] = $0 } },
-            canReplace: { !page.path.isEmpty }
+        let page = self.page
+        return Opens(
+            push: { [weak page] in page?.path.append($0) },
+            sheet: { [weak page] in
+                guard let page, page.sheet != $0 else { return }
+                page.sheet = $0
+            },
+            replace: { [weak page] target in
+                guard let page, !page.path.isEmpty, page.path[page.path.count - 1] != target else { return }
+                page.path[page.path.count - 1] = target
+                Opens.tellReplaced()
+            },
+            canReplace: { [weak page] in !(page?.path.isEmpty ?? true) }
         )
     }
 

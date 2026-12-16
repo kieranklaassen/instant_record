@@ -209,24 +209,33 @@ struct SplitNavigation: View {
     }
 
     private var columnOpens: Opens {
-        Opens(
-            push: { target in
-                compactColumn = .detail
-                detailPath.append(target)
+        let host = self.host
+        let tokens = self.tokens
+        let detailPath = $detailPath
+        let compactColumn = $compactColumn
+        let outerOpens = self.outerOpens
+        return Opens(
+            push: { [weak tokens] target in
+                guard tokens != nil else { return }
+                compactColumn.wrappedValue = .detail
+                detailPath.wrappedValue.append(target)
             },
-            sheet: outerOpens.sheet ?? { host.sheet = $0 },
-            replace: { target in
-                if !detailPath.isEmpty {
-                    guard detailPath[detailPath.count - 1] != target else { return }
-                    compactColumn = .detail
-                    detailPath[detailPath.count - 1] = target
-                    tokens.detail.record(detailPath, on: host, openingRoute: target.isScreen ? target : nil)
+            sheet: outerOpens.sheet ?? { [weak host] in host?.sheet = $0 },
+            replace: { [weak host, weak tokens] target in
+                guard let host, let tokens else { return }
+                if !detailPath.wrappedValue.isEmpty {
+                    guard detailPath.wrappedValue[detailPath.wrappedValue.count - 1] != target else { return }
+                    compactColumn.wrappedValue = .detail
+                    detailPath.wrappedValue[detailPath.wrappedValue.count - 1] = target
+                    tokens.detail.record(detailPath.wrappedValue, on: host, openingRoute: target.isScreen ? target : nil)
+                    Opens.tellReplaced()
                 } else if let replace = outerOpens.replace, outerOpens.canReplace?() ?? true {
                     replace(target)
                 }
             },
-            canReplace: {
-                !detailPath.isEmpty || (outerOpens.replace != nil && (outerOpens.canReplace?() ?? true))
+            canReplace: { [weak host, weak tokens] in
+                guard host != nil, tokens != nil else { return false }
+                return !detailPath.wrappedValue.isEmpty || (outerOpens.replace != nil && (outerOpens.canReplace?() ?? true))
             }
         )
     }

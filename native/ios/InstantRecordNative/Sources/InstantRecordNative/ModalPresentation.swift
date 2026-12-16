@@ -106,6 +106,7 @@ final class ModalRouteState: ObservableObject {
         if isAttached {
             self.host = activeHost
             activeHost?.visited(routes, in: id, openingRoute: target)
+            Opens.tellReplaced()
         } else {
             pendingOpen = target
         }
@@ -176,8 +177,8 @@ final class ModalRouteState: ObservableObject {
     func opens(host: AppHost?) -> Opens {
         Opens(
             push: { [weak self] target in self?.push(target) },
-            sheet: { [weak self] target in self?.presentSheet(target, on: host) },
-            replace: { [weak self] target in self?.replace(with: target, on: host) },
+            sheet: { [weak self, weak host] target in self?.presentSheet(target, on: host) },
+            replace: { [weak self, weak host] target in self?.replace(with: target, on: host) },
             canReplace: { true }
         )
     }

@@ -269,4 +269,139 @@ final class PlacesAndSignalsTests: XCTestCase {
         XCTAssertFalse(tabBarShows(tabs: 2, screen: false, signals: tabsOff))
         XCTAssertTrue(tabBarShows(tabs: 2, screen: false, signals: tabsOn))
     }
+
+    // MARK: - Opens.tellReplaced coalescing
+
+    @MainActor
+    func testOpensTellReplacedCoalescesRapidReplacementsIntoOneAnnouncement() async {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        // Fire three rapid replacements; each new one cancels the prior pending task.
+        Opens.tellReplaced()
+        await gate.waitUntilParked(count: 1)
+        Opens.tellReplaced()
+        await gate.waitUntilParked(count: 2)
+        Opens.tellReplaced()
+        await gate.waitUntilParked(count: 3)
+
+        XCTAssertEqual(gate.announcedCount, 0, "announcement must wait for the 300ms delay")
+        XCTAssertEqual(gate.requestedDurations, [.milliseconds(300), .milliseconds(300), .milliseconds(300)])
+        XCTAssertEqual(gate.cancelledCount, 2, "rapid replacements must cancel earlier pending announcements")
+
+        await gate.releaseAndAwaitAnnouncement(target: 1)
+        await gate.drainMainActor()
+
+        XCTAssertEqual(gate.announcedCount, 1, "rapid replacements must coalesce into a single VoiceOver announcement")
+
+        // A subsequent replacement after the previous one finished still announces once.
+        Opens.tellReplaced()
+        await gate.waitUntilParked(count: 4)
+        await gate.releaseAndAwaitAnnouncement(target: 2)
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.announcedCount, 2)
+    }
+
+    @MainActor
+    func testOpensTellReplacedPostWaitGuardSkipsSupersededWaitThatIgnoresCancellation() async {
+        @MainActor
+        final class NonThrowingWaitController {
+            private var parkedCount = 0
+            private var continuations: [Int: CheckedContinuation<Void, Never>] = [:]
+            private var parkWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+            private var resumeWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+            private var announceWaiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+            private(set) var resumedNormallyCount = 0
+            private(set) var announcedCount = 0
+
+            private func notify(_ waiters: inout [(target: Int, continuation: CheckedContinuation<Void, Never>)], reached value: Int) {
+                let ready = waiters.filter { value >= $0.target }.map(\.continuation)
+                waiters.removeAll { value >= $0.target }
+                for waiter in ready { waiter.resume() }
+            }
+
+            func park() async {
+                let id = parkedCount
+                parkedCount += 1
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    continuations[id] = continuation
+                    notify(&parkWaiters, reached: parkedCount)
+                }
+                resumedNormallyCount += 1
+                notify(&resumeWaiters, reached: resumedNormallyCount)
+            }
+
+            func resume(at index: Int) {
+                continuations.removeValue(forKey: index)?.resume()
+            }
+
+            func waitUntilParked(count: Int) async {
+                if parkedCount >= count { return }
+                await withCheckedContinuation { parkWaiters.append((target: count, continuation: $0)) }
+            }
+
+            func waitUntilResumed(count: Int) async {
+                if resumedNormallyCount >= count { return }
+                await withCheckedContinuation { resumeWaiters.append((target: count, continuation: $0)) }
+            }
+
+            func recordAnnouncement() {
+                announcedCount += 1
+                notify(&announceWaiters, reached: announcedCount)
+            }
+
+            func waitForAnnouncement(target: Int) async {
+                if announcedCount >= target { return }
+                await withCheckedContinuation { announceWaiters.append((target: target, continuation: $0)) }
+            }
+
+            func drainMainActor() async {
+                await Task { @MainActor in }.value
+                await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+            }
+
+            func reset() {
+                Opens.resetReplaceAnnouncementHooks()
+                let pending = Array(continuations.values)
+                continuations.removeAll()
+                for continuation in pending { continuation.resume() }
+            }
+        }
+
+        let controller = NonThrowingWaitController()
+        defer { controller.reset() }
+        Opens.replaceAnnouncementWait = { _ in
+            await controller.park()
+        }
+        Opens.postReplaceAnnouncement = {
+            controller.recordAnnouncement()
+        }
+
+        // First replacement parks in a wait that ignores cancellation and returns normally.
+        Opens.tellReplaced()
+        await controller.waitUntilParked(count: 1)
+
+        // Superseding replacement advances the slot generation and cancels task 1.
+        Opens.tellReplaced()
+        await controller.waitUntilParked(count: 2)
+
+        // Resume task 1 normally (without throwing); the post-wait guard must still skip announcing.
+        controller.resume(at: 0)
+        await controller.waitUntilResumed(count: 1)
+        await controller.drainMainActor()
+        XCTAssertEqual(controller.resumedNormallyCount, 1)
+        XCTAssertEqual(
+            controller.announcedCount,
+            0,
+            "superseded wait returning normally without throwing must be blocked by the post-wait guard"
+        )
+
+        // Resuming the superseding task 2 must announce exactly once.
+        controller.resume(at: 1)
+        await controller.waitForAnnouncement(target: 1)
+        await controller.drainMainActor()
+        XCTAssertEqual(controller.resumedNormallyCount, 2)
+        XCTAssertEqual(controller.announcedCount, 1)
+    }
 }

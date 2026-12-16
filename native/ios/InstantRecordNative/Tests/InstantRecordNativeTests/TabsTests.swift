@@ -1641,5 +1641,66 @@ final class TabsTests: XCTestCase {
 
         XCTAssertTrue(rendered.contains("inbox"), "switching local value must display the matching explicit-id tab")
     }
+
+    @MainActor
+    func testTabStackOpensDoesNotRetainHostAcrossTeardown() async throws {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        weak var weakHost: AppHost?
+        var retainedOpens: Opens?
+        let blockEntered = DispatchSemaphore(value: 0)
+        let releaseBlock = DispatchSemaphore(value: 0)
+        defer { releaseBlock.signal() }
+
+        do {
+            let engine = TabsEngine()
+            engine.serve("home", json: Self.tabsScreenJSON(inboxProbe: "TabRetainProbe"))
+            let box = TabStateBox()
+            var views = Screens()
+            views.register("TabRetainProbe") { _, _ in StatefulTabProbe(box: box) }
+
+            let host = makeHost(engine: engine, views: views)
+            weakHost = host
+            host.start()
+            await drainHost(host)
+
+            let (window, hosting) = hostInWindow(AppView(host: host), width: 390, height: 700)
+            if box.opens == nil { flushMainRunLoop() }
+            let opens = try XCTUnwrap(box.opens, "TabStack must expose \\.opens environment")
+            retainedOpens = opens
+
+            opens.push?(Route("thread", ["id": "1"]))
+            flushMainRunLoop()
+            await drainHost(host)
+            XCTAssertEqual(opens.canReplace?(), true, "live TabStack with pushed route must allow replace")
+
+            tearDownHostedWindow(window, hosting: hosting)
+            flushMainRunLoop()
+            await drainHost(host)
+
+            let replace = try XCTUnwrap(opens.replace)
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+            host.ready(Route("tabstack_retain_target"), patience: 10) {
+                replace(Route("thread", ["id": "99"]))
+            }
+        }
+
+        flushMainRunLoop()
+        await gate.drainMainActor()
+
+        XCTAssertNil(weakHost, "TabStack Opens closures must not retain AppHost")
+
+        let opens = try XCTUnwrap(retainedOpens)
+        XCTAssertEqual(opens.canReplace?(), false, "TabStack canReplace must return false after teardown")
+        opens.replace?(Route("thread", ["id": "100"]))
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, 0, "deallocated TabStack replace must be a silent no-op")
+    }
     #endif
 }

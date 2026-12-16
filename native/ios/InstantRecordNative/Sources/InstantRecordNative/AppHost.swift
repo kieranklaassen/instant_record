@@ -45,7 +45,14 @@ import Foundation
 ///   publication fence so superseded `start()` and `arrive(at:)` main-thread
 ///   completions do not clobber the active store while preserving consistency
 ///   when a subsequent `replace(with:)` fails `engine.open` and carrying
-///   forward unapplied store-switch metadata), and `nativeTasks` (active
+///   forward unapplied store-switch metadata), `activeComingToken` (mirrors
+///   `coming.token` so engine-thread `ready` work skips rendering a superseded
+///   or timed-out route; cleared by `markComingPlaced(_:)` when placed while
+///   leaving the token in `readyTokens`), `readyTokens` (`Set<UInt64>` of live
+///   ready tokens whose engine-thread `act("open")` has not yet been cancelled
+///   or finished, pruned on completion, supersession, aborted `put`, or
+///   `clearReadyState()` so cancelled `ready()` calls skip `act("open")` while
+///   timed-out placed routes still execute `open` once), and `nativeTasks` (active
 ///   `performNativeTask` and `performClipboardWrite` capability tasks keyed by
 ///   UUID with their optional bound `storeEpoch`; store-bound tasks are
 ///   drained under `lock` and cancelled outside `lock` on store transitions,
@@ -61,9 +68,10 @@ import Foundation
 ///   `typed`, `root`, `path`, `sheet`, and DEBUG `screenTrouble`/`pageTrouble`),
 ///   `guests`, `site`, `schedule`, `refreshing` and `passing` (plus `deinit`
 ///   to drain pending `RefreshWaiter` continuations), `inFront`, `undrawn`,
-///   `changed`, `switched`, `replaced`, `shared`, `linked`, `coming`, `told`,
+///   `changed`, `switched`, `replaced`, `shared`, `linked`, `coming` and
+///   `told` (`TimedRoute`, with timers cancelled in `deinit`),
 ///   `capabilities`, and
-///   DEBUG `redrawn`/`heardOffline`. Public imperative entry points that touch
+///   DEBUG `redrawn`/`heardOffline`/`scheduleReadyTimeout`. Public imperative entry points that touch
 ///   main-thread-only state (`start`, `sync`, `front`, `replace(with:)`,
 ///   `loadMore`, `askerChanged`, `dismissError`) run synchronously on main and marshal off-main
 ///   calls onto `DispatchQueue.main.async` without blocking.
@@ -100,6 +108,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     /// The screens pushed over the first one.
     @Published public var path: [Route] = [] {
         didSet {
+            if path != oldValue { clearComing() }
             // A screen pushed over the others, or put in the top screen's place,
             // is told it opened before it is drawn.
             if path.count == oldValue.count + 1, Array(path.dropLast()) == oldValue, let opened = path.last {
@@ -119,6 +128,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     @Published public var sheet: Route? {
         didSet {
             guard sheet != oldValue else { return }
+            clearComing()
             if let sheet { tellOpened(sheet) }
             show()
         }
@@ -165,6 +175,8 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     var replaceGeneration: UInt64 = 0
     var leaveTimeout: (generation: UInt64, item: DispatchWorkItem)?
     var storePublicationFence = StorePublicationFence()
+    var activeComingToken: UInt64?
+    var readyTokens: Set<UInt64> = []
     // Main-thread-only flag set while flushing a versioned off-main delta to `typed`.
     var flushingTypedToMain = false
     var schedule: SyncSchedule!
@@ -207,10 +219,11 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     // A place a link opened is told so: a stranger may have written it.
     var linked: Route?
 
-    // The screen a button is putting in another's place, until it is drawn,
-    // and the one that was told it opened before it went there.
-    var coming: Route?
-    var told: Route?
+    var coming = TimedRoute()
+    var told = TimedRoute()
+    #if DEBUG
+    var scheduleReadyTimeout: TimedRoute.TimerScheduler = TimedRoute.defaultScheduleTimeout
+    #endif
 
     /// What the device can do, for this app's screens and pages.
     public var capabilities: Capabilities?
@@ -220,6 +233,7 @@ public final class AppHost: ObservableObject, @unchecked Sendable {
     #endif
 
     deinit {
+        clearReadyState()
         let pendingRefresh = refreshing
         let pendingPass = passing
         refreshing = []

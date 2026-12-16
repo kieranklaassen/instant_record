@@ -13,6 +13,7 @@ extension AppHost {
         }
         let store = store(root)
         _ = advanceReplaceGeneration()
+        clearReadyState()
         #if DEBUG
         (engine as? DevelopmentEngine)?.heard = { [weak self] in self?.heard($0) }
         #endif
@@ -35,7 +36,7 @@ extension AppHost {
                 if previousState != .open(store) {
                     self.advanceStoreTransitionEpochs()
                 }
-                if let previous = previousState.store, previous != store {
+                if previousState != .closed && previousState != .open(store) {
                     pagingStoreEpoch = self.advancePagingStoreEpoch()
                 } else {
                     pagingStoreEpoch = nil
@@ -44,9 +45,11 @@ extension AppHost {
             } else {
                 if previousState != .closed {
                     self.advanceStoreTransitionEpochs()
+                    pagingStoreEpoch = self.advancePagingStoreEpoch()
+                } else {
+                    pagingStoreEpoch = nil
                 }
                 self.databaseState = .closed
-                pagingStoreEpoch = nil
                 bootError = self.engine.error()
             }
             let (pos, first) = self.opened()
@@ -68,7 +71,7 @@ extension AppHost {
                 self.fetchingFirst = first
             }
             if let bootError { self.report(bootError) }
-            self.draw()
+            self.draw(recordsChanged: false)
             self.widgetsChanged()
         }
         schedule.request()
@@ -119,8 +122,7 @@ extension AppHost {
             DispatchQueue.main.async { self.askerChanged() }
             return
         }
-        advanceSyncEpoch()
-        resetPagingOnMain()
+        resetAccountEpochsOnMain()
         typed = [:]
         MainActor.assumeIsolated { Code.clearCache() }
         follow()
@@ -180,6 +182,7 @@ extension AppHost {
         }
         let next = store(route)
         let generation = advanceReplaceGeneration()
+        clearReadyState()
         thread.run { [weak self] in
             guard let self, self.isCurrentReplaceGeneration(generation) else { return }
             let leaving = self.databaseState.store
@@ -272,6 +275,7 @@ extension AppHost {
         )
         DispatchQueue.main.async {
             guard let applied = self.consumeStorePublication(publication) else { return }
+            self.clearReadyState()
             self.applyStoreSwitchOnMain(applied, pending: pending)
             if let notices { self.notices = notices }
             let fresh = applied.another || self.root != route
@@ -299,7 +303,8 @@ extension AppHost {
         if let pagingStoreEpoch = applied.pagingStoreEpoch {
             finishPagingStoreSwitchOnMain(to: pagingStoreEpoch)
         }
-        if applied.another || applied.storeReset {
+        if applied.another || applied.storeReset || applied.pagingStoreEpoch != nil {
+            clearReadyState()
             MainActor.assumeIsolated { Code.clearCache() }
         }
         if applied.storeReset {

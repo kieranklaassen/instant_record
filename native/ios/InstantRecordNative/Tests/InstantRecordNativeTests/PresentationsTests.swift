@@ -908,5 +908,187 @@ final class PresentationsTests: XCTestCase {
         XCTAssertNil(host.screens[nestedSheetRoute], "Own .sheet child must be evicted when its parent modal leaves")
         XCTAssertNil(host.screens[nestedPushedRoute], "Pushed routes inside own .sheet child must be evicted when its parent modal leaves")
     }
+
+    @MainActor
+    func testSplitNavigationDetailReplaceCallsCoalescedTellReplaced() async throws {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        let engine = PresentationsEngine()
+        let sidebar = Self.jsonNode("split-sidebar", [Self.jsonNode("text", text: "Sidebar")])
+        let detail = Self.jsonNode("split-detail", [Self.jsonNode("swift", text: "DetailOpensProbe")])
+        let split = Self.jsonNode("split-navigation", props: ["visibility": "all"], [sidebar, detail])
+        engine.serve("home", json: Self.jsonNode("screen", [split]))
+
+        var capturedOpens: Opens?
+        var opensWaiter: CheckedContinuation<Opens, Never>?
+        var views = Screens()
+        views.register("DetailOpensProbe") { _, _ in
+            OpensCaptureView { opens in
+                capturedOpens = opens
+                if let waiter = opensWaiter {
+                    opensWaiter = nil
+                    waiter.resume(returning: opens)
+                }
+            }
+        }
+
+        let host = makeHost(engine: engine, views: views, root: Route("home"))
+        await drainHost(host)
+        XCTAssertNotNil(host.screens[host.root])
+        let (window, hosting) = hostInWindow(AppView(host: host), width: 640, height: 420, fixedHeight: true)
+        defer { tearDownHostedWindow(window, hosting: hosting) }
+        let opens: Opens = if let existing = capturedOpens {
+            existing
+        } else {
+            await withCheckedContinuation { continuation in
+                opensWaiter = continuation
+            }
+        }
+
+        try XCTUnwrap(opens.push)(Route("thread", ["id": "1"]))
+        await drainHost(host)
+        XCTAssertNotNil(host.screens[Route("thread", ["id": "1"])])
+
+        // Back-to-back detail replacements coalesce into one announcement.
+        let replace = try XCTUnwrap(opens.replace)
+        replace(Route("thread", ["id": "2"]))
+        await gate.waitUntilParked(count: 1)
+        replace(Route("thread", ["id": "3"]))
+        await gate.waitUntilParked(count: 2)
+        XCTAssertEqual(gate.cancelledCount, 1)
+        XCTAssertEqual(gate.announcedCount, 0)
+        await gate.releaseAndAwaitAnnouncement(target: 1)
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.announcedCount, 1, "SplitNavigation columnOpens.replace must announce and coalesce rapid replacements")
+
+        // Replacing with the same route is a no-op and does not announce.
+        let waitsBeforeSameRoute = gate.waitCalls
+        replace(Route("thread", ["id": "3"]))
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, waitsBeforeSameRoute, "SplitNavigation same-route replace must not schedule tellReplaced")
+        XCTAssertEqual(gate.announcedCount, 1, "SplitNavigation same-route replace must not announce")
+    }
+
+    @MainActor
+    func testSplitNavigationOpensDoesNotRetainHostAcrossTeardown() async throws {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        weak var weakHost: AppHost?
+        var retainedOpens: Opens?
+        let blockEntered = DispatchSemaphore(value: 0)
+        let releaseBlock = DispatchSemaphore(value: 0)
+        defer { releaseBlock.signal() }
+
+        do {
+            let engine = PresentationsEngine()
+            let sidebar = Self.jsonNode("split-sidebar", [Self.jsonNode("text", text: "Sidebar")])
+            let detail = Self.jsonNode("split-detail", [Self.jsonNode("swift", text: "SplitRetainProbe")])
+            let split = Self.jsonNode("split-navigation", props: ["visibility": "all"], [sidebar, detail])
+            engine.serve("home", json: Self.jsonNode("screen", [split]))
+
+            var opensWaiter: CheckedContinuation<Opens, Never>?
+            var views = Screens()
+            views.register("SplitRetainProbe") { _, _ in
+                OpensCaptureView { opens in
+                    retainedOpens = opens
+                    if let waiter = opensWaiter {
+                        opensWaiter = nil
+                        waiter.resume(returning: opens)
+                    }
+                }
+            }
+
+            let host = makeHost(engine: engine, views: views, root: Route("home"))
+            await drainHost(host)
+            weakHost = host
+            let (window, hosting) = hostInWindow(AppView(host: host), width: 640, height: 420, fixedHeight: true)
+            let opens: Opens = if let existing = retainedOpens {
+                existing
+            } else {
+                await withCheckedContinuation { continuation in
+                    opensWaiter = continuation
+                }
+            }
+            retainedOpens = opens
+
+            // Push a detail route before teardown so detailPath is non-empty when detached.
+            opens.push?(Route("thread", ["id": "1"]))
+            flushMainRunLoop()
+            await drainHost(host)
+            XCTAssertEqual(opens.canReplace?(), true, "live SplitNavigation with pushed detail route must allow replace")
+
+            // Tear down the hosted view and drain SplitTokens.clear(from: host) engine work
+            // before blocking EngineThread for the pending ready() cycle check.
+            tearDownHostedWindow(window, hosting: hosting)
+            flushMainRunLoop()
+            await drainHost(host)
+
+            let replace = try XCTUnwrap(opens.replace)
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+            host.ready(Route("split_retain_target"), patience: 10) {
+                replace(Route("thread", ["id": "99"]))
+            }
+        }
+
+        flushMainRunLoop()
+        await gate.drainMainActor()
+
+        XCTAssertNil(weakHost, "SplitNavigation columnOpens closures must not retain AppHost")
+
+        let opens = try XCTUnwrap(retainedOpens)
+        XCTAssertEqual(opens.canReplace?(), false, "deallocated SplitNavigation must report canReplace == false even with detached detailPath")
+        opens.push?(Route("thread", ["id": "2"]))
+        opens.replace?(Route("thread", ["id": "100"]))
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, 0, "deallocated SplitNavigation replace with detached detailPath must be a silent no-op")
+    }
     #endif
+
+    @MainActor
+    func testModalRouteStateReplaceAnnouncesOnlyWhenAttachedAndCoalescesRapidReplacements() async {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        let engine = FakeEngine()
+        let host = makeHost(engine: engine)
+        let first = Route("compose", ["id": "1"])
+        let second = Route("compose", ["id": "2"])
+        let third = Route("compose", ["id": "3"])
+
+        // Detached modal replace must not post VoiceOver announcements.
+        let state = ModalRouteState(root: first, opensRoot: true)
+        state.replace(with: second, on: host)
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, 0, "detached ModalRouteState.replace must not schedule tellReplaced")
+        XCTAssertEqual(gate.announcedCount, 0, "detached ModalRouteState.replace must not announce")
+
+        // Attached modal back-to-back replacements coalesce to one announcement.
+        state.attach(to: host, parent: nil)
+        host.settle()
+        state.replace(with: first, on: host)
+        await gate.waitUntilParked(count: 1)
+        state.replace(with: third, on: host)
+        await gate.waitUntilParked(count: 2)
+        XCTAssertEqual(gate.cancelledCount, 1)
+        XCTAssertEqual(gate.announcedCount, 0)
+        await gate.releaseAndAwaitAnnouncement(target: 1)
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.announcedCount, 1, "rapid attached ModalRouteState replacements must coalesce into one announcement")
+
+        // Same-route replace is a no-op and does not announce.
+        let waitsBeforeSameRoute = gate.waitCalls
+        state.replace(with: third, on: host)
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, waitsBeforeSameRoute, "ModalRouteState same-route replace must not schedule tellReplaced")
+        XCTAssertEqual(gate.announcedCount, 1, "ModalRouteState same-route replace must not announce")
+    }
 }

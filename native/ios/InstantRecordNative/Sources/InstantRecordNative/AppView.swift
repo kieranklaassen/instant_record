@@ -64,17 +64,19 @@ public struct AppView: View {
         .tint(theme.tint)
         .modifier(BodyFace(theme: theme))
         .environment(\.theme, theme)
-        .environment(\.opens, Opens(
-            push: { host.path.append($0) },
-            sheet: { host.sheet = $0 },
-            replace: { target in
-                if !host.path.isEmpty, host.path[host.path.count - 1] != target {
+        .environment(\.opens, {
+            let host = self.host
+            return Opens(
+                push: { [weak host] in host?.path.append($0) },
+                sheet: { [weak host] in host?.sheet = $0 },
+                replace: { [weak host] target in
+                    guard let host, !host.path.isEmpty, host.path[host.path.count - 1] != target else { return }
                     host.path[host.path.count - 1] = target
                     Opens.tellReplaced()
-                }
-            },
-            canReplace: { !host.path.isEmpty }
-        ))
+                },
+                canReplace: { [weak host] in !(host?.path.isEmpty ?? true) }
+            )
+        }())
         .onChange(of: phase, initial: true) { _, now in host.front(now == .active) }
         .onOpenURL { if links { host.open($0) } }
         .onChange(of: host.status.message) { _, now in

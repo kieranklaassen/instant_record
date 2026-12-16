@@ -5,7 +5,7 @@ extension AppHost {
     // On the engine's thread.
     func lent(to client: DatabaseLender.ClientHandle?) {
         let epoch = currentSyncEpoch()
-        draw()
+        draw(recordsChanged: false)
         widgetsChanged()
         DispatchQueue.main.async {
             guard self.isCurrentSyncEpoch(epoch) else { return }

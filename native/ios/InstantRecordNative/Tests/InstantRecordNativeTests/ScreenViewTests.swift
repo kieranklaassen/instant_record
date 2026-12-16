@@ -3397,4 +3397,82 @@ final class ScreenViewTests: XCTestCase {
         XCTAssertFalse(trigger.update(q4, state: nil))
         XCTAssertTrue(trigger.update(q1, state: nil))
     }
+
+    #if os(macOS)
+    @MainActor
+    func testAppViewOpensDoesNotRetainHostAcrossTeardown() async throws {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        weak var weakHost: AppHost?
+        var retainedOpens: Opens?
+        let blockEntered = DispatchSemaphore(value: 0)
+        let releaseBlock = DispatchSemaphore(value: 0)
+        defer { releaseBlock.signal() }
+
+        do {
+            let engine = SheetProbeEngine()
+            var opensWaiter: CheckedContinuation<Opens, Never>?
+            var views = Screens()
+            views.register("SheetProbe") { _, _ in
+                SheetOpensProbe { opens in
+                    retainedOpens = opens
+                    if let waiter = opensWaiter {
+                        opensWaiter = nil
+                        waiter.resume(returning: opens)
+                    }
+                }
+            }
+
+            let host = AppHost(
+                engine: engine,
+                root: Route("feedback"),
+                views: views,
+                store: { _ in AppHost.Store(database: "", endpoint: "") },
+                exchange: { _ in "200\n" },
+                clock: ManualClock(),
+                reachability: ManualReachability()
+            )
+            weakHost = host
+            host.start()
+            await drainHost(host)
+
+            let (window, hosting) = hostInWindow(AppView(host: host))
+            let opens: Opens = if let existing = retainedOpens {
+                existing
+            } else {
+                await withCheckedContinuation { continuation in
+                    opensWaiter = continuation
+                }
+            }
+            retainedOpens = opens
+
+            tearDownHostedWindow(window, hosting: hosting)
+            flushMainRunLoop()
+            await drainHost(host)
+
+            let replace = try XCTUnwrap(opens.replace)
+            host.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+            host.ready(Route("appview_retain_target"), patience: 10) {
+                replace(Route("thread", ["id": "99"]))
+            }
+        }
+
+        flushMainRunLoop()
+        await gate.drainMainActor()
+
+        XCTAssertNil(weakHost, "AppView Opens closures must not retain AppHost")
+
+        let opens = try XCTUnwrap(retainedOpens)
+        XCTAssertEqual(opens.canReplace?(), false, "AppView canReplace must return false after AppHost deallocation")
+        opens.replace?(Route("thread", ["id": "100"]))
+        await gate.drainMainActor()
+        XCTAssertEqual(gate.waitCalls, 0, "deallocated AppView replace must be a silent no-op")
+    }
+    #endif
 }
