@@ -158,6 +158,18 @@ final class AssetDiskCache: Sendable {
     private let copies: URL
     private let queue = DispatchQueue(label: "instant-record.local-pages.asset-cache", qos: .userInitiated)
     private let epoch = OSAllocatedUnfairLock(initialState: 0)
+    #if DEBUG
+    struct TestHooks: Sendable {
+        var onReadEnqueued: (@Sendable () -> Void)?
+        var onResetEpochBumped: (@Sendable () -> Void)?
+    }
+
+    private let testHooks = OSAllocatedUnfairLock(initialState: TestHooks())
+
+    func setTestHooks(_ hooks: TestHooks) {
+        testHooks.withLock { $0 = hooks }
+    }
+    #endif
 
     private init(copies: URL) {
         self.copies = copies
@@ -220,6 +232,15 @@ final class AssetDiskCache: Sendable {
         fallback: T,
         _ work: @escaping @Sendable () -> T
     ) async -> T {
+        await perform(epoch: expected, fallback: fallback, notifyReadEnqueued: false, work)
+    }
+
+    private func perform<T: Sendable>(
+        epoch expected: Int,
+        fallback: T,
+        notifyReadEnqueued: Bool,
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
         guard !Task.isCancelled, isCurrent(expected) else { return fallback }
         let cancelled = OSAllocatedUnfairLock(initialState: false)
         return await withTaskCancellationHandler {
@@ -231,6 +252,12 @@ final class AssetDiskCache: Sendable {
                     }
                     continuation.resume(returning: work())
                 }
+                #if DEBUG
+                if notifyReadEnqueued {
+                    let onReadEnqueued = testHooks.withLock { $0.onReadEnqueued }
+                    onReadEnqueued?()
+                }
+                #endif
             }
         } onCancel: {
             cancelled.withLock { $0 = true }
@@ -239,7 +266,7 @@ final class AssetDiskCache: Sendable {
 
     func read(for remote: URL, epoch: Int) async -> Data? {
         let url = fileURL(for: remote)
-        return await perform(epoch: epoch, fallback: nil) {
+        return await perform(epoch: epoch, fallback: nil, notifyReadEnqueued: true) {
             try? Data(contentsOf: url)
         }
     }
@@ -262,6 +289,10 @@ final class AssetDiskCache: Sendable {
 
     func reset() {
         epoch.withLock { $0 &+= 1 }
+        #if DEBUG
+        let onResetEpochBumped = testHooks.withLock { $0.onResetEpochBumped }
+        onResetEpochBumped?()
+        #endif
         queue.sync {
             try? FileManager.default.removeItem(at: copies)
         }
