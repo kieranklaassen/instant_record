@@ -547,6 +547,108 @@ class NativeDevTest < ActiveSupport::TestCase
     end
   end
 
+  test "replica prepare and swap rollback remove stale companions before restoring before backup" do
+    Dir.mktmpdir do |root|
+      schema = File.join(root, "schema.rb")
+      File.write(schema, replica_schema(version: "2026_12_01_000001"))
+      replica = buildable_replica(folder: root, name: "sim", schema: schema, wal: true)
+      assert replica.prepare
+
+      db = SQLite3::Database.new(replica.path)
+      db.execute("INSERT INTO notes (id, title) VALUES ('n1', 'from-before')")
+      db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+      # Keep a clean checkpointed copy as .before, then produce a real uncheckpointed WAL
+      # whose frames would pollute .before if left beside @path during recovery.
+      FileUtils.cp(replica.path, "#{replica.path}.before")
+      reader = SQLite3::Database.new(replica.path)
+      reader.execute("BEGIN")
+      reader.execute("SELECT * FROM notes")
+      db.execute("INSERT INTO notes (id, title) VALUES ('n2', 'stale-wal-row')")
+      stale_wal = File.binread("#{replica.path}-wal")
+      stale_shm = File.binread("#{replica.path}-shm")
+      reader.execute("ROLLBACK")
+      reader.close
+      reader = nil
+      db.close
+      db = nil
+
+      # Simulate a crash between File.rename(@path, before) and File.rename(building, @path):
+      # @path is missing, @path.before exists, and stale -wal/-shm/-journal companions remain.
+      FileUtils.rm_f(replica.path)
+      File.binwrite("#{replica.path}-wal", stale_wal)
+      File.binwrite("#{replica.path}-shm", stale_shm)
+      File.write("#{replica.path}-journal", "stale-journal")
+
+      refute replica.prepare
+      assert File.exist?(replica.path)
+      refute File.exist?("#{replica.path}.before")
+      %w[-wal -shm -journal].each { |suffix| refute File.exist?("#{replica.path}#{suffix}"), "expected #{suffix} removed before restore" }
+
+      restored = SQLite3::Database.new(replica.path)
+      assert_equal [["ok"]], restored.execute("PRAGMA integrity_check")
+      assert_equal %w[from-before], restored.execute("SELECT title FROM notes ORDER BY id").flatten
+      restored.close
+      restored = nil
+
+      # Swap rollback also removes stale companions before renaming .before back to @path.
+      File.write(schema, replica_schema(version: "2026_12_01_000002", extra_column: true))
+      building = "#{replica.path}.building"
+      with_singleton_override(File, :rename, ->(orig, from, to) {
+        if from == building && to == replica.path
+          File.binwrite("#{replica.path}-wal", stale_wal)
+          File.binwrite("#{replica.path}-shm", stale_shm)
+          File.write("#{replica.path}-journal", "stale-journal")
+          raise Errno::EACCES, "simulated swap failure"
+        end
+
+        orig.call(from, to)
+      }) do
+        error = assert_raises(Dev::Replica::Unreadable) { replica.prepare }
+        assert_includes error.message, "simulated swap failure"
+      end
+
+      assert File.exist?(replica.path)
+      refute File.exist?("#{replica.path}.before")
+      %w[-wal -shm -journal].each { |suffix| refute File.exist?("#{replica.path}#{suffix}"), "expected rollback to remove #{suffix}" }
+
+      after_rollback = SQLite3::Database.new(replica.path)
+      assert_equal [["ok"]], after_rollback.execute("PRAGMA integrity_check")
+      assert_equal %w[from-before], after_rollback.execute("SELECT title FROM notes ORDER BY id").flatten
+    ensure
+      reader&.close
+      db&.close
+      restored&.close
+      after_rollback&.close
+    end
+  end
+
+  test "replica configures busy_timeout on SQLite connections opened by raw" do
+    Dir.mktmpdir do |root|
+      schema = File.join(root, "schema.rb")
+      File.write(schema, replica_schema(version: "2026_12_01_000001"))
+      replica = buildable_replica(folder: root, name: "sim", schema: schema)
+
+      observed_timeouts = []
+      with_singleton_override(SQLite3::Database, :new, ->(orig, *args, **kwargs) {
+        conn = orig.call(*args, **kwargs)
+        orig_close = conn.method(:close)
+        conn.define_singleton_method(:close) do
+          observed_timeouts << execute("PRAGMA busy_timeout").flatten.first unless closed?
+          orig_close.call
+        end
+        conn
+      }) do
+        assert replica.prepare
+        refute replica.prepare
+      end
+
+      refute_empty observed_timeouts
+      assert observed_timeouts.all? { |ms| ms.to_i >= 1000 }, "expected busy_timeout >= 1000 on all raw connections, got #{observed_timeouts.inspect}"
+      assert_equal [Dev::Replica::BUSY_TIMEOUT_MS], observed_timeouts.uniq
+    end
+  end
+
   test "replica keep_before prunes backups in glob-metacharacter directories without same-microsecond collisions" do
     Dir.mktmpdir do |root|
       folder = File.join(root, "app[1]")
@@ -1067,6 +1169,112 @@ class NativeDevTest < ActiveSupport::TestCase
     server&.stop
   end
 
+  test "server rejects stale, duplicate, and invalid /answer requests without stealing responses" do
+    first_received = Queue.new
+    allow_second = Queue.new
+    second_received = Queue.new
+    allow_finish = Queue.new
+
+    server = Dev::Server.new(patience: 5, call: ->(_input, network, &answer) do
+      Thread.new do
+        first = network.call("GET /first")
+        first_received << first
+        allow_second.pop
+        second = network.call("GET /second")
+        second_received << second
+        allow_finish.pop
+        answer.call("ok" => true, "seen" => [first, second])
+      end
+    end)
+    server.start
+    uri = URI(server.url)
+    headers = { "Content-Type" => "application/json", Dev::HEADER => "1", Dev::KEY_HEADER => server.key }
+    post_json = ->(path, payload) do
+      Timeout.timeout(2) do
+        reply = Net::HTTP.start(uri.host, uri.port) { |http| http.post(path, JSON.generate(payload), headers) }
+        assert_equal "200", reply.code
+        JSON.parse(reply.body)
+      end
+    end
+
+    wants1 = post_json.call("/call", {})
+    assert_equal 1, wants1["number"]
+    assert_equal "GET /first", wants1["wants"]
+    call_id = wants1["call"]
+
+    # Out-of-range, future, missing, and non-integer numbers fail immediately without blocking.
+    [0, -1, 2, nil, "abc", { "nested" => 1 }].each do |bad_number|
+      rejected = post_json.call("/answer", "call" => call_id, "number" => bad_number, "answer" => "200\nbogus")
+      assert_equal false, rejected["ok"], "expected rejection for number=#{bad_number.inspect}"
+      assert_kind_of String, rejected["error"]
+    end
+
+    # Valid /answer #1 blocks waiting for exchange #2; duplicate #1 must reject immediately and not steal wants #2.
+    valid1 = Thread.new { post_json.call("/answer", "call" => call_id, "number" => 1, "answer" => "200\nfirst") }
+    assert_equal "200\nfirst", first_received.pop(timeout: 2)
+
+    dup1 = post_json.call("/answer", "call" => call_id, "number" => 1, "answer" => "200\ndup1")
+    assert_equal false, dup1["ok"]
+    allow_second << true
+
+    wants2 = Timeout.timeout(2) { valid1.value }
+    assert_equal 2, wants2["number"]
+    assert_equal "GET /second", wants2["wants"]
+
+    # Stale #1 while waiting on #2 must reject immediately without stealing #2's response.
+    stale1 = post_json.call("/answer", "call" => call_id, "number" => 1, "answer" => "200\nstale1")
+    assert_equal false, stale1["ok"]
+
+    # Valid /answer #2 blocks waiting for final answer; duplicate #2 must reject immediately and not steal final answer.
+    valid2 = Thread.new { post_json.call("/answer", "call" => call_id, "number" => 2, "answer" => "200\nsecond") }
+    assert_equal "200\nsecond", second_received.pop(timeout: 2)
+
+    dup2 = post_json.call("/answer", "call" => call_id, "number" => 2, "answer" => "200\ndup2")
+    assert_equal false, dup2["ok"]
+    allow_finish << true
+
+    final = Timeout.timeout(2) { valid2.value }
+    assert_equal({ "ok" => true, "seen" => ["200\nfirst", "200\nsecond"] }, final)
+
+    ended = post_json.call("/answer", "call" => call_id, "number" => 2, "answer" => "200\nlate")
+    assert_equal({ "ok" => false, "error" => "That call has ended." }, ended)
+  ensure
+    allow_second&.close
+    allow_finish&.close
+    server&.stop
+  end
+
+  test "server rejects /answer for a timed-out call immediately without blocking" do
+    timed_out = Queue.new
+    allow_finish = Queue.new
+
+    server = Dev::Server.new(patience: 0.05, call: ->(_input, network, &answer) do
+      Thread.new do
+        timed_out << network.call("GET /slow")
+        allow_finish.pop
+        answer.call("ok" => true)
+      end
+    end)
+    server.start
+    uri = URI(server.url)
+    headers = { "Content-Type" => "application/json", Dev::HEADER => "1", Dev::KEY_HEADER => server.key }
+
+    wants = JSON.parse(Net::HTTP.start(uri.host, uri.port) { |http| http.post("/call", "{}", headers).body })
+    assert_equal "0\n", timed_out.pop(timeout: 2)
+
+    late = Timeout.timeout(2) do
+      reply = Net::HTTP.start(uri.host, uri.port) do |http|
+        http.post("/answer", JSON.generate("call" => wants["call"], "number" => wants["number"], "answer" => "200\nlate"), headers)
+      end
+      assert_equal "200", reply.code
+      JSON.parse(reply.body)
+    end
+    assert_equal({ "ok" => false, "error" => "That call has ended." }, late)
+  ensure
+    allow_finish&.close
+    server&.stop
+  end
+
   test "server start is idempotent, refuses start after stop, and stop closes idle keep-alive peers and joins threads" do
     peer_thread = Queue.new
     server = Dev::Server.new(call: ->(_input, _network, &answer) do
@@ -1282,6 +1490,16 @@ class NativeDevTest < ActiveSupport::TestCase
     parsed2 = JSON.parse(body2)
     assert_equal false, parsed2["ok"]
     assert_match(/\ANoMethodError:/, parsed2["error"])
+
+    # Non-positive or missing redraw values are ignored without invoking @drawn.
+    [0, -3, nil].each do |ignored|
+      ignored_body = JSON.generate(ignored.nil? ? {} : { "redraw" => ignored })
+      socket.write("POST /drawn HTTP/1.1\r\n#{base_headers}Content-Length: #{ignored_body.bytesize}\r\n\r\n#{ignored_body}")
+      head_ignored, body_ignored = read_http_response(socket)
+      assert_match(/\AHTTP\/1\.1 200 OK\r\n/, head_ignored)
+      assert_equal({}, JSON.parse(body_ignored))
+    end
+    assert_empty seen
 
     # Subsequent valid /drawn request on the same keep-alive socket succeeds.
     good_body = JSON.generate("redraw" => 8)

@@ -126,7 +126,10 @@ module InstantRecord
         end
 
         def record_drawn(input)
-          @drawn.call(input["redraw"].to_i)
+          redraw = input["redraw"].to_i
+          return {} unless redraw.positive?
+
+          @drawn.call(redraw)
           {}
         rescue StandardError => error
           { "ok" => false, "error" => "#{error.class}: #{error.message}" }
