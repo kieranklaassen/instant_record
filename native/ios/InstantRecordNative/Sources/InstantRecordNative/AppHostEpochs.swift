@@ -14,9 +14,9 @@ extension AppHost {
         let token = currentPagingToken()
         paging[key] = .loading
         thread.run {
-            guard self.isCurrentPagingToken(token) else { return }
+            guard let epoch = self.currentSyncEpochIfPagingCurrent(token) else { return }
             guard let store = self.databaseState.store else {
-                if let message = self.databaseState.unavailableMessage { self.report(message) }
+                if let message = self.databaseState.unavailableMessage { self.report(message, epoch: epoch) }
                 return self.paged(key, failed: true, token: token)
             }
             self.network.async {
@@ -26,10 +26,10 @@ extension AppHost {
                     : Transport.offline
                 let reply = Reply(answer)
                 self.thread.run {
-                    guard self.isCurrentPagingToken(token) else { return }
+                    guard let epoch = self.currentSyncEpochIfPagingCurrent(token) else { return }
                     guard self.databaseState == .open(store) else {
                         if let message = self.databaseState.unavailableMessage {
-                            self.report(message)
+                            self.report(message, epoch: epoch)
                             self.paged(key, failed: true, token: token)
                         } else if self.databaseState == .closed {
                             self.paged(key, failed: true, token: token)
@@ -41,8 +41,8 @@ extension AppHost {
                     }
                     let input = Self.json(["key": key, "response": reply.body])
                     let kept = self.engine.call("history", input) != nil
-                    if !kept { self.report() }
-                    self.draw(paged: PagingCompletion(key: key, failed: !kept, token: token))
+                    if !kept { self.report(epoch: epoch) }
+                    self.draw(paged: PagingCompletion(key: key, failed: !kept, token: token), epoch: epoch)
                 }
             }
         }

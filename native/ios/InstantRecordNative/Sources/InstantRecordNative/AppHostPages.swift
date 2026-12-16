@@ -5,8 +5,8 @@ extension AppHost {
     // On the engine's thread.
     func lent(to client: DatabaseLender.ClientHandle?) {
         let epoch = currentSyncEpoch()
-        draw(recordsChanged: false)
-        widgetsChanged()
+        draw(recordsChanged: false, epoch: epoch)
+        widgetsChanged(epoch: epoch)
         DispatchQueue.main.async {
             guard self.isCurrentSyncEpoch(epoch) else { return }
             self.shared?(client?.resolve())
@@ -76,8 +76,9 @@ extension AppHost {
     /// Nil when the app could not say.
     func routes() async -> String? {
         await onThread {
+            let epoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
-                self.report(message)
+                self.report(message, epoch: epoch)
                 return nil
             }
             return self.engine.call("routes", "")
@@ -92,12 +93,12 @@ extension AppHost {
         let outcome: (text: String?, trouble: String??, shouldSync: Bool, epoch: UInt64) = await onThread {
             let epoch = self.currentSyncEpoch()
             if case .unavailable(let message) = self.databaseState {
-                self.report(message)
+                self.report(message, epoch: epoch)
                 return (nil, nil, false, epoch)
             }
             if self.left(database) { return (nil, nil, false, epoch) }
             let text = self.engine.call("request", request)
-            if text == nil { self.report() } else if !reading { self.draw() }
+            if text == nil { self.report(epoch: epoch) } else if !reading { self.draw(epoch: epoch) }
             #if DEBUG
             let trouble: String?? = self.developing ? .some(text == nil ? self.engine.error() : nil) : nil
             #else
@@ -127,13 +128,14 @@ extension AppHost {
     }
 
     // Engine's thread.
-    func followWrites() {
+    func followWrites(epoch: UInt64? = nil) {
         // What a release's pages show of writes is not known here.
         guard !pagesUnsettled.isEmpty || lender.database != nil else { return }
+        if let epoch, !isCurrentSyncEpoch(epoch) { return }
         pagesUnsettled = pagesUnsettled.compactMapValues { $0 > 1 ? $0 - 1 : nil }
-        let epoch = currentSyncEpoch()
+        let targetEpoch = epoch ?? currentSyncEpoch()
         DispatchQueue.main.async {
-            guard self.isCurrentSyncEpoch(epoch) else { return }
+            guard self.isCurrentSyncEpoch(targetEpoch) else { return }
             self.changed?()
         }
     }

@@ -52,6 +52,7 @@ extension AppHost {
                 self.databaseState = .closed
                 bootError = self.engine.error()
             }
+            let epoch = self.currentSyncEpoch()
             let (pos, first) = self.opened()
             let pending = Int(pos["pending"] ?? "") ?? 0
             let notices = self.readNotices(from: pos)
@@ -70,9 +71,9 @@ extension AppHost {
                 if let notices { self.notices = notices }
                 self.fetchingFirst = first
             }
-            if let bootError { self.report(bootError) }
-            self.draw(recordsChanged: false)
-            self.widgetsChanged()
+            if let bootError { self.report(bootError, epoch: epoch) }
+            self.draw(recordsChanged: false, epoch: epoch)
+            self.widgetsChanged(epoch: epoch)
         }
         schedule.request()
     }
@@ -206,6 +207,7 @@ extension AppHost {
                     done = true
                     return true
                 }) else { return }
+                let epoch = self.currentSyncEpoch()
                 self.cancelLeaveTimeout(for: generation)
                 self.lender.letGo()
                 if self.engine.open(database: next.database) {
@@ -216,11 +218,11 @@ extension AppHost {
                     let pagingStoreEpoch = self.advancePagingStoreEpoch()
                     self.arrive(at: route, another: true, recovered: recovered, pagingStoreEpoch: pagingStoreEpoch)
                 } else if let unavailable = self.databaseState.unavailableMessage {
-                    self.report(unavailable)
+                    self.report(unavailable, epoch: epoch)
                 } else {
                     // The app has gone back to the database it had, so the
                     // screen stays where it was.
-                    self.report()
+                    self.report(epoch: epoch)
                 }
             }
             guard self.syncsWithServer, let leaving, self.pending() > 0 else { return change() }

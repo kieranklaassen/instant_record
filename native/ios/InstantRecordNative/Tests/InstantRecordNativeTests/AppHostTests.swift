@@ -5957,4 +5957,416 @@ final class AppHostTests: XCTestCase {
         await drain(host)
         XCTAssertTrue(localClock.waiting, "successful open action in tellOpened(_:) must schedule a sync pass")
     }
+
+    @MainActor
+    func testMidFlightAskerChangedFencesActionNoticeAndPageLeaks() async throws {
+        final class GatedActionEngine: Engine, @unchecked Sendable {
+            final class Gate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var entered = false
+                private var waiter: CheckedContinuation<Void, Never>?
+                private let releaseSemaphore = DispatchSemaphore(value: 0)
+
+                func markEnteredAndWaitForRelease() {
+                    let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+                        entered = true
+                        let pending = waiter
+                        waiter = nil
+                        return pending
+                    }
+                    cont?.resume()
+                    _ = releaseSemaphore.wait(timeout: .now() + 5)
+                }
+
+                func waitForEntry() async {
+                    await withCheckedContinuation { continuation in
+                        let alreadyEntered = lock.withLock { () -> Bool in
+                            if entered { return true }
+                            waiter = continuation
+                            return false
+                        }
+                        if alreadyEntered { continuation.resume() }
+                    }
+                }
+
+                func release() {
+                    releaseSemaphore.signal()
+                }
+            }
+
+            let base = FakeEngine()
+            private let lock = NSLock()
+            private var gates: [String: Gate] = [:]
+
+            var syncs: Bool { base.syncs }
+            func boot(database: String) -> Bool { base.boot(database: database) }
+            func open(database: String) -> Bool { base.open(database: database) }
+            func notice() -> String { base.notice() }
+            func error() -> String { base.error() }
+            func onExchange(_ answer: @escaping (String) -> String) { base.onExchange(answer) }
+
+            func gateNext(_ entry: String) -> Gate {
+                let gate = Gate()
+                lock.withLock { gates[entry] = gate }
+                return gate
+            }
+
+            func call(_ entry: String, _ input: String) -> String? {
+                let result = base.call(entry, input)
+                let gate = lock.withLock { gates.removeValue(forKey: entry) }
+                gate?.markEnteredAndWaitForRelease()
+                return result
+            }
+        }
+
+        let staleNoticeJSON = """
+        {"id":"n-stale","mutation_id":"m-stale","kind":"rejected","record_type":"MailEntry","record_id":"r-stale","operation":"update","reason":"Old account rejected","attempted_changes":{},"server_attributes":{},"server_version":1}
+        """
+
+        // 1. perform(_:args:values:on:) failing and succeeding with mid-flight askerChanged()
+        do {
+            let gated = GatedActionEngine()
+            let localClock = ManualClock()
+            let host = AppHost(
+                engine: gated,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/perform-midflight-fence.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+
+            // 1a. Failing engine.call("action", ...) mid-flight -> stale error must not leak.
+            gated.base.raises = ["action"]
+            let failGate = gated.gateNext("action")
+            host.perform("archive", args: ["id": "m2"], on: mailbox)
+            await failGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            failGate.release()
+            await drain(host)
+            XCTAssertEqual("", host.status.error, "mid-flight askerChanged() during failing perform() must not leak status.error")
+
+            // 1b. Succeeding action with sync_notice and records_changed mid-flight -> stale notice, changed?(), and sync request must not leak.
+            host.dismissError()
+            gated.base.raises = []
+            gated.base.noticeAfter["action"] = "records_changed\nsync_notice:\(staleNoticeJSON)"
+            var changedCount = 0
+            host.changed = { changedCount += 1 }
+            let noticeGate = gated.gateNext("action")
+            host.perform("archive", args: ["id": "m1"], on: mailbox)
+            await noticeGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            noticeGate.release()
+            await drain(host)
+            XCTAssertEqual("", host.status.error)
+            XCTAssertTrue(host.notices.isEmpty, "mid-flight askerChanged() during perform() must not leak stale notices: \(host.notices.map(\.id))")
+            XCTAssertEqual(0, changedCount, "mid-flight askerChanged() during perform() must not fire stale changed?()")
+        }
+
+        // 1c. Non-syncing perform(_:args:values:on:) with widgets mid-flight -> stale widgetsChanged() must not draw.
+        do {
+            let gated = GatedActionEngine()
+            gated.base.syncs = false
+            let localClock = ManualClock()
+            let folder = FileManager.default.temporaryDirectory.appending(path: "ir-perform-widget-fence-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let host = AppHost(
+                engine: gated,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/perform-widget-fence.sqlite3", endpoint: self.support) },
+                follows: false,
+                syncs: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.widgets = Widgets(
+                snapshots: WidgetSnapshots(folder: folder),
+                scheme: "com.example.shop",
+                kinds: ["stock": [.small]],
+                opens: [],
+                wait: 60
+            ) { _ in }
+            host.start()
+            await drain(host)
+            host.drawWidgets()
+            await drain(host)
+            gated.base.calls = []
+
+            let widgetGate = gated.gateNext("action")
+            host.perform("archive", args: ["id": "m2"], on: mailbox)
+            await widgetGate.waitForEntry()
+            host.askerChanged()
+            widgetGate.release()
+            await drain(host)
+            host.drawWidgets()
+            await drain(host)
+            XCTAssertFalse(
+                gated.base.calls.contains("render stock_widget family=small"),
+                "mid-flight askerChanged() during non-syncing perform() must not schedule widget redraw"
+            )
+        }
+
+        // 2. performNativeTask(_:args:on:) failing and succeeding with mid-flight askerChanged() during engine-thread action
+        do {
+            let gated = GatedActionEngine()
+            let localClock = ManualClock()
+            let host = AppHost(
+                engine: gated,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/native-midflight-fence.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            let capabilities = Capabilities(standard: false)
+            capabilities.add("device.read") { _ in ["value": "ok"] }
+            host.capabilities = capabilities
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+
+            // 2a. Failing engine.call("action", ...) mid-flight -> stale error must not leak.
+            gated.base.raises = ["action"]
+            let failGate = gated.gateNext("action")
+            let failTask = host.performNativeTask("native:device.read", on: mailbox)
+            await failGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            failGate.release()
+            await failTask.value
+            await drain(host)
+            XCTAssertEqual("", host.status.error, "mid-flight askerChanged() during failing performNativeTask() must not leak status.error")
+
+            // 2b. Succeeding engine.call("action", ...) with stale notice + schedule.request() -> neither leaks.
+            host.dismissError()
+            gated.base.raises = []
+            gated.base.noticeAfter["action"] = "records_changed\nsync_notice:\(staleNoticeJSON)"
+            var changedCount = 0
+            host.changed = { changedCount += 1 }
+            let okGate = gated.gateNext("action")
+            let okTask = host.performNativeTask("native:device.read", on: mailbox)
+            await okGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            okGate.release()
+            await okTask.value
+            await drain(host)
+            XCTAssertEqual("", host.status.error)
+            XCTAssertTrue(host.notices.isEmpty, "mid-flight askerChanged() during performNativeTask() must not leak notices")
+            XCTAssertEqual(0, changedCount, "mid-flight askerChanged() during performNativeTask() must not fire changed?()")
+            XCTAssertFalse(localClock.waiting, "mid-flight askerChanged() during performNativeTask() must not schedule a stale sync pass")
+        }
+
+        // 3. changeWrite(...) with mid-flight askerChanged(): stale error does not leak, done still runs on main
+        do {
+            let gated = GatedActionEngine()
+            let localClock = ManualClock()
+            let host = AppHost(
+                engine: gated,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/changewrite-midflight-fence.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+
+            // 3a. Failing engine.call("notices", ...) mid-flight -> status.error stays empty, done runs on main with error.
+            gated.base.raises = ["notices"]
+            let failGate = gated.gateNext("notices")
+            let doneOutcome = OSAllocatedUnfairLock<(called: Bool, isMain: Bool, problem: String?)>(initialState: (false, false, nil))
+            let doneFired = expectation(description: "changeWrite done callback completes even after askerChanged")
+            host.changeWrite(.amend, type: "Note", id: "n-1", overrides: ["title": "Updated"]) { problem in
+                let isMain = Thread.isMainThread
+                doneOutcome.withLock { $0 = (true, isMain, problem) }
+                doneFired.fulfill()
+            }
+            await failGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            failGate.release()
+            await fulfillment(of: [doneFired], timeout: 2)
+            await drain(host)
+
+            let outcome = doneOutcome.withLock { $0 }
+            XCTAssertTrue(outcome.called, "changeWrite done callback must still fire after mid-flight askerChanged()")
+            XCTAssertTrue(outcome.isMain, "changeWrite done callback must run on the main thread")
+            XCTAssertEqual(gated.error(), outcome.problem)
+            XCTAssertEqual("", host.status.error, "mid-flight askerChanged() during failing changeWrite() must not leak status.error")
+
+            // 3b. Succeeding changeWrite(.retry) mid-flight -> done runs on main with nil, stale sync is not scheduled.
+            host.dismissError()
+            gated.base.raises = []
+            gated.base.noticesResponses["write_retry"] = "{\"ok\":true,\"notices\":[\(staleNoticeJSON)]}"
+            let okGate = gated.gateNext("notices")
+            let okDoneOutcome = OSAllocatedUnfairLock<(called: Bool, isMain: Bool, problem: String?)>(initialState: (false, false, "unset"))
+            let okDoneFired = expectation(description: "succeeding changeWrite done callback completes after askerChanged")
+            host.changeWrite(.retry, type: "Note", id: "n-1") { problem in
+                let isMain = Thread.isMainThread
+                okDoneOutcome.withLock { $0 = (true, isMain, problem) }
+                okDoneFired.fulfill()
+            }
+            await okGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            okGate.release()
+            await fulfillment(of: [okDoneFired], timeout: 2)
+            await drain(host)
+
+            let okOutcome = okDoneOutcome.withLock { $0 }
+            XCTAssertTrue(okOutcome.called)
+            XCTAssertTrue(okOutcome.isMain)
+            XCTAssertNil(okOutcome.problem)
+            XCTAssertTrue(host.notices.isEmpty, "mid-flight askerChanged() during changeWrite() must not leak notices")
+            XCTAssertFalse(localClock.waiting, "mid-flight askerChanged() during changeWrite() must not schedule stale sync")
+        }
+
+        // 4. take(_:of:) with mid-flight askerChanged() when engine returns nil -> stale error does not leak
+        do {
+            let gated = GatedActionEngine()
+            let localClock = ManualClock()
+            let host = AppHost(
+                engine: gated,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/take-midflight-fence.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+
+            let form = try XCTUnwrap(WriteForm(
+                path: "/ir/sync_notices/writes/amend",
+                mount: "/ir",
+                body: "record_type=Note&record_id=n-1&overrides[title]=Updated"
+            ))
+            gated.base.raises = ["notices"]
+            let takeGate = gated.gateNext("notices")
+            let takeTask = Task { @MainActor in
+                await host.take(form)
+            }
+            await takeGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            takeGate.release()
+            let problem = await takeTask.value
+            await drain(host)
+
+            XCTAssertEqual(gated.error(), problem)
+            XCTAssertEqual("", host.status.error, "mid-flight askerChanged() during failing take(_:of:) must not leak status.error")
+        }
+
+        // 5. resolveNotice(_:id:overrides:) with mid-flight askerChanged() when engine returns nil -> stale error does not leak
+        do {
+            let gated = GatedActionEngine()
+            let localClock = ManualClock()
+            let host = AppHost(
+                engine: gated,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/resolve-midflight-fence.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+
+            gated.base.raises = ["notices"]
+            let resolveGate = gated.gateNext("notices")
+            host.retryNotice("n-1")
+            await resolveGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            resolveGate.release()
+            await drain(host)
+            XCTAssertEqual("", host.status.error, "mid-flight askerChanged() during failing resolveNotice() must not leak status.error")
+        }
+
+        // 6. page(_:of:), loadMore(_:query:), and feed(_:from:epoch:) with mid-flight askerChanged() when engine returns nil
+        do {
+            let gated = GatedActionEngine()
+            let localClock = ManualClock()
+            let store = AppHost.Store(database: "/tmp/page-loadmore-feed-fence.sqlite3", endpoint: support)
+            let host = AppHost(
+                engine: gated,
+                root: mailbox,
+                store: { _ in store },
+                follows: false,
+                exchange: { request in
+                    request.contains("/records?") ? "200\n{\"records\":[\"m0\"],\"has_more\":false}" : "200\n"
+                },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            await drain(host)
+            localClock.fire()
+            await drain(host)
+
+            // 6a. Failing page(_:of:) mid-flight -> stale error must not leak.
+            gated.base.raises = ["request"]
+            let pageGate = gated.gateNext("request")
+            let pageTask = Task { @MainActor in
+                await host.page("POST /orders HTTP/1.1\r\n\r\ntitle=fail")
+            }
+            await pageGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            pageGate.release()
+            let pageReply = await pageTask.value
+            await drain(host)
+            XCTAssertNil(pageReply)
+            XCTAssertEqual("", host.status.error, "mid-flight askerChanged() during failing page(_:of:) must not leak status.error")
+
+            // 6b. Failing loadMore(_:query:) history call mid-flight -> stale error must not leak.
+            host.dismissError()
+            gated.base.raises = ["history"]
+            let historyGate = gated.gateNext("history")
+            host.loadMore("older", query: "type=MailEntry&before_id=m1")
+            await historyGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            historyGate.release()
+            await drain(host)
+            XCTAssertEqual("", host.status.error, "mid-flight askerChanged() during failing loadMore() must not leak status.error")
+
+            // 6c. Failing feed(_:from:epoch:) stream call mid-flight -> stale error must not leak.
+            host.dismissError()
+            gated.base.raises = ["stream"]
+            let rawAddress = await host.streamAddress()
+            let address = try XCTUnwrap(rawAddress)
+            let streamGate = gated.gateNext("stream")
+            let feedTask = Task { @MainActor in
+                await host.feed("id: 12\ndata: {}\n\n", from: address.store, epoch: address.epoch)
+            }
+            await streamGate.waitForEntry()
+            host.askerChanged()
+            localClock.fire()
+            streamGate.release()
+            await feedTask.value
+            await drain(host)
+            XCTAssertEqual("", host.status.error, "mid-flight askerChanged() during failing feed() must not leak status.error")
+        }
+    }
 }
