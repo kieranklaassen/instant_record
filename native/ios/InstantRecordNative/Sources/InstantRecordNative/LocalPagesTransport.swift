@@ -43,31 +43,44 @@ struct LocalRoute: Equatable {
 /// One request to the app's server, as its answer comes. It follows no
 /// redirect to another, which would be handed the app's token.
 final class ServerStream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let request: URLRequest
     private let server: URL
+    private let configuration: URLSessionConfiguration
     private let answered: @MainActor (HTTPURLResponse) -> Void
     private let came: @MainActor (Data) -> Void
     private let ended: @MainActor (Error?) -> Void
     private let lock = NSLock()
     private var session: URLSession?
+    private var started = false
     private var cancelled = false
 
     init(_ request: URLRequest, server: URL, configuration: URLSessionConfiguration = .ephemeral,
          answered: @escaping @MainActor (HTTPURLResponse) -> Void,
          came: @escaping @MainActor (Data) -> Void,
          ended: @escaping @MainActor (Error?) -> Void) {
+        self.request = request
         self.server = server
+        let copy = (configuration.copy() as? URLSessionConfiguration) ?? .ephemeral
+        copy.httpShouldSetCookies = false
+        self.configuration = copy
         self.answered = answered
         self.came = came
         self.ended = ended
         super.init()
-        let copy = (configuration.copy() as? URLSessionConfiguration) ?? .ephemeral
-        copy.httpShouldSetCookies = false
-        let created = URLSession(configuration: copy, delegate: self, delegateQueue: .main)
-        lock.withLock { session = created }
-        created.dataTask(with: request).resume()
     }
 
     private var isCancelled: Bool { lock.withLock { cancelled } }
+
+    func start() {
+        let task: URLSessionDataTask? = lock.withLock {
+            guard !cancelled, !started else { return nil }
+            started = true
+            let created = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
+            session = created
+            return created.dataTask(with: request)
+        }
+        task?.resume()
+    }
 
     func cancel() {
         let active: URLSession? = lock.withLock {
@@ -86,9 +99,22 @@ final class ServerStream: NSObject, URLSessionDataDelegate, @unchecked Sendable 
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard !isCancelled else { return completionHandler(.cancel) }
-        if let http = response as? HTTPURLResponse {
-            MainActor.assumeIsolated { answered(http) }
+        guard let http = response as? HTTPURLResponse else {
+            let active: (URLSession?, Bool) = lock.withLock {
+                guard !cancelled else { return (nil, false) }
+                cancelled = true
+                let current = self.session
+                self.session = nil
+                return (current, true)
+            }
+            completionHandler(.cancel)
+            active.0?.invalidateAndCancel()
+            if active.1 {
+                MainActor.assumeIsolated { ended(URLError(.badServerResponse)) }
+            }
+            return
         }
+        MainActor.assumeIsolated { answered(http) }
         completionHandler(isCancelled ? .cancel : .allow)
     }
 
@@ -100,6 +126,7 @@ final class ServerStream: NSObject, URLSessionDataDelegate, @unchecked Sendable 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let notify = lock.withLock {
             let shouldNotify = !cancelled
+            cancelled = true
             if self.session === session { self.session = nil }
             return shouldNotify
         }

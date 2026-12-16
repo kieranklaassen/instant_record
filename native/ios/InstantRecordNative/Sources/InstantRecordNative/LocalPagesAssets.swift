@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 extension LocalPages {
     // MARK: what a page links beside
@@ -71,32 +72,43 @@ extension LocalPages {
     }
 
     func asset(_ url: URL, head: Bool = false) async -> Answer {
-        guard !Task.isCancelled else { return Answer(url: url, status: 404, headers: [:], body: Data()) }
+        let missing = Answer(url: url, status: 404, headers: [:], body: Data())
+        guard !Task.isCancelled else { return missing }
+        let localEpoch = cacheEpoch
+        let diskEpoch = assetCache.currentEpoch
         let remote = Self.remote(url, server: server)
-        let copy = copies.appending(path: SHA256.hash(data: Data(remote.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined())
         let fingerprinted = url.path.range(of: #"-[0-9a-f]{8,}\.\w+$"#, options: .regularExpression) != nil
-        if fingerprinted, let data = try? Data(contentsOf: copy) { return File(data: data, type: File.type(url.path)).answer(for: url, head: head) }
+        if fingerprinted {
+            if let data = await assetCache.read(for: remote, epoch: diskEpoch) {
+                guard !Task.isCancelled, localEpoch == cacheEpoch, diskEpoch == assetCache.currentEpoch else { return missing }
+                return File(data: data, type: File.type(url.path)).answer(for: url, head: head)
+            }
+            guard !Task.isCancelled, localEpoch == cacheEpoch, diskEpoch == assetCache.currentEpoch else { return missing }
+        }
         var request = URLRequest(url: remote)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         prepare(&request)
         let redirect = SameOriginRedirect(server: server)
-        let epoch = cacheEpoch
         let fetched = try? await session.data(for: request, delegate: redirect)
-        guard !Task.isCancelled, epoch == cacheEpoch else { return Answer(url: url, status: 404, headers: [:], body: Data()) }
+        guard !Task.isCancelled, localEpoch == cacheEpoch, diskEpoch == assetCache.currentEpoch else { return missing }
         if let (data, response) = fetched, let http = response as? HTTPURLResponse {
             if http.statusCode == 200 {
-                try? FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
-                try? data.write(to: copy, options: .atomic)
+                await assetCache.write(data, for: remote, epoch: diskEpoch)
+                guard !Task.isCancelled, localEpoch == cacheEpoch, diskEpoch == assetCache.currentEpoch else { return missing }
                 return File(data: data, type: File.type(url.path)).answer(for: url, head: head)
             }
             if [401, 403, 404].contains(http.statusCode) || (300..<400).contains(http.statusCode) {
-                try? FileManager.default.removeItem(at: copy)
+                await assetCache.remove(for: remote, epoch: diskEpoch)
+                guard !Task.isCancelled, localEpoch == cacheEpoch, diskEpoch == assetCache.currentEpoch else { return missing }
                 let status = (300..<400).contains(http.statusCode) ? 403 : http.statusCode
                 return Answer(url: url, status: status, headers: [:], body: Data())
             }
         }
-        if let data = try? Data(contentsOf: copy) { return File(data: data, type: File.type(url.path)).answer(for: url, head: head) }
-        return Answer(url: url, status: 404, headers: [:], body: Data())
+        if let data = await assetCache.read(for: remote, epoch: diskEpoch) {
+            guard !Task.isCancelled, localEpoch == cacheEpoch, diskEpoch == assetCache.currentEpoch else { return missing }
+            return File(data: data, type: File.type(url.path)).answer(for: url, head: head)
+        }
+        return missing
     }
 
     struct File {
@@ -128,6 +140,130 @@ extension LocalPages {
             case "woff2": "font/woff2"
             default: "application/octet-stream"
             }
+        }
+    }
+}
+
+/// Serializes asset cache disk reads, writes, deletes, and epoch resets off
+/// `@MainActor` per canonical cache directory so `forget()` clears synchronously
+/// and fences every `LocalPages` instance (including background trials) targeting
+/// the same directory.
+final class AssetDiskCache: Sendable {
+    private struct WeakCache: Sendable {
+        weak var value: AssetDiskCache?
+    }
+
+    private static let registry = OSAllocatedUnfairLock(initialState: [String: WeakCache]())
+
+    private let copies: URL
+    private let queue = DispatchQueue(label: "instant-record.local-pages.asset-cache", qos: .userInitiated)
+    private let epoch = OSAllocatedUnfairLock(initialState: 0)
+
+    private init(copies: URL) {
+        self.copies = copies
+    }
+
+    static func shared(for copies: URL) -> AssetDiskCache {
+        let canonical = canonicalDirectory(for: copies)
+        let key = canonical.path
+        return registry.withLock { table in
+            if let existing = table[key]?.value {
+                return existing
+            }
+            if table.count >= 32 {
+                table = table.filter { $0.value.value != nil }
+            }
+            let created = AssetDiskCache(copies: canonical)
+            table[key] = WeakCache(value: created)
+            return created
+        }
+    }
+
+    private static func canonicalDirectory(for url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        var tail: [String] = []
+        var probe = standardized
+        while !FileManager.default.fileExists(atPath: probe.path) {
+            let parent = probe.deletingLastPathComponent()
+            if parent.path == probe.path { break }
+            tail.append(probe.lastPathComponent)
+            probe = parent
+        }
+        var resolved = probe.resolvingSymlinksInPath().standardizedFileURL
+        for component in tail.reversed() {
+            resolved.appendPathComponent(component, isDirectory: true)
+        }
+        var path = resolved.path(percentEncoded: false)
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    var currentEpoch: Int {
+        epoch.withLock { $0 }
+    }
+
+    func fileURL(for remote: URL) -> URL {
+        let digest = SHA256.hash(data: Data(remote.absoluteString.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return copies.appending(path: digest)
+    }
+
+    private func isCurrent(_ expected: Int) -> Bool {
+        epoch.withLock { $0 == expected }
+    }
+
+    func perform<T: Sendable>(
+        epoch expected: Int,
+        fallback: T,
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        guard !Task.isCancelled, isCurrent(expected) else { return fallback }
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    guard !cancelled.withLock({ $0 }), self.isCurrent(expected) else {
+                        continuation.resume(returning: fallback)
+                        return
+                    }
+                    continuation.resume(returning: work())
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
+    func read(for remote: URL, epoch: Int) async -> Data? {
+        let url = fileURL(for: remote)
+        return await perform(epoch: epoch, fallback: nil) {
+            try? Data(contentsOf: url)
+        }
+    }
+
+    func write(_ data: Data, for remote: URL, epoch: Int) async {
+        let copies = self.copies
+        let url = fileURL(for: remote)
+        await perform(epoch: epoch, fallback: ()) {
+            try? FileManager.default.createDirectory(at: copies, withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    func remove(for remote: URL, epoch: Int) async {
+        let url = fileURL(for: remote)
+        await perform(epoch: epoch, fallback: ()) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    func reset() {
+        epoch.withLock { $0 &+= 1 }
+        queue.sync {
+            try? FileManager.default.removeItem(at: copies)
         }
     }
 }

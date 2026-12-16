@@ -15,8 +15,12 @@ extension LocalPages {
                 }
                 guard let self else { return }
                 self.active.removeBorrower(for: id, matching: borrower)
-                guard borrower.there, let task = self.running.removeValue(forKey: id), let url = task.request.url,
-                      let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/octet-stream", "Content-Length": String(answer.body.count), "Cache-Control": "no-store"]) else { return }
+                guard borrower.there, let task = self.running.removeValue(forKey: id) else { return }
+                guard let url = task.request.url,
+                      let response = HTTPURLResponse(url: url, statusCode: answer.status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/octet-stream", "Content-Length": String(answer.body.count), "Cache-Control": "no-store"]) else {
+                    task.didFailWithError(URLError(.badURL))
+                    return
+                }
                 delivered = true
                 task.didReceive(response)
                 task.didReceive(answer.body)
@@ -70,19 +74,54 @@ extension LocalPages {
         request.timeoutInterval = 60
         prepare(&request)
         app?.accountHeaders.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+        @MainActor
+        final class State {
+            var responded = false
+            weak var stream: ServerStream?
+        }
+        let state = State()
         let stream = ServerStream(request, server: server, configuration: session.configuration, answered: { [weak self] http in
-            guard let self, let task = self.running[id] else { return }
+            guard let self, !state.responded, let task = self.running[id] else { return }
+            if [301, 302, 303, 307, 308].contains(http.statusCode) {
+                self.failProxy(id, stream: state.stream, error: URLError(.noPermissionsToReadFile))
+                return
+            }
             let headers = Self.proxyResponseHeaders(http.allHeaderFields)
-            if let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers) { task.didReceive(answer) }
+            guard let answer = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else {
+                self.failProxy(id, stream: state.stream, error: URLError(.badServerResponse))
+                return
+            }
+            state.responded = true
+            task.didReceive(answer)
         }, came: { [weak self] data in
-            if let self, let task = self.running[id] { task.didReceive(data) }
+            guard let self, state.responded, let task = self.running[id] else { return }
+            task.didReceive(data)
         }, ended: { [weak self] error in
             guard let self else { return }
-            self.active.removeProxy(for: id)
+            if let stream = state.stream {
+                self.active.removeProxy(for: id, matching: stream)
+            }
             guard let task = self.running.removeValue(forKey: id) else { return }
-            if let error { task.didFailWithError(error) } else { task.didFinish() }
+            if let error {
+                task.didFailWithError(error)
+            } else if state.responded {
+                task.didFinish()
+            } else {
+                task.didFailWithError(URLError(.badServerResponse))
+            }
         })
+        state.stream = stream
         active.setProxy(stream, for: id)?.cancel()
+        stream.start()
+    }
+
+    private func failProxy(_ id: ObjectIdentifier, stream: ServerStream?, error: Error) {
+        stream?.cancel()
+        if let stream {
+            active.removeProxy(for: id, matching: stream)
+        }
+        guard let task = running.removeValue(forKey: id) else { return }
+        task.didFailWithError(error)
     }
 }
 
@@ -139,8 +178,12 @@ final class CancellationBag: @unchecked Sendable {
         lock.withLock { storedProxies.updateValue(stream, forKey: id) }
     }
 
-    func removeProxy(for id: ObjectIdentifier) {
-        lock.withLock { storedProxies[id] = nil }
+    func removeProxy(for id: ObjectIdentifier, matching stream: ServerStream) {
+        lock.withLock {
+            if storedProxies[id] === stream {
+                storedProxies.removeValue(forKey: id)
+            }
+        }
     }
 
     func cancel(_ id: ObjectIdentifier) {
