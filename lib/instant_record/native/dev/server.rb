@@ -44,7 +44,7 @@ module InstantRecord
         }.freeze
 
         # What was asked for, and the queues its two sides meet at.
-        Call = Struct.new(:id, :said, :heard, :number, :gone)
+        Call = Struct.new(:id, :said, :heard, :number, :waiting, :gone)
 
         attr_reader :key
 

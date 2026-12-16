@@ -21,6 +21,7 @@ module InstantRecord
         # Counted up when what is made of a schema changes.
         FORMAT = 1
         KEPT = 5
+        BUSY_TIMEOUT_MS = 5000
         KEPT_BY_RAILS = %w[schema_migrations ar_internal_metadata].freeze
 
         attr_reader :path
@@ -41,7 +42,7 @@ module InstantRecord
           text = self.class.sqlite_schema(File.read(@schema), synced_tables: @synced_tables)
           wanted = Digest::SHA256.hexdigest("#{FORMAT}\n#{text}")
           # Stopped between the two renames of a changed schema.
-          File.rename("#{@path}.before", @path) if !File.exist?(@path) && File.exist?("#{@path}.before")
+          restore_before
           fresh = !File.exist?(@path) || File.zero?(@path)
           return false if !fresh && stamp == wanted
 
@@ -125,14 +126,20 @@ module InstantRecord
           remove_companions(@path)
           File.rename(building, @path)
         rescue SystemCallError => error
-          if !File.exist?(@path) && File.exist?(before)
-            begin
-              File.rename(before, @path)
-            rescue SystemCallError
-              nil
-            end
+          begin
+            restore_before
+          rescue SystemCallError
+            nil
           end
           raise Unreadable, "The replica could not be replaced with the new schema, and was left as it was: #{error.message}."
+        end
+
+        def restore_before
+          before = "#{@path}.before"
+          return unless !File.exist?(@path) && File.exist?(before)
+
+          remove_companions(@path)
+          File.rename(before, @path)
         end
 
         # The ones before that one too: going back a schema, they may hold what
@@ -198,6 +205,7 @@ module InstantRecord
 
         def raw(file)
           db = SQLite3::Database.new(file)
+          db.busy_timeout = BUSY_TIMEOUT_MS
           yield db
         ensure
           db&.close
