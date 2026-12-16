@@ -401,3 +401,45 @@ final class ReplaceAnnouncementGate: @unchecked Sendable {
         }
     }
 }
+
+@MainActor
+final class ManualReadyClock {
+    final class Entry: @unchecked Sendable {
+        let delay: TimeInterval
+        private let lock = NSLock()
+        private var isCancelled = false
+        private let action: @MainActor @Sendable () -> Void
+
+        var cancelled: Bool { lock.withLock { isCancelled } }
+
+        init(delay: TimeInterval, action: @escaping @MainActor @Sendable () -> Void) {
+            self.delay = delay
+            self.action = action
+        }
+
+        func cancel() {
+            lock.withLock { isCancelled = true }
+        }
+
+        @MainActor
+        func fireIfActive() {
+            guard !cancelled else { return }
+            action()
+        }
+
+        @MainActor
+        func fireUnconditionally() {
+            action()
+        }
+    }
+
+    private(set) var entries: [Entry] = []
+
+    func install(on host: AppHost) {
+        host.scheduleReadyTimeout = { [weak self] delay, action in
+            let entry = Entry(delay: delay, action: action)
+            self?.entries.append(entry)
+            return { entry.cancel() }
+        }
+    }
+}

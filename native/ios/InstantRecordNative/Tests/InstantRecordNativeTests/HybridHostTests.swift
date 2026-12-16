@@ -1626,4 +1626,145 @@ final class HybridHostTests: XCTestCase {
         engineThread.wait()
         XCTAssertTrue(engineThread.hasFinished, "EngineThread must stop cleanly when HybridHost tears down")
     }
+
+    func testSwitchingSelectedTabCancelsInFlightAppReadyWhileReselectingSameTabPreservesIt() async throws {
+        let gate = ReplaceAnnouncementGate()
+        defer { gate.reset() }
+        gate.install()
+
+        let engine = FakeEngine()
+        var views = Screens()
+        views.register("Map") { _, _ in EmptyView() }
+        let app = makeApp(engine: engine, views: views)
+        let readyClock = ManualReadyClock()
+        readyClock.install(on: app)
+
+        var answer = #"200\#n{"tabs":[{"title":"Mail","path":"/mail","screen":"mailbox"},{"title":"Orders","path":"/orders"},{"title":"Map","path":"/map","view":"Map"}]}"#
+        let host = HybridHost(
+            site: makeSite(),
+            app: app,
+            screens: ["thread"],
+            views: views,
+            defaults: makeDefaults(),
+            exchange: { _ in answer }
+        )
+        await host.refresh()
+
+        let screenTabID = host.shown[0].id
+        let pageTabID = host.shown[1].id
+        let viewTabID = host.shown[2].id
+        XCTAssertEqual(host.selected, screenTabID)
+
+        let thread1 = Route("thread", ["id": "1"])
+        app.path = [thread1]
+        await drainHost(app)
+
+        // 1. Switching from Ruby screen tab to Rails page tab cancels in-flight ready() (both timeout and completion).
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            engine.calls = []
+            app.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let thread2 = Route("thread", ["id": "2"])
+            let beforeTimers = readyClock.entries.count
+            app.ready(thread2, patience: 0.4) {
+                app.path[app.path.count - 1] = thread2
+                Opens.tellReplaced()
+            }
+            let timer = readyClock.entries[beforeTimers]
+
+            // Re-selecting the same tab must NOT cancel ready().
+            host.selected = screenTabID
+            XCTAssertFalse(timer.cancelled, "re-selecting the active tab must not cancel ready()")
+            XCTAssertEqual(app.coming.route, thread2)
+
+            // Switching to the Rails page tab MUST cancel ready() immediately.
+            host.selected = pageTabID
+            XCTAssertTrue(timer.cancelled, "switching to a Rails web tab must cancel coming timer")
+            XCTAssertNil(app.coming.route)
+
+            timer.fireUnconditionally()
+            releaseBlock.signal()
+            await drainHost(app)
+            await gate.drainMainActor()
+
+            XCTAssertEqual(app.path, [thread1], "background Ruby tab stack must stay untouched")
+            XCTAssertNil(app.screens[thread2])
+            XCTAssertEqual(gate.waitCalls, 0, "cancelled ready() must not post VoiceOver announcement")
+            XCTAssertFalse(engine.calls.contains { $0.contains("thread id=2") }, "\(engine.calls)")
+        }
+
+        // 2. Switching from Ruby screen tab to SwiftUI view tab cancels in-flight ready().
+        host.selected = screenTabID
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            app.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let thread3 = Route("thread", ["id": "3"])
+            let beforeTimers = readyClock.entries.count
+            app.ready(thread3, patience: 0.4) {
+                app.path[app.path.count - 1] = thread3
+                Opens.tellReplaced()
+            }
+            let timer = readyClock.entries[beforeTimers]
+
+            host.selected = viewTabID
+            XCTAssertTrue(timer.cancelled, "switching to a Swift tab must cancel coming timer")
+            XCTAssertNil(app.coming.route)
+
+            timer.fireUnconditionally()
+            releaseBlock.signal()
+            await drainHost(app)
+            await gate.drainMainActor()
+
+            XCTAssertEqual(app.path, [thread1])
+            XCTAssertNil(app.screens[thread3])
+            XCTAssertEqual(gate.waitCalls, 0)
+        }
+
+        // 3. Re-selecting the same tab (and config refresh keeping the same selected tab) preserves ready() to completion.
+        host.selected = screenTabID
+        do {
+            let blockEntered = DispatchSemaphore(value: 0)
+            let releaseBlock = DispatchSemaphore(value: 0)
+            defer { releaseBlock.signal() }
+            app.thread.run {
+                blockEntered.signal()
+                _ = releaseBlock.wait(timeout: .now() + 5)
+            }
+            XCTAssertEqual(blockEntered.wait(timeout: .now() + 2), .success)
+
+            let thread4 = Route("thread", ["id": "4"])
+            let beforeTimers = readyClock.entries.count
+            app.ready(thread4, patience: 0.4) {
+                app.path[app.path.count - 1] = thread4
+                Opens.tellReplaced()
+            }
+            let timer = readyClock.entries[beforeTimers]
+
+            host.selected = screenTabID
+            answer = #"200\#n{"tabs":[{"title":"Mail Renamed","path":"/mail","screen":"mailbox"},{"title":"Orders","path":"/orders"},{"title":"Map","path":"/map","view":"Map"}]}"#
+            await host.refresh()
+            XCTAssertFalse(timer.cancelled, "re-selecting same tab and keeping selected tab on refresh must preserve ready()")
+
+            releaseBlock.signal()
+            await drainHost(app)
+            XCTAssertEqual(app.path, [thread4])
+            await gate.waitUntilParked(count: 1)
+            await gate.releaseAndAwaitAnnouncement(target: 1)
+            XCTAssertEqual(gate.announcedCount, 1)
+        }
+    }
 }

@@ -46,7 +46,7 @@ struct RootTabs: View {
             TabView(selection: selection) {
                 ForEach(slots) { slot in
                     Tab(value: slot.keyed.key) {
-                        TabStack(tab: slot.keyed.node, host: host, token: tokens.entry(for: slot.keyed.key), shown: slot.shown)
+                        TabStack(tab: slot.keyed.node, host: host, token: tokens.entry(for: slot.keyed.key), shown: slot.shown, key: slot.keyed.key)
                     } label: {
                         Label(slot.keyed.node.text, systemImage: Icons.symbol(slot.keyed.node.prop("image")))
                     }
@@ -56,7 +56,7 @@ struct RootTabs: View {
         } else {
             TabView(selection: selection) {
                 ForEach(slots) { slot in
-                    TabStack(tab: slot.keyed.node, host: host, token: tokens.entry(for: slot.keyed.key), shown: slot.shown)
+                    TabStack(tab: slot.keyed.node, host: host, token: tokens.entry(for: slot.keyed.key), shown: slot.shown, key: slot.keyed.key)
                         .tabItem { Label(slot.keyed.node.text, systemImage: Icons.symbol(slot.keyed.node.prop("image"))) }
                         .tag(slot.keyed.key)
                 }
@@ -86,7 +86,14 @@ struct RootTabs: View {
             get: { Self.shown(in: items, selecting: host.local(name, on: route))?.key ?? "" },
             set: { key in
                 guard let chosen = items.first(where: { $0.key == key }) else { return }
+                let previous = host.coming.route != nil
+                    ? Self.shown(in: items, selecting: host.local(name, on: route))?.key
+                    : nil
                 host.write(chosen.node.prop("value"), to: name, on: route, moving: false)
+                if host.coming.route != nil,
+                   Self.shown(in: items, selecting: host.local(name, on: route))?.key != previous {
+                    host.clearComing()
+                }
             }
         )
     }
@@ -94,7 +101,7 @@ struct RootTabs: View {
     /// Stable identities for each tab: `id` when set, else `value`, falling
     /// back to position only when both are empty, with duplicate keys
     /// disambiguated so `ForEach` and `TabTokens` never collide.
-    static func keyed(_ nodes: [Node]) -> [Node.Keyed] {
+    nonisolated static func keyed(_ nodes: [Node]) -> [Node.Keyed] {
         var counts: [String: Int] = [:]
         var used: Set<String> = []
         return nodes.enumerated().map { offset, node in
@@ -119,7 +126,7 @@ struct RootTabs: View {
     }
 
     /// The tab view a screen's body is, if it is one.
-    static func of(_ screen: Node?) -> Node? {
+    nonisolated static func of(_ screen: Node?) -> Node? {
         guard let first = screen?.children.first, first.kind == "tabs" else { return nil }
         return first
     }
@@ -199,6 +206,7 @@ struct TabStack: View {
     @ObservedObject var token: TabTokens.Entry
     /// The tab on show takes what a link opens, which the host pushes.
     let shown: Bool
+    var key: String? = nil
     @Environment(\.ownTabBar) private var ownTabBar
 
     var body: some View {
@@ -232,7 +240,13 @@ struct TabStack: View {
         }())
         .onChange(of: token.path) { _, now in token.record(now, on: host) }
         .onChange(of: host.path, initial: true) { _, _ in absorbHostPath() }
-        .onChange(of: shown) { _, isShown in if isShown { absorbHostPath() } }
+        .onChange(of: shown) { wasShown, isShown in
+            if wasShown && !isShown {
+                host.clearComing(ifTab: key)
+            } else if isShown {
+                absorbHostPath()
+            }
+        }
     }
 
     private func absorbHostPath() {

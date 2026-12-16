@@ -179,6 +179,10 @@ final class Locals: @unchecked Sendable {
         lock.withLock { states[route] }?.hasValue(name) ?? false
     }
 
+    func currentValue(_ name: String, on route: Route) -> String {
+        lock.withLock { states[route] }?.currentValue(name) ?? ""
+    }
+
     func forget(_ route: Route) {
         lock.withLock { states[route] = nil }
     }
@@ -274,6 +278,7 @@ extension AppHost {
                     flushTypedToMain(value, for: name, on: route, epoch: token.epoch, sequence: token.seq)
                 }
             }
+            if route == root { clearComingIfRootTabChanged(forLocal: name) }
         } else {
             writeLocalOffMain(value, to: name, on: route)
         }
