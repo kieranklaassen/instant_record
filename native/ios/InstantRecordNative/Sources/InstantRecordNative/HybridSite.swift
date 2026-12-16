@@ -107,9 +107,14 @@ public final class HybridSite {
         }
         self.app = app
         watchSwitch(on: app)
+        let previousLocal = local
+        let nextLocal = pages ?? LocalPages(app: app, server: server)
         localGeneration &+= 1
         opening = nil
-        local = pages ?? LocalPages(app: app, server: server)
+        local = nextLocal
+        if let previousLocal, previousLocal !== nextLocal {
+            previousLocal.forget()
+        }
         scheduleLearn(waitForSettled: true) { site in
             site.tellRoutes()
         }

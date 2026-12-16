@@ -1794,6 +1794,245 @@ final class HybridTabTests: XCTestCase {
         await deinitTask.value
     }
     #endif
+
+    // MARK: - New-window parity, OnceAnswer synchronization, and blank href guards
+
+    func testCreateWebViewRoutesNativePlacesUpdatesAskedAndEnforcesLocalOriginGuard() async throws {
+        // Part 1: GET createWebViewWith for native places routes via visit() (push and sheet)
+        // without loading in WebKit or overwriting asked.
+        site.use([
+            HybridConfig.Place(path: "/inbox/:thread", screen: "thread", view: nil, sheet: false),
+            HybridConfig.Place(path: "/map", screen: nil, view: "Map", sheet: true),
+        ])
+        let tab = page(#"<body><a id="ext" href="https://elsewhere.test/blank" target="_blank">out</a></body>"#)
+        try await wait("initial signals") { tab.signals != nil }
+        tab.web.configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let initialAsked = URL(string: "http://localhost:3999/orders/1")!
+        tab.asked = initialAsked
+
+        _ = try await js(tab, "window.open('/inbox/42')")
+        try await wait("createWebViewWith pushed native place") {
+            tab.path == [Route("thread", ["thread": "42"])]
+        }
+        XCTAssertEqual(tab.web.url?.path, "/orders/1")
+        XCTAssertEqual(tab.asked, initialAsked, "native-place createWebViewWith must not overwrite asked")
+
+        _ = try await js(tab, "window.open('/map?at=7')")
+        try await wait("createWebViewWith presented native sheet") {
+            tab.sheet == .view("Map", ["at": "7"])
+        }
+        XCTAssertEqual(tab.web.url?.path, "/orders/1")
+        XCTAssertEqual(tab.asked, initialAsked)
+
+        // Part 2: External target="_blank" link opens outside once (not doubled).
+        _ = try await js(tab, "document.querySelector('#ext').click()")
+        try await wait("external link opened once") { !self.opened.isEmpty }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(opened.map(\.absoluteString), ["https://elsewhere.test/blank"])
+
+        // Part 3: Web GET in createWebViewWith updates asked synchronously even before
+        // the subsequent load reaches decidePolicyFor, and POST to a native-place path
+        // is NOT swallowed as a native place.
+        let webTab = page(#"""
+        <body>
+          <form id="post-native" method="post" target="_blank" action="/inbox/42">
+            <button id="submit-post" type="submit">Send</button>
+          </form>
+        </body>
+        """#)
+        try await wait("webTab signals") { webTab.signals != nil }
+        webTab.web.configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let blockingNav = CreateWebViewTestNavigationSpy(allowTargetlessOnly: true)
+        webTab.web.navigationDelegate = blockingNav
+        webTab.asked = initialAsked
+
+        _ = try await js(webTab, "window.open('/orders/2')")
+        try await wait("createWebViewWith updated asked for web GET") {
+            webTab.asked?.path == "/orders/2"
+        }
+        XCTAssertTrue(blockingNav.mainFrameRequestedURLs.contains(where: { $0.path == "/orders/2" }))
+        XCTAssertEqual(webTab.path, [])
+
+        _ = try await js(webTab, "document.querySelector('#submit-post').click()")
+        try await wait("createWebViewWith loaded POST matching native-place path") {
+            webTab.asked?.path == "/inbox/42"
+        }
+        XCTAssertEqual(webTab.path, [], "POST request in createWebViewWith must not route as a GET native place")
+        XCTAssertTrue(blockingNav.mainFrameRequestedURLs.contains(where: { $0.path == "/inbox/42" }))
+
+        // Part 4: LocalPages.scheme non-GET requests in createWebViewWith are blocked from
+        // remote origins and from local subframes, and allowed from the local main frame.
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        try await waitForLocalRoutes(harness.site)
+
+        // 4a. Remote page submitting POST target="_blank" to instant-record://app/second is blocked.
+        let remoteOriginTab = HybridTab(site: harness.site, path: "/")
+        remoteOriginTab.web.configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        let remoteBypassSpy = CreateWebViewTestNavigationSpy(allowTargetlessOnly: false)
+        remoteOriginTab.web.loadSimulatedRequest(
+            URLRequest(url: URL(string: "http://localhost:3999/orders/1")!),
+            responseHTML: #"""
+            <body>
+              <form id="attack" method="post" target="_blank" action="instant-record://app/second">
+                <button id="go" type="submit">Attack</button>
+              </form>
+            </body>
+            """#
+        )
+        try await wait("remoteOriginTab signals") { remoteOriginTab.signals != nil }
+        remoteOriginTab.web.navigationDelegate = remoteBypassSpy
+        let remoteInitialAsked = URL(string: "http://localhost:3999/orders/1")!
+        remoteOriginTab.asked = remoteInitialAsked
+        _ = try await js(remoteOriginTab, "document.querySelector('#go').click()")
+        try await wait("remote POST target=_blank reached navigation spy") {
+            remoteBypassSpy.targetlessActions.contains(where: { $0.request.url?.path == "/second" })
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(remoteBypassSpy.mainFrameRequestedURLs, [], "cross-origin POST to local scheme must not trigger webView.load in createWebViewWith")
+        XCTAssertEqual(remoteOriginTab.asked, remoteInitialAsked, "cross-origin POST to local scheme must be blocked in createWebViewWith")
+        XCTAssertFalse(engine.requestedPaths.contains("/second"), "blocked cross-origin POST must not hit local engine")
+
+        // 4b. Subframe inside a local page submitting POST target="_blank" to instant-record://app/second is blocked.
+        let localTab = HybridTab(site: harness.site, path: "/orders")
+        localTab.web.configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+        localTab.load()
+        try await wait("local /orders committed") {
+            localTab.web.url?.path == "/orders" && localTab.signals?.navbar?.title == "Orders"
+        }
+        let subframeSpy = CreateWebViewTestNavigationSpy(allowTargetlessOnly: false)
+        localTab.web.navigationDelegate = subframeSpy
+        let localInitialAsked = try XCTUnwrap(localTab.asked)
+        _ = try await js(localTab, #"""
+        const f = document.createElement('iframe');
+        f.srcdoc = '<form id="sub" method="post" target="_blank" action="instant-record://app/second"><button id="subgo" type="submit">Go</button></form><script>document.querySelector("#subgo").click()</script>';
+        document.body.append(f);
+        """#)
+        try await wait("subframe POST target=_blank reached navigation spy") {
+            subframeSpy.targetlessActions.contains(where: { $0.request.url?.path == "/second" })
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(subframeSpy.mainFrameRequestedURLs, [], "subframe POST to local scheme must not trigger webView.load in createWebViewWith")
+        XCTAssertEqual(localTab.asked, localInitialAsked, "subframe POST to local scheme must be blocked in createWebViewWith")
+        XCTAssertFalse(engine.requestedPaths.contains("/second"), "blocked subframe POST must not hit local engine")
+
+        // 4c. Local main frame submitting POST target="_blank" to instant-record://app/second is allowed.
+        localTab.web.navigationDelegate = localTab
+        _ = try await js(localTab, #"""
+        const form = document.createElement('form');
+        form.method = 'post';
+        form.target = '_blank';
+        form.action = 'instant-record://app/second';
+        document.body.append(form);
+        form.submit();
+        """#)
+        try await wait("local main-frame POST loaded /second") {
+            localTab.web.url?.path == "/second" && localTab.signals?.navbar?.title == "Second"
+        }
+        XCTAssertEqual(localTab.asked?.path, "/second")
+        XCTAssertTrue(engine.requestedPaths.contains("/second"))
+    }
+
+    func testOnceAnswerSynchronizesMainActorAnswerAndOffMainDeinit() async throws {
+        // 1. Unanswered OnceAnswer released off the main thread fires fallback once on MainActor.
+        let offMainFired = expectation(description: "off-main deinit fires fallback once on MainActor")
+        var offMainFallbacks = 0
+        do {
+            let released = AppHost.OneShotWaiter<Void>()
+            let handoff: () -> Task<Void, Never> = {
+                let once = HybridTab.OnceAnswer(otherwise: {
+                    XCTAssertTrue(Thread.isMainThread)
+                    offMainFallbacks += 1
+                    offMainFired.fulfill()
+                })
+                return Task.detached {
+                    await withCheckedContinuation { released.attach($0) }
+                    withExtendedLifetime(once) {}
+                }
+            }
+            let backgroundTask = handoff()
+            released.resolve(())
+            await backgroundTask.value
+        }
+        await fulfillment(of: [offMainFired], timeout: 2)
+        XCTAssertEqual(offMainFallbacks, 1)
+
+        // 2. Answered on MainActor then released off the main thread never fires fallback.
+        var answered = 0
+        var fallbacks = 0
+        do {
+            let released = AppHost.OneShotWaiter<Void>()
+            let handoff: () -> Task<Void, Never> = {
+                let once = HybridTab.OnceAnswer(otherwise: {
+                    fallbacks += 1
+                })
+                let task = Task.detached {
+                    await withCheckedContinuation { released.attach($0) }
+                    withExtendedLifetime(once) {}
+                }
+                once.answer { answered += 1 }
+                return task
+            }
+            let backgroundTask = handoff()
+            released.resolve(())
+            await backgroundTask.value
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(answered, 1)
+        XCTAssertEqual(fallbacks, 0)
+    }
+
+    func testBlankAndMissingVisitHrefsDoNotNavigateOrReload() async throws {
+        let tab = page("<body><p>stay</p></body>")
+        try await wait("initial signals") { tab.signals != nil }
+        // Even if the current URL matches a native place, blank visit must not resolve to it.
+        site.use([HybridConfig.Place(path: "/orders/:id", screen: "order", view: nil, sheet: false)])
+        _ = try await js(tab, "window.recordedVisit = null; window.instantRecordHybrid.visit = (u, r) => { window.recordedVisit = [u, r] }")
+        let initialGeneration = tab.navigationGeneration
+        let initialAsked = tab.asked
+
+        // Direct API calls with empty/whitespace hrefs.
+        tab.visit("")
+        tab.visit("   \t\n  ")
+        tab.go("")
+        tab.go("   \n\t ")
+
+        // Bridge messages with missing, empty, whitespace-only, or non-string urls.
+        _ = try await js(tab, """
+        window.webkit.messageHandlers.instantRecordHybrid.postMessage({ type: 'visit' })
+        window.webkit.messageHandlers.instantRecordHybrid.postMessage({ type: 'visit', url: '' })
+        window.webkit.messageHandlers.instantRecordHybrid.postMessage({ type: 'visit', url: '   \\t\\n ' })
+        window.webkit.messageHandlers.instantRecordHybrid.postMessage({ type: 'visit', url: 42 })
+        """)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        let recordedVisit = try await js(tab, "return window.recordedVisit")
+        XCTAssertTrue(recordedVisit == nil || recordedVisit is NSNull, "blank visit must not trigger JS visit/reload")
+        XCTAssertEqual(tab.navigationGeneration, initialGeneration, "blank visit/go must not start a navigation")
+        XCTAssertEqual(tab.asked, initialAsked, "blank visit/go must not overwrite asked")
+        XCTAssertEqual(tab.path, [], "blank visit must not resolve to current URL's native place")
+        XCTAssertNil(tab.sheet)
+
+        // Uncommitted tab: blank visit/go must not trigger web.load.
+        let freshTab = HybridTab(site: site, path: "/")
+        let spy = CancellingNavigationSpy(forwardingTo: freshTab)
+        freshTab.web.navigationDelegate = spy
+        freshTab.visit("")
+        freshTab.visit("   ")
+        freshTab.go("")
+        freshTab.go(" \n ")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(spy.allowedURLs, [])
+        XCTAssertNil(freshTab.asked)
+
+        // Non-blank href with surrounding whitespace still navigates cleanly.
+        tab.visit("  /other  ")
+        try await wait("trimmed valid href navigated") {
+            let visit = try await self.js(tab, "return window.recordedVisit") as? [Any]
+            return visit?.first as? String == "http://localhost:3999/other"
+        }
+    }
 }
 
 private final class SendableFlag: @unchecked Sendable {
@@ -1811,7 +2050,7 @@ private final class SendableFlag: @unchecked Sendable {
 }
 
 /// Minimal concurrent loopback HTTP/1.1 test server on an ephemeral 127.0.0.1 port.
-private final class LoopbackHTTPServer: @unchecked Sendable {
+final class LoopbackHTTPServer: @unchecked Sendable {
     let port: UInt16
     var url: URL { URL(string: "http://127.0.0.1:\(port)")! }
 
@@ -1820,16 +2059,19 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
     private var wakeWrite: Int32
     private let lock = NSLock()
     private let acceptGroup = DispatchGroup()
-    private let queue = DispatchQueue(label: "instant-record.hybrid-tab-loopback", attributes: .concurrent)
+    private let queue = DispatchQueue(label: "instant-record.test-loopback", attributes: .concurrent)
     private var paths: [String] = []
     private var hitsByPath: [String: Int] = [:]
     private var stopped = false
+    private let raw: Bool
     private let handler: @Sendable (String, Int) -> String?
 
     var requestedPaths: [String] { lock.withLock { paths } }
+    var requestCount: Int { lock.withLock { paths.count } }
     private var isStopped: Bool { lock.withLock { stopped } }
 
-    init(_ handler: @escaping @Sendable (String, Int) -> String?) throws {
+    init(raw: Bool = false, _ handler: @escaping @Sendable (String, Int) -> String?) throws {
+        self.raw = raw
         self.handler = handler
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw URLError(.cannotConnectToHost) }
@@ -1979,12 +2221,27 @@ private final class LoopbackHTTPServer: @unchecked Sendable {
         }
 
         guard let body = handler(path, hit) else { return }
-        let bodyData = Data(body.utf8)
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        var payload = Array(header.utf8)
-        payload.append(contentsOf: bodyData)
-        _ = payload.withUnsafeBytes { bytes in
-            send(client, bytes.baseAddress, bytes.count, 0)
+        let response: String
+        if raw {
+            response = body
+        } else {
+            let bodyData = Data(body.utf8)
+            response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(bodyData.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" + body
+        }
+        let payload = Array(response.utf8)
+        payload.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            var offset = 0
+            while offset < bytes.count {
+                let sent = send(client, base.advanced(by: offset), bytes.count - offset, 0)
+                if sent > 0 {
+                    offset += sent
+                } else if sent < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
         }
     }
 }
@@ -2024,6 +2281,33 @@ private final class FinishNotifyingNavigationSpy: NSObject, WKNavigationDelegate
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         target.webView(webView, didFail: navigation, withError: error)
         onFinish()
+    }
+}
+
+@MainActor
+private final class CreateWebViewTestNavigationSpy: NSObject, WKNavigationDelegate {
+    private let allowTargetlessOnly: Bool
+    private(set) var targetlessActions: [WKNavigationAction] = []
+    private(set) var mainFrameRequestedURLs: [URL] = []
+
+    init(allowTargetlessOnly: Bool) {
+        self.allowTargetlessOnly = allowTargetlessOnly
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.targetFrame == nil {
+            targetlessActions.append(navigationAction)
+            decisionHandler(.allow)
+            return
+        }
+        if navigationAction.targetFrame?.isMainFrame == true, let url = navigationAction.request.url {
+            mainFrameRequestedURLs.append(url)
+        }
+        decisionHandler(allowTargetlessOnly && navigationAction.targetFrame?.isMainFrame == true ? .cancel : .allow)
     }
 }
 
@@ -2126,6 +2410,7 @@ private final class LocalTestEngine: Engine, @unchecked Sendable {
                 "GET /orders",
                 "GET /first",
                 "GET /second",
+                "POST /second",
                 "GET /stale-back",
                 "GET /stale-reload",
                 "GET /stale-account",

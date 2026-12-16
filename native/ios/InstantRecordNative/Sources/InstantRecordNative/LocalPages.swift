@@ -28,7 +28,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     var proxies: [ObjectIdentifier: ServerStream] { active.proxies }
     let server: URL
     let bundled: URL?
-    let copies: URL
+    let assetCache: AssetDiskCache
     let session: URLSession
     private(set) var cookies: [String: String] = [:]
     private(set) var cacheEpoch = 0
@@ -58,7 +58,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         self.prepare = prepare
         self.server = server
         self.bundled = bundled
-        self.copies = copies
+        self.assetCache = AssetDiskCache.shared(for: copies)
         self.session = session ?? Self.defaultAssetSession
         lender = app?.lender
     }
@@ -179,7 +179,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         cacheEpoch &+= 1
         routesEpoch &+= 1
         cookies = [:]
-        try? FileManager.default.removeItem(at: copies)
+        assetCache.reset()
         let (activeProxies, activeBorrowers, activeSchemeTasks) = active.drainAll()
         var activeTasks = running
         running = [:]
