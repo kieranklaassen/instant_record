@@ -40,15 +40,16 @@ final class TabsTests: XCTestCase {
 
     private static func jsonNode(
         _ kind: String,
+        id: String = "",
         text: String = "",
         props: [String: String] = [:],
         _ children: [String] = []
     ) -> String {
         let encodedProps = String(decoding: (try? JSONSerialization.data(withJSONObject: props, options: [.sortedKeys])) ?? Data(), as: UTF8.self)
-        let quoted = [kind, text].map {
+        let quoted = [kind, id, text].map {
             String(decoding: (try? JSONSerialization.data(withJSONObject: [$0])) ?? Data(), as: UTF8.self).dropFirst().dropLast()
         }
-        return "{\"kind\":\(quoted[0]),\"id\":\"\",\"text\":\(quoted[1]),\"action\":\"\",\"params\":{},\"args\":{},\"props\":\(encodedProps),\"children\":[\(children.joined(separator: ","))]}"
+        return "{\"kind\":\(quoted[0]),\"id\":\(quoted[1]),\"text\":\(quoted[2]),\"action\":\"\",\"params\":{},\"args\":{},\"props\":\(encodedProps),\"children\":[\(children.joined(separator: ","))]}"
     }
 
     private static func tabsScreenJSON(initialTab: String = "inbox", inboxProbe: String? = nil, sentProbe: String? = nil) -> String {
@@ -546,16 +547,118 @@ final class TabsTests: XCTestCase {
         XCTAssertNil(chrome.bar)
     }
 
+    @MainActor
+    func testRootTabsShownSelectsFirstMatchingTabOrFallsBackToFirst() {
+        let items = RootTabs.keyed([
+            makeNode("tab", id: "first-inbox", text: "Inbox", props: ["value": "inbox"]),
+            makeNode("tab", id: "dup-inbox", text: "Inbox Copy", props: ["value": "inbox"]),
+            makeNode("tab", text: "Sent", props: ["value": "sent"]),
+        ])
+
+        XCTAssertEqual(RootTabs.shown(in: items, selecting: "sent")?.key, "sent")
+        XCTAssertEqual(RootTabs.shown(in: items, selecting: "")?.key, "first-inbox")
+        XCTAssertEqual(RootTabs.shown(in: items, selecting: "removed")?.key, "first-inbox")
+        XCTAssertEqual(RootTabs.shown(in: items, selecting: "inbox")?.key, "first-inbox")
+        XCTAssertNil(RootTabs.shown(in: [], selecting: "inbox"))
+
+        let withValuelessLaterTab = RootTabs.keyed([
+            makeNode("tab", id: "first", text: "First", props: ["value": "first"]),
+            makeNode("tab", id: "no-value", text: "Empty Value"),
+        ])
+        XCTAssertEqual(RootTabs.shown(in: withValuelessLaterTab, selecting: "")?.key, "first")
+        XCTAssertEqual(RootTabs.slots(in: withValuelessLaterTab, selecting: "").map(\.shown), [true, false])
+    }
+
+    @MainActor
+    func testRootTabsSlotsMarksOnlyResolvedShownTabKey() {
+        let explicitDuplicates = RootTabs.keyed([
+            makeNode("tab", id: "first-dup", text: "First", props: ["value": "dup"]),
+            makeNode("tab", id: "second-dup", text: "Second", props: ["value": "dup"]),
+            makeNode("tab", text: "Sent", props: ["value": "sent"]),
+        ])
+        XCTAssertEqual(RootTabs.slots(in: explicitDuplicates, selecting: "dup").map(\.shown), [true, false, false])
+        XCTAssertEqual(RootTabs.slots(in: explicitDuplicates, selecting: "").map(\.shown), [true, false, false])
+        XCTAssertEqual(RootTabs.slots(in: explicitDuplicates, selecting: "removed").map(\.shown), [true, false, false])
+        XCTAssertEqual(RootTabs.slots(in: explicitDuplicates, selecting: "sent").map(\.shown), [false, false, true])
+
+        let implicitDuplicates = RootTabs.keyed([
+            makeNode("tab", text: "Dup 1", props: ["value": "dup"]),
+            makeNode("tab", text: "Dup 2", props: ["value": "dup"]),
+        ])
+        XCTAssertEqual(RootTabs.slots(in: implicitDuplicates, selecting: "dup").map(\.shown), [true, false])
+        XCTAssertEqual(RootTabs.slots(in: [], selecting: "dup").map(\.shown), [])
+    }
+
+    @MainActor
+    func testRootTabsSelectionBindingTranslatesKeysToValuesAndIgnoresUnknownKeys() {
+        let engine = TabsEngine()
+        engine.serve("home", json: Self.jsonNode("screen", [Self.jsonNode("text", text: "Root")]))
+        let host = makeHost(engine: engine)
+        host.start()
+        host.settle()
+
+        let route = host.root
+        let items = RootTabs.keyed([
+            makeNode("tab", id: "tab-inbox", text: "Inbox", props: ["value": "inbox"]),
+            makeNode("tab", id: "tab-sent", text: "Sent", props: ["value": "sent"]),
+            makeNode("tab", text: "Dup 1", props: ["value": "dup"]),
+            makeNode("tab", text: "Dup 2", props: ["value": "dup"]),
+        ])
+
+        let selection = RootTabs.selection(for: items, name: "tab", on: route, host: host)
+
+        // Empty local selection falls back to the first tab's key without mutating host.local.
+        XCTAssertEqual(selection.wrappedValue, "tab-inbox")
+        XCTAssertEqual(host.local("tab", on: route), "")
+
+        // Selecting a tab whose key differs from its value writes prop("value").
+        selection.wrappedValue = "tab-sent"
+        XCTAssertEqual(host.local("tab", on: route), "sent")
+        XCTAssertEqual(selection.wrappedValue, "tab-sent")
+
+        // Selecting a disambiguated duplicate-value key writes the underlying value.
+        selection.wrappedValue = "dup#2"
+        XCTAssertEqual(host.local("tab", on: route), "dup")
+        XCTAssertEqual(selection.wrappedValue, "dup")
+
+        // Selecting an unknown key is ignored and leaves host.local unchanged.
+        selection.wrappedValue = "nonexistent-tab-key"
+        XCTAssertEqual(host.local("tab", on: route), "dup")
+
+        // Empty items list returns "" and ignores writes safely.
+        let emptySelection = RootTabs.selection(for: [], name: "tab", on: route, host: host)
+        XCTAssertEqual(emptySelection.wrappedValue, "")
+        emptySelection.wrappedValue = "tab-inbox"
+        XCTAssertEqual(host.local("tab", on: route), "dup")
+    }
+
     func testABarOfTheAppsOwnAsksForRoomAndNeedsSomethingInIt() {
-        let bar = makeNode("tab-bar", props: ["room": "64"], children: [makeNode("button", text: "Menu")])
+        let firstBar = makeNode("tab-bar", props: ["room": "48"], children: [makeNode("button", text: "Old")])
+        let finalBar = makeNode("tab-bar", props: ["room": "72"], children: [makeNode("button", text: "New")])
+        let emptyBarWithRoom = makeNode("tab-bar", props: ["room": "99"])
         let inbox = makeNode("tab", text: "Inbox", props: ["value": "inbox"])
-        let chrome = TabChrome.extract(from: makeNode("tabs", props: ["name": "tab"], children: [bar, inbox]))
-        XCTAssertEqual(chrome.bar, bar)
-        XCTAssertFalse(chrome.hasSidebarChrome)
-        XCTAssertNil(TabChrome.extract(from: makeNode("tabs", props: ["name": "tab"], children: [makeNode("tab-bar"), inbox])).bar, "an empty bar leaves the system's")
+
+        let omitted = TabChrome.extract(from: makeNode("tabs", props: ["name": "tab"], children: [inbox]))
+        XCTAssertNil(omitted.bar)
+        XCTAssertFalse(omitted.hasSidebarChrome)
+
+        let proplessEmpty = TabChrome.extract(from: makeNode("tabs", props: ["name": "tab"], children: [makeNode("tab-bar"), inbox]))
+        XCTAssertNil(proplessEmpty.bar, "an empty bar leaves the system's")
+        XCTAssertFalse(proplessEmpty.hasSidebarChrome)
+
+        let onlyEmpty = TabChrome.extract(from: makeNode("tabs", props: ["name": "tab"], children: [emptyBarWithRoom, inbox]))
+        XCTAssertNil(onlyEmpty.bar)
+        XCTAssertFalse(onlyEmpty.hasSidebarChrome)
+
+        let multipleBars = TabChrome.extract(from: makeNode("tabs", props: ["name": "tab"], children: [firstBar, finalBar, emptyBarWithRoom, inbox]))
+        XCTAssertEqual(multipleBars.bar, finalBar)
+        XCTAssertFalse(multipleBars.hasSidebarChrome, "tab-bar alone must not opt into sidebarAdaptable")
 
         XCTAssertEqual(TabBarRoom(points: "64").height, 64)
-        for nothing in ["", "0", "-8", "nan", "inf", "wide"] { XCTAssertEqual(TabBarRoom(points: nothing).height, 0, nothing) }
+        XCTAssertEqual(TabBarRoom(points: "48.5").height, 48.5)
+        for nothing in ["", " ", "0", "-0", "-1", "-8", "-8.5", "nan", "NaN", "inf", "-inf", "infinity", "wide"] {
+            XCTAssertEqual(TabBarRoom(points: nothing).height, 0, "expected 0 for \(nothing.debugDescription)")
+        }
     }
 
     #if os(macOS)
@@ -1050,6 +1153,493 @@ final class TabsTests: XCTestCase {
         for _ in 0..<4 { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         let bindingARevisited = try XCTUnwrap(activeBinding, "expected non-nil binding when switching back to keyA")
         XCTAssertEqual(bindingARevisited.wrappedValue, updatedA, "switching back to keyA must read updatedA")
+    }
+
+    @MainActor
+    func testDeepLinkRoutesIntoFallbackFirstTabWhenLocalTabValueIsEmptyOrRemoved() throws {
+        func screenJSON(local: String?, tabs: [(title: String, value: String)]) -> String {
+            var screenProps: [String: String] = [:]
+            if let local { screenProps["local"] = local }
+            let tabNodes = tabs.map { tab in
+                Self.jsonNode("tab", text: tab.title, props: ["value": tab.value, "image": "inbox"], [
+                    Self.jsonNode("navigation", props: ["title": tab.title], [Self.jsonNode("text", text: "\(tab.title) body")]),
+                ])
+            }
+            return Self.jsonNode("screen", props: screenProps, [
+                Self.jsonNode("tabs", props: ["name": "tab"], tabNodes),
+            ])
+        }
+
+        // Case 1: local tab value is empty (undeclared) — deep link must land in the fallback first tab, not the second.
+        let emptyEngine = TabsEngine()
+        emptyEngine.serve("home", json: screenJSON(local: nil, tabs: [
+            ("Inbox", "inbox"),
+            ("Sent", "sent"),
+        ]))
+        let emptyHost = makeHost(engine: emptyEngine)
+        emptyHost.start()
+        emptyHost.settle()
+        XCTAssertEqual("", emptyHost.local("tab", on: emptyHost.root))
+
+        let (emptyWindow, _) = hostWindow(AppView(host: emptyHost))
+        defer { emptyWindow.orderOut(nil) }
+        pump(emptyHost)
+
+        let linkedFromEmpty = Route("thread", ["id": "201"])
+        emptyEngine.calls = []
+        emptyHost.go(to: linkedFromEmpty)
+        pump(emptyHost)
+
+        XCTAssertEqual([], emptyHost.path, "fallback first tab must absorb host.path when local value is empty")
+        XCTAssertNotNil(emptyHost.screens[linkedFromEmpty], "deep-linked route must be tracked on fallback first tab")
+        XCTAssertEqual(emptyEngine.calls.filter { $0.hasPrefix("action thread id=201 open") }, ["action thread id=201 open from=link"])
+
+        // Removing the non-shown second tab must keep the deep-linked route alive (proving it landed in Inbox, not Sent).
+        emptyEngine.serve("home", json: screenJSON(local: nil, tabs: [
+            ("Inbox", "inbox"),
+        ]))
+        emptyHost.perform("reload", on: emptyHost.root)
+        pump(emptyHost, rounds: 6)
+        XCTAssertNotNil(emptyHost.screens[linkedFromEmpty], "route must live in the fallback first tab, not the non-shown second tab")
+
+        // Case 2: local tab value names a removed/unknown tab — deep link must land in the fallback first tab.
+        let staleEngine = TabsEngine()
+        staleEngine.serve("home", json: screenJSON(local: "tab archive", tabs: [
+            ("Inbox", "inbox"),
+            ("Drafts", "drafts"),
+        ]))
+        let staleHost = makeHost(engine: staleEngine)
+        staleHost.start()
+        staleHost.settle()
+        XCTAssertEqual("archive", staleHost.local("tab", on: staleHost.root))
+
+        let (staleWindow, _) = hostWindow(AppView(host: staleHost))
+        defer { staleWindow.orderOut(nil) }
+        pump(staleHost)
+
+        let linkedFromStale = Route("thread", ["id": "202"])
+        staleEngine.calls = []
+        staleHost.go(to: linkedFromStale)
+        pump(staleHost)
+
+        XCTAssertEqual([], staleHost.path, "fallback first tab must absorb host.path when local value names a removed tab")
+        XCTAssertNotNil(staleHost.screens[linkedFromStale], "deep-linked route must be tracked on fallback first tab")
+        XCTAssertEqual(staleEngine.calls.filter { $0.hasPrefix("action thread id=202 open") }, ["action thread id=202 open from=link"])
+
+        // Removing the non-shown second tab preserves the route; removing the first tab evicts it.
+        staleEngine.serve("home", json: screenJSON(local: "tab archive", tabs: [
+            ("Inbox", "inbox"),
+        ]))
+        staleHost.perform("reload", on: staleHost.root)
+        pump(staleHost, rounds: 6)
+        XCTAssertNotNil(staleHost.screens[linkedFromStale], "removing non-shown tab must not evict fallback tab route")
+
+        staleEngine.serve("home", json: screenJSON(local: "tab archive", tabs: [
+            ("Drafts", "drafts"),
+        ]))
+        staleHost.perform("reload", on: staleHost.root)
+        pump(staleHost, rounds: 6)
+        XCTAssertNil(staleHost.screens[linkedFromStale], "removing fallback first tab must evict its deep-linked route")
+
+        // Case 3: removing the currently selected tab at runtime falls back to the first surviving tab for deep links.
+        let runtimeEngine = TabsEngine()
+        runtimeEngine.serve("home", json: screenJSON(local: "tab sent", tabs: [
+            ("Inbox", "inbox"),
+            ("Sent", "sent"),
+            ("Drafts", "drafts"),
+        ]))
+        let runtimeHost = makeHost(engine: runtimeEngine)
+        runtimeHost.start()
+        runtimeHost.settle()
+
+        let (runtimeWindow, _) = hostWindow(AppView(host: runtimeHost))
+        defer { runtimeWindow.orderOut(nil) }
+        pump(runtimeHost)
+
+        runtimeEngine.serve("home", json: screenJSON(local: "tab sent", tabs: [
+            ("Inbox", "inbox"),
+            ("Drafts", "drafts"),
+        ]))
+        runtimeHost.perform("reload", on: runtimeHost.root)
+        pump(runtimeHost, rounds: 6)
+
+        let linkedAfterRemoval = Route("thread", ["id": "203"])
+        runtimeEngine.calls = []
+        runtimeHost.go(to: linkedAfterRemoval)
+        pump(runtimeHost)
+
+        XCTAssertEqual([], runtimeHost.path, "removing the active tab must route subsequent deep links to the fallback first tab")
+        XCTAssertNotNil(runtimeHost.screens[linkedAfterRemoval])
+        XCTAssertEqual(runtimeEngine.calls.filter { $0.hasPrefix("action thread id=203 open") }, ["action thread id=203 open from=link"])
+
+        // Confirm ownership belongs to the fallback Inbox tab rather than a lingering removed Sent tab.
+        runtimeEngine.serve("home", json: screenJSON(local: "tab sent", tabs: [
+            ("Inbox", "inbox"),
+        ]))
+        runtimeHost.perform("reload", on: runtimeHost.root)
+        pump(runtimeHost, rounds: 6)
+        XCTAssertNotNil(runtimeHost.screens[linkedAfterRemoval], "removing non-shown Drafts tab must not evict fallback Inbox route")
+
+        runtimeEngine.serve("home", json: screenJSON(local: "tab sent", tabs: [
+            ("Drafts", "drafts"),
+        ]))
+        runtimeHost.perform("reload", on: runtimeHost.root)
+        pump(runtimeHost, rounds: 6)
+        XCTAssertNil(runtimeHost.screens[linkedAfterRemoval], "removing fallback Inbox tab must evict its deep-linked route")
+    }
+
+    @MainActor
+    func testDeepLinkWithDuplicateTabValuesRoutesOnlyToFirstMatchingTab() throws {
+        // Sub-case A: mount both duplicate-value TabStacks simultaneously in
+        // separate windows driven by RootTabs.slots(in:selecting:), mounting
+        // second-dup first with an existing route. If both tabs were marked
+        // shown, the live second-dup stack would steal host.path.
+        do {
+            let engine = TabsEngine()
+            engine.serve("home", json: Self.jsonNode("screen", [Self.jsonNode("text", text: "Root")]))
+            let host = makeHost(engine: engine)
+            host.start()
+            host.settle()
+
+            let firstTab = makeNode("tab", id: "first-dup", text: "First", props: ["value": "dup", "image": "inbox"], children: [
+                makeNode("navigation", props: ["title": "First"], children: [makeNode("text", text: "First body")]),
+            ])
+            let secondTab = makeNode("tab", id: "second-dup", text: "Second", props: ["value": "dup", "image": "paperplane"], children: [
+                makeNode("navigation", props: ["title": "Second"], children: [makeNode("text", text: "Second body")]),
+            ])
+            let items = RootTabs.keyed([firstTab, secondTab])
+            let slots = RootTabs.slots(in: items, selecting: "dup")
+            let firstSlot = try XCTUnwrap(slots.first { $0.keyed.key == "first-dup" })
+            let secondSlot = try XCTUnwrap(slots.first { $0.keyed.key == "second-dup" })
+
+            let existing = Route("thread", ["id": "301"])
+            let firstToken = TabTokens.Entry()
+            let secondToken = TabTokens.Entry()
+            secondToken.path = [existing]
+
+            let (secondWindow, _) = hostWindow(TabStack(tab: secondSlot.keyed.node, host: host, token: secondToken, shown: secondSlot.shown))
+            defer { secondWindow.orderOut(nil) }
+            let (firstWindow, _) = hostWindow(TabStack(tab: firstSlot.keyed.node, host: host, token: firstToken, shown: firstSlot.shown))
+            defer { firstWindow.orderOut(nil) }
+            pump(host)
+
+            let linked = Route("thread", ["id": "303"])
+            engine.calls = []
+            host.go(to: linked)
+            pump(host)
+
+            XCTAssertEqual(host.path, [])
+            XCTAssertEqual(firstToken.path, [linked], "first matching duplicate-value tab must claim the deep link")
+            XCTAssertEqual(secondToken.path, [existing], "simultaneously mounted second duplicate-value tab must not claim the deep link")
+            XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action thread id=303 open") }, ["action thread id=303 open from=link"])
+        }
+
+        func dupTabsJSON(includeFirst: Bool, includeSecond: Bool) -> String {
+            var tabs: [String] = []
+            if includeFirst {
+                tabs.append(Self.jsonNode("tab", id: "first-dup", text: "First", props: ["value": "dup", "image": "inbox"], [
+                    Self.jsonNode("navigation", props: ["title": "First"], [Self.jsonNode("text", text: "First body")]),
+                ]))
+            }
+            if includeSecond {
+                tabs.append(Self.jsonNode("tab", id: "second-dup", text: "Second", props: ["value": "dup", "image": "paperplane"], [
+                    Self.jsonNode("navigation", props: ["title": "Second"], [Self.jsonNode("text", text: "Second body")]),
+                ]))
+            }
+            return Self.jsonNode("screen", props: ["local": "tab dup"], [
+                Self.jsonNode("tabs", props: ["name": "tab"], tabs),
+            ])
+        }
+
+        // Sub-case B: starting with both duplicate-value tabs in RootTabs, removing
+        // the second tab keeps the deep-linked route owned by the first tab alive.
+        do {
+            let engine = TabsEngine()
+            engine.serve("home", json: dupTabsJSON(includeFirst: true, includeSecond: true))
+            let host = makeHost(engine: engine)
+            host.start()
+            host.settle()
+
+            let (window, _) = hostWindow(AppView(host: host))
+            defer { window.orderOut(nil) }
+            pump(host)
+
+            let linked = Route("thread", ["id": "304"])
+            engine.calls = []
+            host.go(to: linked)
+            pump(host)
+
+            XCTAssertEqual([], host.path)
+            XCTAssertNotNil(host.screens[linked])
+
+            engine.serve("home", json: dupTabsJSON(includeFirst: true, includeSecond: false))
+            host.perform("reload", on: host.root)
+            pump(host, rounds: 6)
+            XCTAssertNotNil(host.screens[linked], "deep link must belong to the first matching tab")
+        }
+    }
+
+    @MainActor
+    private final class ShownToggle: ObservableObject {
+        @Published var isShown = false
+    }
+
+    private struct ToggleableTabStackHost: View {
+        let tab: Node
+        let host: AppHost
+        let token: TabTokens.Entry
+        @ObservedObject var toggle: ShownToggle
+
+        var body: some View {
+            TabStack(tab: tab, host: host, token: token, shown: toggle.isShown)
+        }
+    }
+
+    @MainActor
+    func testTabStackAbsorbsPendingHostPathWhenShownBecomesTrue() throws {
+        let engine = TabsEngine()
+        engine.serve("home", json: Self.jsonNode("screen", [Self.jsonNode("text", text: "Root")]))
+        let host = makeHost(engine: engine)
+        host.start()
+        host.settle()
+
+        let tab = makeNode("tab", text: "Inbox", props: ["value": "inbox"], children: [
+            makeNode("navigation", props: ["title": "Inbox"], children: [makeNode("text", text: "Inbox body")]),
+        ])
+        let token = TabTokens.Entry()
+        let toggle = ShownToggle()
+
+        let linked = Route("thread", ["id": "404"])
+        host.go(to: linked)
+        XCTAssertEqual(host.path, [linked])
+
+        let (window, _) = hostWindow(ToggleableTabStackHost(tab: tab, host: host, token: token, toggle: toggle))
+        defer { window.orderOut(nil) }
+        pump(host)
+
+        XCTAssertEqual(host.path, [linked], "unshown TabStack must leave pending host.path unconsumed")
+        XCTAssertTrue(token.path.isEmpty)
+
+        engine.calls = []
+        toggle.isShown = true
+        pump(host, rounds: 6)
+
+        XCTAssertEqual(host.path, [], "becoming shown must absorb pending host.path")
+        XCTAssertEqual(token.path, [linked])
+        XCTAssertNotNil(host.screens[linked])
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action thread id=404 open") }, [], "absorbing pending host.path on shown transition must not re-fire open")
+    }
+
+    private struct ShownTabBarProbe: View {
+        @Environment(\.shownTab) private var shownTab
+        let onAppear: (String) -> Void
+        let onChange: (String) -> Void
+        let onDisappear: () -> Void
+
+        var body: some View {
+            Color.clear
+                .frame(width: 10, height: 10)
+                .onAppear { onAppear(shownTab) }
+                .onChange(of: shownTab) { _, now in onChange(now) }
+                .onDisappear { onDisappear() }
+        }
+    }
+
+    private struct OwnTabBarRoomProbe: View {
+        @Environment(\.ownTabBar) private var ownTabBar
+        let capture: (TabBarRoom?) -> Void
+
+        var body: some View {
+            Color.clear
+                .frame(width: 10, height: 10)
+                .onAppear { capture(ownTabBar) }
+                .onChange(of: ownTabBar) { _, now in capture(now) }
+        }
+    }
+
+    @MainActor
+    private func pumpUntil(_ host: AppHost, maxRounds: Int = 40, condition: () -> Bool) {
+        for _ in 0..<maxRounds {
+            if condition() { return }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            host.settle()
+        }
+    }
+
+    @MainActor
+    func testOwnTabBarPropagatesEnvironmentAndHidesWhileActiveTabHasPushedRoute() throws {
+        func screenJSON(local: String?, includeBar: Bool) -> String {
+            var screenProps: [String: String] = [:]
+            if let local { screenProps["local"] = local }
+            var children: [String] = []
+            if includeBar {
+                children.append(Self.jsonNode("tab-bar", props: ["room": "64"], [
+                    Self.jsonNode("swift", text: "ShownTabBarProbe"),
+                ]))
+            }
+            children += [
+                Self.jsonNode("tab", text: "Inbox", props: ["value": "inbox", "image": "inbox"], [
+                    Self.jsonNode("navigation", props: ["title": "Inbox"], [
+                        Self.jsonNode("swift", text: "InboxRoomProbe"),
+                        Self.jsonNode("swift", text: "InboxOpensProbe"),
+                    ]),
+                ]),
+                Self.jsonNode("tab", text: "Sent", props: ["value": "sent", "image": "paperplane"], [
+                    Self.jsonNode("navigation", props: ["title": "Sent"], [
+                        Self.jsonNode("swift", text: "SentOpensProbe"),
+                    ]),
+                ]),
+            ]
+            return Self.jsonNode("screen", props: screenProps, [
+                Self.jsonNode("tabs", props: ["name": "tab"], children),
+            ])
+        }
+
+        let engine = TabsEngine()
+        engine.serve("home", json: screenJSON(local: nil, includeBar: true))
+
+        var visibleCount = 0
+        var observedShownTabs: [String] = []
+        var observedRoom: TabBarRoom?
+        var inboxOpens: Opens?
+        var sentOpens: Opens?
+
+        var views = Screens()
+        views.register("ShownTabBarProbe") { _, _ in
+            ShownTabBarProbe(
+                onAppear: { tab in
+                    visibleCount += 1
+                    observedShownTabs.append(tab)
+                },
+                onChange: { tab in
+                    observedShownTabs.append(tab)
+                },
+                onDisappear: {
+                    visibleCount -= 1
+                }
+            )
+        }
+        views.register("InboxRoomProbe") { _, _ in
+            OwnTabBarRoomProbe { observedRoom = $0 }
+        }
+        views.register("InboxOpensProbe") { _, _ in OpensProbe { inboxOpens = $0 } }
+        views.register("SentOpensProbe") { _, _ in OpensProbe { sentOpens = $0 } }
+
+        let host = makeHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+
+        let (window, _) = hostWindow(AppView(host: host))
+        defer { window.orderOut(nil) }
+        pumpUntil(host) { visibleCount > 0 && inboxOpens != nil && observedRoom != nil }
+
+        // Empty local falls back to first tab ("inbox"); custom tab bar is visible and room is propagated.
+        XCTAssertEqual(visibleCount, 1, "custom tab_bar should be visible when active tab path is empty")
+        XCTAssertEqual(observedShownTabs.last, "inbox")
+        XCTAssertEqual(observedRoom, TabBarRoom(points: "64"))
+
+        // Switching to "sent" updates shownTab environment while keeping custom tab_bar visible.
+        host.write("sent", to: "tab", on: host.root, moving: false)
+        pumpUntil(host) { observedShownTabs.last == "sent" && sentOpens != nil }
+        XCTAssertEqual(visibleCount, 1)
+        XCTAssertEqual(observedShownTabs.last, "sent")
+
+        // Pushing a route onto "sent" makes token.path non-empty and hides OwnTabBar.
+        let thread1 = Route("thread", ["id": "401"])
+        try XCTUnwrap(sentOpens?.push)(thread1)
+        pumpUntil(host) { visibleCount == 0 }
+        XCTAssertEqual(visibleCount, 0, "pushing a route onto the active tab must hide custom tab_bar")
+        XCTAssertNotNil(host.screens[thread1])
+
+        // Switching back to "inbox" (empty path) shows OwnTabBar again with shownTab == "inbox".
+        host.write("inbox", to: "tab", on: host.root, moving: false)
+        pumpUntil(host) { visibleCount == 1 && observedShownTabs.last == "inbox" }
+        XCTAssertEqual(visibleCount, 1, "switching to a tab at its root page must show custom tab_bar")
+        XCTAssertEqual(observedShownTabs.last, "inbox")
+
+        // Switching back to "sent" (still has pushed route) hides OwnTabBar again.
+        host.write("sent", to: "tab", on: host.root, moving: false)
+        pumpUntil(host) { visibleCount == 0 }
+        XCTAssertEqual(visibleCount, 0, "returning to a tab with a pushed route must keep custom tab_bar hidden")
+
+        // Removing tab-bar clears ownTabBar environment back to nil.
+        host.write("inbox", to: "tab", on: host.root, moving: false)
+        engine.serve("home", json: screenJSON(local: "tab inbox", includeBar: false))
+        host.perform("reload", on: host.root)
+        pumpUntil(host) { observedRoom == nil }
+        XCTAssertNil(observedRoom)
+    }
+
+    @MainActor
+    func testEmptyTabsScreenRendersSafelyWithoutDroppingHostPath() {
+        let engine = TabsEngine()
+        engine.serve("home", json: Self.jsonNode("screen", [
+            Self.jsonNode("tabs", props: ["name": "tab"], [
+                Self.jsonNode("tab-bar", props: ["room": "64"], [
+                    Self.jsonNode("swift", text: "EmptyTabsBarProbe"),
+                ]),
+            ]),
+        ]))
+
+        var barAppeared = false
+        var views = Screens()
+        views.register("EmptyTabsBarProbe") { _, _ -> AnyView in
+            barAppeared = true
+            return AnyView(Text("Bar"))
+        }
+
+        let host = makeHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+
+        let linked = Route("thread", ["id": "501"])
+        host.go(to: linked)
+
+        let (window, _) = hostWindow(AppView(host: host))
+        defer { window.orderOut(nil) }
+        pump(host)
+
+        XCTAssertFalse(barAppeared, "custom tab_bar must not render when there are no tabs")
+        XCTAssertEqual(host.path, [linked], "with no tabs present, host.path must remain unconsumed")
+    }
+
+    @MainActor
+    func testRootTabsWithExplicitIDDiffersFromValueAlignsTabViewSelection() {
+        let engine = TabsEngine()
+        engine.serve("home", json: Self.jsonNode("screen", props: ["local": "tab sent"], [
+            Self.jsonNode("tabs", props: ["name": "tab"], [
+                Self.jsonNode("tab", id: "tab-inbox", text: "Inbox", props: ["value": "inbox", "image": "tray"], [
+                    Self.jsonNode("swift", text: "ExplicitInboxProbe"),
+                ]),
+                Self.jsonNode("tab", id: "tab-sent", text: "Sent", props: ["value": "sent", "image": "paperplane"], [
+                    Self.jsonNode("swift", text: "ExplicitSentProbe"),
+                ]),
+            ]),
+        ]))
+
+        var rendered: [String] = []
+        var views = Screens()
+        views.register("ExplicitInboxProbe") { _, _ -> AnyView in
+            AnyView(Text("inbox").onAppear { rendered.append("inbox") })
+        }
+        views.register("ExplicitSentProbe") { _, _ -> AnyView in
+            AnyView(Text("sent").onAppear { rendered.append("sent") })
+        }
+
+        let host = makeHost(engine: engine, views: views)
+        host.start()
+        host.settle()
+
+        let (window, _) = hostWindow(AppView(host: host))
+        defer { window.orderOut(nil) }
+        pumpUntil(host) { rendered.contains("sent") }
+
+        XCTAssertTrue(rendered.contains("sent"), "TabView must display the tab whose id differs from its value when selected")
+
+        host.write("inbox", to: "tab", on: host.root, moving: false)
+        pumpUntil(host) { rendered.contains("inbox") }
+
+        XCTAssertTrue(rendered.contains("inbox"), "switching local value must display the matching explicit-id tab")
     }
     #endif
 }

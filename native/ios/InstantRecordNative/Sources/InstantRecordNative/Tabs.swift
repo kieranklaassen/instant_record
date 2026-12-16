@@ -14,9 +14,11 @@ struct RootTabs: View {
         let items = Self.keyed(tabs.children(of: "tab"))
         let keys = items.map(\.key)
         let chrome = TabChrome.extract(from: tabs)
-        let selection = Binding(get: { host.local(name, on: route) }, set: { host.write($0, to: name, on: route, moving: false) })
-        let shown = items.first { $0.node.prop("value") == host.local(name, on: route) } ?? items.first
-        tabView(items: items, name: name, route: route, selection: selection)
+        let current = host.local(name, on: route)
+        let shown = Self.shown(in: items, selecting: current)
+        let slots = Self.slots(in: items, selecting: current)
+        let selection = Self.selection(for: items, name: name, on: route, host: host)
+        tabView(slots: slots, selection: selection)
         .environment(\.ownTabBar, chrome.bar.map { TabBarRoom(points: $0.prop("room")) })
         .modifier(SidebarAdaptableTabs(chrome: chrome, route: route, host: host))
         .modifier(TabBottomAccessoryModifier(node: chrome.bottomAccessory, route: route, host: host))
@@ -32,28 +34,61 @@ struct RootTabs: View {
         .onDisappear { tokens.clear(from: host) }
     }
 
+    struct TabSlot: Identifiable {
+        let keyed: Node.Keyed
+        let shown: Bool
+        var id: String { keyed.key }
+    }
+
     @ViewBuilder
-    private func tabView(items: [Node.Keyed], name: String, route: Route, selection: Binding<String>) -> some View {
+    private func tabView(slots: [TabSlot], selection: Binding<String>) -> some View {
         if #available(iOS 18, macOS 15, *) {
             TabView(selection: selection) {
-                ForEach(items) { keyed in
-                    Tab(value: keyed.node.prop("value")) {
-                        TabStack(tab: keyed.node, host: host, token: tokens.entry(for: keyed.key), shown: host.local(name, on: route) == keyed.node.prop("value"))
+                ForEach(slots) { slot in
+                    Tab(value: slot.keyed.key) {
+                        TabStack(tab: slot.keyed.node, host: host, token: tokens.entry(for: slot.keyed.key), shown: slot.shown)
                     } label: {
-                        Label(keyed.node.text, systemImage: Icons.symbol(keyed.node.prop("image")))
+                        Label(slot.keyed.node.text, systemImage: Icons.symbol(slot.keyed.node.prop("image")))
                     }
-                    .customizationID(keyed.key)
+                    .customizationID(slot.keyed.key)
                 }
             }
         } else {
             TabView(selection: selection) {
-                ForEach(items) { keyed in
-                    TabStack(tab: keyed.node, host: host, token: tokens.entry(for: keyed.key), shown: host.local(name, on: route) == keyed.node.prop("value"))
-                        .tabItem { Label(keyed.node.text, systemImage: Icons.symbol(keyed.node.prop("image"))) }
-                        .tag(keyed.node.prop("value"))
+                ForEach(slots) { slot in
+                    TabStack(tab: slot.keyed.node, host: host, token: tokens.entry(for: slot.keyed.key), shown: slot.shown)
+                        .tabItem { Label(slot.keyed.node.text, systemImage: Icons.symbol(slot.keyed.node.prop("image"))) }
+                        .tag(slot.keyed.key)
                 }
             }
         }
+    }
+
+    /// The tab on show: the first matching `value`, falling back to the first
+    /// tab when the stored selection is empty or no longer present.
+    nonisolated static func shown(in items: [Node.Keyed], selecting value: String) -> Node.Keyed? {
+        guard !value.isEmpty else { return items.first }
+        return items.first { $0.node.prop("value") == value } ?? items.first
+    }
+
+    /// Resolves each tab's `shown` flag against the unique resolved shown tab key
+    /// so duplicate `value` props never mark more than the first matching tab shown.
+    nonisolated static func slots(in items: [Node.Keyed], selecting value: String) -> [TabSlot] {
+        let shownKey = Self.shown(in: items, selecting: value)?.key
+        return items.map { TabSlot(keyed: $0, shown: $0.key == shownKey) }
+    }
+
+    /// Binding between `TabView`'s unique tab keys and `host`'s local tab value,
+    /// translating chosen keys back to `prop("value")` and ignoring unknown keys.
+    @MainActor
+    static func selection(for items: [Node.Keyed], name: String, on route: Route, host: AppHost) -> Binding<String> {
+        Binding<String>(
+            get: { Self.shown(in: items, selecting: host.local(name, on: route))?.key ?? "" },
+            set: { key in
+                guard let chosen = items.first(where: { $0.key == key }) else { return }
+                host.write(chosen.node.prop("value"), to: name, on: route, moving: false)
+            }
+        )
     }
 
     /// Stable identities for each tab: `id` when set, else `value`, falling
@@ -93,7 +128,7 @@ struct RootTabs: View {
 /// Owned by `RootTabs` because switching tabs fires each tab's `onDisappear`
 /// while `TabView` stays mounted; teardown and dropped tabs clear `AppHost`.
 @MainActor
-private final class TabTokens {
+final class TabTokens {
     @MainActor
     final class Entry: ObservableObject {
         @Published var path: [Route] = []
@@ -158,7 +193,7 @@ private final class TabTokens {
 
 /// One tab: what it holds, with the screens its rows open pushed over it.
 /// They are on show, and kept up to date, while the tab is not.
-private struct TabStack: View {
+struct TabStack: View {
     let tab: Node
     @ObservedObject var host: AppHost
     @ObservedObject var token: TabTokens.Entry
@@ -192,253 +227,15 @@ private struct TabStack: View {
             canReplace: { !token.path.isEmpty }
         ))
         .onChange(of: token.path) { _, now in token.record(now, on: host) }
-        .onChange(of: host.path, initial: true) { _, now in
-            guard shown, !now.isEmpty else { return }
-            token.path = now
-            token.record(now, on: host, opening: false)
-            host.path = []
-        }
-    }
-}
-
-/// What a `tab_bar` draws, over the tabs and at their foot. It is there while the tab on show is
-/// at its first page: a page that was opened from it has the way back.
-private struct OwnTabBar: View {
-    let bar: Node
-    let route: Route
-    let host: AppHost
-    @ObservedObject var token: TabTokens.Entry
-    @Environment(\.accessibilityReduceMotion) private var still
-
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            if token.path.isEmpty {
-                ForEach(bar.keyed) { NodeView(node: $0.node, route: route, host: host) }
-                    .transition(.opacity)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        .ignoresSafeArea(.keyboard)
-        .animation(still ? nil : .easeInOut(duration: 0.22), value: token.path.isEmpty)
-    }
-}
-
-/// How much of the foot of a tab's first page a `tab_bar` asks to be kept free.
-struct TabBarRoom: Equatable, Sendable {
-    let height: CGFloat
-
-    init(points: String) {
-        let points = Double(points) ?? 0
-        height = points.isFinite ? max(points, 0) : 0
-    }
-}
-
-private struct OwnTabBarKey: EnvironmentKey { static let defaultValue: TabBarRoom? = nil }
-private struct ShownTabKey: EnvironmentKey { static let defaultValue = "" }
-
-extension EnvironmentValues {
-    /// Set where the app draws its own bar, and the system's is gone.
-    var ownTabBar: TabBarRoom? {
-        get { self[OwnTabBarKey.self] }
-        set { self[OwnTabBarKey.self] = newValue }
-    }
-}
-
-public extension EnvironmentValues {
-    /// In a view that a `tab_bar` holds: the value of the tab on show.
-    var shownTab: String {
-        get { self[ShownTabKey.self] }
-        set { self[ShownTabKey.self] = newValue }
-    }
-}
-
-private struct RoomForTabBar: ViewModifier {
-    let room: TabBarRoom?
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if let room { content.safeAreaPadding(.bottom, room.height) } else { content }
-    }
-}
-
-private struct SystemTabBar: ViewModifier {
-    let hidden: Bool
-
-    @ViewBuilder func body(content: Content) -> some View {
-        #if os(iOS)
-        if hidden { content.toolbar(.hidden, for: .tabBar) } else { content }
-        #else
-        content
-        #endif
-    }
-}
-
-/// On iOS 26 the bar folds into its selected tab while the page scrolls down.
-private struct MinimizedBar: ViewModifier {
-    func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 26.0, *) {
-            content.tabBarMinimizeBehavior(.onScrollDown)
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
-    }
-}
-
-/// Tabs that adapt into a sidebar where the platform has room for one, applied
-/// only when the `tab_view` declares sidebar chrome so ordinary `tab_view`
-/// screens keep the system's default tab bar layout.
-private struct SidebarAdaptableTabs: ViewModifier {
-    let chrome: TabChrome
-    let route: Route
-    let host: AppHost
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 18, macOS 15, *), chrome.hasSidebarChrome {
-            content
-                .tabViewStyle(.sidebarAdaptable)
-                .modifier(TabViewCustomizationModifier(storageKey: chrome.customizationStorageKey))
-                .modifier(TabSidebarHeaderModifier(node: chrome.sidebarHeader, route: route, host: host))
-                .modifier(TabSidebarFooterModifier(node: chrome.sidebarFooter, route: route, host: host))
-                .modifier(TabSidebarBottomBarModifier(node: chrome.sidebarBottomBar, route: route, host: host))
-                .modifier(TabContentToolbarModifier(items: chrome.contentToolbarItems, route: route, host: host))
-        } else {
-            content
-        }
-    }
-}
-
-/// Optional sidebar chrome, bottom accessory and bar slots attached to a `tab_view`.
-struct TabChrome: Equatable, Sendable {
-    let sidebarHeader: Node?
-    let sidebarFooter: Node?
-    let sidebarBottomBar: Node?
-    let bottomAccessory: Node?
-    let bar: Node?
-    let contentToolbarItems: [Node]
-    let customizationStorageKey: String?
-
-    nonisolated var hasSidebarChrome: Bool {
-        sidebarHeader != nil || sidebarFooter != nil || sidebarBottomBar != nil || !contentToolbarItems.isEmpty || customizationStorageKey != nil
+        .onChange(of: host.path, initial: true) { _, _ in absorbHostPath() }
+        .onChange(of: shown) { _, isShown in if isShown { absorbHostPath() } }
     }
 
-    nonisolated static func extract(from tabs: Node) -> TabChrome {
-        func slot(_ kind: String) -> Node? {
-            tabs.children(of: kind).last(where: { !$0.children.isEmpty })
-        }
-        return TabChrome(
-            sidebarHeader: slot("tab-sidebar-header"),
-            sidebarFooter: slot("tab-sidebar-footer"),
-            sidebarBottomBar: slot("tab-sidebar-bottom-bar"),
-            bottomAccessory: slot("tab-bottom-accessory"),
-            bar: slot("tab-bar"),
-            contentToolbarItems: tabs.children(of: "content-toolbar").flatMap(\.children),
-            customizationStorageKey: TabCustomizationSpec.storageKey(tabs.prop("customization"))
-        )
-    }
-}
-
-private struct TabSidebarHeaderModifier: ViewModifier {
-    let node: Node?
-    let route: Route
-    let host: AppHost
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 18, macOS 15, *) {
-            content.tabViewSidebarHeader {
-                if let node {
-                    NodeView(node: node, route: route, host: host)
-                }
-            }
-        } else {
-            content
-        }
-    }
-}
-
-private struct TabSidebarFooterModifier: ViewModifier {
-    let node: Node?
-    let route: Route
-    let host: AppHost
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 18, macOS 15, *) {
-            content.tabViewSidebarFooter {
-                if let node {
-                    NodeView(node: node, route: route, host: host)
-                }
-            }
-        } else {
-            content
-        }
-    }
-}
-
-private struct TabSidebarBottomBarModifier: ViewModifier {
-    let node: Node?
-    let route: Route
-    let host: AppHost
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 18, macOS 15, *) {
-            content.tabViewSidebarBottomBar {
-                if let node {
-                    NodeView(node: node, route: route, host: host)
-                }
-            }
-        } else {
-            content
-        }
-    }
-}
-
-private struct TabBottomAccessoryModifier: ViewModifier {
-    let node: Node?
-    let route: Route
-    let host: AppHost
-
-    @ViewBuilder func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 26.1, *) {
-            content.tabViewBottomAccessory(isEnabled: node != nil) {
-                if let node {
-                    NodeView(node: node, route: route, host: host)
-                }
-            }
-        } else if #available(iOS 26, *), let node {
-            content.tabViewBottomAccessory {
-                NodeView(node: node, route: route, host: host)
-            }
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
-    }
-}
-
-private struct TabContentToolbarModifier: ViewModifier {
-    let items: [Node]
-    let route: Route
-    let host: AppHost
-
-    @ViewBuilder func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 18.4, *) {
-            let keyed = Node.keyed(items)
-            content.contentToolbar(for: .tabViewSidebar) {
-                if !keyed.isEmpty {
-                    ForEach(keyed) { NodeView(node: $0.node, route: route, host: host) }
-                }
-            }
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
+    private func absorbHostPath() {
+        guard shown, !host.path.isEmpty else { return }
+        let routes = host.path
+        token.path = routes
+        token.record(routes, on: host, opening: false)
+        host.path = []
     }
 }
