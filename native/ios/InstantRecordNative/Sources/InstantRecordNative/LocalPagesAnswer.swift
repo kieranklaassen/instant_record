@@ -1,8 +1,18 @@
 import Foundation
 
 extension LocalPages {
-    private nonisolated func fetchPage(_ request: String, of database: String?) async -> HTTPText.Reply? { await app?.page(request, of: database) }
-    private nonisolated func takeForm(_ form: WriteForm, of database: String?) async -> String? { await app?.take(form, of: database) }
+    private func fetchPage(_ request: String, of database: String?) async -> HTTPText.Reply? {
+        guard let app else { return nil }
+        return await Self.fetchPage(from: app, request, of: database)
+    }
+
+    private nonisolated static func fetchPage(from app: AppHost, _ request: String, of database: String?) async -> HTTPText.Reply? {
+        await app.page(request, of: database)
+    }
+
+    private nonisolated static func takeForm(from app: AppHost, _ form: WriteForm, of database: String?) async -> String? {
+        await app.take(form, of: database)
+    }
 
     func answer(_ request: URLRequest, of database: String? = nil) async -> Answer {
         let epoch = cacheEpoch
@@ -44,8 +54,8 @@ extension LocalPages {
         let drawn = Self.matches(url, method: method, in: activeRoutes)
         // How a write stands is changed by a form of the gem's, and not by a
         // route of the app's. Then back to the page it stood on.
-        if !drawn, method == "POST", app != nil, let form = WriteForm(path: url.path, mount: mount, body: text) {
-            let problem = await takeForm(form, of: database)
+        if !drawn, method == "POST", let app, let form = WriteForm(path: url.path, mount: mount, body: text) {
+            let problem = await Self.takeForm(from: app, form, of: database)
             guard cacheEpoch == epoch else { return forgotten(url, head: head) }
             guard !Task.isCancelled else { return cancelled(url, head: head) }
             if let problem {
