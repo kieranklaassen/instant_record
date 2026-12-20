@@ -1587,6 +1587,119 @@ final class AppHostShellTests: XCTestCase {
         XCTAssertFalse(host.fetchingFirst)
         XCTAssertNil(host.status.message)
     }
+
+    @MainActor
+    func testStartRestartsStreamAfterUnavailableRecoveryAndStoreSwitchWhileInFront() async throws {
+        let supportDB = dbPath("support-stream-recovery")
+        let billingDB = dbPath("billing-stream-recovery")
+        let archiveDB = dbPath("archive-stream-recovery")
+        try writeFile(supportDB, text: "support-db")
+        try writeFile(billingDB, text: "billing-db")
+        try writeFile(archiveDB, text: "archive-db")
+
+        let engine = SpyEngine()
+        engine.shellFingerprint = fingerprint
+        engine.setState(for: supportDB, bootstrapped: false, cursor: 0, identity: "", rows: [])
+        engine.setState(for: billingDB, bootstrapped: true, cursor: 10, identity: "id-billing", rows: ["b-1"])
+        engine.setState(for: archiveDB, bootstrapped: true, cursor: 20, identity: "id-archive", rows: ["a-1"])
+        engine.onUse = { path, _ in
+            if path.contains(".shell.") {
+                engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1"])
+                return .ok
+            }
+            if path == supportDB {
+                return .fail("SQLITE_CORRUPT: cannot open target")
+            }
+            return .ok
+        }
+
+        let clock = ManualClock()
+        let fp = fingerprint
+        let shellData = sqliteBytes
+        let selectedStore = LockedBox<String>("support")
+        let host = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { _ in
+                switch selectedStore.value {
+                case "billing":
+                    return AppHost.Store(database: billingDB, endpoint: "http://example.test/maya-billing")
+                case "archive":
+                    return AppHost.Store(database: archiveDB, endpoint: "http://example.test/maya-archive")
+                default:
+                    return AppHost.Store(database: supportDB, endpoint: "http://example.test/maya-support")
+                }
+            },
+            follows: true,
+            exchange: { request in
+                request.contains("/shell?fingerprint=\(fp)")
+                    ? "200\n{\"cursor\":42,\"identity\":\"id-ada\",\"path\":\"/shell/file?token=signed\"}"
+                    : "200\n"
+            },
+            download: { _ in (200, shellData) },
+            clock: clock,
+            reachability: ManualReachability()
+        )
+
+        let streamPolled = DispatchSemaphore(value: 0)
+        let streamSleeping = DispatchSemaphore(value: 0)
+        let streamStopSignal = DispatchSemaphore(value: 0)
+        let observedEndpoints = LockedArray<String>()
+        host.stream = StreamClient(
+            transport: Transport(),
+            address: { [weak host] in
+                if let target = await host?.streamAddress() {
+                    observedEndpoints.append(target.store.endpoint)
+                }
+                streamPolled.signal()
+                return nil
+            },
+            feed: { _, _, _ in },
+            sleep: { _ in
+                try await withTaskCancellationHandler {
+                    streamSleeping.signal()
+                    try await Task.sleep(nanoseconds: 60_000_000_000)
+                } onCancel: {
+                    streamStopSignal.signal()
+                }
+            }
+        )
+
+        host.start()
+        host.front(true)
+        await drain(host)
+        XCTAssertEqual(streamPolled.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(streamSleeping.wait(timeout: .now() + 2), .success)
+
+        // Trigger .unavailable via shell promotion failure: stream stops.
+        clock.fire()
+        await drain(host)
+        XCTAssertEqual(streamStopSignal.wait(timeout: .now() + 2), .success)
+        XCTAssertFalse(host.status.error.isEmpty)
+
+        // Recover via start() while already in front: stream must restart automatically.
+        selectedStore.value = "billing"
+        host.start()
+        await drain(host)
+        XCTAssertEqual(streamPolled.wait(timeout: .now() + 2), .success, "start() recovery while in front must restart StreamClient")
+        XCTAssertEqual(streamSleeping.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(observedEndpoints.values.last, "http://example.test/maya-billing")
+        XCTAssertEqual(host.status.error, "")
+        XCTAssertEqual(host.status.syncError, "")
+
+        // Switch to another store via start() while already open and in front:
+        // prior stream must stop and reconnect for the new store.
+        selectedStore.value = "archive"
+        host.start()
+        await drain(host)
+        XCTAssertEqual(streamStopSignal.wait(timeout: .now() + 2), .success, "start() switching stores while in front must stop prior stream")
+        XCTAssertEqual(streamPolled.wait(timeout: .now() + 2), .success, "start() switching stores while in front must start stream for new store")
+        XCTAssertEqual(streamSleeping.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(observedEndpoints.values.last, "http://example.test/maya-archive")
+
+        host.front(false)
+        XCTAssertEqual(streamStopSignal.wait(timeout: .now() + 2), .success)
+    }
 }
 
 // MARK: - Test Doubles

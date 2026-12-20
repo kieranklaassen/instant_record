@@ -27,18 +27,17 @@ extension AppHost {
 
     /// A copy of the database lent to a release that is tried, and what to
     /// call when it has been.
-    func trial() async -> (lender: DatabaseLender, done: () -> Void)? {
-        // Of an app that was ended while it tried one.
-        let temporary = FileManager.default.temporaryDirectory
-        for old in (try? FileManager.default.contentsOfDirectory(at: temporary, includingPropertiesForKeys: [.creationDateKey])) ?? [] where old.lastPathComponent.hasPrefix("instant-record-trial-") {
-            let made = (try? old.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
-            if made < Date(timeIntervalSinceNow: -3600) { try? FileManager.default.removeItem(at: old) }
+    func trial(in temporary: URL = FileManager.default.temporaryDirectory) async -> (lender: DatabaseLender, done: () -> Void)? {
+        guard !Task.isCancelled else { return nil }
+        guard let folder = await Self.prepareTrialFolder(in: temporary) else { return nil }
+        guard !Task.isCancelled else {
+            await Self.removeTrialFolder(folder)
+            return nil
         }
-        let folder = temporary.appending(path: "instant-record-trial-\(UUID().uuidString)")
         let copy = folder.appending(path: "trial.sqlite3").path
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        guard await lender.copy(to: copy) else {
-            try? FileManager.default.removeItem(at: folder)
+        let copied = await lender.copy(to: copy)
+        guard copied, !Task.isCancelled else {
+            await Self.removeTrialFolder(folder)
             return nil
         }
         let over = OSAllocatedUnfairLock(initialState: false)
@@ -61,6 +60,63 @@ extension AppHost {
                 try? FileManager.default.removeItem(at: folder)
             }
         })
+    }
+
+    private static func prepareTrialFolder(in temporary: URL) async -> URL? {
+        let waiter = OneShotWaiter<URL?>()
+        let createdFolder = OSAllocatedUnfairLock<URL?>(initialState: nil)
+        let takeCreatedFolder: @Sendable () -> URL? = {
+            createdFolder.withLock { stored in
+                defer { stored = nil }
+                return stored
+            }
+        }
+        DispatchQueue.global(qos: .utility).async {
+            guard !waiter.isCancelled else { return }
+            let fileManager = FileManager.default
+            // Of an app that was ended while it tried one.
+            let cutoff = Date(timeIntervalSinceNow: -3600)
+            for old in (try? fileManager.contentsOfDirectory(at: temporary, includingPropertiesForKeys: [.creationDateKey])) ?? []
+                where old.lastPathComponent.hasPrefix("instant-record-trial-") {
+                if waiter.isCancelled { return }
+                let made = (try? old.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
+                if made < cutoff { try? fileManager.removeItem(at: old) }
+            }
+            guard !waiter.isCancelled else { return }
+            let folder = temporary.appending(path: "instant-record-trial-\(UUID().uuidString)")
+            do {
+                try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+            } catch {
+                waiter.resolve(nil)
+                return
+            }
+            let cancelledAfterCreate = createdFolder.withLock { stored -> Bool in
+                if waiter.isCancelled {
+                    return true
+                }
+                stored = folder
+                return false
+            }
+            if cancelledAfterCreate {
+                try? fileManager.removeItem(at: folder)
+                return
+            }
+            waiter.resolve(folder)
+            if waiter.isCancelled, let orphaned = takeCreatedFolder() {
+                try? fileManager.removeItem(at: orphaned)
+            }
+        }
+        let prepared = await waiter.wait(cancellingWith: nil)
+        return takeCreatedFolder() ?? prepared
+    }
+
+    private static func removeTrialFolder(_ folder: URL) async {
+        await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .utility).async {
+                try? FileManager.default.removeItem(at: folder)
+                done.resume()
+            }
+        }
     }
 
     /// One pass for a release's page, and how it went. The library syncs the

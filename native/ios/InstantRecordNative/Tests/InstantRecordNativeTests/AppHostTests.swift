@@ -6624,4 +6624,204 @@ final class AppHostTests: XCTestCase {
             XCTAssertNil(streamTarget, "control characters in identity must fail closed in streamAddress()")
         }
     }
+
+    @MainActor
+    func testStartBootFailureStopsActiveStreamAndSubsequentBootRestartsIt() async {
+        let localEngine = FakeEngine()
+        let localClock = ManualClock()
+        let host = AppHost(
+            engine: localEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: "/tmp/boot-failure-stream.sqlite3", endpoint: self.support) },
+            follows: true,
+            exchange: { _ in "200\n" },
+            clock: localClock,
+            reachability: ManualReachability()
+        )
+
+        let streamPolled = DispatchSemaphore(value: 0)
+        let streamSleeping = DispatchSemaphore(value: 0)
+        let streamStopSignal = DispatchSemaphore(value: 0)
+        host.stream = StreamClient(
+            transport: Transport(),
+            address: {
+                streamPolled.signal()
+                return nil
+            },
+            feed: { _, _, _ in },
+            sleep: { _ in
+                try await withTaskCancellationHandler {
+                    streamSleeping.signal()
+                    try await Task.sleep(nanoseconds: 60_000_000_000)
+                } onCancel: {
+                    streamStopSignal.signal()
+                }
+            }
+        )
+
+        host.start()
+        host.front(true)
+        await drain(host)
+        XCTAssertEqual(streamPolled.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(streamSleeping.wait(timeout: .now() + 2), .success)
+
+        // Boot failure after an open store must stop the active stream.
+        localEngine.boots = false
+        host.start()
+        await drain(host)
+        XCTAssertEqual(streamStopSignal.wait(timeout: .now() + 2), .success, "failed start() must stop active StreamClient")
+
+        // A later successful start() while still in front must restart the stream.
+        localEngine.boots = true
+        host.start()
+        await drain(host)
+        XCTAssertEqual(streamPolled.wait(timeout: .now() + 2), .success, "subsequent successful start() must restart stopped StreamClient")
+        XCTAssertEqual(streamSleeping.wait(timeout: .now() + 2), .success)
+
+        host.front(false)
+        XCTAssertEqual(streamStopSignal.wait(timeout: .now() + 2), .success)
+    }
+
+    @MainActor
+    func testTrialSweepsStaleDirectoriesHandlesCreationFailureAndCleansUpOnCancellation() async throws {
+        final class ControlledTrialPages: EnginePages, @unchecked Sendable {
+            private let lock = NSLock()
+            private var copiedPathsValue: [String] = []
+            private var onCopyValue: (@Sendable (String) -> Bool)?
+
+            var copiedPaths: [String] { lock.withLock { copiedPathsValue } }
+
+            func setOnCopy(_ handler: (@Sendable (String) -> Bool)?) {
+                lock.withLock { onCopyValue = handler }
+            }
+
+            func resetCopiedPaths() {
+                lock.withLock { copiedPathsValue.removeAll() }
+            }
+
+            func begin() -> (size: Int, count: Int, version: Int)? { nil }
+            func read(first: Int, count: Int) -> Data? { nil }
+            func commit(_ numbers: [UInt32], _ data: Data, count: Int) -> Bool { false }
+            func rollback() {}
+            func copy(to path: String) -> Bool {
+                let handler = lock.withLock { () -> (@Sendable (String) -> Bool)? in
+                    copiedPathsValue.append(path)
+                    return onCopyValue
+                }
+                if let handler {
+                    return handler(path)
+                }
+                return (try? Data("trial-copy".utf8).write(to: URL(fileURLWithPath: path))) != nil
+            }
+            func close() {}
+        }
+
+        let fileManager = FileManager.default
+        let sandbox = fileManager.temporaryDirectory
+            .appendingPathComponent("apphost-trial-hardening-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: sandbox) }
+
+        let dbURL = sandbox.appendingPathComponent("source.sqlite3")
+        try Data("sqlite".utf8).write(to: dbURL)
+
+        let pages = ControlledTrialPages()
+        let trialEngine = FakeEngine()
+        trialEngine.lends = pages
+        let host = AppHost(
+            engine: trialEngine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: dbURL.path, endpoint: self.support) },
+            follows: false,
+            syncs: false,
+            exchange: { _ in "200\n" },
+            clock: ManualClock(),
+            reachability: ManualReachability()
+        )
+        host.start()
+        await drain(host)
+
+        // 1. Stale trial folders (>1h) are swept while newer ones and unrelated folders are preserved.
+        let sweepDir = sandbox.appendingPathComponent("sweep", isDirectory: true)
+        try fileManager.createDirectory(at: sweepDir, withIntermediateDirectories: true)
+        let staleTrial = sweepDir.appendingPathComponent("instant-record-trial-stale", isDirectory: true)
+        let freshTrial = sweepDir.appendingPathComponent("instant-record-trial-fresh", isDirectory: true)
+        let unrelatedOld = sweepDir.appendingPathComponent("unrelated-folder", isDirectory: true)
+        try fileManager.createDirectory(at: staleTrial, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: freshTrial, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: unrelatedOld, withIntermediateDirectories: true)
+        let twoHoursAgo = Date(timeIntervalSinceNow: -7200)
+        try fileManager.setAttributes([.creationDate: twoHoursAgo], ofItemAtPath: staleTrial.path)
+        try fileManager.setAttributes([.creationDate: twoHoursAgo], ofItemAtPath: unrelatedOld.path)
+
+        let rawTrial = await host.trial(in: sweepDir)
+        let created = try XCTUnwrap(rawTrial)
+        let copiedPath = try XCTUnwrap(pages.copiedPaths.last)
+        let createdFolder = URL(fileURLWithPath: copiedPath).deletingLastPathComponent()
+        XCTAssertFalse(fileManager.fileExists(atPath: staleTrial.path), "trial folder older than 1 hour must be swept")
+        XCTAssertTrue(fileManager.fileExists(atPath: freshTrial.path), "recent trial folder must be preserved")
+        XCTAssertTrue(fileManager.fileExists(atPath: unrelatedOld.path), "unrelated folder must be preserved")
+        XCTAssertTrue(fileManager.fileExists(atPath: copiedPath), "new trial copy must exist")
+        created.done()
+        await drain(host)
+        XCTAssertFalse(fileManager.fileExists(atPath: createdFolder.path), "done() must remove the created trial folder")
+
+        // 2. Directory creation failure returns nil cleanly without invoking lender.copy.
+        pages.resetCopiedPaths()
+        let blockingFile = sandbox.appendingPathComponent("not-a-directory")
+        try Data("block".utf8).write(to: blockingFile)
+        let failedCreate = await host.trial(in: blockingFile)
+        XCTAssertNil(failedCreate, "trial(in:) must return nil when createDirectory fails")
+        XCTAssertTrue(pages.copiedPaths.isEmpty, "lender.copy must not run when createDirectory fails")
+
+        // 3. Cancellation before trial starts returns nil without creating any trial folder or copying.
+        pages.resetCopiedPaths()
+        let preCancelDir = sandbox.appendingPathComponent("pre-cancel", isDirectory: true)
+        try fileManager.createDirectory(at: preCancelDir, withIntermediateDirectories: true)
+        let startGate = AppHost.OneShotWaiter<Void>()
+        let preCancelledTask = Task<Bool, Never> { @MainActor in
+            await startGate.wait(cancellingWith: ())
+            return await host.trial(in: preCancelDir) != nil
+        }
+        preCancelledTask.cancel()
+        startGate.resolve(())
+        let preCancelledCreated = await preCancelledTask.value
+        XCTAssertFalse(preCancelledCreated, "cancelled task must not create a trial")
+        XCTAssertTrue(pages.copiedPaths.isEmpty, "cancelled task must not invoke lender.copy")
+        let preCancelEntries = try fileManager.contentsOfDirectory(atPath: preCancelDir.path)
+        XCTAssertEqual(preCancelEntries, [], "cancelled task must not leave trial folders behind")
+
+        // 4. Cancellation during lender.copy returns nil and cleans up the created trial folder.
+        pages.resetCopiedPaths()
+        let copyCancelDir = sandbox.appendingPathComponent("copy-cancel", isDirectory: true)
+        try fileManager.createDirectory(at: copyCancelDir, withIntermediateDirectories: true)
+        let copyEntered = AppHost.OneShotWaiter<Void>()
+        let releaseCopy = DispatchSemaphore(value: 0)
+        pages.setOnCopy { path in
+            copyEntered.resolve(())
+            _ = releaseCopy.wait(timeout: .now() + 5)
+            return (try? Data("trial-copy".utf8).write(to: URL(fileURLWithPath: path))) != nil
+        }
+        let inFlightTask = Task<Bool, Never> { @MainActor in
+            await host.trial(in: copyCancelDir) != nil
+        }
+        await copyEntered.wait(cancellingWith: ())
+        inFlightTask.cancel()
+        releaseCopy.signal()
+        let inFlightCreated = await inFlightTask.value
+        XCTAssertFalse(inFlightCreated, "trial(in:) cancelled during lender.copy must return nil")
+        let copyCancelEntries = try fileManager.contentsOfDirectory(atPath: copyCancelDir.path)
+        XCTAssertEqual(copyCancelEntries, [], "trial(in:) cancelled during lender.copy must clean up its folder before returning")
+
+        // 5. lender.copy failure returns nil and removes the created trial folder.
+        pages.resetCopiedPaths()
+        let copyFailDir = sandbox.appendingPathComponent("copy-fail", isDirectory: true)
+        try fileManager.createDirectory(at: copyFailDir, withIntermediateDirectories: true)
+        pages.setOnCopy { _ in false }
+        let failedCopy = await host.trial(in: copyFailDir)
+        XCTAssertNil(failedCopy, "trial(in:) must return nil when lender.copy returns false")
+        XCTAssertEqual(pages.copiedPaths.count, 1)
+        let copyFailEntries = try fileManager.contentsOfDirectory(atPath: copyFailDir.path)
+        XCTAssertEqual(copyFailEntries, [], "trial(in:) must clean up its folder when lender.copy fails")
+    }
 }
