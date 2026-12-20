@@ -23,7 +23,9 @@ extension AppHost {
             let position = self.position()
             guard let cursor = position["cursor"], position["bootstrap"] == "ready" else { return nil }
             guard self.isCurrentSync(store: store, epoch: epoch) else { return nil }
-            return ("\(store.endpoint)/events?after=\(cursor)\(Self.who(position))", store, epoch)
+            guard let encodedCursor = Self.queryValue(cursor),
+                  let who = Self.who(position) else { return nil }
+            return ("\(store.endpoint)/events?after=\(encodedCursor)\(who)", store, epoch)
         }
     }
 
@@ -76,13 +78,14 @@ extension AppHost {
                 return self.ended(Outcome(stale: true), pagingToken: pagingToken, syncEpoch: syncEpoch)
             }
             self.run(store, syncEpoch: syncEpoch) { outcome in
-                self.ended(outcome, pagingToken: pagingToken, syncEpoch: syncEpoch)
+                let effectiveEpoch = outcome.syncEpoch ?? syncEpoch
+                self.ended(outcome, pagingToken: pagingToken, syncEpoch: effectiveEpoch)
                 // A tap between the fetch and the hand-over changed what the
                 // app wanted to send, or the server reset the database, which
                 // then starts over. Either goes out with a pass of its own.
                 if !outcome.stale, outcome.outdated {
                     DispatchQueue.main.async {
-                        guard self.isCurrentSyncEpoch(syncEpoch) else { return }
+                        guard self.isCurrentSyncEpoch(effectiveEpoch) else { return }
                         self.schedule.request()
                     }
                 }
@@ -123,27 +126,37 @@ extension AppHost {
             return hydrateFromShell(store, fingerprint: fingerprint, syncEpoch: syncEpoch, then: then)
         }
         let position = position()
-        var wanted: [(address: String, request: String)] = []
+        var wanted: [(address: String, request: String, alias: String?)] = []
         if !push.isEmpty {
             let address = "\(store.endpoint)/mutations"
-            wanted.append((address, "POST \(address)\n\(push)"))
+            wanted.append((address, "POST \(address)\n\(push)", nil))
         }
         if needsBootstrap {
             let address = "\(store.endpoint)/bootstrap"
-            wanted.append((address, "GET \(address)\n"))
+            wanted.append((address, "GET \(address)\n", nil))
         } else {
-            let address = "\(store.endpoint)/events?after=\(position["cursor"] ?? "0")&window=0\(Self.who(position))"
-            wanted.append((address, "GET \(address)\n"))
+            let rawCursor = position["cursor"] ?? "0"
+            let rawAddress = "\(store.endpoint)/events?after=\(rawCursor)&window=0\(Self.rawWho(position))"
+            let rawRequest = "GET \(rawAddress)\n"
+            if let encodedCursor = Self.queryValue(rawCursor), let who = Self.who(position) {
+                let address = "\(store.endpoint)/events?after=\(encodedCursor)&window=0\(who)"
+                let request = "GET \(address)\n"
+                wanted.append((address, request, rawRequest == request ? nil : rawRequest))
+            } else {
+                // Reject control characters in cursor or identity so sync fails closed as offline.
+                wanted.append(("", rawRequest, nil))
+            }
         }
         let requests = wanted
         network.async {
             var replies: [String: String] = [:]
             var outcome = Outcome()
-            for (address, request) in requests {
+            for (address, request, alias) in requests {
                 let answer = HTTPHeader.isAddress(address)
                     ? (Self.withHeaders(request, store.headers).map(self.exchange) ?? Transport.offline)
                     : Transport.offline
                 replies[request] = answer
+                if let alias { replies[alias] = answer }
                 let reply = Reply(answer)
                 if reply.status == 0 {
                     outcome.offline = true
@@ -204,7 +217,7 @@ extension AppHost {
                 if let error = outcome.error { self.status.syncError = error } else if outcome.ok { self.status.syncError = "" }
                 // The server answers again, so a page that could not be had is asked
                 // for once its place is on show.
-                if outcome.ok, self.isCurrentPagingToken(pagingToken), self.paging.values.contains(.failed) {
+                if outcome.ok, outcome.error == nil, self.isCurrentPagingToken(pagingToken), self.paging.values.contains(.failed) {
                     self.paging = self.paging.filter { $0.value != .failed }
                 }
                 self.schedule.finished(ok: outcome.ok, pending: outcome.pending, nextRelease: outcome.nextRelease)
@@ -240,15 +253,35 @@ extension AppHost {
         Self.releaseDelay(from: position())
     }
 
+    private static let queryValueAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
+    static func queryValue(_ value: String) -> String? {
+        guard value.utf8.allSatisfy({ $0 >= 0x20 && $0 != 0x7F }) else { return nil }
+        return value.addingPercentEncoding(withAllowedCharacters: queryValueAllowed)
+    }
+
     // Whose events are asked for, when the app knows.
-    private static func who(_ position: [String: String]) -> String {
+    private static func who(_ position: [String: String]) -> String? {
+        let identity = position["identity"] ?? ""
+        guard !identity.isEmpty else { return "" }
+        guard let encoded = queryValue(identity) else { return nil }
+        return "&identity=" + encoded
+    }
+
+    private static func rawWho(_ position: [String: String]) -> String {
         let identity = position["identity"] ?? ""
         return identity.isEmpty ? "" : "&identity=" + identity
     }
 
-    private static func releaseDelay(from state: [String: String]) -> TimeInterval? {
-        guard let raw = state["next_release_ms"], let ms = Double(raw) else { return nil }
-        return max(0, ms / 1000.0)
+    static func releaseDelay(from state: [String: String]) -> TimeInterval? {
+        guard let raw = state["next_release_ms"],
+              let ms = Double(raw),
+              ms.isFinite else { return nil }
+        let seconds = ms / 1000.0
+        guard seconds.isFinite else { return nil }
+        return max(0, seconds)
     }
 
     // A screen that cannot be drawn keeps the last one that could, and the

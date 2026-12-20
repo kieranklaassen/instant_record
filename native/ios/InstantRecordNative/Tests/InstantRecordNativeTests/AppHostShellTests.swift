@@ -58,6 +58,17 @@ final class AppHostShellTests: XCTestCase {
         await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
     }
 
+    @MainActor
+    private func drain(_ host: AppHost) async {
+        for _ in 0..<3 {
+            await mainQueue()
+            host.thread.wait()
+            host.network.sync(flags: .barrier) {}
+        }
+        host.thread.wait()
+        await mainQueue()
+    }
+
     private func makeHost(
         engine: SpyEngine,
         clock: ManualClock,
@@ -396,6 +407,7 @@ final class AppHostShellTests: XCTestCase {
             "Could not restore local database after shell promotion failed: SQLITE_CANTOPEN: promoted shell failed"
         )
         XCTAssertEqual(host.status.syncError, host.status.error)
+        XCTAssertFalse(host.fetchingFirst)
     }
 
     func testDoubleFailureTransitionsToUnavailableRetainsStagedSuppressesNonGetPageSyncAndSurfacesExactMessage() async throws {
@@ -447,6 +459,7 @@ final class AppHostShellTests: XCTestCase {
         XCTAssertEqual(host.status.error, expected)
         XCTAssertEqual(host.status.syncError, expected)
         XCTAssertEqual(host.status.message, expected)
+        XCTAssertFalse(host.fetchingFirst)
         XCTAssertFalse(clock.waiting, "unavailable state must not spin a sync retry timer")
         XCTAssertFalse(fetched.values.contains { $0.contains("/bootstrap") })
 
@@ -627,6 +640,7 @@ final class AppHostShellTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: staged))
         XCTAssertEqual(host.status.error, expected)
         XCTAssertEqual(host.status.syncError, expected)
+        XCTAssertFalse(host.fetchingFirst)
         XCTAssertFalse(fetched.values.contains { $0.contains("/bootstrap") })
 
         host.replace(with: billing)
@@ -1293,6 +1307,285 @@ final class AppHostShellTests: XCTestCase {
             XCTAssertEqual(host.screens[mailbox]?.children.map(\.id), ["shell-ok"])
             XCTAssertEqual(shellLeftovers(), [])
         }
+    }
+
+    @MainActor
+    func testFirstLaunchUnavailableClearsFetchingFirstFencesPreUnavailableEpochAndFencesStreamStop() async throws {
+        // Case 1: First-launch shell failure enters .unavailable -> clears fetchingFirst,
+        // sets status.error and status.syncError, advances syncEpoch to fence stale callbacks,
+        // stops the stream, and resumes awaiting refresh() waiters.
+        do {
+            let target = dbPath("support-unavail-first")
+            try writeFile(target, text: "orig-db")
+
+            let engine = SpyEngine()
+            engine.shellFingerprint = fingerprint
+            engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: [])
+            engine.onUse = { path, _ in
+                if path.contains(".shell.") {
+                    engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1"])
+                    return .ok
+                }
+                if path == target {
+                    return .fail("SQLITE_CORRUPT: cannot open target")
+                }
+                return .ok
+            }
+
+            let clock = ManualClock()
+            let fp = fingerprint
+            let shellData = sqliteBytes
+            let store = AppHost.Store(database: target, endpoint: "http://example.test/maya-support")
+            let host = AppHost(
+                engine: engine,
+                root: mailbox,
+                store: { _ in store },
+                follows: true,
+                exchange: { request in
+                    request.contains("/shell?fingerprint=\(fp)")
+                        ? "200\n{\"cursor\":42,\"identity\":\"id-ada\",\"path\":\"/shell/file?token=signed\"}"
+                        : "200\n"
+                },
+                download: { _ in (200, shellData) },
+                clock: clock,
+                reachability: ManualReachability()
+            )
+
+            let streamStarted = DispatchSemaphore(value: 0)
+            let streamCancelled = DispatchSemaphore(value: 0)
+            host.stream = StreamClient(
+                transport: Transport(),
+                address: {
+                    streamStarted.signal()
+                    return nil
+                },
+                feed: { _, _, _ in },
+                sleep: { _ in
+                    try await withTaskCancellationHandler {
+                        try await Task.sleep(nanoseconds: 60_000_000_000)
+                    } onCancel: {
+                        streamCancelled.signal()
+                    }
+                }
+            )
+
+            host.start()
+            host.front(true)
+            await drain(host)
+            XCTAssertEqual(streamStarted.wait(timeout: .now() + 2), .success)
+            XCTAssertTrue(host.fetchingFirst)
+            let preEpoch = host.currentSyncEpoch()
+
+            let refreshDone = expectation(description: "refresh completes when entering unavailable")
+            let refreshTask = Task { @MainActor in
+                await host.refresh()
+                refreshDone.fulfill()
+            }
+            await mainQueue()
+            clock.fire()
+            await fulfillment(of: [refreshDone], timeout: 2)
+            _ = await refreshTask.value
+            await drain(host)
+
+            let expected = "Could not reopen local database after shell promotion failed: SQLITE_CORRUPT: cannot open target"
+            XCTAssertFalse(host.fetchingFirst, "entering unavailable on first launch must clear fetchingFirst")
+            XCTAssertEqual(host.status.error, expected)
+            XCTAssertEqual(host.status.syncError, expected)
+            XCTAssertEqual(host.status.message, expected)
+            XCTAssertFalse(clock.waiting, "unavailable state must not spin retry timer")
+            XCTAssertEqual(streamCancelled.wait(timeout: .now() + 2), .success, "entering unavailable must stop the active stream")
+            XCTAssertNotEqual(host.currentSyncEpoch(), preEpoch, "entering unavailable must advance syncEpoch to fence pre-unavailable callbacks")
+
+            // Stale callbacks carrying the superseded pre-unavailable epoch must be ignored.
+            engine.resetCalls()
+            host.report("stale pre-unavailable error", epoch: preEpoch)
+            await host.feed("id: 1\nevent: change\ndata: {}\n\n", from: store, epoch: preEpoch)
+            await drain(host)
+            XCTAssertEqual(host.status.error, expected, "stale pre-unavailable report() must not overwrite unavailable error")
+            XCTAssertEqual(engine.calls, [], "stale pre-unavailable feed() must not touch engine")
+        }
+
+        // Case 2: Rapid recovery before enterUnavailable's queued main block drains must not have
+        // its stream stopped, fetchingFirst cleared, or status overwritten by the stale unavailable block.
+        do {
+            let supportDB = dbPath("support-unavail-race")
+            let billingDB = dbPath("billing-unavail-race")
+            try writeFile(supportDB, text: "orig-db")
+            try writeFile(billingDB, text: "billing-db")
+
+            let engine = SpyEngine()
+            engine.shellFingerprint = fingerprint
+            engine.setState(for: supportDB, bootstrapped: false, cursor: 0, identity: "", rows: [])
+            engine.setState(for: billingDB, bootstrapped: false, cursor: 0, identity: "", rows: [])
+            engine.onUse = { path, _ in
+                if path.contains(".shell.") {
+                    engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-1"])
+                    return .ok
+                }
+                if path == supportDB {
+                    return .fail("SQLITE_CORRUPT: cannot open target")
+                }
+                return .ok
+            }
+
+            let clock = ManualClock()
+            let fp = fingerprint
+            let shellData = sqliteBytes
+            let useBilling = LockedFlag(false)
+            let host = AppHost(
+                engine: engine,
+                root: mailbox,
+                store: { _ in
+                    let path = useBilling.value ? billingDB : supportDB
+                    let suffix = useBilling.value ? "billing" : "support"
+                    return AppHost.Store(database: path, endpoint: "http://example.test/maya-\(suffix)")
+                },
+                follows: true,
+                exchange: { request in
+                    request.contains("/shell?fingerprint=\(fp)")
+                        ? "200\n{\"cursor\":42,\"identity\":\"id-ada\",\"path\":\"/shell/file?token=signed\"}"
+                        : "200\n"
+                },
+                download: { _ in (200, shellData) },
+                clock: clock,
+                reachability: ManualReachability()
+            )
+
+            let streamPolled = DispatchSemaphore(value: 0)
+            let streamSleeping = DispatchSemaphore(value: 0)
+            let streamCancelled = LockedBox<Int>(0)
+            let streamStopSignal = DispatchSemaphore(value: 0)
+            host.stream = StreamClient(
+                transport: Transport(),
+                address: {
+                    streamPolled.signal()
+                    return nil
+                },
+                feed: { _, _, _ in },
+                sleep: { _ in
+                    try await withTaskCancellationHandler {
+                        streamSleeping.signal()
+                        try await Task.sleep(nanoseconds: 60_000_000_000)
+                    } onCancel: {
+                        streamCancelled.withLock { $0 += 1 }
+                        streamStopSignal.signal()
+                    }
+                }
+            )
+
+            host.start()
+            host.front(true)
+            await drain(host)
+            XCTAssertEqual(streamPolled.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(streamSleeping.wait(timeout: .now() + 2), .success)
+
+            // Run hydrateFromShell directly on the engine thread while staying on the main actor so
+            // enterUnavailable's DispatchQueue.main.async block stays pending until after recovery.
+            let unavailableDone = DispatchSemaphore(value: 0)
+            let supportStore = AppHost.Store(database: supportDB, endpoint: "http://example.test/maya-support")
+            host.thread.run {
+                let epoch = host.currentSyncEpoch()
+                host.hydrateFromShell(supportStore, fingerprint: fp, syncEpoch: epoch) { _ in
+                    unavailableDone.signal()
+                }
+            }
+            XCTAssertEqual(unavailableDone.wait(timeout: .now() + 2), .success)
+
+            // Recover synchronously on main -> engine thread boots billingDB and advances storeEpoch/syncEpoch
+            // before enterUnavailable's queued main block has executed.
+            useBilling.value = true
+            host.start()
+            host.thread.wait()
+
+            // Start the recovered store's stream right now on main (before queued unavailable block drains),
+            // draining the pre-recovery stream task's cancellation before resetting the probe counter.
+            host.follow()
+            XCTAssertEqual(streamStopSignal.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(streamPolled.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(streamSleeping.wait(timeout: .now() + 2), .success)
+            streamCancelled.value = 0
+
+            // Observe published status and fetchingFirst across drain so any transient overwrite from the
+            // stale enterUnavailable main block is caught before start()'s main block runs behind it.
+            var observedErrors: [String] = []
+            var observedSyncErrors: [String] = []
+            var observedFetchingFirst: [Bool] = []
+            let statusSub = host.$status.dropFirst().sink {
+                observedErrors.append($0.error)
+                observedSyncErrors.append($0.syncError)
+            }
+            let fetchingSub = host.$fetchingFirst.dropFirst().sink {
+                observedFetchingFirst.append($0)
+            }
+            defer {
+                statusSub.cancel()
+                fetchingSub.cancel()
+            }
+
+            // Now drain main: the stale enterUnavailable main block runs, followed by start()'s main block.
+            await drain(host)
+
+            XCTAssertEqual(streamCancelled.value, 0, "stale enterUnavailable stream.stop() must not stop a recovered store's stream")
+            XCTAssertEqual(observedErrors.filter { !$0.isEmpty }, [], "stale enterUnavailable must not transiently publish status.error after recovery")
+            XCTAssertEqual(observedSyncErrors.filter { !$0.isEmpty }, [], "stale enterUnavailable must not transiently publish status.syncError after recovery")
+            XCTAssertFalse(observedFetchingFirst.contains(false), "stale enterUnavailable must not transiently clear fetchingFirst after recovery")
+            XCTAssertTrue(host.fetchingFirst, "stale enterUnavailable must not clear recovered unbootstrapped store's fetchingFirst")
+            XCTAssertEqual(host.status.error, "", "stale enterUnavailable must not overwrite recovered store's status.error")
+            XCTAssertEqual(host.status.syncError, "", "stale enterUnavailable must not overwrite recovered store's status.syncError")
+
+            // Confirm our stream cancellation probe works when stopped explicitly.
+            host.front(false)
+            XCTAssertEqual(streamStopSignal.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(streamCancelled.value, 1)
+        }
+    }
+
+    func testShellGrantPercentEncodesFingerprintQueryValue() throws {
+        let target = dbPath("support-encoded-fp")
+        try writeFile(target, text: "orig-db")
+
+        let rawFingerprint = "fp a&b=c#d?e+f%20~._-é"
+        let encodedFingerprint = "fp%20a%26b%3Dc%23d%3Fe%2Bf%2520~._-%C3%A9"
+
+        let engine = SpyEngine()
+        engine.shellFingerprint = rawFingerprint
+        engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: [])
+        engine.onUse = { path, _ in
+            if path.contains(".shell.") || path == target {
+                engine.setState(for: path, bootstrapped: true, cursor: 42, identity: "id-ada", rows: ["shell-encoded"])
+            }
+            return .ok
+        }
+
+        let clock = ManualClock()
+        let fetched = LockedArray<String>()
+        let shellData = sqliteBytes
+        let host = AppHost(
+            engine: engine,
+            root: mailbox,
+            store: { _ in AppHost.Store(database: target, endpoint: "http://example.test/maya-support") },
+            follows: false,
+            exchange: { request in
+                let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                fetched.append(line)
+                if line == "GET /maya-support/shell?fingerprint=\(encodedFingerprint)" {
+                    return "200\n{\"cursor\":42,\"identity\":\"id-ada\",\"path\":\"/shell/file?token=signed\"}"
+                }
+                return "200\n"
+            },
+            download: { _ in (200, shellData) },
+            clock: clock,
+            reachability: ManualReachability()
+        )
+
+        host.start()
+        pass(host, clock: clock)
+
+        XCTAssertEqual(fetched.values, ["GET /maya-support/shell?fingerprint=\(encodedFingerprint)"])
+        XCTAssertFalse(fetched.values.contains { $0.contains("/bootstrap") }, "encoded shell grant must not fail validation and fall back to /bootstrap")
+        XCTAssertEqual(host.screens[mailbox]?.children.map(\.id), ["shell-encoded"])
+        XCTAssertFalse(host.fetchingFirst)
+        XCTAssertNil(host.status.message)
     }
 }
 
