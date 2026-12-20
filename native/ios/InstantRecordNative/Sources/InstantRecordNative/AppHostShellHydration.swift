@@ -12,7 +12,10 @@ extension AppHost {
     private static let companions = ["-wal", "-shm", "-journal"]
 
     func hydrateFromShell(_ store: Store, fingerprint: String, syncEpoch: UInt64, then: @escaping @Sendable (Outcome) -> Void) {
-        let grantAddress = "\(store.endpoint)/shell?fingerprint=\(fingerprint)"
+        guard let encodedFingerprint = Self.queryValue(fingerprint) else {
+            return run(store, allowShell: false, syncEpoch: syncEpoch, then: then)
+        }
+        let grantAddress = "\(store.endpoint)/shell?fingerprint=\(encodedFingerprint)"
         let grantRequest = "GET \(grantAddress)\n"
         // On the engine's thread: no shell, so the rows are asked for.
         let bootstrap: @Sendable () -> Void = {
@@ -243,10 +246,15 @@ extension AppHost {
         }
         retainedStagedShell = staged
         databaseState = .unavailable(message)
-        advanceStoreEpoch()
-        report(message)
-        DispatchQueue.main.async { self.stream.stop() }
-        then(Outcome(ok: true, error: message))
+        let epochs = advanceStoreTransitionEpochs()
+        DispatchQueue.main.async {
+            guard self.isCurrentStoreEpoch(epochs.storeEpoch) else { return }
+            self.stream.stop()
+            self.fetchingFirst = false
+            self.say(message)
+            self.status.syncError = message
+        }
+        then(Outcome(ok: true, error: message, syncEpoch: epochs.syncEpoch))
     }
 
     func clearRetainedStagedShell() {

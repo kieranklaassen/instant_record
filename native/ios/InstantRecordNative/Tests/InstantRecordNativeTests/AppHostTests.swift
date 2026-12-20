@@ -6369,4 +6369,259 @@ final class AppHostTests: XCTestCase {
             XCTAssertEqual("", host.status.error, "mid-flight askerChanged() during failing feed() must not leak status.error")
         }
     }
+
+    func testNonFiniteNextReleaseMsDoesNotScheduleSpinPassAndFiniteValuesStillSchedule() {
+        final class RawCursorEngine: Engine, @unchecked Sendable {
+            private let lock = NSLock()
+            private var cursorLineStorage: String
+            private var answerStorage: (String) -> String = { _ in Transport.offline }
+
+            init(cursorLine: String) {
+                self.cursorLineStorage = cursorLine
+            }
+
+            var cursorLine: String {
+                get { lock.withLock { cursorLineStorage } }
+                set { lock.withLock { cursorLineStorage = newValue } }
+            }
+
+            func boot(database: String) -> Bool { true }
+            func open(database: String) -> Bool { true }
+            func notice() -> String { "" }
+            func error() -> String { "" }
+            func onExchange(_ answer: @escaping (String) -> String) { lock.withLock { answerStorage = answer } }
+
+            func call(_ entry: String, _ input: String) -> String? {
+                switch entry {
+                case "render":
+                    return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"mailbox\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]}"
+                case "sync_plan":
+                    return "{\"push\":\"\",\"bootstrap\":false}"
+                case "cursor":
+                    return cursorLine
+                case "sync":
+                    let handler = lock.withLock { answerStorage }
+                    _ = handler("GET \(input)/events?after=7&window=0\n")
+                    return "unchanged"
+                default:
+                    return ""
+                }
+            }
+        }
+
+        for nonFinite in ["nan", "NaN", "inf", "-inf", "+inf", "-Infinity"] {
+            let rawEngine = RawCursorEngine(cursorLine: "cursor=7 pending=0 bootstrap=ready identity= notices=0 next_release_ms=\(nonFinite)")
+            let localClock = ManualClock()
+            let host = AppHost(
+                engine: rawEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/nonfinite-release.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            XCTAssertFalse(localClock.waiting, "non-finite next_release_ms=\(nonFinite) must not schedule a sync pass")
+            XCTAssertNil(host.status.message)
+        }
+
+        // Valid finite negative and positive values still work (negative clamps to 0, positive converts ms -> s).
+        do {
+            let rawEngine = RawCursorEngine(cursorLine: "cursor=7 pending=0 bootstrap=ready identity= notices=0 next_release_ms=-250")
+            let localClock = ManualClock()
+            let host = AppHost(
+                engine: rawEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/finite-release.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            host.settle()
+            localClock.fire()
+            host.settle()
+
+            XCTAssertTrue(localClock.waiting)
+            XCTAssertEqual(0, localClock.planned.last)
+
+            rawEngine.cursorLine = "cursor=7 pending=0 bootstrap=ready identity= notices=0 next_release_ms=4500"
+            localClock.fire()
+            host.settle()
+
+            XCTAssertTrue(localClock.waiting)
+            XCTAssertEqual(4.5, localClock.planned.last)
+        }
+        // Direct unit coverage for releaseDelay(from:) finite and non-finite inputs.
+        for nonFinite in ["nan", "NaN", "inf", "-inf", "+inf", "-Infinity", "abc", ""] {
+            XCTAssertNil(AppHost.releaseDelay(from: ["next_release_ms": nonFinite]))
+        }
+        XCTAssertNil(AppHost.releaseDelay(from: [:]))
+        XCTAssertEqual(0, AppHost.releaseDelay(from: ["next_release_ms": "-250"]))
+        XCTAssertEqual(0, AppHost.releaseDelay(from: ["next_release_ms": "0"]))
+        XCTAssertEqual(4.5, AppHost.releaseDelay(from: ["next_release_ms": "4500"]))
+    }
+
+    @MainActor
+    func testSyncAndStreamPercentEncodeCursorAndIdentityQueryValues() async throws {
+        final class SpecialPositionEngine: Engine, @unchecked Sendable {
+            private let lock = NSLock()
+            private var cursorValueStorage: String
+            private var identityValueStorage: String
+            private var answerStorage: (String) -> String = { _ in Transport.offline }
+
+            init(cursor: String, identity: String) {
+                self.cursorValueStorage = cursor
+                self.identityValueStorage = identity
+            }
+
+            func boot(database: String) -> Bool { true }
+            func open(database: String) -> Bool { true }
+            func notice() -> String { "" }
+            func error() -> String { "" }
+            func onExchange(_ answer: @escaping (String) -> String) { lock.withLock { answerStorage = answer } }
+
+            func call(_ entry: String, _ input: String) -> String? {
+                let (cursor, identity) = lock.withLock { (cursorValueStorage, identityValueStorage) }
+                switch entry {
+                case "render":
+                    return "{\"kind\":\"screen\",\"id\":\"\",\"text\":\"mailbox\",\"action\":\"\",\"params\":{},\"args\":{},\"props\":{},\"children\":[]}"
+                case "sync_plan":
+                    return "{\"push\":\"\",\"bootstrap\":false}"
+                case "cursor":
+                    return "cursor=\(cursor) pending=0 bootstrap=ready identity=\(identity) notices=0"
+                case "sync":
+                    // Mirrors InstantRecord::Client#poll which asks onExchange with its cursor and identity.
+                    let handler = lock.withLock { answerStorage }
+                    let who = identity.isEmpty ? "" : "&identity=\(identity)"
+                    _ = handler("GET \(input)/events?after=\(cursor)&window=0\(who)\n")
+                    return "unchanged"
+                default:
+                    return ""
+                }
+            }
+        }
+
+        // Special characters (&, =, #, ?, +, %, non-ASCII UTF-8) are percent-encoded while unreserved stay literal.
+        do {
+            let rawCursor = "7&inject=1#frag+2%3=4?5"
+            let encodedCursor = "7%26inject%3D1%23frag%2B2%253%3D4%3F5"
+            let rawIdentity = "a&b=c#d?e+f%20~._-é"
+            let encodedIdentity = "a%26b%3Dc%23d%3Fe%2Bf%2520~._-%C3%A9"
+
+            let specialEngine = SpecialPositionEngine(cursor: rawCursor, identity: rawIdentity)
+            let localClock = ManualClock()
+            let recorded = OSAllocatedUnfairLock(initialState: [String]())
+            let host = AppHost(
+                engine: specialEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/encoded-query.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { request in
+                    let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                    recorded.withLock { $0.append(line) }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+
+            host.start()
+            await drain(host)
+
+            let rawStreamTarget = await host.streamAddress()
+            let streamTarget = try XCTUnwrap(rawStreamTarget)
+            XCTAssertEqual(
+                streamTarget.address,
+                "\(support)/events?after=\(encodedCursor)&identity=\(encodedIdentity)"
+            )
+
+            localClock.fire()
+            await drain(host)
+
+            XCTAssertEqual(
+                recorded.withLock { $0 },
+                ["GET /maya-support/events?after=\(encodedCursor)&window=0&identity=\(encodedIdentity)"]
+            )
+            XCTAssertFalse(host.status.offline, "encoded sync URL must pass HTTPHeader.isAddress instead of turning offline")
+            XCTAssertNil(host.status.message)
+            XCTAssertFalse(localClock.waiting, "sync must match prepared reply without triggering an unanswered spin loop")
+        }
+
+        // Ordinary RFC 3986 unreserved values stay byte-identical.
+        do {
+            let plainEngine = SpecialPositionEngine(cursor: "42", identity: "id-ada_1.0~x")
+            let localClock = ManualClock()
+            let recorded = OSAllocatedUnfairLock(initialState: [String]())
+            let host = AppHost(
+                engine: plainEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/plain-query.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { request in
+                    let line = String(request.prefix { $0 != "\n" }).replacingOccurrences(of: "http://example.test", with: "")
+                    recorded.withLock { $0.append(line) }
+                    return "200\n"
+                },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+
+            host.start()
+            await drain(host)
+
+            let rawStreamTarget = await host.streamAddress()
+            let streamTarget = try XCTUnwrap(rawStreamTarget)
+            XCTAssertEqual(streamTarget.address, "\(support)/events?after=42&identity=id-ada_1.0~x")
+
+            localClock.fire()
+            await drain(host)
+
+            XCTAssertEqual(
+                recorded.withLock { $0 },
+                ["GET /maya-support/events?after=42&window=0&identity=id-ada_1.0~x"]
+            )
+            XCTAssertFalse(host.status.offline)
+            XCTAssertNil(host.status.message)
+            XCTAssertFalse(localClock.waiting)
+        }
+
+        // Direct unit coverage for RFC 3986 query value encoding and control-character rejection.
+        XCTAssertEqual(
+            AppHost.queryValue("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"),
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+        )
+        XCTAssertEqual(
+            AppHost.queryValue("a b&c=d#e?f+g%h é"),
+            "a%20b%26c%3Dd%23e%3Ff%2Bg%25h%20%C3%A9"
+        )
+        for control in ["a\0b", "a\nb", "a\rb", "a\tb", "a\u{007F}b"] {
+            XCTAssertNil(AppHost.queryValue(control), "control characters must fail closed")
+        }
+
+        // Control characters in stream identity fail closed with nil streamAddress().
+        do {
+            let badEngine = SpecialPositionEngine(cursor: "7", identity: "acct\u{0000}evil")
+            let localClock = ManualClock()
+            let host = AppHost(
+                engine: badEngine,
+                root: mailbox,
+                store: { _ in AppHost.Store(database: "/tmp/bad-stream-query.sqlite3", endpoint: self.support) },
+                follows: false,
+                exchange: { _ in "200\n" },
+                clock: localClock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            await drain(host)
+            let streamTarget = await host.streamAddress()
+            XCTAssertNil(streamTarget, "control characters in identity must fail closed in streamAddress()")
+        }
+    }
 }

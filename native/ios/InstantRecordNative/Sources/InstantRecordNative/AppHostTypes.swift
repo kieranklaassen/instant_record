@@ -247,6 +247,7 @@ extension AppHost {
         var outdated = false
         var error: String?
         var nextRelease: TimeInterval?
+        var syncEpoch: UInt64?
     }
 
     static func json(_ object: [String: Any]) -> String {

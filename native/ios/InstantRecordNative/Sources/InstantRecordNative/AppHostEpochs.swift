@@ -165,21 +165,15 @@ extension AppHost {
         lock.withLock { storeEpoch }
     }
 
-    func advanceStoreEpoch() {
-        let superseded: [Task<Void, Never>] = lock.withLock {
-            storeEpoch &+= 1
-            return drainSupersededNativeTasksLocked()
-        }
-        for task in superseded { task.cancel() }
-    }
-
-    func advanceStoreTransitionEpochs() {
-        let superseded: [Task<Void, Never>] = lock.withLock {
+    @discardableResult
+    func advanceStoreTransitionEpochs() -> (storeEpoch: UInt64, syncEpoch: UInt64) {
+        let (epochs, superseded): ((UInt64, UInt64), [Task<Void, Never>]) = lock.withLock {
             storeEpoch &+= 1
             syncEpoch &+= 1
-            return drainSupersededNativeTasksLocked()
+            return ((storeEpoch, syncEpoch), drainSupersededNativeTasksLocked())
         }
         for task in superseded { task.cancel() }
+        return epochs
     }
 
     func isCurrentStoreEpoch(_ epoch: UInt64) -> Bool {
