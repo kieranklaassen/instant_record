@@ -7,8 +7,9 @@ import Foundation
 /// connection delivers as it goes. Only a failed request waits longer: five
 /// seconds, then twice that, up to a minute.
 ///
-/// Concurrency invariant: all stored properties except `task` are immutable and
-/// `Sendable`; `task` is read and mutated exclusively under `lock`.
+/// Concurrency invariant: all stored properties except `task` and `startedEpoch`
+/// are immutable and `Sendable`; `task` and `startedEpoch` are read and mutated
+/// exclusively under `lock`.
 final class StreamClient: @unchecked Sendable {
     /// Maximum normalized byte length of a single SSE frame (including its
     /// terminating `\n\n`). Each sync event carries one JSON record change or
@@ -49,6 +50,15 @@ final class StreamClient: @unchecked Sendable {
     private let sleep: @Sendable (UInt64) async throws -> Void
     private let lock = NSLock()
     private var task: Task<Void, Never>?
+    private var startedEpoch: UInt64?
+
+    var isRunning: Bool {
+        lock.withLock { task != nil }
+    }
+
+    var runningEpoch: UInt64? {
+        lock.withLock { task != nil ? startedEpoch : nil }
+    }
 
     var hasSession: Bool {
         sessionBox.hasSession
@@ -190,9 +200,10 @@ final class StreamClient: @unchecked Sendable {
         sessionBox.invalidate()
     }
 
-    func start() {
+    func start(epoch: UInt64? = nil) {
         lock.withLock {
             guard task == nil else { return }
+            startedEpoch = epoch
             task = Task { [requests, address, feed, sessionBox, maxFrameBytes, sleep] in
                 await Self.follow(
                     requests: requests,
@@ -210,6 +221,7 @@ final class StreamClient: @unchecked Sendable {
         let running = lock.withLock { () -> Task<Void, Never>? in
             let current = task
             task = nil
+            startedEpoch = nil
             return current
         }
         running?.cancel()

@@ -8,10 +8,15 @@ extension AppHost {
     // held for the one that was left.
     func follow() {
         stream.stop()
+        ensureFollowing()
+    }
+
+    func ensureFollowing() {
+        guard !stream.isRunning else { return }
         #if DEBUG
         if Development.offline { return }
         #endif
-        if inFront && engine.syncs && follows { stream.start() }
+        if inFront && engine.syncs && follows { stream.start(epoch: currentSyncEpoch()) }
     }
 
     // Where the stream client should ask, from the app's present cursor, the

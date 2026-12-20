@@ -70,6 +70,15 @@ extension AppHost {
                 self.applyStoreSwitchOnMain(applied, pending: pending)
                 if let notices { self.notices = notices }
                 self.fetchingFirst = first
+                if !booted {
+                    self.stream.stop()
+                } else if applied.recovered || applied.pagingStoreEpoch != nil || applied.another {
+                    if self.stream.runningEpoch != self.currentSyncEpoch() {
+                        self.follow()
+                    }
+                } else if applied.storeReset {
+                    self.ensureFollowing()
+                }
             }
             if let bootError { self.report(bootError, epoch: epoch) }
             self.draw(recordsChanged: false, epoch: epoch)
