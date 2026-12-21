@@ -466,6 +466,97 @@ class NativeShipTest < ActiveSupport::TestCase
     end
   end
 
+  test "marker pend validates kind before persisting" do
+    in_app do |root|
+      marker = ship(root).marker
+      [:invalid, "other", 123, nil, ""].each do |bad_kind|
+        error = assert_raises(ArgumentError) { marker.pend(bad_kind, commit: "a" * 40, at: 1) }
+        assert_match(/Choose of deploy, release, build/, error.message)
+      end
+      assert_nil marker.pending
+      refute File.exist?(File.join(root, Ship::Marker::FILE))
+    end
+  end
+
+  test "marker since ignores entries without a commit and compares malformed timestamps safely" do
+    in_app do |root|
+      put(root, Ship::Marker::FILE => JSON.generate(
+        build: { at: 10 },
+        release: { at: 20, schema: 2 },
+        deploy: { commit: "", at: 30 }
+      ))
+      marker = ship(root).marker
+      assert_nil marker.since(:build)
+      assert_nil marker.since(:release)
+      assert_nil marker.since(:deploy)
+
+      put(root, Ship::Marker::FILE => JSON.generate(
+        build: { commit: "a" * 40, at: 10 },
+        release: { at: 20, schema: 2 },
+        deploy: { commit: nil, at: 30 }
+      ))
+      marker = ship(root).marker
+      assert_equal "a" * 40, marker.since(:build)
+      assert_equal "a" * 40, marker.since(:release)
+      assert_equal "a" * 40, marker.since(:deploy)
+
+      put(root, Ship::Marker::FILE => JSON.generate(
+        build: { commit: "a" * 40, at: 10 },
+        release: { commit: "b" * 40, at: { "bad" => true } },
+        deploy: { commit: "c" * 40, at: "25" }
+      ))
+      marker = ship(root).marker
+      assert_equal "a" * 40, marker.since(:release)
+      assert_equal "c" * 40, marker.since(:deploy)
+    end
+  end
+
+  test "marker write uses a unique sibling temp file and cleans up on rename error" do
+    in_app do |root|
+      fixed_tmp = File.join(root, "#{Ship::Marker::FILE}.tmp")
+      File.write(fixed_tmp, "keep-me")
+      marker = ship(root).marker
+      marker.pend(:deploy, commit: "a" * 40, at: 1)
+      assert_equal "keep-me", File.read(fixed_tmp)
+      FileUtils.rm(fixed_tmp)
+
+      marker_path = File.join(root, Ship::Marker::FILE)
+      FileUtils.rm(marker_path)
+      FileUtils.mkdir_p(marker_path)
+      failing = Ship::Marker.new(root)
+      assert_raises(Errno::EISDIR) { failing.pend(:deploy, commit: "a" * 40, at: 2) }
+      stray_tmps = Dir.entries(File.join(root, "config")).select { |name| name.end_with?(".tmp") }
+      assert_empty stray_tmps
+    end
+  end
+
+  test "marker recalled does not mutate aliased release hashes in place" do
+    in_app do |root|
+      marker = ship(root).marker
+      marker.record(:release, commit: "a" * 40, at: 1, number: 1, schema: 1)
+      first_release = marker[:release]
+      refute_same first_release, marker.data["releases"].last
+
+      marker.record(:release, commit: "b" * 40, at: 2, number: 2, schema: 2)
+      second_release = marker[:release]
+      # Even if release and releases alias the same Hash object, recall must not mutate it in place.
+      shared = { "commit" => "c" * 40, "at" => 3, "number" => 3, "schema" => 3 }
+      marker.data["release"] = shared
+      marker.data["releases"] << shared
+
+      marker.recalled(3)
+      refute shared.key?("recalled")
+      assert_equal 2, marker[:release]["number"]
+      refute_same marker[:release], marker.data["releases"].find { |entry| entry["number"] == 2 }
+      assert marker.data["releases"].find { |entry| entry["number"] == 3 }["recalled"]
+
+      marker.recalled(2)
+      refute second_release.key?("recalled")
+      assert_equal 1, marker[:release]["number"]
+      refute first_release.key?("recalled")
+    end
+  end
+
   # ---- Schemas
 
   def in_schema
@@ -607,6 +698,124 @@ class NativeShipTest < ActiveSupport::TestCase
     end
   end
 
+  test "schema version ignores commented-out define lines" do
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, "db"))
+      File.write(File.join(root, "db/schema.rb"), <<~RUBY)
+        # ActiveRecord::Schema[8.0].define(version: 2025_01_01_000001) do
+          # ActiveRecord::Schema[8.0].define(version: 2025_01_01_000002) do
+        # note: foo # ActiveRecord::Schema.define(version: 2025_01_01_000003)
+        ActiveRecord::Schema[8.0].define(
+          # version: 2025_01_01_000004
+          version: 2026_05_01_000009 # old .define(version: 1)
+        ) do
+        end
+      RUBY
+      assert_equal 20_260_501_000_009, Ship::SchemaSafety.version(root)
+      assert_equal 20_260_501_000_009, InstantRecord::Compiler::BrowserMigrations.plan(root: root)["version"]
+
+      File.write(File.join(root, "db/schema.rb"), "# ActiveRecord::Schema[8.0].define(version: 2025_01_01_000001) do\n")
+      assert_nil Ship::SchemaSafety.version(root)
+    end
+  end
+
+  test "ship decide refuses a build marker without a valid commit instead of skipping build changes" do
+    in_app do |root|
+      sha = ship(root).head
+      put(root, Ship::Marker::FILE => JSON.pretty_generate(
+        "build" => { "at" => 10 },
+        "release" => { "commit" => sha, "at" => 20 }
+      ))
+      put(root, "native/ios/Shop/ShopApp.swift" => "// changed\n")
+
+      error = assert_raises(Ship::Refused) { ship(root).decide }
+      assert_match(/build entry without a commit/, error.message)
+    end
+  end
+
+  test "schema versions handles corrupt or malformed lockfile with ArgumentError" do
+    Dir.mktmpdir do |root|
+      assert_nil Ship::SchemaSafety.versions(root)
+
+      lock = InstantRecord::Compiler::SchemaLock.path(root)
+      FileUtils.mkdir_p(File.dirname(lock))
+      ["{", "[]", '"str"', JSON.generate(versions: "bad"), JSON.generate({}), JSON.generate(versions: [1]), JSON.generate(versions: [{}]), JSON.generate(versions: [{ version: [] }])].each do |body|
+        File.write(lock, body)
+        assert_raises(ArgumentError, "expected ArgumentError for #{body.inspect}") { Ship::SchemaSafety.versions(root) }
+      end
+    end
+  end
+
+  test "schema safety coerces stringified phone versions when checking late migrations" do
+    in_schema do |root|
+      last = migration(root, 3, "AddColor", "add_column :notes, :color, :string")
+      had = { "schema" => last, "versions" => Ship::SchemaSafety.versions(root).map(&:to_s) }
+      assert_empty problems(root, had)
+      number = migration(root, 2, "AddLate", "add_column :notes, :late, :string")
+      assert_match(/Migration #{number} was not in a build/, problems(root, had).join)
+
+      ["1", {}, 123, ["abc"], [nil], [[]]].each do |bad_versions|
+        malformed = { "schema" => last, "versions" => bad_versions }
+        assert_raises(ArgumentError, "expected ArgumentError for versions=#{bad_versions.inspect}") do
+          problems(root, malformed)
+        end
+      end
+    end
+  end
+
+  test "schema safety extracts deeply nested and quoted-paren CHECK constraints without truncation" do
+    in_schema do |root|
+      nested_check = "CHECK (length(trim(coalesce(lower(title), ''))) > 0)"
+      quoted_check = %q{CHECK (body != ')' AND body != 'it''s (ok)' AND "col)""name" != 'a)b')}
+      commented_check = "CHECK /* non-negative */ (rank >= 0 /* ) */ -- )\n)"
+      bracket_backtick_check = "CHECK ([br)col] != '' AND `bt)``col` != '')"
+      sql(root, 2, "ComplexChecks", <<~SQL)
+        CREATE TABLE n2 (
+          -- CHECK (fake_line_comment)
+          /* CHECK (fake_block_comment) */
+          id varchar PRIMARY KEY,
+          title varchar NOT NULL #{nested_check},
+          body varchar DEFAULT 'CHECK (not_a_constraint)' #{quoted_check},
+          rank integer #{commented_check},
+          "col)""name" varchar,
+          [br)col] varchar,
+          `bt)``col` varchar #{bracket_backtick_check}
+        );
+        INSERT INTO n2 SELECT id, title, body, rank, NULL, NULL, NULL FROM notes;
+        DROP TABLE notes;
+        ALTER TABLE n2 RENAME TO notes;
+      SQL
+      second = migration(root, 2, "ComplexChecks", "execute 'x'")
+      added = problems(root, FIRST)
+      assert_includes added, "notes now asks for #{nested_check}, which rows and queued writes of schema #{FIRST} may not keep"
+      assert_includes added, "notes now asks for #{quoted_check}, which rows and queued writes of schema #{FIRST} may not keep"
+      assert_includes added, "notes now asks for #{commented_check}, which rows and queued writes of schema #{FIRST} may not keep"
+      assert_includes added, "notes now asks for #{bracket_backtick_check}, which rows and queued writes of schema #{FIRST} may not keep"
+      refute added.any? { |msg| msg.include?("not_a_constraint") || msg.include?("fake_line_comment") || msg.include?("fake_block_comment") }
+
+      sql(root, 3, "DropChecks", <<~SQL)
+        CREATE TABLE n2 (
+          id varchar PRIMARY KEY,
+          title varchar NOT NULL,
+          body varchar DEFAULT 'CHECK (not_a_constraint)',
+          rank integer,
+          "col)""name" varchar,
+          [br)col] varchar,
+          `bt)``col` varchar
+        );
+        INSERT INTO n2 SELECT id, title, body, rank, "col)""name", [br)col], `bt)``col` FROM notes;
+        DROP TABLE notes;
+        ALTER TABLE n2 RENAME TO notes;
+      SQL
+      migration(root, 3, "DropChecks", "execute 'x'")
+      removed = problems(root, second)
+      assert_includes removed, "notes no longer asks for #{nested_check}, which a build with schema #{second} still does of what it is sent"
+      assert_includes removed, "notes no longer asks for #{quoted_check}, which a build with schema #{second} still does of what it is sent"
+      assert_includes removed, "notes no longer asks for #{commented_check}, which a build with schema #{second} still does of what it is sent"
+      assert_includes removed, "notes no longer asks for #{bracket_backtick_check}, which a build with schema #{second} still does of what it is sent"
+    end
+  end
+
   # ---- The tasks
 
   def run_task(root, task, env = {}, stub: "")
@@ -722,6 +931,45 @@ class NativeShipTest < ActiveSupport::TestCase
   test "what development alone reads reaches no phone" do
     classifier = InstantRecord::Native::Ship::Classifier.new(staged: nil, compiles: true, screens: true, releases: true, rules: nil)
     assert_equal :none, classifier.place("config/native_samples.yml").route
+  end
+
+  test "classifier normalizes leading dot-slash, validates rule route types, and handles dot-dot segments safely" do
+    classifier = Ship::Classifier.new(staged: ["././app/views/todos/index.html.erb", "app/models/todo.rb"], rules: { "app/**" => :none })
+    # Leading ./ and ././ are normalized for routing while preserving Place#path
+    plain_classifier = Ship::Classifier.new(staged: ["././app/views/todos/index.html.erb", "app/models/todo.rb"])
+    readme = plain_classifier.place("./README.md")
+    assert_equal [:none, "./README.md"], [readme.route, readme.path]
+    nested_dot = plain_classifier.place("././app/views/todos/index.html.erb")
+    assert_equal [:release, "././app/views/todos/index.html.erb"], [nested_dot.route, nested_dot.path]
+
+    # Invalid rule route types raise ArgumentError (not NoMethodError)
+    [123, [:none], { a: 1 }, nil, true].each do |bad_route|
+      assert_raises(ArgumentError, "expected ArgumentError for #{bad_route.inspect}") do
+        Ship::Classifier.new(staged: nil, rules: { "x" => bad_route })
+      end
+    end
+
+    # Embedded .. escaping the app root routes to :build as outside the app (even with an app/** rule)
+    ["app/../../outside.rb", "a/b/../../../outside.rb", "..", "./../outside.rb"].each do |escaping|
+      placed = classifier.place(escaping)
+      assert_equal :build, placed.route, escaping
+      assert_equal "outside the app, so what uses it is not known", placed.why, escaping
+      assert_equal escaping, placed.path
+    end
+
+    # Explicit outside rule matches normalized escaping paths
+    outside_rule_classifier = Ship::Classifier.new(staged: nil, rules: { "../gems/**" => :none })
+    assert_equal :none, outside_rule_classifier.place("app/../../gems/thing.rb").route
+
+    # Embedded .. staying inside the app cannot bypass :build or :release
+    screen = plain_classifier.place("app/models/../screens/x.rb")
+    assert_equal :build, screen.route
+    bridge_header = plain_classifier.place("docs/../native/ios/Shop/Bridge.h")
+    assert_equal :build, bridge_header.route
+    gemfile = plain_classifier.place("docs/../Gemfile")
+    assert_equal :build, gemfile.route
+    view = plain_classifier.place("app/models/../views/todos/index.html.erb")
+    assert_equal :release, view.route
   end
 
   test "a key that is in git, or is about to be, signs nothing" do

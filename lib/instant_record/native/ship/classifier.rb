@@ -1,3 +1,5 @@
+require "pathname"
+
 module InstantRecord
   module Native
     class Ship
@@ -42,28 +44,30 @@ module InstantRecord
         # - releases: whether the app takes releases.
         # - rules: the app's own, by glob.
         def initialize(staged:, compiles: true, screens: true, releases: true, rules: nil)
-          @staged = staged&.to_h { |path| [path.delete_prefix("./"), true] }
+          @staged = staged&.to_h { |path| [normalize(path), true] }
           @compiles = compiles
           @screens = screens
           @releases = releases
           @rules = (rules || {}).to_a
-          bad = @rules.find { |_, route| !ROUTES.include?(route&.to_sym) }
+          bad = @rules.find { |_, route| !(route.is_a?(String) || route.is_a?(Symbol)) || !ROUTES.include?(route.to_sym) }
           raise ArgumentError, "config.instant_record.ship sends #{bad.first} by #{bad.last.inspect}: choose of #{ROUTES.join(", ")}" if bad
         end
 
         # `gone` when the file is no more. What it was part of is not known.
         def place(path, gone: false)
-          route, why = route(path, gone)
+          route, why = route(normalize(path), gone)
           route, why = :build, "#{why}, and the app takes no releases" if route == :release && !@releases
           Place.new(path, route, why)
         end
 
         private
 
+        def normalize(path) = Pathname.new(path.to_s).cleanpath.to_s
+
         def route(path, gone)
           rule = @rules.find { |glob, _| File.fnmatch?(glob, path, File::FNM_PATHNAME | File::FNM_EXTGLOB) }
           return [rule.last.to_sym, "this app's rule for #{rule.first}"] if rule
-          return [:build, "outside the app, so what uses it is not known"] if path.start_with?("../")
+          return [:build, "outside the app, so what uses it is not known"] if path == ".." || path.start_with?("../")
 
           # What is compiled is compiled wherever it lies.
           return compiled(path, gone) if @staged&.key?(path) && BUILD.none? { |pattern, _| pattern.match?(path) }
