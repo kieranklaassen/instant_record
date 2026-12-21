@@ -16,13 +16,20 @@ public extension Timekeeper {
 
 /// The main queue's clock.
 public struct MainClock: Timekeeper {
+    static let maxFiniteDelay: TimeInterval = 365 * 86_400
+
     public init() {}
 
     public var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
+    static func clampedDelay(_ seconds: TimeInterval) -> TimeInterval {
+        guard !seconds.isNaN, seconds > 0 else { return 0 }
+        return min(seconds, maxFiniteDelay)
+    }
+
     public func after(_ seconds: TimeInterval, _ block: @escaping () -> Void) -> () -> Void {
         let item = DispatchWorkItem(block: block)
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.clampedDelay(seconds), execute: item)
         return { item.cancel() }
     }
 }
@@ -96,10 +103,10 @@ public final class SyncSchedule {
         public var poll: TimeInterval
 
         public init(delay: TimeInterval = 0.3, retry: TimeInterval = 5, ceiling: TimeInterval = 60, poll: TimeInterval = 0) {
-            let safeDelay = delay.isFinite ? max(0, delay) : 0.3
-            let safeRetry = retry.isFinite && retry > 0 ? retry : 5
-            let safeCeiling = max(ceiling.isFinite && ceiling > 0 ? ceiling : 60, safeRetry)
-            let safePoll = poll.isFinite && poll > 0 ? poll : 0
+            let safeDelay = delay.isFinite ? MainClock.clampedDelay(delay) : 0.3
+            let safeRetry = retry.isFinite && retry > 0 ? MainClock.clampedDelay(retry) : 5
+            let safeCeiling = max(ceiling.isFinite && ceiling > 0 ? MainClock.clampedDelay(ceiling) : 60, safeRetry)
+            let safePoll = poll.isFinite && poll > 0 ? MainClock.clampedDelay(poll) : 0
             self.delay = safeDelay
             self.retry = safeRetry
             self.ceiling = safeCeiling
@@ -184,7 +191,7 @@ public final class SyncSchedule {
             plan(wait)
             wait = min(wait * 2, pace.ceiling)
         } else {
-            var next = nextRelease.flatMap { $0.isFinite ? max(0, $0) : nil }
+            var next = nextRelease.flatMap { $0.isFinite ? MainClock.clampedDelay($0) : nil }
             if inFront, pace.poll > 0 {
                 next = next.map { min($0, pace.poll) } ?? pace.poll
             }
@@ -197,7 +204,7 @@ public final class SyncSchedule {
     // One pass is planned at a time, and a sooner one replaces a later one.
     private func plan(_ seconds: TimeInterval) {
         guard seconds.isFinite else { return }
-        let clamped = max(0, seconds)
+        let clamped = MainClock.clampedDelay(seconds)
         if running {
             wantedDelay = wantedDelay.map { min($0, clamped) } ?? clamped
             return

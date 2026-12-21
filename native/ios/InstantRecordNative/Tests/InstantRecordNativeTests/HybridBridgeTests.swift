@@ -447,4 +447,70 @@ final class HybridBridgeTests: XCTestCase {
         XCTAssertEqual(navbar["title"] as? String, "Edge")
         try await assertNoPageErrors(in: harness)
     }
+
+    func testInstantRecordCallOptionalChainsWhenMessageHandlerIsAbsent() async throws {
+        let harness = try await makeHarness()
+        let result = try await js(harness, """
+            try {
+                const value = window.InstantRecord.call("ping", { ok: true });
+                return { threw: false, isUndefined: value === undefined };
+            } catch (error) {
+                return { threw: true, message: String(error) };
+            }
+        """) as? [String: Any]
+
+        XCTAssertEqual(result?["threw"] as? Bool, false)
+        XCTAssertEqual(result?["isUndefined"] as? Bool, true)
+        try await assertNoPageErrors(in: harness)
+    }
+
+    func testBeforeFetchResponseSuppressesDisallowedSchemesAndRoutesAllowedSchemes() async throws {
+        let harness = try await makeHarness()
+        let result = try await js(harness, """
+            window.__turboVisits = [];
+            window.Turbo = { visit: url => window.__turboVisits.push(url) };
+            const fire = to => {
+                const event = new CustomEvent("turbo:before-fetch-response", {
+                    cancelable: true,
+                    detail: { fetchResponse: { header: name => name === "X-Instant-Record-Location" ? to : null } }
+                });
+                document.dispatchEvent(event);
+                return event.defaultPrevented;
+            };
+            return {
+                missingPrevented: fire(null),
+                blankPrevented: fire("   "),
+                javascriptPrevented: fire("javascript:alert(1)"),
+                javascriptUpperPrevented: fire("JAVASCRIPT:void(0)"),
+                dataPrevented: fire("data:text/html,<h1>x</h1>"),
+                filePrevented: fire("file:///etc/passwd"),
+                mailtoPrevented: fire("mailto:test@example.test"),
+                localPrevented: fire("instant-record://app/orders/2"),
+                httpsPrevented: fire("https://elsewhere.test/ok"),
+                relativePrevented: fire("/orders/3"),
+                turboVisits: window.__turboVisits
+            };
+        """) as? [String: Any]
+
+        XCTAssertEqual(result?["missingPrevented"] as? Bool, false)
+        XCTAssertEqual(result?["blankPrevented"] as? Bool, false)
+        // Any non-blank X-Instant-Record-Location prevents Turbo from rendering the
+        // away() 200 stub, while disallowed schemes post no visit.
+        XCTAssertEqual(result?["javascriptPrevented"] as? Bool, true)
+        XCTAssertEqual(result?["javascriptUpperPrevented"] as? Bool, true)
+        XCTAssertEqual(result?["dataPrevented"] as? Bool, true)
+        XCTAssertEqual(result?["filePrevented"] as? Bool, true)
+        XCTAssertEqual(result?["mailtoPrevented"] as? Bool, true)
+        XCTAssertEqual(result?["localPrevented"] as? Bool, true)
+        XCTAssertEqual(result?["httpsPrevented"] as? Bool, true)
+        XCTAssertEqual(result?["relativePrevented"] as? Bool, true)
+        XCTAssertEqual(result?["turboVisits"] as? [String], ["http://localhost:3999/orders/3"])
+        try await wait("allowed scheme visits") { harness.visits.count == 3 }
+        XCTAssertEqual(harness.visits, [
+            "mailto:test@example.test",
+            "instant-record://app/orders/2",
+            "https://elsewhere.test/ok",
+        ])
+        try await assertNoPageErrors(in: harness)
+    }
 }

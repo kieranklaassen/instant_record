@@ -16,6 +16,7 @@ enum HybridBridge {
         if (typeof value !== "string" || !value.trim()) return null
         try { return new URL(value, location.href) } catch { return null }
       }
+      const allowedScheme = url => url.protocol === "http:" || url.protocol === "https:" || url.protocol === "instant-record:" || url.protocol === "mailto:" || url.protocol === "tel:" || url.protocol === "sms:" || url.protocol === "facetime:"
       const compile = pattern => {
         if (typeof pattern !== "string" || !pattern) return null
         try { return new RegExp(pattern) } catch { return null }
@@ -107,7 +108,7 @@ enum HybridBridge {
         back() { post({ type: "back" }) },
         visit(url, options) { post({ type: "visit", url: String(url), replace: options?.replace === true }) },
         share(url) { post({ type: "share", url: String(url || location.href) }) },
-        call: (name, args = {}) => window.webkit.messageHandlers.instantRecordCall.postMessage({ name, arguments: args })
+        call: (name, args = {}) => window.webkit?.messageHandlers?.instantRecordCall?.postMessage({ name, arguments: args })
       })
 
       document.addEventListener("click", event => {
@@ -138,6 +139,7 @@ enum HybridBridge {
         const url = parseURL(to)
         if (!url) return
         event.preventDefault()
+        if (!allowedScheme(url)) return
         if (same(url) && !opensNative(url) && !crosses(url)) {
           if (window.Turbo?.visit) window.Turbo.visit(url.href)
           else location.assign(url.href)
