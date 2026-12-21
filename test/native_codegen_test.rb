@@ -387,6 +387,181 @@ class NativeCodegenTest < ActiveSupport::TestCase
     end
   end
 
+  test "SwiftCodegen rejects nested types that shadow Swift protocols, CodingKey, scalar types, or action types" do
+    cf = InstantRecord::Native::ContractField
+    ca = InstantRecord::Native::ContractAction
+    ct = InstantRecord::Native::Contract
+    one = ->(name, *fields, as: nil) { cf.new(name: name, kind: :one, type_name: as, fields: fields) }
+    many = ->(name, *fields, as: nil) { cf.new(name: name, kind: :many, type_name: as, fields: fields) }
+    scalar = ->(name, type = "string") { cf.new(name: name, kind: :scalar, type: type) }
+    many_scalar = ->(name, type = "string") { cf.new(name: name, kind: :many_scalar, type: type) }
+
+    cases = [
+      [
+        "top-level nested Codable",
+        ct.new(component: "TopCodable", fields: [one.call("codable", scalar.call("x"))]),
+        /Nested type name "Codable".*TopCodableProps.*protocol Codable.*as:/
+      ],
+      [
+        "deeply nested Codable",
+        ct.new(component: "NestedCodable", fields: [one.call("box", one.call("codable", scalar.call("x")))]),
+        /Nested type name "Codable".*Box.*protocol Codable.*as:/
+      ],
+      [
+        "top-level nested Equatable",
+        ct.new(component: "TopEquatable", fields: [one.call("equatable", scalar.call("x"))]),
+        /Nested type name "Equatable".*TopEquatableProps.*protocol Equatable.*as:/
+      ],
+      [
+        "deeply nested Equatable",
+        ct.new(component: "NestedEquatable", fields: [one.call("box", one.call("equatable", scalar.call("x")))]),
+        /Nested type name "Equatable".*Box.*protocol Equatable.*as:/
+      ],
+      [
+        "top-level nested Sendable",
+        ct.new(component: "TopSendable", fields: [one.call("sendable", scalar.call("x"))]),
+        /Nested type name "Sendable".*TopSendableProps.*protocol Sendable.*as:/
+      ],
+      [
+        "deeply nested Sendable",
+        ct.new(component: "NestedSendable", fields: [one.call("box", one.call("sendable", scalar.call("x")))]),
+        /Nested type name "Sendable".*Box.*protocol Sendable.*as:/
+      ],
+      [
+        "top-level nested type matching generated Action enum",
+        ct.new(component: "Order", fields: [one.call("order_action", scalar.call("x"))], actions: [ca.new(name: "tap")]),
+        /Nested type name "OrderAction".*OrderProps.*OrderAction.*as:/
+      ],
+      [
+        "top-level many nested type matching generated Action enum",
+        ct.new(component: "Card", fields: [many.call("card_actions", scalar.call("x"))], actions: [ca.new(name: "tap")]),
+        /Nested type name "CardAction".*CardProps.*CardAction.*as:/
+      ],
+      [
+        "top-level CodingKey with snake_case field",
+        ct.new(component: "CodingKeyOne", fields: [one.call("coding_key", scalar.call("x"))]),
+        /Nested type name "CodingKey".*CodingKeyOneProps.*CodingKeys.*as:/
+      ],
+      [
+        "top-level many coding_keys singularized to CodingKey",
+        ct.new(component: "CodingKeyMany", fields: [many.call("coding_keys", scalar.call("x"))]),
+        /Nested type name "CodingKey".*CodingKeyManyProps.*CodingKeys.*as:/
+      ],
+      [
+        "nested CodingKey with snake_case in same struct",
+        ct.new(component: "NestedCodingKey", fields: [one.call("box", one.call("coding_key", scalar.call("x")))]),
+        /Nested type name "CodingKey".*Box.*CodingKeys.*as:/
+      ],
+      [
+        "CodingKey with snake_case inside itself",
+        ct.new(component: "CodingKeySelfSnake", fields: [one.call("ck", scalar.call("first_name"), as: "CodingKey")]),
+        /Nested type name "CodingKey".*CodingKeySelfSnakeProps.*CodingKeys.*as:/
+      ],
+      [
+        "CodingKey with snake_case in descendant struct",
+        ct.new(component: "CodingKeyChildSnake", fields: [
+          one.call("ck", scalar.call("x"), as: "CodingKey"),
+          one.call("a", one.call("b", scalar.call("first_name")))
+        ]),
+        /Nested type name "CodingKey".*CodingKeyChildSnakeProps.*CodingKeys.*as:/
+      ],
+      [
+        "Date nested struct shadowing sibling date scalar",
+        ct.new(component: "DateSib", fields: [one.call("date", scalar.call("n", "int")), scalar.call("created_at", "date")]),
+        /Nested type name "Date".*DateSibProps.*scalar type Date.*as:/
+      ],
+      [
+        "Date nested struct shadowing sibling many_scalar date",
+        ct.new(component: "DateManySib", fields: [one.call("date", scalar.call("n", "int")), many_scalar.call("dates", "date")]),
+        /Nested type name "Date".*DateManySibProps.*scalar type Date.*as:/
+      ],
+      [
+        "Date nested struct shadowing own date field",
+        ct.new(component: "DateOwn", fields: [one.call("date", scalar.call("at", "date"))]),
+        /Nested type name "Date".*DateOwnProps.*scalar type Date.*as:/
+      ],
+      [
+        "Date nested struct shadowing date scalar in sibling child struct",
+        ct.new(component: "DateChild", fields: [
+          one.call("date", scalar.call("n", "int")),
+          one.call("meta", scalar.call("at", "date"))
+        ]),
+        /Nested type name "Date".*DateChildProps.*scalar type Date.*as:/
+      ],
+      [
+        "Int nested struct shadowing sibling int scalar",
+        ct.new(component: "IntSib", fields: [one.call("int", scalar.call("s")), scalar.call("count", "int")]),
+        /Nested type name "Int".*IntSibProps.*scalar type Int.*as:/
+      ],
+      [
+        "Int nested struct shadowing grandchild many_scalar int",
+        ct.new(component: "IntGrand", fields: [
+          one.call("int", scalar.call("s")),
+          one.call("a", one.call("b", many_scalar.call("nums", "int")))
+        ]),
+        /Nested type name "Int".*IntGrandProps.*scalar type Int.*as:/
+      ],
+      [
+        "Double nested struct shadowing sibling float scalar",
+        ct.new(component: "DoubleSib", fields: [one.call("double", scalar.call("s")), scalar.call("amount", "float")]),
+        /Nested type name "Double".*DoubleSibProps.*scalar type Double.*as:/
+      ],
+      [
+        "Bool nested struct shadowing sibling bool scalar",
+        ct.new(component: "BoolSib", fields: [one.call("bool", scalar.call("s")), scalar.call("paid", "bool")]),
+        /Nested type name "Bool".*BoolSibProps.*scalar type Bool.*as:/
+      ],
+      [
+        "String nested struct shadowing sibling string scalar",
+        ct.new(component: "StringSib", fields: [one.call("string", scalar.call("n", "int")), scalar.call("title")]),
+        /Nested type name "String".*StringSibProps.*scalar type String.*as:/
+      ],
+      [
+        "String nested struct shadowing many_scalar string in child",
+        ct.new(component: "StringChildMany", fields: [
+          one.call("string", scalar.call("n", "int")),
+          one.call("meta", many_scalar.call("tags", "string"))
+        ]),
+        /Nested type name "String".*StringChildManyProps.*scalar type String.*as:/
+      ],
+      [
+        "String nested struct shadowing CodingKeys raw type on same struct",
+        ct.new(component: "StringSnake", fields: [one.call("string", scalar.call("n", "int")), scalar.call("item_count", "int")]),
+        /Nested type name "String".*StringSnakeProps.*CodingKeys.*as:/
+      ],
+      [
+        "String nested struct shadowing CodingKeys raw type inside itself",
+        ct.new(component: "StringOwnSnake", fields: [one.call("string", scalar.call("item_count", "int"))]),
+        /Nested type name "String".*StringOwnSnakeProps.*CodingKeys.*as:/
+      ],
+      [
+        "String nested struct shadowing CodingKeys raw type in descendant",
+        ct.new(component: "StringDescSnake", fields: [
+          one.call("string", scalar.call("n", "int")),
+          one.call("a", one.call("b", scalar.call("item_count", "int")))
+        ]),
+        /Nested type name "String".*StringDescSnakeProps.*CodingKeys.*as:/
+      ],
+      [
+        "component Native colliding with InstantRecordNative.NativeProps",
+        ct.new(component: "Native", fields: [scalar.call("x")]),
+        /Component name "Native".*InstantRecordNative\.NativeProps/
+      ],
+      [
+        "component NativeProps colliding with InstantRecordNative.NativePropsState",
+        ct.new(component: "NativeProps", fields: [scalar.call("x")]),
+        /Component name "NativeProps".*InstantRecordNative\.NativePropsState/
+      ]
+    ]
+
+    cases.each do |label, contract, pattern|
+      err = assert_raises(ArgumentError, "expected ArgumentError for #{label}") do
+        InstantRecord::Compiler::SwiftCodegen.generate([contract])
+      end
+      assert_match(pattern, err.message, "unexpected message for #{label}")
+    end
+  end
+
   test "KotlinCodegen handles keyword collisions, SerialName import scoping, empty classes, and action maps" do
     plain_contract = InstantRecord::Native::Contract.new(
       component: "PlainCard",
@@ -510,12 +685,15 @@ class NativeCodegenTest < ActiveSupport::TestCase
         self_field_contract,
         keyword_nested_contract,
         keyword_many_contract,
-        out_param_contract
+        out_param_contract,
+        benign_shadow_names_contract,
+        benign_actionless_type_contract
       ]
       File.write(edge_swift, InstantRecord::Compiler::SwiftCodegen.generate(edge_contracts))
 
       callsite_swift = File.join(dir, "EdgeCallSites.swift")
       File.write(callsite_swift, <<~SWIFT)
+        import Foundation
         import InstantRecordNative
 
         func exerciseGeneratedEdgeContracts(actions: Actions) {
@@ -532,6 +710,39 @@ class NativeCodegenTest < ActiveSupport::TestCase
             )
             let nestedState = KeywordNestedViewState(props: nested, actions: TypedActions(actions))
             nestedState.apply(nested)
+            let benign = BenignShadowViewProps(
+                firstName: "Ada",
+                createdAt: Foundation.Date(),
+                nativeProps: .init(label: "np"),
+                decodable: .init(label: "dec"),
+                encodable: .init(label: "enc"),
+                item: .init(item: .init(label: "nested")),
+                selfProps: .init(label: "self"),
+                box: .init(
+                    string: .init(),
+                    int: .init(),
+                    double: .init(),
+                    bool: .init(),
+                    date: .init(),
+                    ck: .init()
+                ),
+                actionHolder: .init(actionType: .init(label: "inner"))
+            )
+            let _: Swift.String = benign.firstName
+            let _: Foundation.Date = benign.createdAt
+            let _: Swift.String = BenignShadowViewProps.componentName
+            let benignState = BenignShadowViewState(props: benign, actions: TypedActions(actions))
+            benignState.apply(benign)
+            benignState.send(.schedule(at: Foundation.Date()))
+            let actionless = BenignActionlessViewProps(
+                string: .init(),
+                date: .init(),
+                ck: .init(),
+                actionType: .init()
+            )
+            let _: Swift.String = BenignActionlessViewProps.componentName
+            let actionlessState = BenignActionlessViewState(props: actionless, actions: TypedActions(actions))
+            actionlessState.apply(actionless)
         }
       SWIFT
 
@@ -692,6 +903,58 @@ class NativeCodegenTest < ActiveSupport::TestCase
             InstantRecord::Native::ActionParam.new(name: "note", type: "string", slot: :value, optional: true)
           ]
         )
+      ]
+    )
+  end
+
+  def benign_shadow_names_contract
+    cf = InstantRecord::Native::ContractField
+    InstantRecord::Native::Contract.new(
+      component: "BenignShadowView",
+      fields: [
+        cf.new(name: "first_name", kind: :scalar, type: "string"),
+        cf.new(name: "created_at", kind: :scalar, type: "date"),
+        cf.new(name: "native_props", kind: :one, fields: [cf.new(name: "label", kind: :scalar, type: "string")]),
+        cf.new(name: "decodable", kind: :one, fields: [cf.new(name: "label", kind: :scalar, type: "string")]),
+        cf.new(name: "encodable", kind: :one, fields: [cf.new(name: "label", kind: :scalar, type: "string")]),
+        cf.new(name: "item", kind: :one, fields: [
+          cf.new(name: "item", kind: :one, fields: [cf.new(name: "label", kind: :scalar, type: "string")])
+        ]),
+        cf.new(name: "self_props", kind: :one, type_name: "BenignShadowViewProps", fields: [
+          cf.new(name: "label", kind: :scalar, type: "string")
+        ]),
+        cf.new(name: "box", kind: :one, fields: [
+          cf.new(name: "string", kind: :one, fields: []),
+          cf.new(name: "int", kind: :one, fields: []),
+          cf.new(name: "double", kind: :one, fields: []),
+          cf.new(name: "bool", kind: :one, fields: []),
+          cf.new(name: "date", kind: :one, fields: []),
+          cf.new(name: "ck", kind: :one, type_name: "CodingKey", fields: [])
+        ]),
+        cf.new(name: "action_holder", kind: :one, fields: [
+          cf.new(name: "actionType", kind: :one, type_name: "BenignShadowViewAction", fields: [
+            cf.new(name: "label", kind: :scalar, type: "string")
+          ])
+        ])
+      ],
+      actions: [
+        InstantRecord::Native::ContractAction.new(
+          name: "schedule",
+          params: [InstantRecord::Native::ActionParam.new(name: "at", type: "date", slot: :arg)]
+        )
+      ]
+    )
+  end
+
+  def benign_actionless_type_contract
+    cf = InstantRecord::Native::ContractField
+    InstantRecord::Native::Contract.new(
+      component: "BenignActionlessView",
+      fields: [
+        cf.new(name: "string", kind: :one, fields: []),
+        cf.new(name: "date", kind: :one, fields: []),
+        cf.new(name: "ck", kind: :one, type_name: "CodingKey", fields: []),
+        cf.new(name: "actionType", kind: :one, type_name: "BenignActionlessViewAction", fields: [])
       ]
     )
   end
