@@ -537,8 +537,7 @@ module InstantRecord
       end
 
       def extract_schema_version(schema_path)
-        match = File.read(schema_path).match(/\.define\s*\(\s*version:\s*([\d_]+)/)
-        match ? Integer(match[1], 10) : nil
+        Compiler::BrowserMigrations.schema_version(schema_path)
       end
 
       def connection_schema_statements

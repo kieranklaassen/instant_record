@@ -2,6 +2,7 @@ require "digest"
 require "fileutils"
 require "sqlite3"
 require "active_record"
+require "instant_record/compiler/browser_migrations"
 
 module InstantRecord
   module Native
@@ -19,7 +20,7 @@ module InstantRecord
         NAME = /\A[A-Za-z0-9-]{1,120}\z/
         STAMP = "dev_schema".freeze
         # Counted up when what is made of a schema changes.
-        FORMAT = 1
+        FORMAT = 2
         KEPT = 5
         BUSY_TIMEOUT_MS = 5000
         KEPT_BY_RAILS = %w[schema_migrations ar_internal_metadata].freeze
@@ -79,7 +80,7 @@ module InstantRecord
             end
             statements(text).each { |line, statement| run_statement(line, statement) }
           end
-          version = text[/define\(version: ([\d_]+)/, 1].to_s.delete("_")
+          version = InstantRecord::Compiler::BrowserMigrations.schema_version_from_source(text).to_s
           raw(file) do |db|
             raise Unreadable, "db/schema.rb has no table instant_record_sync_metadata. Run bin/rails db:migrate." unless tables(db).include?("instant_record_sync_metadata")
 
