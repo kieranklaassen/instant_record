@@ -112,7 +112,7 @@ struct WriteForm: Equatable, Sendable {
     let returnTo: String
 
     init?(path: String, mount: String, body: String) {
-        let normalizedMount = mount.hasSuffix("/") ? String(mount.dropLast()) : mount
+        let normalizedMount = Self.normalizeMount(mount)
         let prefix = normalizedMount + "/sync_notices/writes/"
         guard path.hasPrefix(prefix), let action = WriteAction(rawValue: String(path.dropFirst(prefix.count))) else { return nil }
         var fields: [String: String] = [:]
@@ -132,6 +132,11 @@ struct WriteForm: Equatable, Sendable {
         mutation = fields["mutation_id"] ?? ""
         self.overrides = overrides
         returnTo = Self.safeReturnTo(fields["return_to"] ?? "/")
+    }
+
+    private static func normalizeMount(_ mount: String) -> String {
+        let trimmed = mount.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return trimmed.isEmpty ? "" : "/" + trimmed
     }
 
     private static func safeReturnTo(_ back: String) -> String {
@@ -277,6 +282,114 @@ struct WriteStanding: View {
     }
 }
 
+/// Owns in-flight amend submission state so late, duplicate, or post-teardown
+/// callbacks cannot mutate state or dismiss the parent presentation.
+@MainActor
+final class AmendSheetController: ObservableObject {
+    @Published private(set) var sending = false
+    @Published private(set) var problem = ""
+
+    private final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var active = true
+        private var generation: UInt64 = 0
+        private var inFlightGeneration: UInt64?
+
+        func activate() {
+            lock.withLock {
+                active = true
+            }
+        }
+
+        func begin() -> UInt64? {
+            lock.withLock {
+                guard active, inFlightGeneration == nil else { return nil }
+                generation &+= 1
+                inFlightGeneration = generation
+                return generation
+            }
+        }
+
+        func isPending(generation token: UInt64) -> Bool {
+            lock.withLock {
+                active && inFlightGeneration == token
+            }
+        }
+
+        func finish(generation token: UInt64) -> Bool {
+            lock.withLock {
+                guard active, inFlightGeneration == token else { return false }
+                inFlightGeneration = nil
+                return true
+            }
+        }
+
+        func invalidate() {
+            lock.withLock {
+                active = false
+                generation &+= 1
+                inFlightGeneration = nil
+            }
+        }
+    }
+
+    private let gate = Gate()
+    private var onDismiss: (@MainActor () -> Void)?
+
+    deinit {
+        gate.invalidate()
+    }
+
+    func activate() {
+        gate.activate()
+    }
+
+    func invalidate() {
+        gate.invalidate()
+        if sending { sending = false }
+        onDismiss = nil
+    }
+
+    @discardableResult
+    func submit(
+        _ payload: [String: String],
+        send: ([String: String], @escaping (String?) -> Void) -> Void,
+        dismiss: @escaping @MainActor () -> Void
+    ) -> Bool {
+        guard !payload.isEmpty, let token = gate.begin() else { return false }
+        if !problem.isEmpty { problem = "" }
+        sending = true
+        onDismiss = dismiss
+        send(payload) { [weak self, gate] said in
+            guard gate.isPending(generation: token) else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.complete(token: token, said: said)
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.complete(token: token, said: said)
+                    }
+                }
+            }
+        }
+        return true
+    }
+
+    private func complete(token: UInt64, said: String?) {
+        guard gate.finish(generation: token) else { return }
+        sending = false
+        let dismiss = onDismiss
+        onDismiss = nil
+        if let said {
+            problem = said.isEmpty ? "The write could not be changed." : said
+        } else {
+            dismiss?()
+        }
+    }
+}
+
 /// What was written, to be changed and sent again.
 struct AmendSheet: View {
     let status: WriteStatus
@@ -285,8 +398,7 @@ struct AmendSheet: View {
     /// Told what was wrong, or nil.
     let send: ([String: String], @escaping (String?) -> Void) -> Void
     @State private var values: [String: String] = [:]
-    @State private var problem = ""
-    @State private var sending = false
+    @StateObject private var controller = AmendSheetController()
     @Environment(\.dismiss) private var dismiss
 
     nonisolated static func overrides(edited: [String: String], original: [String: String], fields: [String]) -> [String: String] {
@@ -303,12 +415,12 @@ struct AmendSheet: View {
         let effectiveOverrides = Self.overrides(edited: values, original: status.wrote, fields: fields)
         NavigationStack {
             Form {
-                if !problem.isEmpty { Section { Text(problem).foregroundStyle(.red).accessibilityIdentifier("amend-problem") } }
+                if !controller.problem.isEmpty { Section { Text(controller.problem).foregroundStyle(.red).accessibilityIdentifier("amend-problem") } }
                 if !status.reason.isEmpty { Section { Text(status.reason) } }
                 ForEach(fields, id: \.self) { name in
                     Section(name) {
                         TextField(name, text: Binding(get: { values[name] ?? status.wrote[name] ?? "" }, set: { values[name] = $0 }), axis: .vertical)
-                            .disabled(sending)
+                            .disabled(controller.sending)
                             .accessibilityIdentifier("amend-\(name)")
                     }
                 }
@@ -316,28 +428,19 @@ struct AmendSheet: View {
             .formStyle(.grouped)
             .navigationTitle("Amend")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(sending) }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(controller.sending) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Send") {
-                        guard !sending else { return }
                         let payload = Self.overrides(edited: values, original: status.wrote, fields: fields)
-                        guard !payload.isEmpty else { return }
-                        problem = ""
-                        sending = true
-                        send(payload) { said in
-                            sending = false
-                            if let said {
-                                problem = said.isEmpty ? "The write could not be changed." : said
-                            } else {
-                                dismiss()
-                            }
-                        }
+                        controller.submit(payload, send: send) { dismiss() }
                     }
-                    .disabled(sending || effectiveOverrides.isEmpty)
+                    .disabled(controller.sending || effectiveOverrides.isEmpty)
                 }
             }
         }
-        .interactiveDismissDisabled(sending)
+        .onAppear { controller.activate() }
+        .onDisappear { controller.invalidate() }
+        .interactiveDismissDisabled(controller.sending)
         .tint(theme.tint)
         .environment(\.theme, theme)
     }

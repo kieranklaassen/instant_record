@@ -171,6 +171,32 @@ final class WriteStatusTests: XCTestCase {
         XCTAssertEqual(combining.overrides["title"], "\u{0301}a")
     }
 
+    func testWriteFormNormalizesMountSlashes() throws {
+        let body = "record_type=Note&record_id=n-1"
+        for mount in ["/instant_record", "/instant_record/", "/instant_record//", "/instant_record///", "instant_record", "instant_record//", "//instant_record//"] {
+            let form = try XCTUnwrap(
+                WriteForm(path: "/instant_record/sync_notices/writes/amend", mount: mount, body: body),
+                "expected mount \(mount.debugDescription) to match"
+            )
+            XCTAssertEqual(form.action, .amend)
+            XCTAssertEqual(form.id, "n-1")
+        }
+
+        for rootMount in ["", "/", "//", "///"] {
+            let form = try XCTUnwrap(
+                WriteForm(path: "/sync_notices/writes/retry", mount: rootMount, body: body),
+                "expected root mount \(rootMount.debugDescription) to match"
+            )
+            XCTAssertEqual(form.action, .retry)
+        }
+
+        let nested = try XCTUnwrap(WriteForm(path: "/app/ir/sync_notices/writes/let_go", mount: "/app/ir//", body: body))
+        XCTAssertEqual(nested.action, .letGo)
+
+        XCTAssertNil(WriteForm(path: "/other/sync_notices/writes/amend", mount: "/instant_record//", body: body))
+        XCTAssertNil(WriteForm(path: "/instant_record//sync_notices/writes/amend", mount: "/instant_record//", body: body))
+    }
+
     func testWriteStatusEdgeCasesForEmptyWroteKeyAndAfter() {
         let withEmptyKey = WriteStatus(["state": "held", "id": "n-1", "type": "Note", "wrote:": "ignored", "wrote:title": "Draft", "actions": "amend\tlet_go"])
         XCTAssertEqual(withEmptyKey.wrote, ["title": "Draft"])
@@ -216,6 +242,191 @@ final class WriteStatusTests: XCTestCase {
         )
         XCTAssertNotNil(ImageRenderer(content: WriteStanding(node: pastHeld, host: app).frame(width: 300)).cgImage)
         XCTAssertNotNil(ImageRenderer(content: WriteStanding(node: returned, host: app).frame(width: 300)).cgImage)
+    }
+
+    @MainActor
+    func testAmendSheetControllerSuccessErrorAndEmptyFallback() {
+        let controller = AmendSheetController()
+        var completions: [(String?) -> Void] = []
+        var sentPayloads: [[String: String]] = []
+        var dismissCount = 0
+
+        XCTAssertFalse(controller.submit([:], send: { payload, done in
+            sentPayloads.append(payload)
+            completions.append(done)
+        }, dismiss: { dismissCount += 1 }))
+        XCTAssertFalse(controller.sending)
+        XCTAssertTrue(sentPayloads.isEmpty)
+
+        XCTAssertTrue(controller.submit(["title": "New"], send: { payload, done in
+            sentPayloads.append(payload)
+            completions.append(done)
+        }, dismiss: { dismissCount += 1 }))
+        XCTAssertTrue(controller.sending)
+        XCTAssertEqual("", controller.problem)
+
+        XCTAssertFalse(controller.submit(["title": "Other"], send: { payload, done in
+            sentPayloads.append(payload)
+            completions.append(done)
+        }, dismiss: { dismissCount += 1 }))
+        XCTAssertEqual(1, sentPayloads.count)
+
+        completions[0]("")
+        XCTAssertFalse(controller.sending)
+        XCTAssertEqual("The write could not be changed.", controller.problem)
+        XCTAssertEqual(0, dismissCount)
+
+        XCTAssertTrue(controller.submit(["title": "Retry"], send: { payload, done in
+            sentPayloads.append(payload)
+            completions.append(done)
+        }, dismiss: { dismissCount += 1 }))
+        XCTAssertTrue(controller.sending)
+        XCTAssertEqual("", controller.problem)
+
+        completions[1]("Title is invalid")
+        XCTAssertFalse(controller.sending)
+        XCTAssertEqual("Title is invalid", controller.problem)
+        XCTAssertEqual(0, dismissCount)
+
+        XCTAssertTrue(controller.submit(["title": "Fixed"], send: { payload, done in
+            sentPayloads.append(payload)
+            completions.append(done)
+        }, dismiss: { dismissCount += 1 }))
+        XCTAssertTrue(controller.sending)
+        XCTAssertEqual("", controller.problem)
+
+        completions[2](nil)
+        XCTAssertFalse(controller.sending)
+        XCTAssertEqual("", controller.problem)
+        XCTAssertEqual(1, dismissCount)
+    }
+
+    @MainActor
+    func testAmendSheetControllerIgnoresDuplicateAndStaleCallbacks() {
+        let controller = AmendSheetController()
+        var completions: [(String?) -> Void] = []
+        var dismissCount = 0
+
+        XCTAssertTrue(controller.submit(["title": "First"], send: { _, done in
+            completions.append(done)
+        }, dismiss: { dismissCount += 1 }))
+
+        completions[0]("First failed")
+        XCTAssertEqual("First failed", controller.problem)
+        XCTAssertFalse(controller.sending)
+
+        XCTAssertTrue(controller.submit(["title": "Second"], send: { _, done in
+            completions.append(done)
+        }, dismiss: { dismissCount += 1 }))
+        XCTAssertTrue(controller.sending)
+        XCTAssertEqual("", controller.problem)
+
+        completions[0](nil)
+        completions[0]("Stale error")
+        XCTAssertTrue(controller.sending)
+        XCTAssertEqual("", controller.problem)
+        XCTAssertEqual(0, dismissCount)
+
+        completions[1](nil)
+        completions[1](nil)
+        completions[1]("Late error after dismiss")
+        XCTAssertFalse(controller.sending)
+        XCTAssertEqual("", controller.problem)
+        XCTAssertEqual(1, dismissCount)
+    }
+
+    @MainActor
+    func testAmendSheetControllerIgnoresLateCallbacksAfterInvalidateAndReactivate() {
+        let controller = AmendSheetController()
+        var firstCompletion: ((String?) -> Void)?
+        var secondCompletion: ((String?) -> Void)?
+        var dismissCount = 0
+
+        XCTAssertTrue(controller.submit(["title": "Draft"], send: { _, done in
+            firstCompletion = done
+        }, dismiss: { dismissCount += 1 }))
+        XCTAssertTrue(controller.sending)
+
+        controller.invalidate()
+        XCTAssertFalse(controller.sending)
+
+        XCTAssertFalse(controller.submit(["title": "Blocked"], send: { _, _ in
+            XCTFail("send must not run while invalidated")
+        }, dismiss: { dismissCount += 1 }))
+
+        firstCompletion?(nil)
+        firstCompletion?("Late failure")
+        XCTAssertEqual(0, dismissCount)
+        XCTAssertEqual("", controller.problem)
+
+        controller.activate()
+        firstCompletion?(nil)
+        XCTAssertEqual(0, dismissCount)
+
+        XCTAssertTrue(controller.submit(["title": "Fresh"], send: { _, done in
+            secondCompletion = done
+        }, dismiss: { dismissCount += 1 }))
+        XCTAssertTrue(controller.sending)
+        firstCompletion?(nil)
+        XCTAssertTrue(controller.sending)
+        XCTAssertEqual(0, dismissCount)
+
+        secondCompletion?(nil)
+        XCTAssertFalse(controller.sending)
+        XCTAssertEqual(1, dismissCount)
+    }
+
+    @MainActor
+    func testAmendSheetControllerIgnoresLateCallbacksAfterDeinitAndSynchronousInvalidate() {
+        var capturedCompletion: ((String?) -> Void)?
+        var dismissCount = 0
+        weak var weakController: AmendSheetController?
+
+        do {
+            let controller = AmendSheetController()
+            weakController = controller
+            XCTAssertTrue(controller.submit(["title": "Ephemeral"], send: { _, done in
+                capturedCompletion = done
+            }, dismiss: { dismissCount += 1 }))
+        }
+
+        XCTAssertNil(weakController)
+        capturedCompletion?(nil)
+        XCTAssertEqual(0, dismissCount)
+
+        let syncController = AmendSheetController()
+        XCTAssertTrue(syncController.submit(["title": "Sync"], send: { _, done in
+            syncController.invalidate()
+            done(nil)
+        }, dismiss: { dismissCount += 1 }))
+        XCTAssertFalse(syncController.sending)
+        XCTAssertEqual(0, dismissCount)
+    }
+
+    @MainActor
+    func testAmendSheetControllerHandlesOffMainCompletionSafely() async {
+        let controller = AmendSheetController()
+        let dismissed = expectation(description: "dismiss called on main actor")
+        var dismissCount = 0
+
+        XCTAssertTrue(controller.submit(["title": "Async"], send: { _, done in
+            DispatchQueue.global().async {
+                done(nil)
+                done("duplicate from background")
+            }
+        }, dismiss: {
+            XCTAssertTrue(Thread.isMainThread)
+            dismissCount += 1
+            dismissed.fulfill()
+        }))
+
+        await fulfillment(of: [dismissed], timeout: 2.0)
+        await withCheckedContinuation { resume in
+            DispatchQueue.main.async { resume.resume() }
+        }
+        XCTAssertFalse(controller.sending)
+        XCTAssertEqual("", controller.problem)
+        XCTAssertEqual(1, dismissCount)
     }
 
     private final class Counter: @unchecked Sendable {
