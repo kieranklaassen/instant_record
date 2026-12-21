@@ -58,7 +58,7 @@ import Foundation
 ///   drained under `lock` and cancelled outside `lock` on store transitions,
 ///   all active tasks are cancelled in `deinit`, and none are cancelled by
 ///   same-store `askerChanged()`). Lock ordering is strictly
-///   `AppHost.lock` -> `LocalState.lock` / `LocalState.Box.lock`, never
+///   `AppHost.lock` -> `LocalState.lock` -> `LocalState.Box.lock`, never
 ///   inverted.
 /// - Engine-thread-only (`thread`, plus `deinit` for `retainedStagedShell`):
 ///   `databaseState`, `retainedStagedShell`, `prepared`, `unanswered`,

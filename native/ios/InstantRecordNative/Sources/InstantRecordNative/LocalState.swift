@@ -92,16 +92,31 @@ final class LocalState: @unchecked Sendable {
     /// is another than it was last time is Ruby's word, and wins.
     func declare(_ text: String) {
         let now = Dictionary(Modified.parse(text).map { ($0.name, $0.value) }) { $1 }
-        let updates: [(Box, String)] = lock.withLock {
-            var pending: [(Box, String)] = []
+        let notified: [Box] = lock.withLock {
+            var changed: [Box] = []
             for (name, value) in now where declared[name] != value {
-                pending.append((boxLocked(name), value))
+                if let box = boxes[name] {
+                    if box.store(value) {
+                        changed.append(box)
+                    }
+                } else {
+                    boxes[name] = Box(value)
+                }
             }
             declared = now
-            return pending
+            return changed
         }
-        for (box, value) in updates {
-            box.value = value
+        guard !notified.isEmpty else { return }
+        if Thread.isMainThread {
+            for box in notified {
+                box.notifyMutationOnMain()
+            }
+        } else {
+            DispatchQueue.main.async {
+                for box in notified {
+                    box.notifyMutationOnMain()
+                }
+            }
         }
     }
 
@@ -120,6 +135,15 @@ final class LocalState: @unchecked Sendable {
         return result.box?.current ?? result.fallback
     }
 
+    func declaredValue(_ name: String) -> String? {
+        let result: (box: Box?, fallback: String)? = lock.withLock {
+            guard let fallback = declared[name] else { return nil }
+            return (boxes[name], fallback)
+        }
+        guard let result else { return nil }
+        return result.box?.current ?? result.fallback
+    }
+
     func store(_ value: String, to name: String) -> (box: Box, changed: Bool) {
         let target = lock.withLock { () -> Box in
             written.insert(name)
@@ -131,10 +155,10 @@ final class LocalState: @unchecked Sendable {
 
     /// What `perform` is told of them.
     var values: [String: String] {
-        let targets: [(String, Box)] = lock.withLock {
-            written.union(declared.keys).map { ($0, boxLocked($0)) }
+        let entries: [(name: String, box: Box?, fallback: String)] = lock.withLock {
+            written.union(declared.keys).map { ($0, boxes[$0], declared[$0] ?? "") }
         }
-        return targets.reduce(into: [:]) { $0[$1.0] = $1.1.current }
+        return entries.reduce(into: [:]) { $0[$1.name] = $1.box?.current ?? $1.fallback }
     }
 }
 
@@ -181,6 +205,10 @@ final class Locals: @unchecked Sendable {
 
     func currentValue(_ name: String, on route: Route) -> String {
         lock.withLock { states[route] }?.currentValue(name) ?? ""
+    }
+
+    func declaredValue(_ name: String, on route: Route) -> String? {
+        lock.withLock { states[route] }?.declaredValue(name)
     }
 
     func forget(_ route: Route) {
@@ -245,9 +273,12 @@ extension AppHost {
         if let typed = Thread.isMainThread ? typed[route]?[name] : typedValue(name, on: route) {
             return typed
         }
-        guard node.action.isEmpty && locals.declares(name, on: route) else { return usual }
-        let box = locals.of(route).box(name)
-        return Thread.isMainThread ? box.value : box.current
+        guard node.action.isEmpty else { return usual }
+        if Thread.isMainThread {
+            guard locals.declares(name, on: route) else { return usual }
+            return locals.of(route).box(name).value
+        }
+        return locals.declaredValue(name, on: route) ?? usual
     }
 
     /// What a control was set to: a local when it is one, and otherwise kept
