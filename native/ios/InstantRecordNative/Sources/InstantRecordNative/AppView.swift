@@ -6,6 +6,7 @@ import SwiftUI
 public struct AppView: View {
     @ObservedObject private var host: AppHost
     @Environment(\.scenePhase) private var phase
+    @StateObject private var sheetHolder = ModalRouteState()
     private let waiting: String
     private let theme: Theme
     private let links: Bool
@@ -58,8 +59,20 @@ public struct AppView: View {
         #if DEBUG
         .developmentTrouble(links ? host : nil)
         #endif
-        .sheet(isPresented: Binding(get: { host.sheet != nil }, set: { if !$0 { host.sheet = nil } })) {
-            if let route = host.sheet { SheetView(route: route, host: host, site: host.site, views: host.views, theme: theme) }
+        .sheet(isPresented: Binding(get: { host.sheet != nil }, set: {
+            if !$0 {
+                sheetHolder.dismissOver(on: host)
+                host.sheet = nil
+            }
+        })) {
+            if let route = host.sheet {
+                SheetView(route: route, host: host, site: host.site, views: host.views, theme: theme)
+                    .id(sheetHolder.overSession)
+                    .environment(\.modalParentState, sheetHolder)
+            }
+        }
+        .onChange(of: host.sheet) { _, now in
+            if now == nil { sheetHolder.dismissOver(on: host) }
         }
         .tint(theme.tint)
         .modifier(BodyFace(theme: theme))

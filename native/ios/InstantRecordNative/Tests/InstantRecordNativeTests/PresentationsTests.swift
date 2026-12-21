@@ -1050,7 +1050,419 @@ final class PresentationsTests: XCTestCase {
         await gate.drainMainActor()
         XCTAssertEqual(gate.waitCalls, 0, "deallocated SplitNavigation replace with detached detailPath must be a silent no-op")
     }
+
+    @MainActor
+    func testAppViewSheetHolderEvictsPushedAndNestedGuestsOnProgrammaticDismissal() throws {
+        let engine = PresentationsEngine()
+        engine.serve("home", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Home"], [
+                Self.jsonNode("text", text: "Home body"),
+            ]),
+        ]))
+        engine.serve("sheet_one", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Sheet One"], [
+                Self.jsonNode("swift", text: "SheetOneProbe"),
+            ]),
+        ]))
+        engine.serve("sheet_pushed", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Sheet Pushed"], [
+                Self.jsonNode("text", text: "Pushed body"),
+            ]),
+        ]))
+        engine.serve("nested_sheet", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Nested Sheet"], [
+                Self.jsonNode("swift", text: "NestedSheetProbe"),
+            ]),
+        ]))
+        engine.serve("nested_pushed", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Nested Pushed"], [
+                Self.jsonNode("text", text: "Nested pushed body"),
+            ]),
+        ]))
+        engine.serve("sheet_two", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Sheet Two"], [
+                Self.jsonNode("swift", text: "SheetTwoProbe"),
+            ]),
+        ]))
+        engine.serve("sheet_two_pushed", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Sheet Two Pushed"], [
+                Self.jsonNode("text", text: "Sheet two pushed body"),
+            ]),
+        ]))
+        engine.serve("sheet_three", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Sheet Three"], [
+                Self.jsonNode("swift", text: "SheetThreeProbe"),
+            ]),
+        ]))
+        engine.serve("sheet_three_pushed", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Sheet Three Pushed"], [
+                Self.jsonNode("text", text: "Sheet three pushed body"),
+            ]),
+        ]))
+        engine.serve("dest", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Dest"], [
+                Self.jsonNode("text", text: "Dest body"),
+            ]),
+        ]))
+
+        var sheetOneOpens: Opens?
+        var nestedSheetOpens: Opens?
+        var sheetTwoOpens: Opens?
+        var sheetThreeOpens: Opens?
+        var views = Screens()
+        views.register("SheetOneProbe") { _, _ in OpensCaptureView { sheetOneOpens = $0 } }
+        views.register("NestedSheetProbe") { _, _ in OpensCaptureView { nestedSheetOpens = $0 } }
+        views.register("SheetTwoProbe") { _, _ in OpensCaptureView { sheetTwoOpens = $0 } }
+        views.register("SheetThreeProbe") { _, _ in OpensCaptureView { sheetThreeOpens = $0 } }
+
+        let host = makeHost(engine: engine, views: views)
+        let (window, hosting) = hostInWindow(AppView(host: host), width: 520, height: 360, fixedHeight: true)
+        defer { tearDownHostedWindow(window, hosting: hosting) }
+        pump(host, rounds: 6)
+
+        let sheetOne = Route("sheet_one")
+        let sheetPushed = Route("sheet_pushed")
+        let nestedSheet = Route("nested_sheet")
+        let nestedPushed = Route("nested_pushed")
+        let sheetTwo = Route("sheet_two")
+        let sheetTwoPushed = Route("sheet_two_pushed")
+        let sheetThree = Route("sheet_three")
+        let sheetThreePushed = Route("sheet_three_pushed")
+        let dest = Route("dest")
+
+        host.sheet = sheetOne
+        pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[sheetOne])
+        let firstOpens = try XCTUnwrap(sheetOneOpens, "AppView sheet must mount SheetView and expose Opens")
+
+        try XCTUnwrap(firstOpens.push)(sheetPushed)
+        try XCTUnwrap(firstOpens.sheet)(nestedSheet)
+        pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[sheetPushed])
+        XCTAssertNotNil(host.screens[nestedSheet])
+
+        if let nestedOpens = nestedSheetOpens {
+            try XCTUnwrap(nestedOpens.push)(nestedPushed)
+            pump(host, rounds: 6)
+            XCTAssertNotNil(host.screens[nestedPushed])
+        }
+
+        // Programmatic dismissal (host.sheet = nil) must synchronously evict sheet root,
+        // pushed routes, and nested sheets via sheetHolder without waiting for onDisappear.
+        host.sheet = nil
+        pump(host, rounds: 6)
+        XCTAssertTrue(host.guests.isEmpty, "AppView programmatic sheet dismissal must clear all modal guests: \(host.guests)")
+        XCTAssertNil(host.screens[sheetOne], "Dismissed AppView sheet root must be evicted")
+        XCTAssertNil(host.screens[sheetPushed], "Dismissed AppView sheet pushed route must be evicted")
+        XCTAssertNil(host.screens[nestedSheet], "Dismissed AppView nested sheet must be evicted")
+        XCTAssertNil(host.screens[nestedPushed], "Dismissed AppView nested sheet pushed route must be evicted")
+
+        // Re-presenting a sheet after programmatic dismissal mounts a fresh attached ModalRouteState
+        // (via sheetHolder.overSession), swapping A -> B evicts A's pushed routes and opens B once,
+        // and host.go(to:) evicts B and B's pushed routes.
+        host.sheet = sheetTwo
+        pump(host, rounds: 8)
+        try XCTUnwrap(try XCTUnwrap(sheetTwoOpens).push)(sheetTwoPushed)
+        pump(host, rounds: 6)
+        XCTAssertNotNil(host.screens[sheetTwoPushed])
+
+        engine.calls = []
+        host.sheet = sheetThree
+        pump(host, rounds: 8)
+        XCTAssertNil(host.screens[sheetTwo], "Swapping AppView sheet A -> B must evict A")
+        XCTAssertNil(host.screens[sheetTwoPushed], "Swapping AppView sheet A -> B must evict A's pushed route")
+        XCTAssertNotNil(host.screens[sheetThree])
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action sheet_three") && $0.hasSuffix("open") }.count, 1, "\(engine.calls)")
+
+        try XCTUnwrap(try XCTUnwrap(sheetThreeOpens).push)(sheetThreePushed)
+        pump(host, rounds: 6)
+        XCTAssertNotNil(host.screens[sheetThreePushed])
+
+        host.go(to: dest)
+        pump(host, rounds: 6)
+        XCTAssertNil(host.sheet)
+        XCTAssertTrue(host.guests.isEmpty, "host.go(to:) must clear AppView sheet modal guests: \(host.guests)")
+        XCTAssertNil(host.screens[sheetThree])
+        XCTAssertNil(host.screens[sheetThreePushed])
+        XCTAssertNotNil(host.screens[dest])
+    }
+
+    @MainActor
+    func testFullScreenCoverViewHolderEvictsGuestsOnDismissalWhileStayingIsolatedFromOuterModal() throws {
+        let engine = PresentationsEngine()
+        engine.serve("outer", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Outer"], [
+                Self.jsonNode("text", text: "Outer body"),
+            ]),
+        ]))
+        engine.serve("cover_one", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Cover One"], [
+                Self.jsonNode("swift", text: "CoverOneProbe"),
+            ]),
+        ]))
+        engine.serve("cover_pushed", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Cover Pushed"], [
+                Self.jsonNode("text", text: "Cover pushed body"),
+            ]),
+        ]))
+        engine.serve("cover_nested", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Cover Nested"], [
+                Self.jsonNode("swift", text: "CoverNestedProbe"),
+            ]),
+        ]))
+        engine.serve("cover_nested_pushed", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Cover Nested Pushed"], [
+                Self.jsonNode("text", text: "Cover nested pushed body"),
+            ]),
+        ]))
+        engine.serve("inline_replaced", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Inline Replaced"], [
+                Self.jsonNode("swift", text: "InlineReplacedProbe"),
+            ]),
+        ]))
+        engine.serve("inline_pushed", json: Self.jsonNode("screen", [
+            Self.jsonNode("navigation", props: ["title": "Inline Pushed"], [
+                Self.jsonNode("text", text: "Inline pushed body"),
+            ]),
+        ]))
+
+        var coverOneOpens: Opens?
+        var coverNestedOpens: Opens?
+        var inlineInitialOpens: Opens?
+        var inlineReplacedOpens: Opens?
+        var views = Screens()
+        views.register("CoverOneProbe") { _, _ in OpensCaptureView { coverOneOpens = $0 } }
+        views.register("CoverNestedProbe") { _, _ in OpensCaptureView { coverNestedOpens = $0 } }
+        views.register("InlineInitialProbe") { _, _ in OpensCaptureView { inlineInitialOpens = $0 } }
+        views.register("InlineReplacedProbe") { _, _ in OpensCaptureView { inlineReplacedOpens = $0 } }
+
+        let host = makeHost(engine: engine, views: views)
+        host.locals.of(host.root).declare("show_linked false")
+        host.locals.of(host.root).declare("show_inline false")
+
+        let grandparentRoute = Route("outer", ["level": "grandparent"])
+        let outerRoute = Route("outer", ["level": "outer"])
+        let coverOne = Route("cover_one")
+        let coverPushed = Route("cover_pushed")
+        let coverNested = Route("cover_nested")
+        let coverNestedPushed = Route("cover_nested_pushed")
+
+        let grandparentState = ModalRouteState(root: grandparentRoute, opensRoot: true)
+        grandparentState.attach(to: host, parent: nil)
+        host.settle()
+
+        let linkedCoverNode = makeNode("full-screen", text: "Open Cover", props: ["link": "cover_one", "presented": "show_linked", "close": "Done"])
+        var capturedOuterState: ModalRouteState?
+        let (linkedWindow, linkedHosting) = hostInWindow(
+            ModalPresentation(root: outerRoute, opensRoot: true, host: host, site: host.site, views: host.views, theme: .system) { state, _ in
+                VStack {
+                    Color.clear
+                        .frame(width: 10, height: 10)
+                        .onAppear { capturedOuterState = state }
+                    FullScreenCoverView(node: linkedCoverNode, route: host.root, host: host)
+                }
+            }
+            .environment(\.modalParentState, grandparentState),
+            width: 500,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { tearDownHostedWindow(linkedWindow, hosting: linkedHosting) }
+        pump(host, rounds: 8)
+
+        let outerState = try XCTUnwrap(capturedOuterState)
+        XCTAssertNotNil(host.screens[grandparentRoute])
+        XCTAssertNotNil(host.screens[outerRoute])
+
+        // Present linked cover via local state, push a route, and open a nested sheet inside it.
+        host.write("true", to: "show_linked", on: host.root, moving: false)
+        pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[coverOne])
+        let activeCoverOpens = try XCTUnwrap(coverOneOpens)
+
+        try XCTUnwrap(activeCoverOpens.push)(coverPushed)
+        try XCTUnwrap(activeCoverOpens.sheet)(coverNested)
+        pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[coverPushed])
+        XCTAssertNotNil(host.screens[coverNested])
+        if let nestedOpens = coverNestedOpens {
+            try XCTUnwrap(nestedOpens.push)(coverNestedPushed)
+            pump(host, rounds: 6)
+            XCTAssertNotNil(host.screens[coverNestedPushed])
+        }
+
+        // CRITICAL INVARIANT: outer and grandparent modal leave() must NOT evict the independent FullScreenCoverView.
+        outerState.leave(from: host)
+        grandparentState.leave(from: host)
+        pump(host, rounds: 6)
+        XCTAssertNil(host.screens[outerRoute])
+        XCTAssertNil(host.screens[grandparentRoute])
+        XCTAssertNotNil(host.screens[coverOne], "Outer modal leave must not evict independent FullScreenCoverView root")
+        XCTAssertNotNil(host.screens[coverPushed], "Outer modal leave must not evict independent FullScreenCoverView pushed route")
+        XCTAssertNotNil(host.screens[coverNested], "Outer modal leave must not evict independent FullScreenCoverView nested sheet")
+
+        // Dismissing FullScreenCoverView via local state must evict all cover guests synchronously.
+        host.write("false", to: "show_linked", on: host.root, moving: false)
+        pump(host, rounds: 6)
+        XCTAssertEqual(host.local("show_linked", on: host.root), "false")
+        XCTAssertTrue(host.guests.isEmpty, "Dismissing linked FullScreenCoverView must clear all cover guests: \(host.guests)")
+        XCTAssertNil(host.screens[coverOne])
+        XCTAssertNil(host.screens[coverPushed])
+        XCTAssertNil(host.screens[coverNested])
+        XCTAssertNil(host.screens[coverNestedPushed])
+
+        // Inline FullScreenCoverView: replace root, push route, open nested sheet, then dismiss.
+        let inlineReplaced = Route("inline_replaced")
+        let inlinePushed = Route("inline_pushed")
+        let inlineCoverNode = makeNode("full-screen", text: "Open Inline", props: ["presented": "show_inline", "close": "Close"], children: [
+            makeNode("swift", text: "InlineInitialProbe"),
+        ])
+        let (inlineWindow, inlineHosting) = hostInWindow(
+            FullScreenCoverView(node: inlineCoverNode, route: host.root, host: host),
+            width: 500,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { tearDownHostedWindow(inlineWindow, hosting: inlineHosting) }
+        pump(host, rounds: 6)
+
+        host.write("true", to: "show_inline", on: host.root, moving: false)
+        pump(host, rounds: 8)
+        let firstInlineOpens = try XCTUnwrap(inlineInitialOpens)
+        try XCTUnwrap(firstInlineOpens.replace)(inlineReplaced)
+        pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[inlineReplaced])
+        let replacedInlineOpens = try XCTUnwrap(inlineReplacedOpens)
+        try XCTUnwrap(replacedInlineOpens.push)(inlinePushed)
+        try XCTUnwrap(replacedInlineOpens.sheet)(coverNested)
+        pump(host, rounds: 8)
+        XCTAssertNotNil(host.screens[inlinePushed])
+        XCTAssertNotNil(host.screens[coverNested])
+
+        host.write("false", to: "show_inline", on: host.root, moving: false)
+        pump(host, rounds: 6)
+        XCTAssertEqual(host.local("show_inline", on: host.root), "false")
+        XCTAssertTrue(host.guests.isEmpty, "Dismissing inline FullScreenCoverView must clear all inline cover guests: \(host.guests)")
+        XCTAssertNil(host.screens[inlineReplaced])
+        XCTAssertNil(host.screens[inlinePushed])
+        XCTAssertNil(host.screens[coverNested])
+    }
     #endif
+
+    @MainActor
+    func testModalRouteStateDismissOverIdempotenceDeepChainAndParentReattach() {
+        let engine = FakeEngine()
+        let host = makeHost(engine: engine)
+        let holder = ModalRouteState()
+
+        let root1 = Route("compose", ["level": "1"])
+        let pushed1 = Route("detail", ["level": "1"])
+        let root2 = Route("compose", ["level": "2"])
+        let pushed2 = Route("detail", ["level": "2"])
+        let root3 = Route("compose", ["level": "3"])
+        let pushed3 = Route("detail", ["level": "3"])
+
+        let level1 = ModalRouteState(root: root1)
+        level1.attach(to: host, parent: holder)
+        level1.push(pushed1)
+        level1.presentSheet(root2, on: host)
+        level1.update(on: host)
+
+        let level2 = ModalRouteState(root: root2)
+        level2.attach(to: host, parent: level1)
+        level2.push(pushed2)
+        level2.presentSheet(root3, on: host)
+        level2.update(on: host)
+
+        let level3 = ModalRouteState(root: root3)
+        level3.attach(to: host, parent: level2)
+        level3.push(pushed3)
+        level3.update(on: host)
+        host.settle()
+
+        for route in [root1, pushed1, root2, pushed2, root3, pushed3] {
+            XCTAssertNotNil(host.screens[route], "Expected \(route) to be active before dismissOver")
+        }
+
+        // Single dismissOver on an unattached holder recursively clears the whole 3-level chain.
+        engine.calls = []
+        holder.dismissOver(on: host)
+        host.settle()
+        XCTAssertTrue(host.guests.isEmpty, "dismissOver must clear all nested guest entries: \(host.guests)")
+        for route in [root1, pushed1, root2, pushed2, root3, pushed3] {
+            XCTAssertNil(host.screens[route], "dismissOver must evict \(route)")
+        }
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [])
+
+        // Repeated dismissOver calls are idempotent no-ops.
+        engine.calls = []
+        holder.dismissOver(on: host)
+        holder.dismissOver(on: host)
+        host.settle()
+        XCTAssertTrue(host.guests.isEmpty)
+        XCTAssertEqual(engine.calls.filter { $0.hasPrefix("action ") }, [])
+
+        // Multiple child modals attached to the same holder (e.g. overlapping sheet transitions
+        // before onDisappear fires) are all tracked and evicted together by dismissOver without
+        // prematurely evicting an active sibling or clobbering the replacement on late leave().
+        let firstModal = ModalRouteState(root: root1)
+        firstModal.attach(to: host, parent: holder)
+        firstModal.push(pushed1)
+        firstModal.update(on: host)
+        host.settle()
+        XCTAssertNotNil(host.screens[root1])
+        XCTAssertNotNil(host.screens[pushed1])
+
+        let secondModal = ModalRouteState(root: root2)
+        secondModal.attach(to: host, parent: holder)
+        host.settle()
+        XCTAssertNotNil(host.screens[root1])
+        XCTAssertNotNil(host.screens[pushed1])
+        XCTAssertNotNil(host.screens[root2])
+
+        // Late onDisappear from firstModal evicts only firstModal and does not disturb secondModal.
+        firstModal.leave(from: host)
+        host.settle()
+        XCTAssertNil(host.screens[root1])
+        XCTAssertNil(host.screens[pushed1])
+        XCTAssertNotNil(host.screens[root2], "Late leave() from earlier modal must not evict sibling modal")
+
+        // When both remain attached when dismissOver runs, both are evicted cleanly.
+        let thirdModal = ModalRouteState(root: root3)
+        thirdModal.attach(to: host, parent: holder)
+        thirdModal.push(pushed3)
+        thirdModal.update(on: host)
+        host.settle()
+        XCTAssertNotNil(host.screens[root2])
+        XCTAssertNotNil(host.screens[root3])
+        XCTAssertNotNil(host.screens[pushed3])
+
+        holder.dismissOver(on: host)
+        host.settle()
+        XCTAssertNil(host.screens[root2])
+        XCTAssertNil(host.screens[root3])
+        XCTAssertNil(host.screens[pushed3])
+        XCTAssertTrue(host.guests.isEmpty)
+
+        // When a child modal already detached via leave(from:) before the unattached
+        // sheet holder's dismissOver(on:) runs (e.g. onDisappear racing ahead of
+        // binding dismissal), overSession still advances so rapid re-presentation
+        // gets a fresh ModalPresentation identity instead of reusing stale path/root.
+        let earlyLeavingChild = ModalRouteState(root: root1)
+        earlyLeavingChild.attach(to: host, parent: holder)
+        earlyLeavingChild.push(pushed1)
+        earlyLeavingChild.update(on: host)
+        host.settle()
+        earlyLeavingChild.leave(from: host)
+        host.settle()
+        let sessionBeforeDismiss = holder.overSession
+        holder.dismissOver(on: host)
+        XCTAssertNotEqual(
+            holder.overSession,
+            sessionBeforeDismiss,
+            "Unattached holder.dismissOver must advance overSession even after child.leave(from:)"
+        )
+    }
 
     @MainActor
     func testModalRouteStateReplaceAnnouncesOnlyWhenAttachedAndCoalescesRapidReplacements() async {

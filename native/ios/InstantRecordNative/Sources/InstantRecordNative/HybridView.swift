@@ -154,9 +154,15 @@ private struct ViewStack: View {
             }
             .modifier(ZoomStack())
         }
-        .sheet(isPresented: Binding(get: { tab.sheet != nil }, set: { if !$0 { tab.sheet = nil } })) {
+        .sheet(isPresented: Binding(get: { tab.sheet != nil }, set: {
+            if !$0 {
+                sheetHolder.dismissOver(on: host)
+                tab.sheet = nil
+            }
+        })) {
             if let route = tab.sheet {
                 SheetView(route: route, host: host, site: site, views: views, theme: theme)
+                    .id(sheetHolder.overSession)
                     .environment(\.modalParentState, sheetHolder)
             }
         }
@@ -248,9 +254,15 @@ private struct PageSheet: ViewModifier {
     let sheetHolder: ModalRouteState
 
     func body(content: Content) -> some View {
-        content.sheet(isPresented: Binding(get: { page.sheet != nil }, set: { if !$0 { page.sheet = nil } })) {
+        content.sheet(isPresented: Binding(get: { page.sheet != nil }, set: {
+            if !$0 {
+                sheetHolder.dismissOver(on: host)
+                page.sheet = nil
+            }
+        })) {
             if let route = page.sheet {
                 SheetView(route: route, host: host, site: site, views: views, theme: theme)
+                    .id(sheetHolder.overSession)
                     .environment(\.modalParentState, sheetHolder)
             }
         }
