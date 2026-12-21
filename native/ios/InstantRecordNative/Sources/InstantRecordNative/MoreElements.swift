@@ -20,7 +20,7 @@ struct MoreElementView: View {
         if !node.action.isEmpty { act() }
     }
     private func act() { if !node.action.isEmpty { host.perform(node.action, args: node.args, on: route) } }
-    private func amount(_ name: String) -> Double { Double(node.prop(name)).flatMap { $0.isFinite ? $0 : nil } ?? 0 }
+    private func amount(_ name: String) -> Double { Self.amount(node.prop(name)) }
     private var children: some View { ForEach(node.keyed) { NodeView(node: $0.node, route: route, host: host) } }
     private func named(_ kind: String) -> [Node.Keyed] { Node.keyed(node.children(of: kind).flatMap(\.children)) }
     private func part(_ kind: String) -> some View { ForEach(named(kind)) { NodeView(node: $0.node, route: route, host: host) } }
@@ -257,8 +257,15 @@ struct MoreElementView: View {
         text.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first).map(String.init).joined()
     }
 
+    nonisolated static func amount(_ raw: String) -> Double {
+        guard !raw.isEmpty else { return 0 }
+        return Motion.number(raw) ?? Motion.number(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+    }
+
     nonisolated static func clampedRating(_ raw: String) -> Int {
-        min(5, max(0, Int(raw) ?? 0))
+        guard !raw.isEmpty else { return 0 }
+        let parsed = Int(raw) ?? Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        return min(5, max(0, parsed))
     }
 
     nonisolated static func adjustedRating(_ raw: String, increment: Bool) -> Int {
@@ -266,8 +273,7 @@ struct MoreElementView: View {
     }
 
     nonisolated static func skeletonLines(_ raw: String) -> Int {
-        let parsed = Double(raw).flatMap { $0.isFinite ? $0 : nil } ?? 0
-        return Int(min(20, max(1, parsed)))
+        Int(min(20, max(1, amount(raw))))
     }
 
     static func gradientColors(_ raw: String, theme: Theme) -> [Color] {

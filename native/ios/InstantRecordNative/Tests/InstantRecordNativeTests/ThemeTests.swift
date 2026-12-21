@@ -181,6 +181,13 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(custom, matching)
     }
 
+    func testBarSystemDesignMapsAllFontDesignsIncludingMonospaced() {
+        XCTAssertEqual(Theme.barSystemDesign(for: .default), .default)
+        XCTAssertEqual(Theme.barSystemDesign(for: .rounded), .rounded)
+        XCTAssertEqual(Theme.barSystemDesign(for: .serif), .serif)
+        XCTAssertEqual(Theme.barSystemDesign(for: .monospaced), .monospaced)
+    }
+
     #if canImport(UIKit)
     /// The largest letters make a title in the bar as large as the bar has room for.
     @MainActor

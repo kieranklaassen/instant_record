@@ -223,6 +223,7 @@ final class ElementsTests: XCTestCase {
             node("slider", text: "Volume", props: ["name": "vol", "min": "10", "max": "2", "step": "-1", "value": "nan"]),
             node("slider", text: "Bounded", props: ["name": "b", "min": "0", "max": "10", "step": "0", "value": "inf"]),
             node("slider", text: "EqualBounds", props: ["name": "eq", "min": "5", "max": "5", "value": "-inf"]),
+            node("slider", text: "ExtremeRange", props: ["name": "ext", "min": "-1e308", "max": "1e308", "step": "1", "value": "0"]),
             node("stepper", text: "Qty", props: ["name": "qty", "min": "10", "max": "3", "step": "nan", "value": "nan"]),
             node("stepper", text: "QtyInf", props: ["name": "qty2", "min": "0", "max": "5", "step": "1", "value": "inf"]),
             node("progress", text: "Indeterminate"),
@@ -339,6 +340,41 @@ final class ElementsTests: XCTestCase {
         XCTAssertEqual(ElementView.scrollTarget("  section 2  "), "section 2")
         XCTAssertNil(ElementView.scrollTarget(""))
         XCTAssertNil(ElementView.scrollTarget("   \n\t "))
+    }
+
+    @MainActor
+    func testSliderViewHasValidSpanGuardsExtremeRangesAndInvalidSteps() {
+        XCTAssertTrue(SliderView.hasValidSpan(range: 0...10, step: 1))
+        XCTAssertTrue(SliderView.hasValidSpan(range: -5...5, step: 0.5))
+
+        XCTAssertFalse(SliderView.hasValidSpan(range: 5...5, step: 1))
+        XCTAssertFalse(SliderView.hasValidSpan(range: -1e308...1e308, step: 1))
+        XCTAssertFalse(SliderView.hasValidSpan(range: -Double.infinity...0, step: 1))
+        XCTAssertFalse(SliderView.hasValidSpan(range: 0...Double.infinity, step: 1))
+        XCTAssertFalse(SliderView.hasValidSpan(range: -Double.infinity...Double.infinity, step: 1))
+
+        XCTAssertFalse(SliderView.hasValidSpan(range: 0...10, step: 0))
+        XCTAssertFalse(SliderView.hasValidSpan(range: 0...10, step: -1))
+        XCTAssertFalse(SliderView.hasValidSpan(range: 0...10, step: .nan))
+        XCTAssertFalse(SliderView.hasValidSpan(range: 0...10, step: .infinity))
+        XCTAssertFalse(SliderView.hasValidSpan(range: 0...10, step: -.infinity))
+
+        for (range, step) in [
+            (-1e308...1e308, 1.0),
+            (0.0...10.0, Double.nan),
+            (0.0...10.0, Double.infinity),
+            (0.0...10.0, 0.0),
+            (0.0...10.0, -1.0),
+        ] {
+            var value = 0.0
+            let view = SliderView(
+                label: "Unsafe",
+                range: range,
+                step: step,
+                number: Binding(get: { value }, set: { value = $0 })
+            ).frame(width: 200, height: 40)
+            XCTAssertNotNil(ImageRenderer(content: view).cgImage)
+        }
     }
 
     // MARK: - ChartAccessibilityDescriptor

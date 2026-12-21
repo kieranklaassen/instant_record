@@ -44,8 +44,15 @@ struct SliderView: View {
     @Binding var number: Double
     @State private var moving: Double?
 
+    nonisolated static func hasValidSpan(range: ClosedRange<Double>, step: Double) -> Bool {
+        range.upperBound > range.lowerBound
+            && (range.upperBound - range.lowerBound).isFinite
+            && step.isFinite
+            && step > 0
+    }
+
     var body: some View {
-        if range.upperBound > range.lowerBound {
+        if Self.hasValidSpan(range: range, step: step) {
             Slider(value: Binding(get: { moving ?? number }, set: { moving = $0 }), in: range, step: step) { Text(label) } onEditingChanged: { began in
                 if !began, let end = moving {
                     moving = nil
