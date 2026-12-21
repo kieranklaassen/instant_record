@@ -173,6 +173,157 @@ class NativeShipTest < ActiveSupport::TestCase
     end
   end
 
+  test "built ignores Releases in nested block comments, multiline strings, raw strings, and interpolations while preserving offsets" do
+    swift_source = <<~SWIFT
+      /* outer /* inner */ let ignored1 = Releases(source: s, built: 11) */
+      /* "unclosed quote in comment */
+      let multiline = """
+      let ignored2 = Releases(source: s, built: 12)
+      \\"""
+      let ignored3 = Releases(source: s, built: 13)
+      """
+      let raw1 = #"Releases(source: s, built: 14) \\"#
+      let raw2 = #"say \\#"Releases(source: s, built: 15)\\#" end"#
+      let raw3 = ##"contains "# and Releases(source: s, built: 16)"##
+      let rawMultiline = #"""
+      """
+      Releases(source: s, built: 17)
+      """#
+      let interpolated = "prefix \\(fmt(#"a"b"#)) Releases(source: s, built: 18)"
+      // café — UTF-8 comment before real call
+      let active = Releases(source: s, built: 42)
+    SWIFT
+
+    in_app(FILES.merge("native/ios/Shop/ShopApp.swift" => swift_source)) do |root|
+      file = File.join(root, "native/ios/Shop/ShopApp.swift")
+      assert_equal 42, ship(root).built
+
+      undo = ship(root).fill_built(20_261_128_120_000)
+      expected = swift_source.sub("let active = Releases(source: s, built: 42)", "let active = Releases(source: s, built: 20261128120000)")
+      assert_equal expected, File.read(file)
+      undo.call
+      assert_equal swift_source, File.read(file)
+    end
+
+    only_ignored = <<~SWIFT
+      /* outer /* inner */ Releases(source: s, built: 1) */
+      let a = """
+      Releases(source: s, built: 2)
+      """
+      let b = #"Releases(source: s, built: 3)"#
+      let c = #"""
+      """
+      Releases(source: s, built: 4)
+      """#
+    SWIFT
+
+    in_app(FILES.merge("native/ios/Shop/ShopApp.swift" => only_ignored)) do |root|
+      assert_empty ship(root).swift
+      assert_nil ship(root).built
+    end
+
+    [
+      %(let single = #""""#\nlet active = Releases(source: s, built: 42)\n),
+      %(let single = #"""a"#\nlet active = Releases(source: s, built: 42)\n),
+      %(let single = ##"""a"##\nlet active = Releases(source: s, built: 42)\n),
+      "let crlf = #\"\"\"\r\nReleases(source: s, built: 19)\r\n\"\"\"#\r\nlet active = Releases(source: s, built: 42)\r\n"
+    ].each do |snippet|
+      in_app(FILES.merge("native/ios/Shop/ShopApp.swift" => snippet)) do |root|
+        file = File.join(root, "native/ios/Shop/ShopApp.swift")
+        assert_equal 42, ship(root).built, "expected built: 42 for #{snippet.inspect}"
+        ship(root).fill_built(99)
+        expected = snippet.sub("built: 42", "built: 99")
+        assert_equal expected, File.read(file)
+      end
+    end
+  end
+
+  test "built only matches top-level argument labels inside Releases calls" do
+    in_app do |root|
+      file = File.join(root, "native/ios/Shop/ShopApp.swift")
+
+      nested_then_outer = "let r = Releases(store: Foo(built: 1), built: 2)\n"
+      File.write(file, nested_then_outer)
+      assert_equal 2, ship(root).built
+      ship(root).fill_built(10)
+      assert_equal "let r = Releases(store: Foo(built: 1), built: 10)\n", File.read(file)
+
+      nested_only = "let r = Releases(store: Foo(built: 1))\n"
+      File.write(file, nested_only)
+      assert_nil ship(root).built
+      assert_match(/built: 0/, assert_raises(Ship::Refused) { ship(root).fill_built(10) }.message)
+
+      brackets_and_braces = "let r = Releases(items: [Item(built: 1)], hook: { _ = Bar(built: 2) }, built: 3)\n"
+      File.write(file, brackets_and_braces)
+      assert_equal 3, ship(root).built
+      ship(root).fill_built(10)
+      assert_equal "let r = Releases(items: [Item(built: 1)], hook: { _ = Bar(built: 2) }, built: 10)\n", File.read(file)
+
+      outer_first = "let r = Releases(built: 4, store: Foo(built: 9))\n"
+      File.write(file, outer_first)
+      assert_equal 4, ship(root).built
+      ship(root).fill_built(10)
+      assert_equal "let r = Releases(built: 10, store: Foo(built: 9))\n", File.read(file)
+
+      nested_releases = "let r = Releases(fallback: Releases(source: a, built: 5), built: 6)\n"
+      File.write(file, nested_releases)
+      assert_equal 6, ship(root).built
+      ship(root).fill_built(10)
+      assert_equal "let r = Releases(fallback: Releases(source: a, built: 10), built: 10)\n", File.read(file)
+
+      expr_built = "let r = Releases(source: s, built: 1 + Foo(2))\n"
+      File.write(file, expr_built)
+      assert_nil ship(root).built
+      assert_match(/built: 0/, assert_raises(Ship::Refused) { ship(root).fill_built(10) }.message)
+
+      interpolated_label = %(let r = Releases(key: "\\(x, built: 1)", built: 42)\n)
+      File.write(file, interpolated_label)
+      assert_equal 42, ship(root).built
+      ship(root).fill_built(99)
+      assert_equal %(let r = Releases(key: "\\(x, built: 1)", built: 99)\n), File.read(file)
+
+      raw_interpolated_label = %(let r = Releases(key: #"\\#(x, built: 1)"#, built: 42)\n)
+      File.write(file, raw_interpolated_label)
+      assert_equal 42, ship(root).built
+      ship(root).fill_built(99)
+      assert_equal %(let r = Releases(key: #"\\#(x, built: 1)"#, built: 99)\n), File.read(file)
+
+      interpolated_built_string = %(let r = Releases(built: "\\(1)")\n)
+      File.write(file, interpolated_built_string)
+      assert_nil ship(root).built
+      assert_match(/built: 0/, assert_raises(Ship::Refused) { ship(root).fill_built(10) }.message)
+    end
+  end
+
+  test "swift and projects return deterministic deduplicated sorted paths" do
+    extra = {
+      "ios/Alpha/AlphaApp.swift" => "let a = Releases(source: s, built: 1)\n",
+      "native/Middle/MidApp.swift" => "let m = Releases(source: s, built: 2)\n",
+      "native/ios/Zebra/ZebraApp.swift" => "let z = Releases(source: s, built: 3)\n",
+      "native/ios/Zebra.xcodeproj/project.pbxproj" => "x",
+      "native/ios/Alpha/Alpha.xcodeproj/project.pbxproj" => "x",
+      "ios/Beta.xcodeproj/project.pbxproj" => "x"
+    }
+    in_app(FILES.merge(extra)) do |root|
+      s = ship(root)
+      expected_swift = [
+        File.join(root, "ios/Alpha/AlphaApp.swift"),
+        File.join(root, "native/Middle/MidApp.swift"),
+        File.join(root, "native/ios/Shop/ShopApp.swift"),
+        File.join(root, "native/ios/Zebra/ZebraApp.swift")
+      ]
+      assert_equal expected_swift, s.swift
+
+      expected_projects = [
+        File.join(root, "ios/Beta.xcodeproj"),
+        File.join(root, "native/ios/Alpha/Alpha.xcodeproj"),
+        File.join(root, "native/ios/Shop.xcodeproj"),
+        File.join(root, "native/ios/Zebra.xcodeproj")
+      ]
+      assert_equal expected_projects, s.projects
+    end
+  end
+
   test "what is recorded by its commit is committed" do
     in_app do |root|
       ship(root).require_clean
