@@ -251,6 +251,8 @@ struct FullScreenCoverView: View {
     @ObservedObject var host: AppHost
     @Environment(\.theme) private var theme
     @State private var presented = false
+    @State private var coverSession: UInt64 = 0
+    @StateObject private var coverHolder = ModalRouteState()
 
     nonisolated static func presentedKey(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -285,19 +287,41 @@ struct FullScreenCoverView: View {
     var body: some View {
         let key = Self.presentedKey(node.prop("presented"))
         let desired = key.map { host.local($0, on: route) == "true" }
+        let presentedBinding = Binding(
+            get: { presented },
+            set: { setPresented($0) }
+        )
         Group {
             #if os(iOS)
-            trigger.fullScreenCover(isPresented: $presented) { coverContent }
+            trigger.fullScreenCover(isPresented: presentedBinding) { presentedCover }
             #else
-            trigger.sheet(isPresented: $presented) { coverContent }
+            trigger.sheet(isPresented: presentedBinding) { presentedCover }
             #endif
         }
         .onChange(of: desired, initial: true) { _, next in
-            if let next, presented != next { presented = next }
+            if let next, presented != next { setPresented(next) }
         }
         .onChange(of: presented) { _, now in
+            if !now { coverHolder.dismissOver(on: host) }
             if let key { host.write(now ? "true" : "false", to: key, on: route, moving: false) }
         }
+    }
+
+    private func setPresented(_ now: Bool) {
+        if now {
+            if !presented { coverSession &+= 1 }
+        } else {
+            coverHolder.dismissOver(on: host)
+        }
+        if presented != now {
+            presented = now
+        }
+    }
+
+    private var presentedCover: some View {
+        coverContent
+            .id(coverSession)
+            .environment(\.modalParentState, coverHolder)
     }
 
     @ViewBuilder private var trigger: some View {
@@ -305,7 +329,7 @@ struct FullScreenCoverView: View {
         let image = node.prop("image")
         if !label.isEmpty || !image.isEmpty {
             Button {
-                presented = true
+                setPresented(true)
             } label: {
                 if image.isEmpty {
                     Text(label)
@@ -322,7 +346,7 @@ struct FullScreenCoverView: View {
 
     private func closeAction(for label: String?) -> (@MainActor () -> Void)? {
         guard label != nil else { return nil }
-        return { presented = false }
+        return { setPresented(false) }
     }
 
     @ViewBuilder private var coverContent: some View {

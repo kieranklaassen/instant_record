@@ -39,9 +39,14 @@ final class ModalRouteState: ObservableObject {
     private var openedRoot: Route?
     private var pendingOpen: Route?
     private var isAttached = false
+    private struct WeakChild {
+        weak var state: ModalRouteState?
+    }
+
+    private(set) var overSession: UInt64 = 0
     private weak var host: AppHost?
     private weak var parent: ModalRouteState?
-    private weak var nested: ModalRouteState?
+    private var nested: [ObjectIdentifier: WeakChild] = [:]
 
     init(root: Route? = nil, opensRoot: Bool = false) {
         self.root = root
@@ -55,10 +60,16 @@ final class ModalRouteState: ObservableObject {
     }
 
     func attach(to host: AppHost?, parent: ModalRouteState?) {
+        if let oldParent = self.parent, oldParent !== parent {
+            oldParent.nested.removeValue(forKey: id)
+        }
         isAttached = true
         self.host = host
         self.parent = parent
-        parent?.nested = self
+        if let parent {
+            parent.nested = parent.nested.filter { $0.value.state != nil }
+            parent.nested[id] = WeakChild(state: self)
+        }
         let pending = pendingOpen
         pendingOpen = nil
         let openRoute: Route?
@@ -128,12 +139,14 @@ final class ModalRouteState: ObservableObject {
     func dismissOver(on host: AppHost?) {
         let activeHost = host ?? self.host
         let dismissed = over
-        over = nil
+        if over != nil { over = nil }
         if let dismissed, pendingOpen == dismissed {
             pendingOpen = nil
         }
-        nested?.leave(from: activeHost)
-        nested = nil
+        let hadNested = leaveNested(from: activeHost)
+        if !isAttached || dismissed != nil || hadNested {
+            overSession &+= 1
+        }
         if isAttached {
             self.host = activeHost
             activeHost?.visited(routes, in: id, opening: false)
@@ -142,11 +155,14 @@ final class ModalRouteState: ObservableObject {
 
     func reset(root next: Route?, on host: AppHost?) {
         let activeHost = host ?? self.host
-        over = nil
-        nested?.leave(from: activeHost)
-        nested = nil
-        path = []
-        root = next
+        let hadOver = over != nil
+        if hadOver { over = nil }
+        let hadNested = leaveNested(from: activeHost)
+        if hadOver || hadNested {
+            overSession &+= 1
+        }
+        if !path.isEmpty { path = [] }
+        if root != next { root = next }
         pendingOpen = nil
         guard isAttached else {
             openedRoot = nil
@@ -166,12 +182,25 @@ final class ModalRouteState: ObservableObject {
         let activeHost = host ?? self.host
         isAttached = false
         pendingOpen = nil
-        over = nil
-        nested?.leave(from: activeHost)
-        nested = nil
-        if parent?.nested === self { parent?.nested = nil }
+        let hadOver = over != nil
+        if hadOver { over = nil }
+        let hadNested = leaveNested(from: activeHost)
+        if hadOver || hadNested {
+            overSession &+= 1
+        }
+        parent?.nested.removeValue(forKey: id)
         parent = nil
         activeHost?.visited([], in: id, opening: false)
+    }
+
+    @discardableResult
+    private func leaveNested(from host: AppHost?) -> Bool {
+        let children = nested.values.compactMap(\.state)
+        nested.removeAll()
+        for child in children {
+            child.leave(from: host)
+        }
+        return !children.isEmpty
     }
 
     func opens(host: AppHost?) -> Opens {
@@ -269,6 +298,7 @@ struct ModalPresentation<Content: View>: View {
                 if let over = state.over {
                     AnyView(
                         SheetView(route: over, host: host, site: site, views: views, theme: theme)
+                            .id(state.overSession)
                             .environment(\.modalParentState, state)
                     )
                 }
