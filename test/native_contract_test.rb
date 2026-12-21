@@ -568,6 +568,35 @@ class NativeContractTest < ActiveSupport::TestCase
     end
   end
 
+  test "NativeContracts::Extractor rejects extra or unsupported block parameters with line numbers" do
+    cases = [
+      ["contract rest param", "class S < Screen\n  contract \"V\" do |c, *rest|\n    c.string :title\n  end\nend\n", 2],
+      ["contract only rest param", "class S < Screen\n  contract \"V\" do |*rest|\n  end\nend\n", 2],
+      ["contract optional param", "class S < Screen\n  contract \"V\" do |c = nil|\n  end\nend\n", 2],
+      ["contract extra optional param", "class S < Screen\n  contract \"V\" do |c, opt = 1|\n    c.string :title\n  end\nend\n", 2],
+      ["contract post param", "class S < Screen\n  contract \"V\" do |*rest, c|\n  end\nend\n", 2],
+      ["contract keyword param", "class S < Screen\n  contract \"V\" do |c:|\n  end\nend\n", 2],
+      ["contract extra keyword param", "class S < Screen\n  contract \"V\" do |c, opt:|\n    c.string :title\n  end\nend\n", 2],
+      ["contract keyword rest param", "class S < Screen\n  contract \"V\" do |c, **kw|\n    c.string :title\n  end\nend\n", 2],
+      ["contract only keyword rest param", "class S < Screen\n  contract \"V\" do |**kw|\n  end\nend\n", 2],
+      ["contract block param", "class S < Screen\n  contract \"V\" do |c, &blk|\n    c.string :title\n  end\nend\n", 2],
+      ["contract only block param", "class S < Screen\n  contract \"V\" do |&blk|\n  end\nend\n", 2],
+      ["contract numbered param", "class S < Screen\n  contract \"V\" do\n    _1.string :title\n  end\nend\n", 2],
+      ["action rest param", "class S < Screen\n  contract \"V\" do |c|\n    c.action :go do |a, *rest|\n      a.arg :id\n    end\n  end\nend\n", 3],
+      ["action optional param", "class S < Screen\n  contract \"V\" do |c|\n    c.action :go do |a = nil|\n    end\n  end\nend\n", 3],
+      ["action keyword param", "class S < Screen\n  contract \"V\" do |c|\n    c.action :go do |a:|\n    end\n  end\nend\n", 3],
+      ["action block param", "class S < Screen\n  contract \"V\" do |c|\n    c.action :go do |a, &blk|\n      a.arg :id\n    end\n  end\nend\n", 3],
+      ["nested one extra param", "class S < Screen\n  contract \"V\" do |c|\n    c.one :user do |u, *rest|\n      u.string :name\n    end\n  end\nend\n", 3]
+    ]
+
+    cases.each do |label, source, line|
+      err = assert_raises(InstantRecord::Compiler::BuildError, "expected BuildError for #{label}") do
+        InstantRecord::Compiler::NativeContracts.extract_source(source, path: "app/screens/params.rb")
+      end
+      assert_match(%r{app/screens/params\.rb:#{line}: Contract blocks expect a single builder parameter}, err.message, "unexpected error for #{label}")
+    end
+  end
+
   private
 
   def contract_of(*fields)

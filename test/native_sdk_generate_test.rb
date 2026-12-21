@@ -110,4 +110,125 @@ class NativeSdkGenerateTest < ActiveSupport::TestCase
       assert_equal first, paths.map { |path| File.read(File.join(root, path)) }
     end
   end
+
+  test "iOS versions compare numerically and keep multi-digit minor versions intact" do
+    v = ->(major, minor = nil, patch = nil) do
+      intro = { "major" => major }
+      intro["minor"] = minor unless minor.nil?
+      intro["patch"] = patch unless patch.nil?
+      {
+        "kind" => { "identifier" => "swift.method" },
+        "pathComponents" => ["View", "sample(_:)"],
+        "accessLevel" => "public",
+        "declarationFragments" => [{ "spelling" => "func sample(_ style: SampleStyle) -> some View" }],
+        "availability" => [{ "domain" => "iOS", "introduced" => intro }]
+      }
+    end
+    case_sym = ->(name, major, minor = nil, patch = nil) do
+      intro = { "major" => major }
+      intro["minor"] = minor unless minor.nil?
+      intro["patch"] = patch unless patch.nil?
+      {
+        "kind" => { "identifier" => "swift.enum.case" },
+        "pathComponents" => ["SampleStyle", name],
+        "accessLevel" => "public",
+        "declarationFragments" => [{ "spelling" => "case #{name}" }],
+        "availability" => [{ "domain" => "iOS", "introduced" => intro }]
+      }
+    end
+
+    r = Generate::Reader.new([{ "symbols" => [
+      case_sym.call("base", 17, 0),
+      case_sym.call("ten", 18, 10),
+      case_sym.call("patched", 18, 2, 1),
+      v.call(18, 10),
+      v.call(18, 2)
+    ] }])
+
+    assert_equal Gem::Version.new("18.10"), r.since(v.call(18, 10))
+    assert_operator r.since(v.call(18, 10)), :>, r.since(v.call(18, 2))
+    assert_equal "26.0", r.since(v.call(26)).to_s
+    assert_equal "18.10", r.since(v.call(18, 10)).to_s
+    assert_equal "18.2.1", r.since(v.call(18, 2, 1)).to_s
+    assert_equal "18.2", r.since(v.call(18, 2, 0)).to_s
+
+    # Older 18.2 overload wins over newer 18.10 overload, and 18.10 / 18.2.1 enum cases keep their guards.
+    mod = Generate.modifier(r, "sample", r.forms.fetch("sample"))
+    assert_equal Gem::Version.new("18.2"), mod.since
+    swift = Generate::Swift.write([mod], "27.2")
+    assert_includes swift, "guard #available(iOS 18.2, *) else { return view }"
+    assert_includes swift, 'case "ten": if #available(iOS 18.10, *) { a0 = .ten } else { return view }'
+    assert_includes swift, 'case "patched": if #available(iOS 18.2.1, *) { a0 = .patched } else { return view }'
+    assert_includes swift, 'case "base": a0 = .base'
+
+    # A modifier introduced at FLOOR (17.0) emits no guard, while 18.10 emits 18.10.
+    floor_mod = Generate.modifier(r, "sample", [v.call(17, 0)])
+    refute_includes Generate::Swift.function(floor_mod), "guard #available"
+    ten_mod = Generate.modifier(r, "sample", [v.call(18, 10)])
+    assert_includes Generate::Swift.function(ten_mod), "guard #available(iOS 18.10, *) else { return view }"
+  end
+
+  test "Signature#split handles leading > and stray closing delimiters without negative depth" do
+    sig = Generate::Signature.new(reader, modifier_symbol("func sample(_ a: Int) -> some View"))
+    assert_equal [">", "a -"], sig.send(:split, ">, a -")
+    assert_equal ["a)", "b", "c"], sig.send(:split, "a), b, c")
+    assert_equal ["a > b", "c"], sig.send(:split, "a > b, c")
+    assert_equal ["a]", "b"], sig.send(:split, "a], b")
+    assert_equal ["_ f: (Int, Int) -> Void", "_ x: Int"], sig.send(:split, "_ f: (Int, Int) -> Void, _ x: Int")
+  end
+
+  test "Signature guards malformed declarations missing func, parens, or colon" do
+    missing_func = symbol("method", ["View", "broken()"], "var broken: Int")
+    missing_paren = symbol("method", ["View", "broken()"], "func broken -> some View")
+    return_tuple = symbol("method", ["View", "broken()"], "func broken -> ()")
+    unclosed_paren = symbol("method", ["View", "broken(_:)"], "func broken(_ x: Int")
+    unclosed_generic = symbol("method", ["View", "broken(_:)"], "func broken<T(_ x: Int) -> some View")
+    missing_colon = modifier_symbol("func broken(noType) -> some View")
+    empty_type = modifier_symbol("func broken(label:) -> some View")
+    zero_arg = symbol("method", ["View", "unredacted()"], "nonisolated func unredacted() -> some View")
+
+    [missing_func, missing_paren, return_tuple, unclosed_paren, unclosed_generic].each do |bad|
+      assert_nil Generate::Signature.new(reader, bad).params
+      assert_nil Generate.modifier(reader, "broken", [bad])
+    end
+    assert_nil Generate::Signature.new(reader, missing_paren).send(:between, nil, "(", ")")
+
+    assert_equal [], Generate::Signature.new(reader, zero_arg).params
+    assert_equal [], Generate.modifier(reader, "unredacted", [zero_arg]).params
+
+    colon_params = Generate::Signature.new(reader, missing_colon).params
+    assert_equal 1, colon_params.size
+    assert_equal :designed, colon_params.first.kind
+    assert colon_params.first.required?
+    assert_nil Generate.modifier(reader, "broken", [missing_colon])
+
+    empty_type_params = Generate::Signature.new(reader, empty_type).params
+    assert_equal :designed, empty_type_params.first.kind
+    assert_nil Generate.modifier(reader, "broken", [empty_type])
+  end
+
+  test "Signature#generics uses bracket-aware splitting for <...> and where clauses" do
+    inline_generic = modifier_symbol("func styled<A: Proto<Int, String>, B: ToggleStyle>(_ style: B) -> some View")
+    tuple_inline = modifier_symbol("func styled<A: Proto<(Int, String)>, B: ToggleStyle>(_ style: B) -> some View")
+    where_generic = modifier_symbol("func styled<A, B>(_ style: B) -> some View where A : Proto<(Int, String)>, B : ToggleStyle")
+    where_angle = modifier_symbol("func styled<A, B>(_ style: B) -> some View where A : Proto<Int, String>, B : ToggleStyle")
+
+    [inline_generic, tuple_inline, where_generic, where_angle].each do |sym|
+      params = Generate::Signature.new(reader, sym).params
+      assert_equal 1, params.size
+      assert_equal :choice, params.first.kind
+      assert_equal ["switch"], params.first.members.keys
+      assert params.first.protocol
+    end
+  end
+
+  test "Ledger.write raises ArgumentError when modifiers section is missing" do
+    err = assert_raises(ArgumentError) do
+      Generate::Ledger.write("sdk: \"27.2\"\nviews:\n  view:\n", [], [])
+    end
+    assert_match(/modifiers:/, err.message)
+
+    minimal = Generate::Ledger.write("modifiers:\n", [written("edgeStyle")], [])
+    assert_includes minimal, "    edgeStyle: styled edge-style\n"
+  end
 end

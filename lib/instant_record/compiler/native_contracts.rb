@@ -245,15 +245,24 @@ module InstantRecord
 
         def block_param_name(block)
           params = block.parameters
-          return nil unless params.is_a?(Prism::BlockParametersNode) && params.parameters
+          return nil unless params
 
-          requireds = params.parameters.requireds
-          return nil if requireds.empty?
+          if params.is_a?(Prism::BlockParametersNode)
+            param_list = params.parameters
+            return nil unless param_list
 
-          if requireds.length != 1 || !requireds.first.is_a?(Prism::RequiredParameterNode)
-            fail_at!(block, "Contract blocks expect a single builder parameter (e.g. do |c|)")
+            only_one_required = param_list.requireds.length == 1 &&
+              param_list.requireds.first.is_a?(Prism::RequiredParameterNode) &&
+              param_list.optionals.empty? &&
+              param_list.rest.nil? &&
+              param_list.posts.empty? &&
+              param_list.keywords.empty? &&
+              param_list.keyword_rest.nil? &&
+              param_list.block.nil?
+            return param_list.requireds.first.name if only_one_required
           end
-          requireds.first.name
+
+          fail_at!(block, "Contract blocks expect a single builder parameter (e.g. do |c|)")
         end
 
         def check_receiver!(call, param_name)

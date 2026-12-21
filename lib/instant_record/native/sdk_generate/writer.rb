@@ -157,8 +157,11 @@ module InstantRecord
         module_function
 
         def write(text, written, withdrawn)
-          head, rest = text.split(/^modifiers:\n/, 2)
+          head, rest = text.to_s.split(/^modifiers:\n/, 2)
+          raise ArgumentError, "Coverage ledger is missing a modifiers: section" unless rest
+
           body, tail = rest.split(/^(?=\S)/, 2)
+          body ||= ""
           blocks = body.split(/^(?=  \S)/).to_h { |block| [block[/\A  (\w+):/, 1], block.lines.drop(1).reject { |line| line.strip.empty? }] }
           gap = body[/\n+\z/].to_s.delete_prefix("\n")
           names = written.map(&:name) + withdrawn

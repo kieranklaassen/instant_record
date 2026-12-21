@@ -7,11 +7,24 @@ module InstantRecord
 
         attr_reader :sdk
 
-        def self.load(path) = new(YAML.safe_load_file(path))
+        def self.load(path)
+          data = YAML.safe_load_file(path)
+          raise ArgumentError, "#{path} must be a YAML mapping" unless data.is_a?(Hash)
+
+          new(data)
+        end
 
         def initialize(data)
+          raise ArgumentError, "Coverage data must be a Hash, got #{data.class}" unless data.is_a?(Hash)
+
           @sdk = data["sdk"].to_s
-          @entries = KINDS.to_h { |kind| [kind, read(data[kind] || {})] }
+          @entries = KINDS.to_h do |kind|
+            section = data[kind]
+            unless section.nil? || section.is_a?(Hash)
+              raise ArgumentError, "Coverage section #{kind.inspect} must be a Hash, got #{section.class}"
+            end
+            [kind, read(section || {})]
+          end
         end
 
         def entries(kind) = @entries.fetch(kind)
@@ -108,7 +121,7 @@ module InstantRecord
         def read(path) = File.read(File.join(@root, path), encoding: "UTF-8")
 
         def ruby_methods(path)
-          read(path).split(/^\s+private$/).first.scan(/^\s+def ([a-z]\w*[?]?)/).flatten
+          read(path).split(/^\s*private[ \t]*(?:#[^\n]*)?\r?$/, 2).first.to_s.scan(/^\s+def ([a-z]\w*[?]?)/).flatten
         end
 
         # The names `apply` sorts and `behave` answers to, and not the values
