@@ -29,7 +29,7 @@ public struct HybridConfig: Equatable, Sendable {
         /// An address that stays a page though a later route would take it.
         public var page = false
 
-        private var parts: [Substring] { path.split(separator: "/") }
+        private var parts: [String] { HybridConfig.scalarSegments(path).map(String.init) }
 
         /// The place's route at an address, with the address's own words and
         /// its query as params. A word in the path wins over the query.
@@ -42,7 +42,7 @@ public struct HybridConfig: Equatable, Sendable {
         /// The params of an address that matches, page or place.
         func params(for url: URL) -> [String: String]? {
             let parts = self.parts
-            guard HybridConfig.isSafeRoutePath(path, parts: parts),
+            guard HybridConfig.isSafeRoutePath(path),
                   let parsed = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return nil }
             let rawPath = parsed.percentEncodedPath.isEmpty ? "/" : parsed.percentEncodedPath
             guard rawPath.hasPrefix("/") else { return nil }
@@ -56,18 +56,18 @@ public struct HybridConfig: Equatable, Sendable {
                 words = trimmed.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
                 guard words.count == parts.count, !words.contains(where: \.isEmpty) else { return nil }
             }
-            var pathParams: [(Substring, String)] = []
+            var pathParams: [(String, String)] = []
             for (part, word) in zip(parts, words) {
                 guard let decoded = word.removingPercentEncoding else { return nil }
-                if part.hasPrefix(":") {
-                    pathParams.append((part.dropFirst(), decoded))
-                } else if part != decoded[...] {
+                if part.unicodeScalars.first == ":" {
+                    pathParams.append((String(part.unicodeScalars.dropFirst()), decoded))
+                } else if part != decoded {
                     return nil
                 }
             }
             var params = Dictionary((parsed.queryItems ?? []).map { ($0.name, $0.value ?? "") }) { $1 }
             for (name, value) in pathParams {
-                params[String(name)] = value
+                params[name] = value
             }
             return params
         }
@@ -76,7 +76,7 @@ public struct HybridConfig: Equatable, Sendable {
         var pattern: String {
             let parts = self.parts
             guard !parts.isEmpty else { return "^/$" }
-            return "^/" + parts.map { $0.hasPrefix(":") ? "[^/]+" : NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: "/") + "/?$"
+            return "^/" + parts.map { $0.unicodeScalars.first == ":" ? "[^/]+" : NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "/") + "/?$"
         }
     }
 
@@ -122,14 +122,41 @@ public struct HybridConfig: Equatable, Sendable {
     }
 
     static func isSafePath(_ path: String) -> Bool {
-        path.hasPrefix("/") && !path.hasPrefix("//") && !path.contains("\\") &&
-            !path.unicodeScalars.contains(where: { $0.value < 33 || $0.value == 127 })
+        let scalars = path.unicodeScalars
+        guard let first = scalars.first, first == "/" else { return false }
+        let secondIndex = scalars.index(after: scalars.startIndex)
+        if secondIndex < scalars.endIndex, scalars[secondIndex] == "/" { return false }
+        return !scalars.contains(where: { $0 == "\\" || $0.value < 33 || $0.value == 127 })
     }
 
-    static func isSafeRoutePath(_ path: String, parts: [Substring]? = nil) -> Bool {
-        guard isSafePath(path), !path.contains("?"), !path.contains("#"), !path.contains("//") else { return false }
-        for part in (parts ?? path.split(separator: "/")) where part.hasPrefix(":") {
-            let name = part.dropFirst()
+    private static func scalarSegments(_ path: String) -> [String.UnicodeScalarView.SubSequence] {
+        path.unicodeScalars.split(separator: "/")
+    }
+
+    static func hasSafeSegments(_ path: String) -> Bool {
+        guard isSafePath(path) else { return false }
+        var previousWasSlash = false
+        for scalar in path.unicodeScalars {
+            if scalar == "?" || scalar == "#" { return false }
+            if scalar == "/" {
+                if previousWasSlash { return false }
+                previousWasSlash = true
+            } else {
+                previousWasSlash = false
+            }
+        }
+        return !scalarSegments(path).contains { segment in
+            let count = segment.count
+            if count == 1 { return segment.first == "." }
+            if count == 2 { return segment.allSatisfy { $0 == "." } }
+            return false
+        }
+    }
+
+    static func isSafeRoutePath(_ path: String) -> Bool {
+        guard hasSafeSegments(path) else { return false }
+        for segment in scalarSegments(path) where segment.first == ":" {
+            let name = segment.dropFirst()
             guard !name.isEmpty, !name.contains(":") else { return false }
         }
         return true
@@ -189,7 +216,13 @@ public struct HybridConfig: Equatable, Sendable {
     }
 
     static func hex(_ text: String) -> UInt32? {
-        guard text.hasPrefix("#"), text.count == 7 else { return nil }
+        guard text.unicodeScalars.count == 7, text.unicodeScalars.first == "#" else { return nil }
+        let digits = text.unicodeScalars.dropFirst()
+        guard digits.allSatisfy({
+            ($0.value >= 0x30 && $0.value <= 0x39) ||
+            ($0.value >= 0x41 && $0.value <= 0x46) ||
+            ($0.value >= 0x61 && $0.value <= 0x66)
+        }) else { return nil }
         return UInt32(text.dropFirst(), radix: 16)
     }
 }
@@ -212,7 +245,7 @@ struct HybridConfigStore {
     private var configPath: String? {
         let trimmed = mount.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let path = (trimmed.isEmpty ? "" : "/" + trimmed) + "/native/config"
-        return HybridConfig.isSafePath(path) ? path : nil
+        return HybridConfig.hasSafeSegments(path) ? path : nil
     }
 
     /// Fetches and validates the server's config without writing to `defaults`.

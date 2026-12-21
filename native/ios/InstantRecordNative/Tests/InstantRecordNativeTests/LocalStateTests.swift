@@ -526,4 +526,43 @@ final class LocalStateTests: XCTestCase {
         XCTAssertEqual(host.locals.values(routeB)["note"], "from-bg")
         XCTAssertEqual(host.held(control, on: routeB, usual: "false"), "true")
     }
+
+    func testOffMainLocalReadDoesNotAllocateStateOrBoxAndReturnsLiveValues() throws {
+        func statesMap() throws -> [Route: LocalState] {
+            try XCTUnwrap(Mirror(reflecting: host.locals).children.first { $0.label == "states" }?.value as? [Route: LocalState])
+        }
+        func boxesMap(for state: LocalState) throws -> [String: LocalState.Box] {
+            try XCTUnwrap(Mirror(reflecting: state).children.first { $0.label == "boxes" }?.value as? [String: LocalState.Box])
+        }
+
+        let unknownRoute = Route("unallocated")
+        let knownRoute = Route("known")
+        host.locals.declare(node("screen", ["local": "tab 1"]), on: knownRoute)
+        host.typed[knownRoute] = ["draft": "typing"]
+
+        let bgHost = host
+        let done = DispatchSemaphore(value: 0)
+        let observed = OSAllocatedUnfairLock<(String, String, String, String)>(initialState: ("", "", "", ""))
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fromUnknown = bgHost.local("ghost", on: unknownRoute)
+            let missingOnKnown = bgHost.local("ghost", on: knownRoute)
+            let declaredOnKnown = bgHost.local("tab", on: knownRoute)
+            let typedOnKnown = bgHost.local("draft", on: knownRoute)
+            observed.withLock { $0 = (fromUnknown, missingOnKnown, declaredOnKnown, typedOnKnown) }
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+
+        let values = observed.withLock { $0 }
+        XCTAssertEqual(values.0, "")
+        XCTAssertEqual(values.1, "")
+        XCTAssertEqual(values.2, "1")
+        XCTAssertEqual(values.3, "typing")
+
+        let states = try statesMap()
+        XCTAssertNil(states[unknownRoute], "off-main local() must not allocate a LocalState for an unknown route")
+        let knownState = try XCTUnwrap(states[knownRoute])
+        let boxes = try boxesMap(for: knownState)
+        XCTAssertNil(boxes["ghost"], "off-main local() must not allocate a Box for a missing key")
+    }
 }

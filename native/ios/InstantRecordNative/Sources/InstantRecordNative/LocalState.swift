@@ -235,7 +235,7 @@ extension AppHost {
         if Thread.isMainThread {
             return typed[route]?[name] ?? locals.of(route).box(name).value
         }
-        return typedValue(name, on: route) ?? locals.of(route).box(name).current
+        return typedValue(name, on: route) ?? locals.currentValue(name, on: route)
     }
 
     /// What a control shows. One with an action is Ruby's, and shows what

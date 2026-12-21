@@ -298,7 +298,30 @@ final class HybridConfigTests: XCTestCase {
             XCTAssertEqual(requested, ["GET \(expectedURL)\n"], "mount=\(mount)")
         }
 
-        for unsafeMount in ["/bad\\mount", "/bad\nmount", "/bad mount", "/bad\0mount"] {
+        for unsafeMount in [
+            "/bad\\mount",
+            "/bad\nmount",
+            "/bad mount",
+            "/bad\0mount",
+            "/instant_record?x=1",
+            "/?x=1",
+            "/instant_record#frag",
+            "/#frag",
+            "/a//b",
+            "a//b",
+            ".",
+            "..",
+            "/.",
+            "/..",
+            "/a/./b",
+            "/a/../b",
+            "/instant_record/..",
+            "/a/../\u{0301}b",
+            "/a?\u{0301}x=1",
+            "/a#\u{0301}frag",
+            "/a//\u{0301}b",
+            "/a\\\u{0301}b",
+        ] {
             var called = false
             let store = HybridConfigStore(server: server, mount: unsafeMount, defaults: defaults(), exchange: { _ in
                 called = true
@@ -347,15 +370,39 @@ final class HybridConfigTests: XCTestCase {
                 ["path": "/orders/a\nb", "screen": "bad9"],
                 ["path": "/orders//edit", "screen": "bad10"],
                 ["path": "//evil.test/orders", "screen": "bad11"],
+                ["path": "/.", "screen": "bad12"],
+                ["path": "/..", "screen": "bad13"],
+                ["path": "/orders/.", "screen": "bad14"],
+                ["path": "/orders/..", "screen": "bad15"],
+                ["path": "/orders/./edit", "screen": "bad16"],
+                ["path": "/orders/../admin", "screen": "bad17"],
+                ["path": "/orders/../\u{0301}admin", "screen": "bad18"],
+                ["path": "/orders/.\u{0301}/../\u{0301}admin", "screen": "bad19"],
+                ["path": "/orders?\u{0301}a=1", "screen": "bad20"],
+                ["path": "/orders#\u{0301}top", "screen": "bad21"],
+                ["path": "/orders//\u{0301}edit", "screen": "bad22"],
+                ["path": "/orders/:a:\u{0301}b", "screen": "bad23"],
                 ["path": "/", "screen": "home"],
                 ["path": "/orders/:id", "screen": "order"],
                 ["path": "/items/a:b", "screen": "item"],
                 ["path": "/orders/:order_id/edit", "screen": "edit"],
+                ["path": "/v1.0/orders", "screen": "versioned"],
+                ["path": "/items/..draft", "screen": "dotted"],
             ],
         ]
         let data = try JSONSerialization.data(withJSONObject: payload)
         let parsed = try XCTUnwrap(HybridConfig(json: data))
-        XCTAssertEqual(parsed.routes.map(\.path), ["/", "/orders/:id", "/items/a:b", "/orders/:order_id/edit"])
+        XCTAssertEqual(parsed.routes.map(\.path), ["/", "/orders/:id", "/items/a:b", "/orders/:order_id/edit", "/v1.0/orders", "/items/..draft"])
+        XCTAssertNil(HybridConfig.Place(path: "/orders/../admin", screen: "bad", view: nil, sheet: false).params(for: URL(string: "http://localhost:3999/orders/../admin")!))
+        XCTAssertNil(HybridConfig.Place(path: "/orders/.", screen: "bad", view: nil, sheet: false).params(for: URL(string: "http://localhost:3999/orders/.")!))
+
+        let combiningLiteral = HybridConfig.Place(path: "/\u{0301}orders", screen: "comb", view: nil, sheet: false)
+        XCTAssertEqual(combiningLiteral.pattern, "^/\u{0301}orders/?$")
+        XCTAssertEqual(combiningLiteral.params(for: URL(string: "http://localhost:3999/%CC%81orders")!), [:])
+
+        let combiningParam = HybridConfig.Place(path: "/orders/:\u{0301}id", screen: "combParam", view: nil, sheet: false)
+        XCTAssertEqual(combiningParam.pattern, "^/orders/[^/]+/?$")
+        XCTAssertEqual(combiningParam.params(for: URL(string: "http://localhost:3999/orders/42")!), ["\u{0301}id": "42"])
     }
 
     func testPlaceParamsHandlesPercentDecodingInvalidEncodingAndPatternConsistency() throws {
@@ -411,5 +458,31 @@ final class HybridConfigTests: XCTestCase {
         XCTAssertEqual(try title(for: ["de-DE", "pt-BR", "fr-FR"]), "Início")
         XCTAssertEqual(try title(for: ["de-DE"]), "Home")
         XCTAssertEqual(try title(for: [""]), "Home")
+    }
+
+    func testHexRequiresStrictlySixASCIIHexDigits() throws {
+        XCTAssertEqual(HybridConfig.hex("#000000"), 0x000000)
+        XCTAssertEqual(HybridConfig.hex("#112233"), 0x112233)
+        XCTAssertEqual(HybridConfig.hex("#aAbBcC"), 0xAABBCC)
+        XCTAssertEqual(HybridConfig.hex("#ffffff"), 0xFFFFFF)
+
+        for invalid in [
+            "#+12345",
+            "#-12345",
+            "# 12345",
+            "#12345",
+            "#1234567",
+            "112233",
+            "#12345g",
+            "#12345\u{0301}6",
+            "#\u{FF10}\u{FF11}\u{FF12}\u{FF13}\u{FF14}\u{FF15}",
+            "",
+        ] {
+            XCTAssertNil(HybridConfig.hex(invalid), "hex must reject \(invalid.debugDescription)")
+        }
+
+        let payload = Data(##"{"tint":"#+12345","tabs":[{"title":"Home","path":"/"}]}"##.utf8)
+        let parsed = try XCTUnwrap(HybridConfig(json: payload))
+        XCTAssertNil(parsed.tint)
     }
 }

@@ -489,4 +489,57 @@ final class SyncScheduleTests: XCTestCase {
             XCTAssertTrue(localClock.waiting)
         }
     }
+
+    func testPaceAndPlanClampExtremeFiniteDelaysSafely() {
+        let maxDelay: TimeInterval = 365 * 86_400
+
+        for extreme in [1e20, TimeInterval.greatestFiniteMagnitude] {
+            let pace = SyncSchedule.Pace(delay: extreme, retry: extreme, ceiling: extreme, poll: extreme)
+            XCTAssertEqual(pace.delay, maxDelay)
+            XCTAssertEqual(pace.retry, maxDelay)
+            XCTAssertEqual(pace.ceiling, maxDelay)
+            XCTAssertEqual(pace.poll, maxDelay)
+
+            let localClock = ManualClock()
+            let local = SyncSchedule(pace: pace, clock: localClock) {}
+            local.request()
+            localClock.fire()
+            local.finished(ok: false, pending: 1)
+            localClock.fire()
+            local.finished(ok: false, pending: 1)
+            XCTAssertEqual(localClock.planned, [maxDelay, maxDelay, maxDelay])
+        }
+
+        for extreme in [1e20, TimeInterval.greatestFiniteMagnitude] {
+            let localClock = ManualClock()
+            let local = SyncSchedule(pace: .init(delay: 0.3, retry: 2, ceiling: 10, poll: 0), clock: localClock) {}
+            local.request()
+            localClock.fire()
+            local.finished(ok: true, pending: 0, nextRelease: extreme)
+            XCTAssertEqual(localClock.planned, [0.3, maxDelay])
+            XCTAssertTrue(localClock.waiting)
+        }
+    }
+
+    func testMainClockAfterGuardsNegativeNonFiniteAndOverflowingDelays() {
+        let mainClock = MainClock()
+        for bad in [-100.0, -1.0, -1e20, -TimeInterval.infinity, .nan, .infinity, 1e20, .greatestFiniteMagnitude] {
+            let cancel = mainClock.after(bad) {}
+            cancel()
+        }
+
+        let negativeFired = expectation(description: "negative delay fires promptly on main")
+        let cancelNeg = mainClock.after(-5) {
+            XCTAssertTrue(Thread.isMainThread)
+            negativeFired.fulfill()
+        }
+        let nanFired = expectation(description: "NaN delay fires promptly on main")
+        let cancelNaN = mainClock.after(.nan) {
+            XCTAssertTrue(Thread.isMainThread)
+            nanFired.fulfill()
+        }
+        wait(for: [negativeFired, nanFired], timeout: 2)
+        cancelNeg()
+        cancelNaN()
+    }
 }
