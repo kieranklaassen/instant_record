@@ -107,7 +107,8 @@ final class Locator: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     private let client: any Client
-    private var answer: CheckedContinuation<CLLocation, Error>?
+    private var activeRequest: (id: UInt64, answer: CheckedContinuation<CLLocation, Error>)?
+    private var nextRequestID: UInt64 = 0
     private var kept: Locator?
     private var requestedLocation = false
 
@@ -118,16 +119,25 @@ final class Locator: NSObject, @preconcurrency CLLocationManagerDelegate {
 
     func current() async throws -> CLLocation {
         try Task.checkCancellation()
+        guard activeRequest == nil else {
+            throw Capabilities.Failure("Location is already being requested")
+        }
+        nextRequestID &+= 1
+        let requestID = nextRequestID
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { answer in
                 if Task.isCancelled {
                     answer.resume(throwing: CancellationError())
                     return
                 }
-                self.answer = answer
+                guard self.activeRequest == nil else {
+                    answer.resume(throwing: Capabilities.Failure("Location is already being requested"))
+                    return
+                }
+                self.activeRequest = (requestID, answer)
                 kept = self
                 client.attach(self)
-                guard self.answer != nil else { return }
+                guard self.activeRequest?.id == requestID else { return }
                 if client.authorizationStatus == .notDetermined {
                     client.requestWhenInUseAuthorization()
                 } else {
@@ -136,13 +146,14 @@ final class Locator: NSObject, @preconcurrency CLLocationManagerDelegate {
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.end(.failure(CancellationError()))
+                guard let self, self.activeRequest?.id == requestID else { return }
+                self.end(.failure(CancellationError()))
             }
         }
     }
 
     private func begin() {
-        guard answer != nil else { return }
+        guard activeRequest != nil else { return }
         switch client.authorizationStatus {
         case .notDetermined: break
         case .denied, .restricted: end(.failure(Capabilities.Failure("Location is not allowed")))
@@ -161,13 +172,13 @@ final class Locator: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     private func end(_ result: Result<CLLocation, Error>) {
-        guard let pending = answer else { return }
-        answer = nil
+        guard let pending = activeRequest else { return }
+        activeRequest = nil
         cleanup()
-        pending.resume(with: result)
+        pending.answer.resume(with: result)
     }
 
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) { if answer != nil { begin() } }
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) { begin() }
     func locationManager(_ manager: CLLocationManager, didUpdateLocations places: [CLLocation]) { if let last = places.last { end(.success(last)) } }
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) { end(.failure(error)) }
 }
