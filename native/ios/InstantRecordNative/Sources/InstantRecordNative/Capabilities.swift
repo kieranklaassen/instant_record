@@ -31,14 +31,20 @@ public final class Capabilities {
 
     private var handlers: [String: Handler] = [:]
     let sound: Sound
+    let readRecordedAudio: @Sendable (URL) throws -> Data
 
     /// `standard` adds the capabilities that ask for no permission.
     public convenience init(standard: Bool = true) {
         self.init(standard: standard, sound: .shared)
     }
 
-    init(standard: Bool = true, sound: Sound) {
+    init(
+        standard: Bool = true,
+        sound: Sound,
+        readRecordedAudio: @escaping @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
+    ) {
         self.sound = sound
+        self.readRecordedAudio = readRecordedAudio
         if standard { addStandard() }
         add("capabilities.list") { [unowned self] _ in ["names": self.names] }
     }

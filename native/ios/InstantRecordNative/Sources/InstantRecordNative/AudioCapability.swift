@@ -13,10 +13,63 @@ final class Sound {
     }
 
     @MainActor
-    protocol Recorder: AnyObject {
+    protocol Recorder: AnyObject, Sendable {
         var url: URL { get }
         func record() -> Bool
         func stop()
+    }
+
+    @MainActor
+    protocol Speaker: AnyObject {
+        func speak(_ utterance: AVSpeechUtterance)
+        func stop()
+    }
+
+    private final class SystemSpeaker: Speaker {
+        private var synthesizer: AVSpeechSynthesizer?
+
+        func speak(_ utterance: AVSpeechUtterance) {
+            let synthesizer = synthesizer ?? AVSpeechSynthesizer()
+            self.synthesizer = synthesizer
+            synthesizer.speak(utterance)
+        }
+
+        func stop() {
+            synthesizer?.stopSpeaking(at: .immediate)
+        }
+    }
+
+    private final class ActiveRecording: @unchecked Sendable {
+        private let lock = NSLock()
+        private var recorder: (any Recorder)?
+
+        func set(_ recorder: any Recorder) {
+            lock.withLock { self.recorder = recorder }
+        }
+
+        func take() -> (any Recorder)? {
+            lock.withLock {
+                let current = recorder
+                recorder = nil
+                return current
+            }
+        }
+
+        deinit {
+            guard let recorder = take() else { return }
+            if Thread.isMainThread {
+                let url = MainActor.assumeIsolated { () -> URL in
+                    recorder.stop()
+                    return recorder.url
+                }
+                try? FileManager.default.removeItem(at: url)
+            } else {
+                Task { @MainActor in
+                    recorder.stop()
+                    try? FileManager.default.removeItem(at: recorder.url)
+                }
+            }
+        }
     }
 
     private final class QueuePlayer: Player {
@@ -59,8 +112,9 @@ final class Sound {
 
     static let shared = Sound()
     private(set) var player: (any Player)?
-    private let voice = AVSpeechSynthesizer()
-    private var recorder: (any Recorder)?
+    private let speaker: any Speaker
+    private let resolveVoice: @MainActor (String) -> AVSpeechSynthesisVoice?
+    private let recording = ActiveRecording()
     private var startingRecording = false
 
     private let makePlayer: @MainActor (URL, Bool) -> any Player
@@ -72,12 +126,16 @@ final class Sound {
         makePlayer: @escaping @MainActor (URL, Bool) -> any Player = { QueuePlayer(url: $0, loop: $1) },
         requestAudioAccess: @escaping @MainActor () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) },
         makeRecorder: @escaping @MainActor (URL, [String: Any]) throws -> any Recorder = { try FileRecorder(url: $0, settings: $1) },
-        temporaryDirectory: @escaping @MainActor () -> URL = { FileManager.default.temporaryDirectory }
+        temporaryDirectory: @escaping @MainActor () -> URL = { FileManager.default.temporaryDirectory },
+        speaker: (any Speaker)? = nil,
+        resolveVoice: @escaping @MainActor (String) -> AVSpeechSynthesisVoice? = { AVSpeechSynthesisVoice(language: $0) }
     ) {
         self.makePlayer = makePlayer
         self.requestAudioAccess = requestAudioAccess
         self.makeRecorder = makeRecorder
         self.temporaryDirectory = temporaryDirectory
+        self.speaker = speaker ?? SystemSpeaker()
+        self.resolveVoice = resolveVoice
     }
 
     func play(_ url: URL, loop: Bool) {
@@ -105,24 +163,34 @@ final class Sound {
     }
 
     func seek(to time: CMTime) async {
-        await player?.seek(to: time)
+        guard !Task.isCancelled, let player else { return }
+        await player.seek(to: time)
     }
 
     var status: [String: Any] {
         player?.status ?? ["playing": false, "seconds": 0.0, "length": 0.0]
     }
 
-    func speak(_ text: String, language: String?) {
-        let said = AVSpeechUtterance(string: text)
-        if let language { said.voice = AVSpeechSynthesisVoice(language: language) }
-        voice.speak(said)
+    static func normalizedLanguage(_ language: String?) -> String? {
+        guard let trimmed = language?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
-    func hush() { voice.stopSpeaking(at: .immediate) }
+    func speak(_ text: String, language: String?) {
+        let said = AVSpeechUtterance(string: text)
+        if let language = Self.normalizedLanguage(language) {
+            said.voice = resolveVoice(language)
+        }
+        speaker.speak(said)
+    }
+
+    func hush() { speaker.stop() }
 
     func record() async throws {
-        guard !startingRecording else { throw Capabilities.Failure("Recording is already starting") }
         try Task.checkCancellation()
+        guard !startingRecording else { throw Capabilities.Failure("Recording is already starting") }
         startingRecording = true
         defer { startingRecording = false }
         let allowed = await requestAudioAccess()
@@ -139,19 +207,18 @@ final class Sound {
         let recorder = try makeRecorder(file, [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44_100, AVNumberOfChannelsKey: 1])
         guard recorder.record() else { throw Capabilities.Failure("Could not record") }
         started = true
-        self.recorder = recorder
+        recording.set(recorder)
     }
 
     func finish() -> URL? {
-        defer { recorder = nil }
-        recorder?.stop()
-        return recorder?.url
+        guard let active = recording.take() else { return nil }
+        active.stop()
+        return active.url
     }
 
     private func discardRecording() {
-        guard let existing = recorder else { return }
-        recorder = nil
-        existing.stop()
-        try? FileManager.default.removeItem(at: existing.url)
+        if let url = finish() {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }

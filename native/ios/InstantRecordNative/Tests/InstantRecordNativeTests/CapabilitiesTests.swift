@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreLocation
 import CoreMedia
 @testable import InstantRecordNative
@@ -138,6 +139,423 @@ final class CapabilitiesTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(trigger.timeInterval, 1)
             XCTAssertTrue(trigger.timeInterval.isFinite)
         }
+    }
+
+    func testHugeFiniteSeekSecondsAndNotificationDelayAreClamped() async throws {
+        let expectedMax: Double = 31_536_000
+        let negativeZeroSeek = Capabilities.seekSeconds("-0")
+        XCTAssertEqual(negativeZeroSeek, 0)
+        XCTAssertEqual(negativeZeroSeek.sign, .plus)
+        XCTAssertEqual(Capabilities.maxSeekSeconds, expectedMax)
+        XCTAssertEqual(Capabilities.maxNotificationDelay, expectedMax)
+        XCTAssertEqual(Capabilities.seekSeconds(String(expectedMax)), expectedMax)
+        XCTAssertEqual(Capabilities.notificationDelay(String(expectedMax)), expectedMax)
+
+        let player = StubPlayer()
+        let sound = Sound(makePlayer: { _, _ in player })
+        let capabilities = Capabilities(sound: sound)
+        _ = try await capabilities.call("audio.play", ["url": "https://audio.invalid/clip.mp3"])
+        defer { sound.stop() }
+
+        for raw in ["1e20", "1e308"] {
+            let seconds = Capabilities.seekSeconds(raw)
+            XCTAssertEqual(seconds, expectedMax)
+            let time = CMTime(seconds: seconds, preferredTimescale: 600)
+            XCTAssertTrue(time.isNumeric, "Expected numeric CMTime for '\(raw)'")
+            XCTAssertEqual(time.timescale, 600)
+            XCTAssertEqual(time.seconds, expectedMax, accuracy: 0.001)
+
+            let answer = try await capabilities.call("audio.seek", ["seconds": raw])
+            XCTAssertTrue(answer.isEmpty)
+
+            let delay = Capabilities.notificationDelay(raw)
+            XCTAssertEqual(delay, expectedMax)
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
+            XCTAssertTrue(trigger.timeInterval.isFinite)
+            XCTAssertEqual(trigger.timeInterval, expectedMax)
+        }
+
+        XCTAssertEqual(player.soughtTimes.count, 2)
+        for time in player.soughtTimes {
+            XCTAssertTrue(time.isNumeric)
+            XCTAssertEqual(time.timescale, 600)
+            XCTAssertEqual(time.seconds, expectedMax, accuracy: 0.001)
+        }
+    }
+
+    func testSoundDeinitStopsAndDeletesUnfinishedRecording() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("sound-deinit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var capturedRecorder: StubRecorder?
+        var capturedURL: URL?
+        weak var weakSound: Sound?
+
+        try await {
+            let sound = Sound(
+                requestAudioAccess: { true },
+                makeRecorder: { url, _ in
+                    try Data("unfinished".utf8).write(to: url)
+                    capturedURL = url
+                    let recorder = StubRecorder(url: url, shouldStart: true)
+                    capturedRecorder = recorder
+                    return recorder
+                },
+                temporaryDirectory: { tempDir }
+            )
+            weakSound = sound
+            try await sound.record()
+            XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(capturedURL).path))
+            XCTAssertEqual(capturedRecorder?.stopped, false)
+        }()
+
+        XCTAssertNil(weakSound)
+        XCTAssertEqual(capturedRecorder?.stopped, true)
+        XCTAssertEqual(capturedRecorder?.stopCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(capturedURL).path))
+
+        var finishedRecorder: StubRecorder?
+        var finishedURL: URL?
+        weak var weakFinishedSound: Sound?
+
+        try await {
+            let sound = Sound(
+                requestAudioAccess: { true },
+                makeRecorder: { url, _ in
+                    try Data("finished".utf8).write(to: url)
+                    let recorder = StubRecorder(url: url, shouldStart: true)
+                    finishedRecorder = recorder
+                    return recorder
+                },
+                temporaryDirectory: { tempDir }
+            )
+            weakFinishedSound = sound
+            try await sound.record()
+            finishedURL = sound.finish()
+        }()
+
+        XCTAssertNil(weakFinishedSound)
+        XCTAssertEqual(finishedRecorder?.stopCount, 1)
+        let ownedURL = try XCTUnwrap(finishedURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ownedURL.path))
+    }
+
+    func testAudioFinishRunsOffMainAndDeletesTempFileOnSuccessErrorAndCancellation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("sound-finish-offmain-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        func makeHarness(
+            payload: Data = Data("off-main-audio".utf8),
+            readRecordedAudio: @escaping @Sendable (URL) throws -> Data
+        ) async throws -> (Capabilities, StubRecorder, URL) {
+            var recordedURL: URL?
+            var createdRecorder: StubRecorder?
+            let sound = Sound(
+                requestAudioAccess: { true },
+                makeRecorder: { url, _ in
+                    try payload.write(to: url)
+                    recordedURL = url
+                    let recorder = StubRecorder(url: url, shouldStart: true)
+                    createdRecorder = recorder
+                    return recorder
+                },
+                temporaryDirectory: { tempDir }
+            )
+            let capabilities = Capabilities(standard: false, sound: sound, readRecordedAudio: readRecordedAudio).allow(.recording)
+            _ = try await capabilities.call("audio.record")
+            return (capabilities, try XCTUnwrap(createdRecorder), try XCTUnwrap(recordedURL))
+        }
+
+        let payload = Data("off-main-audio-bytes".utf8)
+        let successOnMain = LockedBox<Bool?>(nil)
+        let (okCapabilities, okRecorder, okFile) = try await makeHarness(payload: payload) { url in
+            successOnMain.set(Thread.isMainThread)
+            return try Data(contentsOf: url)
+        }
+        let answer = try await okCapabilities.call("audio.finish")
+        XCTAssertEqual(successOnMain.get(), false)
+        XCTAssertEqual(answer["data"] as? String, payload.base64EncodedString())
+        XCTAssertEqual(answer["type"] as? String, "audio/mp4")
+        XCTAssertEqual(Capabilities.strings(answer), ["data": payload.base64EncodedString(), "type": "audio/mp4"])
+        XCTAssertTrue(okRecorder.stopped)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: okFile.path))
+
+        struct ReadFailure: Error, Equatable {}
+        let errorOnMain = LockedBox<Bool?>(nil)
+        let (errorCapabilities, errorRecorder, errorFile) = try await makeHarness { _ in
+            errorOnMain.set(Thread.isMainThread)
+            throw ReadFailure()
+        }
+        do {
+            _ = try await errorCapabilities.call("audio.finish")
+            XCTFail("Expected audio.finish to propagate read error")
+        } catch {
+            XCTAssertEqual(error as? ReadFailure, ReadFailure())
+        }
+        XCTAssertEqual(errorOnMain.get(), false)
+        XCTAssertTrue(errorRecorder.stopped)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: errorFile.path))
+
+        let cancelOnMain = LockedBox<Bool?>(nil)
+        let readEntered = AsyncSignal()
+        let releaseRead = DispatchSemaphore(value: 0)
+        let (cancelCapabilities, cancelRecorder, cancelFile) = try await makeHarness { url in
+            cancelOnMain.set(Thread.isMainThread)
+            readEntered.signal()
+            releaseRead.wait()
+            return try Data(contentsOf: url)
+        }
+        let inFlight = Task { @MainActor () async throws -> Void in
+            _ = try await cancelCapabilities.call("audio.finish")
+        }
+        await readEntered.wait()
+        inFlight.cancel()
+        releaseRead.signal()
+        do {
+            try await inFlight.value
+            XCTFail("Expected CancellationError when audio.finish is cancelled mid-flight")
+        } catch is CancellationError {}
+        XCTAssertEqual(cancelOnMain.get(), false)
+        XCTAssertTrue(cancelRecorder.stopped)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelFile.path))
+
+        let preReadCalled = LockedFlag()
+        let (preCapabilities, preRecorder, preFile) = try await makeHarness { url in
+            preReadCalled.mark()
+            return try Data(contentsOf: url)
+        }
+        let taskEntered = AsyncSignal()
+        let startGate = AsyncSignal()
+        let preCancelled = Task { @MainActor () async throws -> Void in
+            taskEntered.signal()
+            await startGate.wait()
+            _ = try await preCapabilities.call("audio.finish")
+        }
+        await taskEntered.wait()
+        preCancelled.cancel()
+        startGate.signal()
+        do {
+            try await preCancelled.value
+            XCTFail("Expected CancellationError when audio.finish starts pre-cancelled")
+        } catch is CancellationError {}
+        XCTAssertFalse(preReadCalled.isMarked)
+        XCTAssertTrue(preRecorder.stopped)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: preFile.path))
+
+        let idleEntered = AsyncSignal()
+        let idleGate = AsyncSignal()
+        let idleCancelled = Task { @MainActor () async throws -> Void in
+            idleEntered.signal()
+            await idleGate.wait()
+            _ = try await preCapabilities.call("audio.finish")
+        }
+        await idleEntered.wait()
+        idleCancelled.cancel()
+        idleGate.signal()
+        do {
+            try await idleCancelled.value
+            XCTFail("Expected CancellationError when idle audio.finish starts pre-cancelled")
+        } catch is CancellationError {}
+    }
+
+    func testSoundSpeakNormalizesAndIgnoresBlankLanguage() async throws {
+        XCTAssertNil(Sound.normalizedLanguage(nil))
+        XCTAssertNil(Sound.normalizedLanguage(""))
+        XCTAssertNil(Sound.normalizedLanguage("   \n\t  "))
+        XCTAssertEqual(Sound.normalizedLanguage("en-US"), "en-US")
+        XCTAssertEqual(Sound.normalizedLanguage("  fr-CA \n"), "fr-CA")
+
+        let speaker = StubSpeaker()
+        var requestedLanguages: [String] = []
+        let resolvedVoice = AVSpeechSynthesisVoice(language: "en-US") ?? AVSpeechSynthesisVoice.speechVoices().first
+        let sound = Sound(
+            speaker: speaker,
+            resolveVoice: { language in
+                requestedLanguages.append(language)
+                return resolvedVoice
+            }
+        )
+        let capabilities = Capabilities(sound: sound)
+
+        _ = try await capabilities.call("speech.speak", ["text": "Default"])
+        _ = try await capabilities.call("speech.speak", ["text": "Empty", "language": ""])
+        _ = try await capabilities.call("speech.speak", ["text": "Spaces", "language": "   \t\n "])
+        _ = try await capabilities.call("speech.speak", ["text": "Trimmed", "language": "  en-US \n"])
+
+        XCTAssertEqual(requestedLanguages, ["en-US"])
+        XCTAssertEqual(speaker.utterances.map(\.speechString), ["Default", "Empty", "Spaces", "Trimmed"])
+        XCTAssertNil(speaker.utterances[0].voice)
+        XCTAssertNil(speaker.utterances[1].voice)
+        XCTAssertNil(speaker.utterances[2].voice)
+        if let resolvedVoice {
+            XCTAssertEqual(speaker.utterances[3].voice, resolvedVoice)
+        }
+
+        _ = try await capabilities.call("speech.stop")
+        XCTAssertEqual(speaker.stopCount, 1)
+    }
+
+    func testAudioSeekSkipsWorkWhenTaskIsCancelled() async throws {
+        let player = StubPlayer()
+        let sound = Sound(makePlayer: { _, _ in player })
+        let capabilities = Capabilities(sound: sound)
+        _ = try await capabilities.call("audio.play", ["url": "https://audio.invalid/clip.mp3"])
+        defer { sound.stop() }
+
+        let taskEntered = AsyncSignal()
+        let gate = AsyncSignal()
+        let cancelledSeek = Task { @MainActor () async throws -> Void in
+            taskEntered.signal()
+            await gate.wait()
+            _ = try await capabilities.call("audio.seek", ["seconds": "10"])
+        }
+        await taskEntered.wait()
+        cancelledSeek.cancel()
+        gate.signal()
+        do {
+            try await cancelledSeek.value
+            XCTFail("Expected CancellationError for pre-cancelled audio.seek")
+        } catch is CancellationError {}
+        XCTAssertTrue(player.soughtTimes.isEmpty)
+
+        let directEntered = AsyncSignal()
+        let directGate = AsyncSignal()
+        let directCancelled = Task { @MainActor in
+            directEntered.signal()
+            await directGate.wait()
+            await sound.seek(to: CMTime(seconds: 5, preferredTimescale: 600))
+        }
+        await directEntered.wait()
+        directCancelled.cancel()
+        directGate.signal()
+        await directCancelled.value
+        XCTAssertTrue(player.soughtTimes.isEmpty)
+
+        let seekEntered = AsyncSignal()
+        let releaseSeek = AsyncSignal()
+        player.onSeek = {
+            seekEntered.signal()
+            await releaseSeek.wait()
+        }
+        let inFlightSeek = Task { @MainActor () async throws -> Void in
+            _ = try await capabilities.call("audio.seek", ["seconds": "12"])
+        }
+        await seekEntered.wait()
+        inFlightSeek.cancel()
+        releaseSeek.signal()
+        do {
+            try await inFlightSeek.value
+            XCTFail("Expected CancellationError when audio.seek is cancelled mid-flight")
+        } catch is CancellationError {}
+        XCTAssertEqual(player.soughtTimes.count, 1)
+    }
+
+    func testLocatorCurrentRejectsConcurrentCallsWithoutLeakingOrBreakingInFlightRequest() async throws {
+        let dummyManager = CLLocationManager()
+
+        let client = FakeLocationClient(status: .authorizedAlways)
+        let requested = AsyncSignal()
+        client.onRequestLocation = { _ in requested.signal() }
+        weak var weakLocator: Locator?
+
+        let resolved: CLLocation = try await {
+            let locator = Locator(client: client)
+            weakLocator = locator
+            let first = Task { @MainActor in try await locator.current() }
+            await requested.wait()
+
+            do {
+                _ = try await locator.current()
+                XCTFail("Expected concurrent Locator.current() to throw")
+            } catch {
+                XCTAssertEqual(error as? Capabilities.Failure, .init("Location is already being requested"))
+            }
+
+            XCTAssertEqual(client.requestLocationCount, 1)
+            XCTAssertEqual(client.cancelLocationCount, 0)
+            XCTAssertNotNil(client.delegate)
+
+            let expected = CLLocation(latitude: 52.3676, longitude: 4.9041)
+            client.delegate?.locationManager?(dummyManager, didUpdateLocations: [expected])
+            return try await first.value
+        }()
+        XCTAssertEqual(resolved.coordinate.latitude, 52.3676, accuracy: 0.0001)
+        XCTAssertEqual(resolved.coordinate.longitude, 4.9041, accuracy: 0.0001)
+        XCTAssertNil(client.delegate)
+        XCTAssertEqual(client.cancelLocationCount, 1)
+        XCTAssertNil(weakLocator)
+
+        let authClient = FakeLocationClient(status: .notDetermined)
+        let authRequested = AsyncSignal()
+        authClient.onRequestAuth = { authRequested.signal() }
+        weak var weakAuthLocator: Locator?
+
+        let authResolved: CLLocation = try await {
+            let locator = Locator(client: authClient)
+            weakAuthLocator = locator
+            let first = Task { @MainActor in try await locator.current() }
+            await authRequested.wait()
+
+            do {
+                _ = try await locator.current()
+                XCTFail("Expected concurrent Locator.current() during authorization to throw")
+            } catch {
+                XCTAssertEqual(error as? Capabilities.Failure, .init("Location is already being requested"))
+            }
+
+            XCTAssertEqual(authClient.requestAuthCount, 1)
+            authClient.authorizationStatus = .authorizedAlways
+            authClient.delegate?.locationManagerDidChangeAuthorization?(dummyManager)
+            XCTAssertEqual(authClient.requestLocationCount, 1)
+            let expected = CLLocation(latitude: 35.6762, longitude: 139.6503)
+            authClient.delegate?.locationManager?(dummyManager, didUpdateLocations: [expected])
+            return try await first.value
+        }()
+        XCTAssertEqual(authResolved.coordinate.latitude, 35.6762, accuracy: 0.0001)
+        XCTAssertNil(authClient.delegate)
+        XCTAssertEqual(authClient.cancelLocationCount, 1)
+        XCTAssertNil(weakAuthLocator)
+
+        let reuseClient = FakeLocationClient(status: .authorizedAlways)
+        let firstRequested = AsyncSignal()
+        reuseClient.onRequestLocation = { _ in firstRequested.signal() }
+        weak var weakReuseLocator: Locator?
+
+        let reused: CLLocation = try await {
+            let locator = Locator(client: reuseClient)
+            weakReuseLocator = locator
+            let first = Task { @MainActor in try await locator.current() }
+            await firstRequested.wait()
+
+            do {
+                _ = try await locator.current()
+                XCTFail("Expected concurrent Locator.current() to throw")
+            } catch {
+                XCTAssertEqual(error as? Capabilities.Failure, .init("Location is already being requested"))
+            }
+
+            first.cancel()
+            do {
+                _ = try await first.value
+                XCTFail("Expected CancellationError for cancelled first request")
+            } catch is CancellationError {}
+            XCTAssertNil(reuseClient.delegate)
+            XCTAssertEqual(reuseClient.cancelLocationCount, 1)
+
+            let secondRequested = AsyncSignal()
+            reuseClient.onRequestLocation = { _ in secondRequested.signal() }
+            let second = Task { @MainActor in try await locator.current() }
+            await secondRequested.wait()
+            let expected = CLLocation(latitude: 48.8566, longitude: 2.3522)
+            reuseClient.delegate?.locationManager?(dummyManager, didUpdateLocations: [expected])
+            return try await second.value
+        }()
+        XCTAssertEqual(reused.coordinate.latitude, 48.8566, accuracy: 0.0001)
+        XCTAssertNil(reuseClient.delegate)
+        XCTAssertEqual(reuseClient.cancelLocationCount, 2)
+        XCTAssertNil(weakReuseLocator)
     }
 
     func testAudioFinishFailsWhenNothingIsRecording() async {
@@ -799,6 +1217,51 @@ private final class LockedFlag: @unchecked Sendable {
     var isMarked: Bool { lock.withLock { marked } }
 }
 
+private final class LockedBox<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func set(_ value: Value) {
+        lock.withLock { self.value = value }
+    }
+
+    func get() -> Value {
+        lock.withLock { value }
+    }
+}
+
+private final class AsyncSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        let pending = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            guard !signaled else { return [] }
+            signaled = true
+            let current = waiters
+            waiters.removeAll()
+            return current
+        }
+        pending.forEach { $0.resume() }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let resumeNow = lock.withLock { () -> Bool in
+                if signaled { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+    }
+}
+
 private final class StreamGate: @unchecked Sendable {
     private let lock = NSLock()
     private var finished = false
@@ -831,6 +1294,7 @@ private final class FakeLocationClient: Locator.Client {
     var authorizationStatus: CLAuthorizationStatus
     weak var delegate: CLLocationManagerDelegate?
     var onAttach: ((CLLocationManagerDelegate?) -> Void)?
+    var onRequestAuth: (() -> Void)?
     var onRequestLocation: ((CLLocationManagerDelegate?) -> Void)?
     private(set) var attachCount = 0
     private(set) var requestAuthCount = 0
@@ -847,7 +1311,10 @@ private final class FakeLocationClient: Locator.Client {
         if delegate != nil { onAttach?(delegate) }
     }
 
-    func requestWhenInUseAuthorization() { requestAuthCount += 1 }
+    func requestWhenInUseAuthorization() {
+        requestAuthCount += 1
+        onRequestAuth?()
+    }
     func requestLocation() {
         requestLocationCount += 1
         onRequestLocation?(delegate)
@@ -858,6 +1325,7 @@ private final class FakeLocationClient: Locator.Client {
 @MainActor
 private final class StubPlayer: Sound.Player {
     var status: [String: Any] { ["playing": playing, "seconds": 0.0, "length": 0.0] }
+    var onSeek: (@MainActor () async -> Void)?
     private(set) var playing = false
     private(set) var playCount = 0
     private(set) var pauseCount = 0
@@ -875,6 +1343,21 @@ private final class StubPlayer: Sound.Player {
 
     func seek(to time: CMTime) async {
         soughtTimes.append(time)
+        await onSeek?()
+    }
+}
+
+@MainActor
+private final class StubSpeaker: Sound.Speaker {
+    private(set) var utterances: [AVSpeechUtterance] = []
+    private(set) var stopCount = 0
+
+    func speak(_ utterance: AVSpeechUtterance) {
+        utterances.append(utterance)
+    }
+
+    func stop() {
+        stopCount += 1
     }
 }
 
@@ -882,7 +1365,8 @@ private final class StubPlayer: Sound.Player {
 private final class StubRecorder: Sound.Recorder {
     let url: URL
     let shouldStart: Bool
-    private(set) var stopped = false
+    private(set) var stopCount = 0
+    var stopped: Bool { stopCount > 0 }
 
     init(url: URL, shouldStart: Bool) {
         self.url = url
@@ -890,5 +1374,5 @@ private final class StubRecorder: Sound.Recorder {
     }
 
     func record() -> Bool { shouldStart }
-    func stop() { stopped = true }
+    func stop() { stopCount += 1 }
 }

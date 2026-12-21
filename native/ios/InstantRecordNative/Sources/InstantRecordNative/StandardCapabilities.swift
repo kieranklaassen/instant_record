@@ -54,8 +54,10 @@ extension Capabilities {
         add("audio.resume") { _ in sound.resume(); return [:] }
         add("audio.stop") { _ in sound.stop(); return [:] }
         add("audio.seek") { arguments in
+            try Task.checkCancellation()
             let time = CMTime(seconds: Self.seekSeconds(arguments["seconds"]), preferredTimescale: 600)
             await sound.seek(to: time)
+            try Task.checkCancellation()
             return [:]
         }
         add("audio.status") { _ in sound.status }
@@ -129,23 +131,58 @@ extension Capabilities {
             }
         case .recording:
             let sound = self.sound
+            let readRecordedAudio = self.readRecordedAudio
             add("audio.record") { _ in try await sound.record(); return [:] }
             add("audio.finish") { _ in
-                guard let file = sound.finish() else { throw Failure("Nothing is being recorded") }
-                defer { try? FileManager.default.removeItem(at: file) }
-                return ["data": try Data(contentsOf: file).base64EncodedString(), "type": "audio/mp4"]
+                guard let file = sound.finish() else {
+                    try Task.checkCancellation()
+                    throw Failure("Nothing is being recorded")
+                }
+                let data = try await Self.encodeRecordedAudio(at: file, readData: readRecordedAudio)
+                return ["data": data, "type": "audio/mp4"]
             }
         }
     }
 
+    static let maxSeekSeconds: Double = 365 * 86_400
+    static let maxNotificationDelay: TimeInterval = 365 * 86_400
+
+    nonisolated static func encodeRecordedAudio(
+        at file: URL,
+        readData: @escaping @Sendable (URL) throws -> Data = { try Data(contentsOf: $0) }
+    ) async throws -> String {
+        let slot = CancellationSlot()
+        let generation = slot.begin()
+        let encoded = try await withTaskCancellationHandler {
+            let initiallyCancelled = Task.isCancelled
+            let work = Task.detached(priority: .userInitiated) { () throws -> String in
+                defer { try? FileManager.default.removeItem(at: file) }
+                if initiallyCancelled { throw CancellationError() }
+                try Task.checkCancellation()
+                let data = try readData(file)
+                try Task.checkCancellation()
+                let encoded = data.base64EncodedString()
+                try Task.checkCancellation()
+                return encoded
+            }
+            slot.store({ work.cancel() }, for: generation)
+            defer { _ = slot.finish(ifGeneration: generation) }
+            return try await work.value
+        } onCancel: {
+            slot.cancel()
+        }
+        try Task.checkCancellation()
+        return encoded
+    }
+
     static func seekSeconds(_ raw: String?) -> Double {
-        guard let value = Double(raw ?? ""), value.isFinite, value >= 0 else { return 0 }
-        return value
+        guard let value = Double(raw ?? ""), value.isFinite, value > 0 else { return 0 }
+        return min(value, maxSeekSeconds)
     }
 
     static func notificationDelay(_ raw: String?) -> TimeInterval {
         guard let value = Double(raw ?? ""), value.isFinite else { return 1 }
-        return max(1, value)
+        return min(max(1, value), maxNotificationDelay)
     }
 
     static func scheduleNotificationID(_ raw: String?) -> String {
