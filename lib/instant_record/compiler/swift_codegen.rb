@@ -14,8 +14,8 @@ module InstantRecord
         associatedtype class deinit enum extension fileprivate func import init inout internal
         let open operator private precedencegroup protocol public rethrows static struct
         subscript typealias var break case catch continue default defer do else fallthrough
-        for guard if in repeat return switch throw where while as false is nil self Self
-        super throws true try Type any
+        for guard if in repeat return switch throw where while as await false is nil self Self
+        super throws true try Type Protocol Any any
       ].freeze
 
       SCALAR_TYPES = {
@@ -26,7 +26,7 @@ module InstantRecord
         "date" => "Date"
       }.freeze
 
-      StateField = Data.define(:camel, :ident, :target, :type, :keyword)
+      StateField = Data.define(:ident, :target, :type, :keyword)
       private_constant :StateField
 
       module_function
@@ -74,6 +74,8 @@ module InstantRecord
       end
 
       def render_props_struct(name:, fields:, indent:, top_level:, component_name: nil, action_type: nil)
+        validate_struct_fields!(name, fields, top_level: top_level)
+
         protocols = top_level ? "NativeProps, Codable, Equatable, Sendable" : "Codable, Equatable, Sendable"
         inner = "#{indent}    "
         sections = []
@@ -94,7 +96,42 @@ module InstantRecord
         sections.concat(render_props_members(fields, inner))
         sections << render_coding_keys(fields, inner) if needs_coding_keys?(fields)
 
-        ["#{indent}public struct #{name}: #{protocols} {", *join_sections(sections), "#{indent}}"]
+        ["#{indent}public struct #{swift_ident(name)}: #{protocols} {", *join_sections(sections), "#{indent}}"]
+      end
+
+      def validate_struct_fields!(struct_name, fields, top_level:)
+        seen_props = {}
+        seen_nested_types = {}
+
+        fields.each do |field|
+          camel = camel_case(field.name)
+          if (previous = seen_props[camel])
+            raise ArgumentError,
+              "Duplicate Swift property #{camel.inspect} in #{struct_name} " \
+              "(from fields #{previous.inspect} and #{field.name.inspect}); rename one of the fields"
+          end
+          seen_props[camel] = field.name
+
+          next unless field.one? || field.many?
+
+          type_name = nested_type_name(field)
+          if type_name == "CodingKeys"
+            raise ArgumentError,
+              "Nested type name \"CodingKeys\" for field #{field.name.inspect} in #{struct_name} " \
+              "collides with Codable CodingKeys; specify an explicit as: type name"
+          end
+          if top_level && type_name == "Action"
+            raise ArgumentError,
+              "Nested type name \"Action\" for field #{field.name.inspect} in #{struct_name} " \
+              "collides with NativeProps.Action; specify an explicit as: type name"
+          end
+          if (previous = seen_nested_types[type_name])
+            raise ArgumentError,
+              "Duplicate Swift nested type #{type_name.inspect} in #{struct_name} " \
+              "(from fields #{previous.inspect} and #{field.name.inspect}); specify distinct as: type names"
+          end
+          seen_nested_types[type_name] = field.name
+        end
       end
 
       def render_props_header(inner, component_name, action_type)
@@ -112,11 +149,14 @@ module InstantRecord
         assignments = []
 
         fields.each do |field|
-          ident = swift_ident(camel_case(field.name))
+          camel = camel_case(field.name)
+          ident = swift_ident(camel)
           type = swift_field_type(field)
+          param_var = camel == "self" ? "_selfParam" : ident
+          param_decl = camel == "self" ? "#{ident} #{param_var}: #{type}" : "#{ident}: #{type}"
           properties << "#{inner}public let #{ident}: #{type}"
-          params << (field.optional? ? "#{ident}: #{type} = nil" : "#{ident}: #{type}")
-          assignments << "#{inner}    self.#{ident} = #{ident}"
+          params << (field.optional? ? "#{param_decl} = nil" : param_decl)
+          assignments << "#{inner}    self.#{ident} = #{param_var}"
         end
 
         [
@@ -135,6 +175,8 @@ module InstantRecord
       end
 
       def render_action_enum(enum_name, actions)
+        validate_actions!(enum_name, actions)
+
         sections = [
           actions.map { |action| render_action_case(action) },
           render_action_name_property(actions),
@@ -143,6 +185,31 @@ module InstantRecord
         ]
 
         ["public enum #{enum_name}: NativeAction, Equatable, Sendable {", *join_sections(sections), "}"]
+      end
+
+      def validate_actions!(enum_name, actions)
+        seen_actions = {}
+
+        actions.each do |action|
+          case_name = camel_case(action.name)
+          if (previous = seen_actions[case_name])
+            raise ArgumentError,
+              "Duplicate Swift action case #{case_name.inspect} in #{enum_name} " \
+              "(from actions #{previous.inspect} and #{action.name.inspect}); rename one of the actions"
+          end
+          seen_actions[case_name] = action.name
+
+          seen_params = {}
+          action.params.each do |param|
+            param_name = camel_case(param.name)
+            if (previous = seen_params[param_name])
+              raise ArgumentError,
+                "Duplicate Swift action parameter #{param_name.inspect} in #{enum_name}.#{action.name} " \
+                "(from parameters #{previous.inspect} and #{param.name.inspect}); rename one of the parameters"
+            end
+            seen_params[param_name] = param.name
+          end
+        end
       end
 
       def render_action_case(action)
@@ -204,31 +271,43 @@ module InstantRecord
       end
 
       def render_optional_action_dictionary_case(pattern, selected)
+        bound = selected.each_with_object({}) { |param, map| map[camel_case(param.name)] = true }
+        dict_var = allocate_identifier("out", bound, fallback: "_out")
+
         entries = selected.map do |param|
           ident = swift_ident(camel_case(param.name))
-          assignment = "out[#{swift_string(param.name)}] = #{encode_expr(ident, param.type)}"
+          assignment = "#{dict_var}[#{swift_string(param.name)}] = #{encode_expr(ident, param.type)}"
           param.optional? ? "            if let #{ident} { #{assignment} }" : "            #{assignment}"
         end
 
         [
           "#{pattern}:",
-          "            var out: [String: String] = [:]",
+          "            var #{dict_var}: [String: String] = [:]",
           *entries,
-          "            return out"
+          "            return #{dict_var}"
         ]
       end
 
       def render_observable_state(state_name, props_name, action_name, fields)
-        state_fields = fields.map { |field| build_state_field(field, props_name) }
-        snapshot_prop = state_fields.any? { |field| field.camel == "snapshot" } ? "_snapshot" : "snapshot"
+        taken = {}
+        prepared = fields.map do |field|
+          camel = camel_case(field.name)
+          keyword = KEYWORDS.include?(camel)
+          reserve_identifier(camel, taken, tracked: !keyword)
+          [field, camel, keyword]
+        end
+
+        state_fields = prepared.map { |field, camel, keyword| build_state_field(field, camel, keyword, props_name, taken) }
+        snapshot_prop = allocate_identifier("snapshot", taken, fallback: "_propsSnapshot", tracked: true)
+        actions_prop = allocate_identifier("_actions", taken, fallback: "_typedActions", tracked: false)
 
         sections = [
           ["    public typealias Props = #{props_name}"],
-          render_state_properties(state_fields, snapshot_prop, props_name),
-          render_state_init(state_fields, snapshot_prop, props_name),
+          render_state_properties(state_fields, snapshot_prop, actions_prop, props_name),
+          render_state_init(state_fields, snapshot_prop, actions_prop, props_name),
           render_state_apply(state_fields, snapshot_prop, props_name)
         ]
-        sections << render_state_send(action_name) if action_name
+        sections << render_state_send(action_name, actions_prop) if action_name
 
         [
           "@Observable",
@@ -238,20 +317,19 @@ module InstantRecord
         ]
       end
 
-      def build_state_field(field, props_name)
-        camel = camel_case(field.name)
-        ident = swift_ident(camel)
-        keyword = KEYWORDS.include?(camel)
+      def build_state_field(field, camel, keyword, props_name, taken)
+        ident = keyword ? "`#{camel}`" : camel
+        target = keyword ? allocate_identifier(state_storage_name(camel), taken, tracked: true) : ident
+
         StateField.new(
-          camel: camel,
           ident: ident,
-          target: keyword ? state_storage_name(camel) : ident,
+          target: target,
           type: swift_field_type(field, qualifier: props_name),
           keyword: keyword
         )
       end
 
-      def render_state_properties(state_fields, snapshot_prop, props_name)
+      def render_state_properties(state_fields, snapshot_prop, actions_prop, props_name)
         lines = state_fields.flat_map do |field|
           if field.keyword
             [
@@ -263,17 +341,17 @@ module InstantRecord
           end
         end
         lines << "    public private(set) var #{snapshot_prop}: #{props_name}"
-        lines << "    @ObservationIgnored private let _actions: TypedActions<#{props_name}.Action>"
+        lines << "    @ObservationIgnored private let #{actions_prop}: TypedActions<#{props_name}.Action>"
         lines
       end
 
-      def render_state_init(state_fields, snapshot_prop, props_name)
+      def render_state_init(state_fields, snapshot_prop, actions_prop, props_name)
         assignments = state_fields.map { |field| "        self.#{field.target} = props.#{field.ident}" }
         [
           "    public init(props: #{props_name}, actions: TypedActions<#{props_name}.Action>) {",
           *assignments,
           "        self.#{snapshot_prop} = props",
-          "        self._actions = actions",
+          "        self.#{actions_prop} = actions",
           "    }"
         ]
       end
@@ -291,12 +369,32 @@ module InstantRecord
         ]
       end
 
-      def render_state_send(action_name)
+      def render_state_send(action_name, actions_prop)
         [
           "    public func send(_ action: #{action_name}) {",
-          "        _actions.send(action)",
+          "        #{actions_prop}.send(action)",
           "    }"
         ]
+      end
+
+      def allocate_identifier(preferred, taken, fallback: preferred, tracked: false)
+        candidate = identifier_taken?(preferred, taken, tracked: tracked) ? fallback : preferred
+        suffix = 2
+        while identifier_taken?(candidate, taken, tracked: tracked)
+          candidate = "#{fallback}#{suffix}"
+          suffix += 1
+        end
+        reserve_identifier(candidate, taken, tracked: tracked)
+      end
+
+      def identifier_taken?(name, taken, tracked:)
+        taken.key?(name) || (tracked && taken.key?("_#{name}"))
+      end
+
+      def reserve_identifier(name, taken, tracked:)
+        taken[name] = true
+        taken["_#{name}"] = true if tracked
+        name
       end
 
       def join_sections(sections)
@@ -313,10 +411,10 @@ module InstantRecord
           when :scalar
             SCALAR_TYPES.fetch(field.type)
           when :one
-            nested = nested_type_name(field)
+            nested = swift_ident(nested_type_name(field))
             qualifier ? "#{qualifier}.#{nested}" : nested
           when :many
-            nested = nested_type_name(field)
+            nested = swift_ident(nested_type_name(field))
             "[#{qualifier ? "#{qualifier}.#{nested}" : nested}]"
           when :many_scalar
             "[#{SCALAR_TYPES.fetch(field.type)}]"
