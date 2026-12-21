@@ -1,15 +1,23 @@
 import Foundation
 
 extension URLRequest {
-    var body: Data {
-        if let httpBody { return httpBody }
-        guard let stream = httpBodyStream else { return Data() }
+    func readBody(maxBytes: Int = HTTPText.maxStreamBodyBytes) -> Result<Data, HTTPText.BodyReadError> {
+        guard maxBytes >= 0 else { return .failure(.tooLarge) }
+        if let httpBody {
+            return httpBody.count <= maxBytes ? .success(httpBody) : .failure(.tooLarge)
+        }
+        guard let stream = httpBodyStream else { return .success(Data()) }
         stream.open()
         defer { stream.close() }
-        var all = Data(), piece = [UInt8](repeating: 0, count: 16_384)
+        if stream.streamStatus == .error { return .failure(.streamError) }
+        var all = Data(), piece = [UInt8](repeating: 0, count: min(16_384, maxBytes == Int.max ? 16_384 : maxBytes + 1))
         while true {
-            let count = stream.read(&piece, maxLength: piece.count)
-            if count <= 0 { return all }
+            let remaining = maxBytes - all.count
+            let toRead = min(piece.count, remaining == Int.max ? piece.count : remaining + 1)
+            let count = stream.read(&piece, maxLength: toRead)
+            if count < 0 || count > toRead { return .failure(.streamError) }
+            if count > remaining { return .failure(.tooLarge) }
+            if count == 0 { return stream.streamStatus == .error ? .failure(.streamError) : .success(all) }
             all.append(contentsOf: piece[0..<count])
         }
     }
@@ -17,6 +25,12 @@ extension URLRequest {
 
 /// HTTP as the compiled app reads and writes it.
 enum HTTPText {
+    static let maxStreamBodyBytes = 16 * 1024 * 1024
+
+    enum BodyReadError: Error, Equatable, Sendable {
+        case tooLarge
+        case streamError
+    }
     struct Reply {
         let status: Int
         let headers: [String: String]
@@ -92,15 +106,39 @@ enum HTTPText {
         }
     }
 
+    static func isAllowedHeaderScalar(_ scalar: Unicode.Scalar, allowTab: Bool) -> Bool {
+        let value = scalar.value
+        if value < 0x20 { return allowTab && value == 0x09 }
+        return value != 0x7F && value != 0x85 && value != 0x2028 && value != 0x2029
+    }
+
+    private static func stripControlCharacters(_ value: String) -> String {
+        if value.unicodeScalars.allSatisfy({ isAllowedHeaderScalar($0, allowTab: false) }) { return value }
+        return String(value.unicodeScalars.filter { isAllowedHeaderScalar($0, allowTab: false) })
+    }
+
+    private static let reservedRequestHeaders: Set<String> = ["host", "cookie", "content-type", "content-length"]
+
     static func request(method: String, path: String, headers: [String: String], body: Data, host: String, cookies: [String: String]) -> String {
-        let type = headers.first { $0.key.lowercased() == "content-type" }?.value ?? "application/x-www-form-urlencoded"
+        let type = headers.first { HTTPHeader.isToken($0.key) && $0.key.lowercased() == "content-type" }?.value ?? "application/x-www-form-urlencoded"
         let text = String(decoding: body, as: UTF8.self)
-        let verb = method
-        func line(_ value: String) -> String { value.components(separatedBy: .newlines).joined(separator: " ") }
-        var head = "\(verb) \(path) HTTP/1.1\r\nHost: \(host)\r\n"
-        if !cookies.isEmpty { head += "Cookie: " + cookies.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ") + "\r\n" }
-        for (name, value) in headers.sorted(by: { $0.key < $1.key }) where !["host", "cookie", "content-type", "content-length"].contains(name.lowercased()) {
-            head += "\(line(name)): \(line(value))\r\n"
+        let verb = stripControlCharacters(method)
+        let target = stripControlCharacters(path)
+        let safeHost = stripControlCharacters(host)
+        func line(_ value: String) -> String {
+            if value.unicodeScalars.allSatisfy({ isAllowedHeaderScalar($0, allowTab: true) }) { return value }
+            let singleLine = value.components(separatedBy: .newlines).joined(separator: " ")
+            return String(singleLine.unicodeScalars.filter { isAllowedHeaderScalar($0, allowTab: true) })
+        }
+        var head = "\(verb) \(target) HTTP/1.1\r\nHost: \(safeHost)\r\n"
+        let cookiePairs = cookies.sorted { $0.key < $1.key }.compactMap { name, value -> String? in
+            let cleanName = stripControlCharacters(name)
+            guard !cleanName.isEmpty else { return nil }
+            return "\(cleanName)=\(stripControlCharacters(value))"
+        }
+        if !cookiePairs.isEmpty { head += "Cookie: " + cookiePairs.joined(separator: "; ") + "\r\n" }
+        for (name, value) in headers.sorted(by: { $0.key < $1.key }) where HTTPHeader.isToken(name) && !reservedRequestHeaders.contains(name.lowercased()) {
+            head += "\(name): \(line(value))\r\n"
         }
         if !body.isEmpty { head += "Content-Type: \(line(type))\r\nContent-Length: \(text.utf8.count)\r\n" }
         return head + "\r\n" + text

@@ -16,7 +16,7 @@ extension LocalPages {
         // A page of the one before, still on show, asks for its own.
         if let file = bundledFile(url.path, in: before) ?? bundledFile(url.path, in: bundled) { return file.answer(for: url, head: head) }
         if isAsset(url.path) { return await asset(url, head: head) }
-        guard has(url), let shell = try? Data(contentsOf: release.folder.appending(path: "index.html")) else { return away(to: Self.remote(url, server: server), at: url, head: head) }
+        guard has(url), let shell = bundledFile("/index.html", in: release.folder)?.data else { return away(to: Self.remote(url, server: server), at: url, head: head) }
         return Answer(
             url: url,
             status: 200,
@@ -35,7 +35,7 @@ extension LocalPages {
         guard candidate.path.hasPrefix(rootPath) else { return .rejected }
         let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
         guard resolved.path.hasPrefix(rootPath) else { return .rejected }
-        let fd = open(resolved.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        let fd = open(resolved.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             return (errno == ENOENT || errno == ENOTDIR) ? .missing : .rejected
         }

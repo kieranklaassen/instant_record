@@ -2660,4 +2660,577 @@ final class LocalPagesTests: XCTestCase {
         await fulfillment(of: [syncDone], timeout: 3)
         XCTAssertEqual((syncTask.responses.first as? HTTPURLResponse)?.statusCode, 404)
     }
+
+    func testReleaseIndexHTMLUsesConfinedFileReadAndRefusesSymlinksAndNonRegularFiles() async throws {
+        let fm = FileManager.default
+        let releaseDir = folder.appending(path: "release-confined")
+        try fm.createDirectory(at: releaseDir, withIntermediateDirectories: true)
+        let outsideFile = folder.appending(path: "outside-shell.html")
+        try Data("<!doctype html><h1>outside-only-content</h1>".utf8).write(to: outsideFile)
+
+        let list = Releases.List(number: 1, requires: 1, routes: ["GET /orders"], files: [:], patches: nil, database: nil)
+        pages.turn(to: (releaseDir, list))
+        let getRequest = URLRequest(url: URL(string: "instant-record://app/orders")!)
+
+        // Escaping symlink for index.html must be refused and fall back via away().
+        let indexPath = releaseDir.appending(path: "index.html")
+        try fm.createSymbolicLink(atPath: indexPath.path, withDestinationPath: outsideFile.path)
+        let symlinkAnswer = await pages.answer(getRequest)
+        XCTAssertEqual(symlinkAnswer.headers[LocalPages.elsewhere], "http://localhost:1/orders")
+        XCTAssertFalse(String(decoding: symlinkAnswer.body, as: UTF8.self).contains("outside-only-content"))
+
+        // Non-regular files (directory and FIFO) must also be refused without blocking.
+        try fm.removeItem(at: indexPath)
+        try fm.createDirectory(at: indexPath, withIntermediateDirectories: true)
+        let dirAnswer = await pages.answer(getRequest)
+        XCTAssertEqual(dirAnswer.headers[LocalPages.elsewhere], "http://localhost:1/orders")
+
+        try fm.removeItem(at: indexPath)
+        XCTAssertEqual(mkfifo(indexPath.path, 0o600), 0)
+        let fifoAnswer = await pages.answer(getRequest)
+        XCTAssertEqual(fifoAnswer.headers[LocalPages.elsewhere], "http://localhost:1/orders")
+
+        // Regular index.html serves 200 with no-store and empty body for HEAD.
+        try fm.removeItem(at: indexPath)
+        let shellHTML = "<!doctype html><h1>release-ok</h1>"
+        try Data(shellHTML.utf8).write(to: indexPath)
+        let regularAnswer = await pages.answer(getRequest)
+        XCTAssertEqual(regularAnswer.status, 200)
+        XCTAssertNil(regularAnswer.headers[LocalPages.elsewhere])
+        XCTAssertEqual(regularAnswer.headers["Cache-Control"], "no-store")
+        XCTAssertEqual(regularAnswer.headers["Content-Type"], "text/html; charset=utf-8")
+        XCTAssertEqual(regularAnswer.headers["Content-Length"], String(shellHTML.utf8.count))
+        XCTAssertEqual(String(decoding: regularAnswer.body, as: UTF8.self), shellHTML)
+
+        var headRequest = getRequest
+        headRequest.httpMethod = "HEAD"
+        let headAnswer = await pages.answer(headRequest)
+        XCTAssertEqual(headAnswer.status, 200)
+        XCTAssertEqual(headAnswer.headers["Content-Length"], String(shellHTML.utf8.count))
+        XCTAssertTrue(headAnswer.body.isEmpty)
+    }
+
+    func testHTTPTextRequestSanitizesCRLFAndControlsInRequestLineHostAndCookies() {
+        let normal = HTTPText.request(
+            method: "POST",
+            path: "/orders?page=2",
+            headers: ["X-Custom": "alpha", "Content-Type": "text/plain"],
+            body: Data("hello".utf8),
+            host: "app",
+            cookies: ["theme": "warm", "pref": "a=b"]
+        )
+        XCTAssertEqual(
+            normal,
+            "POST /orders?page=2 HTTP/1.1\r\nHost: app\r\nCookie: pref=a=b; theme=warm\r\nX-Custom: alpha\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"
+        )
+
+        let injected = HTTPText.request(
+            method: "GET\r\nX-Verb: 1",
+            path: "/orders\r\nX-Path: 2\0",
+            headers: [
+                "X-Good": "ok\0value",
+                "Host\0": "evil.test",
+                "Cookie\0": "spoof=1",
+                "Content-Length\u{007F}": "999",
+                "Cookie: admin=1": "smuggled",
+                "\0": "empty-name",
+                "X-Bad\r\nInjected": "drop-me",
+            ],
+            body: Data(),
+            host: "app\r\nX-Host: 3",
+            cookies: ["flag\r\nX-Key: 4": "val\r\nX-Val: 5\0"]
+        )
+        let lines = injected.components(separatedBy: "\r\n")
+        XCTAssertFalse(injected.contains("\0"))
+        XCTAssertFalse(injected.contains("\nX-Verb"))
+        XCTAssertFalse(injected.contains("\nX-Path"))
+        XCTAssertFalse(injected.contains("\nX-Host"))
+        XCTAssertFalse(injected.contains("\nX-Key"))
+        XCTAssertFalse(injected.contains("\nX-Val"))
+        XCTAssertFalse(injected.contains("evil.test"))
+        XCTAssertFalse(injected.contains("spoof=1"))
+        XCTAssertFalse(injected.contains("999"))
+        XCTAssertFalse(injected.contains("smuggled"))
+        XCTAssertFalse(injected.contains("empty-name"))
+        XCTAssertFalse(injected.contains("drop-me"))
+        XCTAssertEqual(lines.count, 6, "expected request line, Host, Cookie, X-Good, and terminating CRLF: \(lines)")
+
+        let withBadContentType = HTTPText.request(
+            method: "POST",
+            path: "/orders",
+            headers: [
+                "Content-Type\0": "text/evil",
+                "Content-Type": "text/plain\r\nX-Split: 1\0",
+            ],
+            body: Data("abc".utf8),
+            host: "app",
+            cookies: [:]
+        )
+        XCTAssertFalse(withBadContentType.contains("text/evil"))
+        XCTAssertFalse(withBadContentType.contains("\r\nX-Split:"))
+        XCTAssertFalse(withBadContentType.contains("\0"))
+        XCTAssertTrue(withBadContentType.contains("Content-Type: text/plain  X-Split: 1\r\nContent-Length: 3\r\n"))
+
+        let controlOnlyCookieKey = HTTPText.request(
+            method: "GET",
+            path: "/",
+            headers: [:],
+            body: Data(),
+            host: "app",
+            cookies: ["\r\n\0": "dropped"]
+        )
+        XCTAssertFalse(controlOnlyCookieKey.contains("Cookie:"))
+    }
+
+    func testKeepRejectsMalformedCookiesAndExpiresPastDates() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000) // Tue, 14 Nov 2023 22:13:20 GMT
+        let endOf2019 = Date(timeIntervalSince1970: 1_577_750_400) // Tue, 31 Dec 2019 00:00:00 GMT
+        let year2070 = Date(timeIntervalSince1970: 3_155_760_000) // Wed, 01 Jan 2070 00:00:00 GMT
+
+        pages.keep([
+            "pref=dark",
+            "theme=warm",
+            "visit=1",
+            "flag=on",
+            "edge=now",
+            "leap=ok",
+            "past20=stay",
+            "pivot69=stay",
+            "pivot70=stay",
+        ], now: now)
+        XCTAssertEqual(pages.cookies["pref"], "dark")
+        XCTAssertEqual(pages.cookies["theme"], "warm")
+        XCTAssertEqual(pages.cookies["visit"], "1")
+        XCTAssertEqual(pages.cookies["flag"], "on")
+        XCTAssertEqual(pages.cookies["edge"], "now")
+        XCTAssertEqual(pages.cookies["leap"], "ok")
+
+        // Past and exact-now Expires across IMF-fixdate, hyphenated RFC 1123, RFC 850 (including <70 and 70 pivot), UTC zone, leap day, and asctime formats remove cookies.
+        pages.keep([
+            "pref=x; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "flag=x; Expires=Thu, 01-Jan-1970 00:00:00 GMT",
+            "theme=x; Expires=Sunday, 06-Nov-94 08:49:37 GMT",
+            "visit=x; Expires=Thu Jan  1 00:00:00 1970",
+            "edge=x; Expires=Tue, 14 Nov 2023 22:13:20 GMT",
+            "leap=x; Expires=Sat, 29 Feb 2020 00:00:00 UTC",
+            "pivot70=x; Expires=Thursday, 01-Jan-70 00:00:00 GMT",
+        ], now: now)
+        XCTAssertNil(pages.cookies["pref"])
+        XCTAssertNil(pages.cookies["flag"])
+        XCTAssertNil(pages.cookies["theme"])
+        XCTAssertNil(pages.cookies["visit"])
+        XCTAssertNil(pages.cookies["edge"])
+        XCTAssertNil(pages.cookies["leap"])
+        XCTAssertNil(pages.cookies["pivot70"])
+
+        // RFC 850 two-digit year <70: "20" -> 2020 is kept in 2019 and expired in 2023; "69" -> 2069 is kept in 2023 and expired in 2070.
+        pages.keep(["past20=kept19; Expires=Wednesday, 01-Jan-20 00:00:00 GMT"], now: endOf2019)
+        XCTAssertEqual(pages.cookies["past20"], "kept19")
+        pages.keep(["past20=gone23; Expires=Wednesday, 01-Jan-20 00:00:00 GMT"], now: now)
+        XCTAssertNil(pages.cookies["past20"])
+
+        pages.keep(["pivot69=kept23; Expires=Tuesday, 01-Jan-69 00:00:00 GMT"], now: now)
+        XCTAssertEqual(pages.cookies["pivot69"], "kept23")
+        pages.keep(["pivot69=gone70; Expires=Tuesday, 01-Jan-69 00:00:00 GMT"], now: year2070)
+        XCTAssertNil(pages.cookies["pivot69"])
+
+        // Future Expires across all three formats and invalid past-looking dates keep cookies (invalid dates are ignored).
+        pages.keep([
+            "future1=imf; Expires=Fri, 31 Dec 2099 23:59:59 GMT",
+            "future2=rfc850; Expires=Monday, 01-Jan-35 00:00:00 GMT",
+            "future3=asctime; Expires=Fri Dec 31 23:59:59 2099",
+            "unparsed=kept; Expires=not-a-date",
+            "bad_feb=kept; Expires=Wed, 29 Feb 2023 00:00:00 GMT",
+            "bad_apr=kept; Expires=Sun, 31 Apr 2023 00:00:00 GMT",
+            "bad_year=kept; Expires=Sat, 01 Jan 1600 00:00:00 GMT",
+            "bad_hour=kept; Expires=Thu, 01 Jan 1970 24:00:00 GMT",
+            "bad_zone=kept; Expires=Thu, 01 Jan 1970 00:00:00 PST",
+            "bad_day=kept; Expires=Foo, 01 Jan 1970 00:00:00 GMT",
+        ], now: now)
+        XCTAssertEqual(pages.cookies["future1"], "imf")
+        XCTAssertEqual(pages.cookies["future2"], "rfc850")
+        XCTAssertEqual(pages.cookies["future3"], "asctime")
+        XCTAssertEqual(pages.cookies["unparsed"], "kept")
+        XCTAssertEqual(pages.cookies["bad_feb"], "kept")
+        XCTAssertEqual(pages.cookies["bad_apr"], "kept")
+        XCTAssertEqual(pages.cookies["bad_year"], "kept")
+        XCTAssertEqual(pages.cookies["bad_hour"], "kept")
+        XCTAssertEqual(pages.cookies["bad_zone"], "kept")
+        XCTAssertEqual(pages.cookies["bad_day"], "kept")
+
+        // RFC 6265 precedence & Max-Age edge cases (overflow, signs, zeros, empty/malformed fallback).
+        pages.keep([
+            "future1=gone; Max-Age=0; Expires=Fri, 31 Dec 2099 23:59:59 GMT",
+            "override=kept; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "future2=gone; Max-Age=abc; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "huge_pos=kept; Max-Age=99999999999999999999999999; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "future3=gone; Max-Age=-99999999999999999999999999; Expires=Fri, 31 Dec 2099 23:59:59 GMT",
+            "bad_feb=gone; Max-Age=+60; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "bad_apr=gone; Max-Age=; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "bad_year=gone; Max-Age=-; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+            "bad_hour=gone; Max-Age=00; Expires=Fri, 31 Dec 2099 23:59:59 GMT",
+            "bad_zone=gone; Max-Age=-0; Expires=Fri, 31 Dec 2099 23:59:59 GMT",
+        ], now: now)
+        XCTAssertNil(pages.cookies["future1"])
+        XCTAssertEqual(pages.cookies["override"], "kept")
+        XCTAssertNil(pages.cookies["future2"])
+        XCTAssertEqual(pages.cookies["huge_pos"], "kept")
+        XCTAssertNil(pages.cookies["future3"])
+        XCTAssertNil(pages.cookies["bad_feb"])
+        XCTAssertNil(pages.cookies["bad_apr"])
+        XCTAssertNil(pages.cookies["bad_year"])
+        XCTAssertNil(pages.cookies["bad_hour"])
+        XCTAssertNil(pages.cookies["bad_zone"])
+
+        // Malformed names/values with CR, LF, NUL, controls, tabs, or whitespace in name are rejected.
+        pages.forget()
+        pages.keep(["marker=ok"], now: now)
+        pages.keep([
+            "bad\rname=1",
+            "bad\nname=1",
+            "bad\0name=1",
+            "bad\u{0001}name=1",
+            "bad\u{007F}name=1",
+            "bad name=1",
+            "bad\tname=1",
+            "marker=bad\r\nX-Injected: 1",
+            "marker=bad\nline",
+            "marker=bad\0nul",
+            "marker=bad\u{007F}del",
+            "marker=bad\ttab",
+        ], now: now)
+        XCTAssertEqual(pages.cookies, ["marker": "ok"])
+    }
+
+    func testURLRequestReadBodyHandlesNormalExactOverLimitAndErroringStreams() {
+        let baseURL = URL(string: "instant-record://app/orders")!
+
+        let empty = URLRequest(url: baseURL)
+        XCTAssertEqual(empty.readBody(maxBytes: 16), .success(Data()))
+
+        var direct = URLRequest(url: baseURL)
+        direct.httpBody = Data("direct-payload".utf8)
+        XCTAssertEqual(direct.readBody(maxBytes: 64), .success(Data("direct-payload".utf8)))
+        XCTAssertEqual(direct.readBody(maxBytes: 4), .failure(.tooLarge))
+
+        var normal = URLRequest(url: baseURL)
+        let normalBytes = Data("hello=world&count=2".utf8)
+        normal.httpBodyStream = InputStream(data: normalBytes)
+        XCTAssertEqual(normal.readBody(maxBytes: 64), .success(normalBytes))
+
+        var chunked = URLRequest(url: baseURL)
+        let chunkedBytes = Data("abcdefghij".utf8)
+        chunked.httpBodyStream = ChunkedMemoryInputStream(data: chunkedBytes, chunkSize: 3)
+        XCTAssertEqual(chunked.readBody(maxBytes: 16), .success(chunkedBytes))
+
+        var exactSingle = URLRequest(url: baseURL)
+        exactSingle.httpBodyStream = InputStream(data: chunkedBytes)
+        XCTAssertEqual(exactSingle.readBody(maxBytes: chunkedBytes.count), .success(chunkedBytes))
+
+        var exactMulti = URLRequest(url: baseURL)
+        exactMulti.httpBodyStream = ChunkedMemoryInputStream(data: chunkedBytes, chunkSize: 4)
+        XCTAssertEqual(exactMulti.readBody(maxBytes: chunkedBytes.count), .success(chunkedBytes))
+
+        var exactZero = URLRequest(url: baseURL)
+        exactZero.httpBodyStream = InputStream(data: Data())
+        XCTAssertEqual(exactZero.readBody(maxBytes: 0), .success(Data()))
+
+        var overSingle = URLRequest(url: baseURL)
+        overSingle.httpBodyStream = InputStream(data: Data("0123456789!".utf8))
+        XCTAssertEqual(overSingle.readBody(maxBytes: 10), .failure(.tooLarge))
+
+        var overMulti = URLRequest(url: baseURL)
+        let overMultiStream = ChunkedMemoryInputStream(data: Data(repeating: 0x61, count: 64), chunkSize: 4)
+        overMulti.httpBodyStream = overMultiStream
+        XCTAssertEqual(overMulti.readBody(maxBytes: 10), .failure(.tooLarge))
+        XCTAssertEqual(overMultiStream.offset, 11, "readBody must abort immediately at maxBytes + 1 without draining the stream")
+        XCTAssertEqual(overMultiStream.streamStatus, .closed, "readBody must close the stream on early overflow abort")
+
+        var overZero = URLRequest(url: baseURL)
+        overZero.httpBodyStream = InputStream(data: Data("x".utf8))
+        XCTAssertEqual(overZero.readBody(maxBytes: 0), .failure(.tooLarge))
+
+        var negativeLimit = URLRequest(url: baseURL)
+        negativeLimit.httpBodyStream = InputStream(data: Data())
+        XCTAssertEqual(negativeLimit.readBody(maxBytes: -1), .failure(.tooLarge))
+
+        var immediateError = URLRequest(url: baseURL)
+        immediateError.httpBodyStream = ErroringInputStream(prefix: Data())
+        XCTAssertEqual(immediateError.readBody(maxBytes: 64), .failure(.streamError))
+
+        var midStreamError = URLRequest(url: baseURL)
+        midStreamError.httpBodyStream = ErroringInputStream(prefix: Data("partial".utf8))
+        XCTAssertEqual(midStreamError.readBody(maxBytes: 64), .failure(.streamError))
+    }
+
+    func testLocalPagesAnswerAndProxyFailFastOnOversizedAndErroringBodyStreams() async throws {
+        // LocalPages.answer must enforce HTTPText.maxStreamBodyBytes (413) and fail fast on stream errors (400) without invoking the engine.
+        let askedBefore = engine.asked.count
+        var oversizedAnswerReq = URLRequest(url: URL(string: "instant-record://app/orders")!)
+        oversizedAnswerReq.httpMethod = "POST"
+        oversizedAnswerReq.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        oversizedAnswerReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        let oversizedAnswerStream = RepeatingInputStream(totalBytes: HTTPText.maxStreamBodyBytes + 65_536)
+        oversizedAnswerReq.httpBodyStream = oversizedAnswerStream
+        let tooLargeAnswer = await pages.answer(oversizedAnswerReq)
+        XCTAssertEqual(tooLargeAnswer.status, 413)
+        XCTAssertEqual(oversizedAnswerStream.bytesRead, HTTPText.maxStreamBodyBytes + 1)
+        XCTAssertEqual(oversizedAnswerStream.streamStatus, .closed)
+        XCTAssertEqual(engine.asked.count, askedBefore, "oversized body stream must fail fast before hitting the local engine")
+
+        var errorAnswerReq = URLRequest(url: URL(string: "instant-record://app/orders")!)
+        errorAnswerReq.httpMethod = "POST"
+        errorAnswerReq.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        errorAnswerReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        errorAnswerReq.httpBodyStream = ErroringInputStream(prefix: Data("_method=patch".utf8))
+        let errorAnswer = await pages.answer(errorAnswerReq)
+        XCTAssertEqual(errorAnswer.status, 400)
+        XCTAssertEqual(engine.asked.count, askedBefore, "erroring body stream must fail fast before hitting the local engine")
+
+        // LocalPages.proxy routed through webView(_:start:) must fail immediately without starting a ServerStream.
+        let releaseFolder = folder.appending(path: "proxy-body-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        let proxyPages = LocalPages(app: nil, server: server, bundled: nil, copies: folder.appending(path: "proxy-body-copies"))
+        proxyPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: [], files: [:])), shares: false)
+        let web = WKWebView()
+
+        var oversizedProxyReq = URLRequest(url: URL(string: "instant-record://app/instant_record/mutations")!)
+        oversizedProxyReq.httpMethod = "POST"
+        oversizedProxyReq.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        let oversizedProxyStream = RepeatingInputStream(totalBytes: HTTPText.maxStreamBodyBytes + 65_536)
+        oversizedProxyReq.httpBodyStream = oversizedProxyStream
+        let tooLargeTask = SchemeTaskStub(oversizedProxyReq)
+        proxyPages.webView(web, start: tooLargeTask)
+        XCTAssertTrue(proxyPages.running.isEmpty)
+        XCTAssertTrue(proxyPages.proxies.isEmpty)
+        XCTAssertEqual(oversizedProxyStream.bytesRead, HTTPText.maxStreamBodyBytes + 1)
+        XCTAssertEqual(oversizedProxyStream.streamStatus, .closed)
+        XCTAssertEqual((tooLargeTask.errors.first as? URLError)?.code, .dataLengthExceedsMaximum)
+
+        var errorProxyReq = URLRequest(url: URL(string: "instant-record://app/instant_record/mutations")!)
+        errorProxyReq.httpMethod = "POST"
+        errorProxyReq.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+        errorProxyReq.httpBodyStream = ErroringInputStream(prefix: Data("part".utf8))
+        let errorTask = SchemeTaskStub(errorProxyReq)
+        proxyPages.webView(web, start: errorTask)
+        XCTAssertTrue(proxyPages.running.isEmpty)
+        XCTAssertTrue(proxyPages.proxies.isEmpty)
+        XCTAssertEqual((errorTask.errors.first as? URLError)?.code, .cannotDecodeRawData)
+    }
+
+    func testLocalPagesLendFailsFastAndReleasesCommitLeaseOnBodyStreamErrors() async throws {
+        let dbFile = folder.appending(path: "lend-body-errors.sqlite3")
+        try Data("db".utf8).write(to: dbFile)
+        let thread = EngineThread()
+        let enginePages = CountingEnginePages()
+        let lender = DatabaseLender(run: thread.run, path: { dbFile.path }, open: { _ in enginePages }, idle: 5, most: 10)
+        defer {
+            lender.close()
+            thread.stop()
+            thread.wait()
+        }
+
+        let releaseFolder = folder.appending(path: "lend-body-errors-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        let borrowPages = LocalPages(app: nil, server: server, bundled: nil, copies: folder.appending(path: "lend-body-errors-copies"))
+        borrowPages.lender = lender
+        borrowPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: [], files: [:])), shares: true)
+        let web = WKWebView()
+
+        func makeBridgeRequest(_ path: String, stream: InputStream? = nil) -> URLRequest {
+            var request = URLRequest(url: URL(string: "instant-record://app/instant_record_database/\(path)")!)
+            request.httpMethod = "POST"
+            request.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+            request.httpBodyStream = stream
+            return request
+        }
+
+        // 1. Non-commit routes fail fast with 413/400, leave running empty, and never touch CountingEnginePages.
+        let openOversizedDone = expectation(description: "oversized open rejected")
+        let openOversizedStream = RepeatingInputStream(totalBytes: HTTPText.maxStreamBodyBytes + 65_536)
+        let openOversizedTask = MutableRequestSchemeTaskStub(makeBridgeRequest("open", stream: openOversizedStream)) { openOversizedDone.fulfill() }
+        borrowPages.webView(web, start: openOversizedTask)
+        await fulfillment(of: [openOversizedDone], timeout: 5)
+        XCTAssertEqual((openOversizedTask.responses.first as? HTTPURLResponse)?.statusCode, 413)
+        XCTAssertEqual(openOversizedStream.bytesRead, HTTPText.maxStreamBodyBytes + 1)
+        XCTAssertEqual(openOversizedStream.streamStatus, .closed)
+        XCTAssertTrue(borrowPages.running.isEmpty)
+        XCTAssertEqual(enginePages.beginCount, 0)
+
+        let openErrorDone = expectation(description: "erroring open rejected")
+        let openErrorTask = MutableRequestSchemeTaskStub(makeBridgeRequest("open", stream: ErroringInputStream(prefix: Data("bad".utf8)))) { openErrorDone.fulfill() }
+        borrowPages.webView(web, start: openErrorTask)
+        await fulfillment(of: [openErrorDone], timeout: 5)
+        XCTAssertEqual((openErrorTask.responses.first as? HTTPURLResponse)?.statusCode, 400)
+        XCTAssertTrue(borrowPages.running.isEmpty)
+        XCTAssertEqual(enginePages.beginCount, 0)
+
+        // Open normally to learn database ID.
+        let openedDone = expectation(description: "open database")
+        let openTask = MutableRequestSchemeTaskStub(makeBridgeRequest("open")) { openedDone.fulfill() }
+        borrowPages.webView(web, start: openTask)
+        await fulfillment(of: [openedDone], timeout: 5)
+        let databaseID = try XCTUnwrap(((try? JSONSerialization.jsonObject(with: openTask.body)) as? [String: Any])?["database"] as? String)
+
+        let leaseOversizedDone = expectation(description: "oversized lease rejected")
+        let leaseOversizedTask = MutableRequestSchemeTaskStub(
+            makeBridgeRequest("lease?database=\(databaseID)", stream: RepeatingInputStream(totalBytes: HTTPText.maxStreamBodyBytes + 1))
+        ) { leaseOversizedDone.fulfill() }
+        borrowPages.webView(web, start: leaseOversizedTask)
+        await fulfillment(of: [leaseOversizedDone], timeout: 5)
+        XCTAssertEqual((leaseOversizedTask.responses.first as? HTTPURLResponse)?.statusCode, 413)
+        XCTAssertTrue(borrowPages.running.isEmpty)
+        XCTAssertEqual(enginePages.beginCount, 0)
+
+        // 2. Oversized /commit stream rolls back and releases the active lease immediately and returns 413.
+        let lease1Done = expectation(description: "acquire first lease")
+        let lease1Task = MutableRequestSchemeTaskStub(makeBridgeRequest("lease?database=\(databaseID)")) { lease1Done.fulfill() }
+        borrowPages.webView(web, start: lease1Task)
+        await fulfillment(of: [lease1Done], timeout: 5)
+        let lease1Token = try XCTUnwrap(((try? JSONSerialization.jsonObject(with: lease1Task.body)) as? [String: Any])?["token"] as? String)
+        XCTAssertEqual(enginePages.beginCount, 1)
+        XCTAssertEqual(enginePages.rollbackCount, 0)
+
+        // Missing or duplicate token query params on a failing commit must return 409 (.refused) without releasing lease1.
+        let dupTokenDone = expectation(description: "duplicate commit token rejected")
+        let dupTokenTask = MutableRequestSchemeTaskStub(
+            makeBridgeRequest("commit?token=\(lease1Token)&token=\(lease1Token)", stream: ErroringInputStream(prefix: Data()))
+        ) { dupTokenDone.fulfill() }
+        borrowPages.webView(web, start: dupTokenTask)
+        await fulfillment(of: [dupTokenDone], timeout: 5)
+        XCTAssertEqual((dupTokenTask.responses.first as? HTTPURLResponse)?.statusCode, 409)
+        XCTAssertEqual(enginePages.rollbackCount, 0, "duplicate token must not release active lease")
+
+        let commit1RolledBack = expectation(description: "oversized commit releases lease immediately")
+        enginePages.onRollback { commit1RolledBack.fulfill() }
+        let commit1Done = expectation(description: "oversized commit responds 413")
+        let commit1Task = MutableRequestSchemeTaskStub(
+            makeBridgeRequest("commit?token=\(lease1Token)", stream: RepeatingInputStream(totalBytes: HTTPText.maxStreamBodyBytes + 1))
+        ) { commit1Done.fulfill() }
+        borrowPages.webView(web, start: commit1Task)
+        await fulfillment(of: [commit1RolledBack, commit1Done], timeout: 1.5)
+        XCTAssertEqual((commit1Task.responses.first as? HTTPURLResponse)?.statusCode, 413)
+        XCTAssertEqual(enginePages.rollbackCount, 1)
+        XCTAssertTrue(borrowPages.running.isEmpty)
+
+        // 3. Erroring /commit stream rolls back and releases the active lease immediately and returns 400.
+        let lease2Done = expectation(description: "acquire second lease")
+        let lease2Task = MutableRequestSchemeTaskStub(makeBridgeRequest("lease?database=\(databaseID)")) { lease2Done.fulfill() }
+        borrowPages.webView(web, start: lease2Task)
+        await fulfillment(of: [lease2Done], timeout: 5)
+        let lease2Token = try XCTUnwrap(((try? JSONSerialization.jsonObject(with: lease2Task.body)) as? [String: Any])?["token"] as? String)
+        XCTAssertEqual(enginePages.beginCount, 2)
+
+        let commit2RolledBack = expectation(description: "erroring commit releases lease immediately")
+        enginePages.onRollback { commit2RolledBack.fulfill() }
+        let commit2Done = expectation(description: "erroring commit responds 400")
+        let commit2Task = MutableRequestSchemeTaskStub(
+            makeBridgeRequest("commit?token=\(lease2Token)", stream: ErroringInputStream(prefix: Data("broken".utf8)))
+        ) { commit2Done.fulfill() }
+        borrowPages.webView(web, start: commit2Task)
+        await fulfillment(of: [commit2RolledBack, commit2Done], timeout: 1.5)
+        XCTAssertEqual((commit2Task.responses.first as? HTTPURLResponse)?.statusCode, 400)
+        XCTAssertEqual(enginePages.rollbackCount, 2)
+        XCTAssertTrue(borrowPages.running.isEmpty)
+    }
+}
+
+private final class ChunkedMemoryInputStream: InputStream {
+    private let storage: [UInt8]
+    private let chunkSize: Int
+    private(set) var offset = 0
+    private var currentStatus: Stream.Status = .notOpen
+
+    init(data: Data, chunkSize: Int) {
+        self.storage = Array(data)
+        self.chunkSize = max(1, chunkSize)
+        super.init(data: data)
+    }
+
+    override var streamStatus: Stream.Status { currentStatus }
+    override var hasBytesAvailable: Bool { currentStatus == .open && offset < storage.count }
+
+    override func open() { currentStatus = .open }
+    override func close() { currentStatus = .closed }
+
+    override func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength len: Int) -> Int {
+        guard currentStatus == .open else { return -1 }
+        let remaining = storage.count - offset
+        guard remaining > 0 else {
+            currentStatus = .atEnd
+            return 0
+        }
+        let count = min(remaining, min(chunkSize, len))
+        storage.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            buffer.initialize(from: base.advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: count)
+        }
+        offset += count
+        return count
+    }
+}
+
+private final class RepeatingInputStream: InputStream {
+    private let byte: UInt8
+    private let totalBytes: Int
+    private(set) var bytesRead = 0
+    private var currentStatus: Stream.Status = .notOpen
+
+    init(byte: UInt8 = 0x61, totalBytes: Int) {
+        self.byte = byte
+        self.totalBytes = max(0, totalBytes)
+        super.init(data: Data())
+    }
+
+    override var streamStatus: Stream.Status { currentStatus }
+    override var hasBytesAvailable: Bool { currentStatus == .open && bytesRead < totalBytes }
+
+    override func open() { currentStatus = .open }
+    override func close() { currentStatus = .closed }
+
+    override func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength len: Int) -> Int {
+        guard currentStatus == .open else { return -1 }
+        let remaining = totalBytes - bytesRead
+        guard remaining > 0 else {
+            currentStatus = .atEnd
+            return 0
+        }
+        let count = min(remaining, len)
+        buffer.initialize(repeating: byte, count: count)
+        bytesRead += count
+        return count
+    }
+}
+
+private final class ErroringInputStream: InputStream {
+    private let prefix: [UInt8]
+    private var deliveredPrefix = false
+    private var currentStatus: Stream.Status = .notOpen
+
+    init(prefix: Data) {
+        self.prefix = Array(prefix)
+        super.init(data: prefix)
+    }
+
+    override var streamStatus: Stream.Status { currentStatus }
+    override var streamError: Error? { currentStatus == .error ? URLError(.cannotDecodeRawData) : nil }
+    override var hasBytesAvailable: Bool { currentStatus == .open }
+
+    override func open() { currentStatus = .open }
+    override func close() { currentStatus = .closed }
+
+    override func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength len: Int) -> Int {
+        guard currentStatus == .open else { return -1 }
+        if !deliveredPrefix, !prefix.isEmpty {
+            deliveredPrefix = true
+            let count = min(prefix.count, len)
+            prefix.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                buffer.initialize(from: base.assumingMemoryBound(to: UInt8.self), count: count)
+            }
+            return count
+        }
+        currentStatus = .error
+        return -1
+    }
 }
