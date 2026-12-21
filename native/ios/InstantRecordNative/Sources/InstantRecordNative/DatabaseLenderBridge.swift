@@ -41,7 +41,17 @@ extension DatabaseLender {
 
     /// False when it is nothing of the lender's.
     func answer(_ url: URL, body: Data, from client: ClientHandle?, wanted: @escaping @Sendable () -> Bool, _ reply: @escaping Reply) -> Bool {
+        answer(url, body: .success(body), from: client, wanted: wanted, reply)
+    }
+
+    /// False when it is nothing of the lender's.
+    func answer(_ url: URL, body: Result<Data, HTTPText.BodyReadError>, from client: ClientHandle?, wanted: @escaping @Sendable () -> Bool, _ reply: @escaping Reply) -> Bool {
         guard let route = Self.route(for: url) else { return false }
+        if route != "commit", case .failure(let error) = body {
+            guard route == "open" || route == "lease" || route == "read" || route == "end" else { return false }
+            reply(.init(status: error == .tooLarge ? 413 : 400))
+            return true
+        }
         if route == "open" {
             open(reply)
             return true
@@ -67,12 +77,18 @@ extension DatabaseLender {
             ask(token, .read(first: first, count: count), reply)
         case "commit":
             guard let token = singleValue("token") else { reply(.refused); break }
-            // What cannot be read is no commit, and the lease is over.
-            guard let said = Self.pages(body) else {
-                ask(token, .end) { _ in reply(.refused) }
-                break
+            switch body {
+            case .failure(let error):
+                let status = error == .tooLarge ? 413 : 400
+                ask(token, .end) { _ in reply(.init(status: status)) }
+            case .success(let data):
+                // What cannot be read is no commit, and the lease is over.
+                guard let said = Self.pages(data) else {
+                    ask(token, .end) { _ in reply(.refused) }
+                    break
+                }
+                ask(token, .commit(said.numbers, said.data, count: said.count), reply)
             }
-            ask(token, .commit(said.numbers, said.data, count: said.count), reply)
         case "end":
             guard let token = singleValue("token") else { reply(.refused); break }
             ask(token, .end, reply)

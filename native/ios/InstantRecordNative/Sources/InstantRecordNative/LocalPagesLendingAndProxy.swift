@@ -40,7 +40,7 @@ extension LocalPages {
             return
         }
         let client = DatabaseLender.ClientHandle(webView)
-        if !lender.answer(url, body: task.request.body, from: client, wanted: { borrower.there }, reply) { reply(.init(status: 404)) }
+        if !lender.answer(url, body: task.request.readBody(), from: client, wanted: { borrower.there }, reply) { reply(.init(status: 404)) }
     }
 
     /// Strips response headers that must not cross the proxy boundary
@@ -65,10 +65,20 @@ extension LocalPages {
             running.removeValue(forKey: id)
             return task.didFailWithError(URLError(.userAuthenticationRequired))
         }
+        let body: Data
+        switch task.request.readBody() {
+        case .success(let data):
+            body = data
+        case .failure(.tooLarge):
+            running.removeValue(forKey: id)
+            return task.didFailWithError(URLError(.dataLengthExceedsMaximum))
+        case .failure(.streamError):
+            running.removeValue(forKey: id)
+            return task.didFailWithError(URLError(.cannotDecodeRawData))
+        }
         var request = URLRequest(url: Self.remote(url, server: server))
         request.httpMethod = task.request.httpMethod
         for (name, value) in task.request.allHTTPHeaderFields ?? [:] where !["origin", "referer", "host", "cookie", Self.database.lowercased()].contains(name.lowercased()) { request.setValue(value, forHTTPHeaderField: name) }
-        let body = task.request.body
         if !body.isEmpty { request.httpBody = body }
         request.timeoutInterval = 60
         prepare(&request)

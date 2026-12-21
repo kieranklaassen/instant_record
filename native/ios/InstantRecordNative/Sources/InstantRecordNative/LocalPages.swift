@@ -245,21 +245,10 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         return request.value(forHTTPHeaderField: "Referer")?.hasPrefix("\(scheme)://app/") ?? false
     }
 
-    func keep(_ set: [String]) {
-        for cookie in set {
-            let parts = cookie.split(separator: ";", omittingEmptySubsequences: false)
-            guard let pair = parts.first?.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false), pair.count == 2 else { continue }
-            let name = pair[0].trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty else { continue }
-            let value = pair[1].trimmingCharacters(in: .whitespaces)
-            let gone = parts.dropFirst().contains { attribute in
-                let field = attribute.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                guard field.count == 2,
-                      field[0].trimmingCharacters(in: .whitespaces).lowercased() == "max-age",
-                      let seconds = Int(field[1].trimmingCharacters(in: .whitespaces)) else { return false }
-                return seconds <= 0
-            }
-            cookies[name] = gone ? nil : value
+    func keep(_ set: [String], now: Date = Date()) {
+        for header in set {
+            guard let cookie = HTTPText.parseSetCookie(header, now: now) else { continue }
+            cookies[cookie.name] = cookie.expired ? nil : cookie.value
         }
     }
 }

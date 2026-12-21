@@ -37,7 +37,15 @@ extension LocalPages {
             guard !Task.isCancelled else { return cancelled(url, head: head) }
         }
 
-        let sent = request.body
+        let sent: Data
+        switch request.readBody() {
+        case .success(let data):
+            sent = data
+        case .failure(.tooLarge):
+            return plain(url, 413, "Request body too large.", head: head)
+        case .failure(.streamError):
+            return plain(url, 400, "Could not read request body.", head: head)
+        }
         guard let text = String(data: sent, encoding: .utf8), !text.contains("\0") else { return plain(url, 415, "A file cannot be sent from a page drawn on the device.", head: head) }
         let turbo = request.value(forHTTPHeaderField: "X-Turbo-Request-Id") != nil
         var method = HTTPText.method(requestMethod, type: request.value(forHTTPHeaderField: "Content-Type") ?? "", text: text)
