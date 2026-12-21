@@ -9,7 +9,9 @@ private struct DevelopmentTrouble: View {
 
     var body: some View {
         // The same mistake made again is said again.
-        VStack(spacing: 0) { card }.onChange(of: host.trouble) { _, now in if now == nil { hidden = "" } }
+        VStack(spacing: 0) { card }.onChange(of: host.trouble) { _, now in
+            if !hidden.isEmpty, now != hidden { hidden = "" }
+        }
     }
 
     @ViewBuilder private var card: some View {

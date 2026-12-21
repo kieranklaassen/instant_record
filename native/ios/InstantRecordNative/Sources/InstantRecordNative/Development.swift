@@ -68,8 +68,10 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
     let server: String
     private let library: Engine
     private let looks: Bool
-    let find: @Sendable (String) -> Link?
+    private let find: @Sendable (String) -> Link?
+    let findForReconnect: @Sendable (String) async -> Link?
     private let post: @Sendable (Link, String, Data) -> Sent
+    let urlSession: URLSession
     private let listens: Bool
     let reconnectDelay: UInt64
     private let maxExchanges: Int
@@ -96,20 +98,41 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
         self.init(server: server, library: library, looks: defaults.object(forKey: "dev") == nil || defaults.bool(forKey: "dev"))
     }
 
-    init(server: String, library: Engine, looks: Bool, find: @escaping @Sendable (String) -> Link? = { DevelopmentEngine.find($0) },
-         post: @escaping @Sendable (Link, String, Data) -> Sent = { DevelopmentEngine.post($0, $1, $2) }, listens: Bool = true,
-         reconnectDelay: UInt64 = 1_000_000_000, maxExchanges: Int = DevelopmentEngine.maxExchanges) {
+    init(server: String, library: Engine, looks: Bool,
+         find: (@Sendable (String) -> Link?)? = nil,
+         post: (@Sendable (Link, String, Data) -> Sent)? = nil,
+         listens: Bool = true,
+         reconnectDelay: UInt64 = 1_000_000_000,
+         maxExchanges: Int = DevelopmentEngine.maxExchanges,
+         session: URLSession = DevelopmentEngine.session) {
         self.server = server
         self.library = library
         self.looks = looks
-        self.find = find
-        self.post = post
+        self.urlSession = session
+        self.find = find ?? { DevelopmentEngine.find($0, session: session) }
+        if let find {
+            self.findForReconnect = { server in
+                await DevelopmentEngine.findAgain(find: find, server: server)
+            }
+        } else {
+            self.findForReconnect = { server in
+                await DevelopmentEngine.findAgain(server: server, session: session)
+            }
+        }
+        self.post = post ?? { DevelopmentEngine.post($0, $1, $2, session: session) }
         self.listens = listens
         self.reconnectDelay = reconnectDelay
         self.maxExchanges = max(1, maxExchanges)
     }
 
-    deinit { replaceListener() }
+    deinit {
+        replaceListener()
+        lock.withLock {
+            kept = nil
+            pendingDraw = nil
+            drawing = false
+        }
+    }
 
     var currentListener: Task<Void, Never>? {
         lock.withLock { listener }
@@ -150,6 +173,8 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
             kept = nil
             pendingDraw = nil
         }
+        last = Answer()
+        problem = ""
         if looks, Self.loopback(server), let found = find(server) {
             self.database = database
             if start(over: found) {
@@ -158,6 +183,7 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
                 return true
             }
         }
+        Development.offline = false
         if looks { NSLog("[instant_record] The compiled library draws this app: %@.", problem.isEmpty ? "no development engine answered for \(server)" : problem) }
         return library.boot(database: database)
     }
@@ -201,27 +227,27 @@ public final class DevelopmentEngine: Engine, @unchecked Sendable {
             return true
         }
         guard shouldStart else { return }
+        let post = self.post
         drawQueue.async { [weak self] in
-            self?.drainDraws()
+            while true {
+                guard let next = self?.takePendingDraw() else { return }
+                _ = post(next.link, "/drawn", Self.json(["redraw": next.number]))
+            }
         }
     }
 
-    private func drainDraws() {
-        while true {
-            let next: (link: Link, number: Int)? = lock.withLock {
-                guard let item = pendingDraw else {
-                    drawing = false
-                    return nil
-                }
-                pendingDraw = nil
-                guard item.link == kept else {
-                    drawing = false
-                    return nil
-                }
-                return item
+    private func takePendingDraw() -> (link: Link, number: Int)? {
+        lock.withLock {
+            guard let item = pendingDraw else {
+                drawing = false
+                return nil
             }
-            guard let next else { return }
-            _ = send(["redraw": next.number], to: "/drawn", over: next.link)
+            pendingDraw = nil
+            guard item.link == kept else {
+                drawing = false
+                return nil
+            }
+            return item
         }
     }
 

@@ -22,17 +22,22 @@ extension DevelopmentEngine {
         var number: Int?
     }
 
+    static let maxEventLineBytes = 64 * 1024
+    static let callTimeout: TimeInterval = 120
+    static let drawnTimeout: TimeInterval = 5
+
     // MARK: the connection kept open
 
     func listen() {
         let delay = reconnectDelay
-        let find = find
+        let findAgain = findForReconnect
         let server = server
+        let session = urlSession
         replaceListener { [weak self] next in
             Task.detached { [weak self] in
                 var was = true
                 while !Task.isCancelled, let link = self?.link {
-                    await Self.follow(link) { news in
+                    await Self.follow(link, session: session) { news in
                         if Task.isCancelled { return }
                         if !was {
                             was = true
@@ -51,7 +56,7 @@ extension DevelopmentEngine {
                         return
                     }
                     if Task.isCancelled || self == nil { return }
-                    let found = await Self.findAgain(find: find, server: server)
+                    let found = await findAgain(server)
                     if Task.isCancelled { return }
                     if let found {
                         self?.keep(found, generation: next)
@@ -92,9 +97,31 @@ extension DevelopmentEngine {
         guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200 else { return }
         await withTaskCancellationHandler {
             do {
-                for try await line in bytes.lines {
+                var line: [UInt8] = []
+                var skipLF = false
+                for try await byte in bytes {
                     if Task.isCancelled { return }
-                    if let news = news(line) { tell(news) }
+                    if skipLF {
+                        skipLF = false
+                        if byte == 0x0A { continue }
+                    }
+                    if byte == 0x0D || byte == 0x0A {
+                        skipLF = byte == 0x0D
+                        if !line.isEmpty {
+                            if let news = news(String(decoding: line, as: UTF8.self)) { tell(news) }
+                            line.removeAll(keepingCapacity: true)
+                        }
+                        continue
+                    }
+                    if line.count >= maxEventLineBytes {
+                        task.cancel()
+                        return
+                    }
+                    line.append(byte)
+                }
+                if !Task.isCancelled, !line.isEmpty,
+                   let news = news(String(decoding: line, as: UTF8.self)) {
+                    tell(news)
                 }
             } catch {}
         } onCancel: {
@@ -126,7 +153,7 @@ extension DevelopmentEngine {
         return URLSession(configuration: copy, delegate: NoDevRedirects(), delegateQueue: nil)
     }
 
-    private static let session: URLSession = makeSession()
+    static let session: URLSession = makeSession()
 
     private static func sign(_ request: inout URLRequest, _ link: Link) {
         request.setValue("1", forHTTPHeaderField: "X-Instant-Record-Development")
@@ -140,8 +167,8 @@ extension DevelopmentEngine {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = body
-        // A breakpoint in a screen may hold a call.
-        request.timeoutInterval = 120
+        // A breakpoint in a screen may hold /call or /answer, while /drawn is a heartbeat.
+        request.timeoutInterval = path == "/drawn" ? drawnTimeout : callTimeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         sign(&request, link)
         return send(request, session: session)
