@@ -463,6 +463,96 @@ class NativeDevTest < ActiveSupport::TestCase
     end
   end
 
+  test "replica build extracts schema_version consistently with BrowserMigrations and SchemaSafety on commented and multiline schemas" do
+    require "instant_record/native/ship/schema_safety"
+
+    Dir.mktmpdir do |root|
+      schema_path = File.join(root, "db/schema.rb")
+      FileUtils.mkdir_p(File.dirname(schema_path))
+      source = <<~RUBY
+        # ActiveRecord::Schema[8.0].define(version: 2025_01_01_000001) do
+          # ActiveRecord::Schema[8.0].define(version: 2025_01_01_000002) do
+        ActiveRecord::Schema[8.0].define(
+          # version: 2025_01_01_000003
+          version:   2026_12_01_000009 # old .define(version: 1)
+        ) do
+          create_table "notes", id: :string, force: :cascade do |t|
+            t.string "title"
+          end
+          create_table "instant_record_sync_metadata", id: false, force: :cascade do |t|
+            t.string "key", null: false, primary_key: true
+            t.text "value"
+            t.timestamps
+          end
+        end
+      RUBY
+      File.write(schema_path, source)
+
+      expected = 20261201000009
+      assert_equal expected, InstantRecord::Compiler::BrowserMigrations.schema_version(root)
+      assert_equal expected, InstantRecord::Native::Ship::SchemaSafety.version(root)
+
+      replica = Dev::Replica.new(folder: root, name: "sim", schema: schema_path, synced_tables: %w[notes])
+      refute_empty replica.send(:statements, Dev::Replica.sqlite_schema(source, synced_tables: %w[notes]))
+
+      seed_tables = ->(_orig, file, &_block) do
+        SQLite3::Database.new(file) do |db|
+          db.execute("CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT)")
+          db.execute("CREATE TABLE instant_record_sync_metadata (key TEXT PRIMARY KEY NOT NULL, value TEXT, created_at TEXT, updated_at TEXT)")
+        end
+      end
+
+      with_singleton_override(Dev::Boot::OnlyReplicas, :building, seed_tables) do
+        assert replica.prepare
+      end
+
+      db = SQLite3::Database.new(replica.path)
+      assert_equal format("%020d", expected), db.get_first_value("SELECT value FROM instant_record_sync_metadata WHERE key = 'schema_version'")
+      db.close
+      db = nil
+
+      # Omitted version (even with a commented-out define line above) keeps the 20-zero stamp.
+      omitted = <<~RUBY
+        # ActiveRecord::Schema[8.0].define(version: 2025_01_01_000001) do
+        ActiveRecord::Schema[8.0].define do
+          create_table "instant_record_sync_metadata", id: false, force: :cascade do |t|
+            t.string "key", null: false, primary_key: true
+            t.text "value"
+            t.timestamps
+          end
+        end
+      RUBY
+      File.write(schema_path, omitted)
+      assert_nil InstantRecord::Compiler::BrowserMigrations.schema_version(root)
+      assert_nil InstantRecord::Native::Ship::SchemaSafety.version(root)
+
+      with_singleton_override(Dev::Boot::OnlyReplicas, :building, seed_tables) do
+        assert replica.prepare
+      end
+
+      db = SQLite3::Database.new(replica.path)
+      assert_equal "00000000000000000000", db.get_first_value("SELECT value FROM instant_record_sync_metadata WHERE key = 'schema_version'")
+
+      # A pre-existing format-1 replica with the same schema text rebuilds to refresh its version stamp.
+      normalized = Dev::Replica.sqlite_schema(omitted, synced_tables: %w[notes])
+      stale_stamp = Digest::SHA256.hexdigest("1\n#{normalized}")
+      db.execute("UPDATE instant_record_sync_metadata SET value = ? WHERE key = ?", [stale_stamp, Dev::Replica::STAMP])
+      db.execute("UPDATE instant_record_sync_metadata SET value = ? WHERE key = 'schema_version'", ["00000020250101000001"])
+      db.close
+      db = nil
+
+      with_singleton_override(Dev::Boot::OnlyReplicas, :building, seed_tables) do
+        assert replica.prepare
+        refute replica.prepare
+      end
+
+      db = SQLite3::Database.new(replica.path)
+      assert_equal "00000000000000000000", db.get_first_value("SELECT value FROM instant_record_sync_metadata WHERE key = 'schema_version'")
+    ensure
+      db&.close
+    end
+  end
+
   test "replica replace refuses busy wal_checkpoint and preserves the database and wal" do
     Dir.mktmpdir do |root|
       schema = File.join(root, "schema.rb")
@@ -1675,7 +1765,7 @@ class NativeDevTest < ActiveSupport::TestCase
   def buildable_replica(folder:, name:, schema:, wal: false)
     replica = Dev::Replica.new(folder: folder, name: name, schema: schema, synced_tables: %w[notes])
     replica.define_singleton_method(:build) do |file, text, wanted|
-      version = text[/define\(version: ([\d_]+)/, 1].to_s.delete("_")
+      version = InstantRecord::Compiler::BrowserMigrations.schema_version_from_source(text).to_s
       raw(file) do |db|
         db.execute("PRAGMA journal_mode = WAL") if wal
         extra = text.include?('"colour"') ? ', colour TEXT DEFAULT "red"' : ""

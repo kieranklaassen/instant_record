@@ -579,6 +579,37 @@ class ShellTest < ActiveSupport::TestCase
     end
   end
 
+  test "schema version fallback matches BrowserMigrations and SchemaSafety for commented and multiline schemas" do
+    require "instant_record/native/ship/schema_safety"
+
+    Dir.mktmpdir do |dir|
+      schema_path = File.join(dir, "db/schema.rb")
+      elsewhere = File.join(dir, "elsewhere")
+      FileUtils.mkdir_p([File.dirname(schema_path), elsewhere])
+
+      File.write(schema_path, <<~RUBY)
+        # ActiveRecord::Schema[8.1].define(version: 2025_01_01_000001) do
+          # ActiveRecord::Schema[8.1].define(version: 2025_01_01_000002) do
+        # note: # ActiveRecord::Schema.define(version: 2025_01_01_000003)
+        ActiveRecord::Schema[8.1].define(
+          # version: 2025_01_01_000004
+          version:   2026_11_21_000009 # old .define(version: 1)
+        ) do
+        end
+      RUBY
+
+      expected = 20261121000009
+      assert_equal expected, InstantRecord::Compiler::BrowserMigrations.schema_version(dir)
+      assert_equal expected, InstantRecord::Native::Ship::SchemaSafety.version(dir)
+      assert_equal expected, InstantRecord::Shell.resolve_schema_ddl(app_root: dir, migration_paths: [elsewhere])[:version]
+
+      File.write(schema_path, "# ActiveRecord::Schema[8.1].define(version: 2025_01_01_000001) do\n")
+      assert_nil InstantRecord::Compiler::BrowserMigrations.schema_version(dir)
+      assert_nil InstantRecord::Native::Ship::SchemaSafety.version(dir)
+      assert_nil InstantRecord::Shell.resolve_schema_ddl(app_root: dir, migration_paths: [elsewhere])[:version]
+    end
+  end
+
   test "connection DDL carries keys and plain indexes" do
     ActiveRecord::Base.transaction do
       connection = ActiveRecord::Base.connection

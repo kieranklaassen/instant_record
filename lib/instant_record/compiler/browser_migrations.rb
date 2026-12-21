@@ -23,7 +23,7 @@ module InstantRecord
       DESTRUCTIVE_DDL_OPTS = %i[force if_exists if_not_exists].freeze
       SIMPLE_IDENTIFIER = /\A\w+\z/
       MIGRATION_FILE_PATTERN = /\A[0-9][^\/]*_[^\/]*\.rb\z/
-      SCHEMA_VERSION_PATTERN = /\.define\s*\(\s*version:\s*([\d_]+)/
+      SCHEMA_VERSION_PATTERN = /\.define\s*\(\s*version:\s*(\d[\d_]*)/
       SCHEMA_HEAD_BYTES = 4096
       MAX_INDEX_NAME_BYTES = 62
       MAX_CACHE_ENTRIES = 512
@@ -39,20 +39,47 @@ module InstantRecord
         { version: planned["version"], statements: statements }
       end
 
-      def self.schema_version(root)
-        schema_path = File.join(root.to_s, "db/schema.rb")
-        return unless File.file?(schema_path)
+      def self.schema_version(path)
+        path_str = path.to_s
+        return nil if path_str.empty?
+
+        schema_path =
+          if File.file?(path_str)
+            path_str
+          elsif File.file?(joined = File.join(path_str, "db/schema.rb"))
+            joined
+          else
+            return nil
+          end
 
         schema_head = File.read(schema_path, SCHEMA_HEAD_BYTES).to_s
-        stripped_head = schema_head.gsub(/#[^\r\n]*/, "")
+        return schema_version_from_source(schema_head) if schema_head.bytesize < SCHEMA_HEAD_BYTES
+
+        stripped_head = strip_ruby_comments(schema_head)
         version_match = stripped_head.match(SCHEMA_VERSION_PATTERN)
-        version_may_be_cut = schema_head.bytesize >= SCHEMA_HEAD_BYTES &&
-          (version_match.nil? || version_match.end(0) >= stripped_head.length)
-        if version_may_be_cut
-          version_match = File.read(schema_path).gsub(/#[^\r\n]*/, "").match(SCHEMA_VERSION_PATTERN)
+        if version_match && version_match.end(0) < stripped_head.length
+          parse_version_digits(version_match[1])
+        else
+          schema_version_from_source(File.binread(schema_path))
         end
-        version_match ? Integer(version_match[1].delete("_"), 10) : nil
       end
+
+      def self.schema_version_from_source(source)
+        return nil if source.nil?
+
+        version_match = strip_ruby_comments(source.to_s).match(SCHEMA_VERSION_PATTERN)
+        version_match ? parse_version_digits(version_match[1]) : nil
+      end
+
+      def self.strip_ruby_comments(source)
+        source.gsub(/#[^\r\n]*/, "")
+      end
+      private_class_method :strip_ruby_comments
+
+      def self.parse_version_digits(digits)
+        Integer(digits.delete("_"), 10)
+      end
+      private_class_method :parse_version_digits
 
       def self.plan(root:, baseline: nil, migration_paths: nil, only_files: nil)
         schema_path = File.join(root, "db/schema.rb")

@@ -824,6 +824,57 @@ class SchemaLockTest < ActiveSupport::TestCase
     end
   end
 
+  test "BrowserMigrations schema_version_from_source and schema_version agree on commented, multiline, and long schemas" do
+    source = <<~RUBY
+      # ActiveRecord::Schema[8.1].define(version: 2025_01_01_000001) do
+        # ActiveRecord::Schema[8.1].define(version: 2025_01_01_000002) do
+      # note: # ActiveRecord::Schema.define(version: 2025_01_01_000003)
+      ActiveRecord::Schema[8.1].define(
+        # version: 2025_01_01_000004
+        version:   2026_11_21_000009 # old .define(version: 1)
+      ) do
+      end
+    RUBY
+
+    assert_equal 20261121000009, InstantRecord::Compiler::BrowserMigrations.schema_version_from_source(source)
+    assert_equal 0, InstantRecord::Compiler::BrowserMigrations.schema_version_from_source("ActiveRecord::Schema[8.1].define(version: 0) do\nend\n")
+    assert_nil InstantRecord::Compiler::BrowserMigrations.schema_version_from_source("# ActiveRecord::Schema[8.1].define(version: 2025_01_01_000001) do\n")
+    assert_nil InstantRecord::Compiler::BrowserMigrations.schema_version_from_source("ActiveRecord::Schema[8.1].define(version: ___) do\nend\n")
+    assert_nil InstantRecord::Compiler::BrowserMigrations.schema_version_from_source(nil)
+
+    Dir.mktmpdir do |dir|
+      schema_path = File.join(dir, "db/schema.rb")
+      FileUtils.mkdir_p(File.dirname(schema_path))
+      File.write(schema_path, source)
+
+      assert_equal 20261121000009, InstantRecord::Compiler::BrowserMigrations.schema_version(dir)
+      assert_equal 20261121000009, InstantRecord::Compiler::BrowserMigrations.schema_version(Pathname(dir))
+      assert_equal 20261121000009, InstantRecord::Compiler::BrowserMigrations.schema_version(schema_path)
+      assert_equal 20261121000009, InstantRecord::Compiler::BrowserMigrations.schema_version(Pathname(schema_path))
+
+      # Version digits straddling SCHEMA_HEAD_BYTES trigger the partial-match fallback.
+      straddling_prefix = "# #{"x" * (InstantRecord::Compiler::BrowserMigrations::SCHEMA_HEAD_BYTES - 55)}\n"
+      straddling = "#{straddling_prefix}ActiveRecord::Schema[8.1].define(version: 2026_11_21_000012) do\nend\n"
+      head_slice = straddling.byteslice(0, InstantRecord::Compiler::BrowserMigrations::SCHEMA_HEAD_BYTES)
+      assert_match(/version: 2026_11_21\z/, head_slice)
+      File.write(schema_path, straddling)
+      assert_equal 20261121000012, InstantRecord::Compiler::BrowserMigrations.schema_version(dir)
+      assert_equal 20261121000012, InstantRecord::Compiler::BrowserMigrations.schema_version(schema_path)
+      assert_equal 20261121000012, InstantRecord::Compiler::BrowserMigrations.schema_version_from_source(straddling)
+
+      # Schema header beginning past SCHEMA_HEAD_BYTES triggers the nil-match fallback.
+      after_head_prefix = "# #{"x" * (InstantRecord::Compiler::BrowserMigrations::SCHEMA_HEAD_BYTES - 10)}\n"
+      after_head = "#{after_head_prefix}ActiveRecord::Schema[8.1].define(version: 2026_11_21_000015) do\nend\n"
+      File.write(schema_path, after_head)
+      assert_equal 20261121000015, InstantRecord::Compiler::BrowserMigrations.schema_version(dir)
+      assert_equal 20261121000015, InstantRecord::Compiler::BrowserMigrations.schema_version(schema_path)
+      assert_equal 20261121000015, InstantRecord::Compiler::BrowserMigrations.schema_version_from_source(after_head)
+
+      assert_nil InstantRecord::Compiler::BrowserMigrations.schema_version(File.join(dir, "missing/schema.rb"))
+      assert_nil InstantRecord::Compiler::BrowserMigrations.schema_version(nil)
+    end
+  end
+
   private
 
   def add_ruby_migration(dir, version, slug, source)
