@@ -28,7 +28,8 @@ module InstantRecord
       WORDS = %w[String Text StringProtocol].freeze
 
       # The package's own iOS. What is newer than this is asked for at run time.
-      FLOOR = 17.0
+      FLOOR = Gem::Version.new("17.0").freeze
+      ZERO = Gem::Version.new("0.0").freeze
 
       # Reads signatures and static members out of parsed graphs.
       class Reader
@@ -51,8 +52,14 @@ module InstantRecord
         end
 
         def since(symbol)
-          found = symbol.fetch("availability", []).find { |one| one["domain"] == "iOS" }
-          found && found["introduced"] ? "#{found['introduced']['major']}.#{found['introduced']['minor'] || 0}".to_f : 0.0
+          found = Array(symbol["availability"]).find { |one| one.is_a?(Hash) && one["domain"] == "iOS" }
+          introduced = found && found["introduced"]
+          return ZERO unless introduced.is_a?(Hash) && introduced["major"]
+
+          parts = [introduced["major"].to_i, (introduced["minor"] || 0).to_i]
+          patch = introduced["patch"].to_i
+          parts << patch if patch.positive?
+          Gem::Version.new(parts.join("."))
         end
 
         def declaration(symbol) = symbol.fetch("declarationFragments").map { |one| one["spelling"] }.join.gsub(/\s+/, " ").strip
@@ -90,18 +97,37 @@ module InstantRecord
         end
 
         def params
-          inside = between(@text.index("(", @text.index(/\bfunc /)), "(", ")")
+          func_match = @text.match(/\bfunc (?:`\w+`|\w+)/)
+          return nil unless func_match
+
+          after_name = func_match.end(0)
+          after_name += 1 while @text[after_name] == " "
+          if @text[after_name] == "<"
+            close_generic = closing_index(after_name, "<", ">")
+            return nil unless close_generic
+
+            after_name = close_generic + 1
+            after_name += 1 while @text[after_name] == " "
+          end
+
+          return nil unless @text[after_name] == "("
+
+          inside = between(after_name, "(", ")")
+          return nil unless inside
+
           split(inside).map { |one| param(one) }
         end
 
         private
 
         def param(text)
-          names, type = text.split(":", 2)
-          type, default = split(type, "=").map(&:strip)
-          label = names.split.reject { |word| word.start_with?("@") }.first
-          built = Param.new(label: (label unless label == "_"), type: type, default: default)
-          kind_of(built)
+          names, rest = text.split(":", 2)
+          label = names.to_s.split.reject { |word| word.start_with?("@") }.first
+          label = nil if label == "_"
+          type, default = rest ? split(rest, "=") : []
+          return Param.new(label: label, type: "", kind: :designed) if type.nil? || type.empty?
+
+          kind_of(Param.new(label: label, type: type, default: default))
         end
 
         def kind_of(param)
@@ -135,33 +161,54 @@ module InstantRecord
         end
 
         def generics
-          list = @text[/\bfunc \w+<(.*?)>\(/, 1].to_s
-          found = list.split(",").map(&:strip).to_h { |one| one.split(":", 2).map(&:strip).then { |name, rule| [name, rule] } }
-          @text[/ where (.*)\z/, 1].to_s.split(",").each do |rule|
+          bounds = generic_bounds
+          list = bounds ? @text[(bounds.first + 1)...bounds.last] : ""
+          found = split(list).to_h { |one| one.split(":", 2).map(&:strip).then { |name, rule| [name, rule] } }
+          split(@text[/ where (.*)\z/, 1]).each do |rule|
             name, protocol = rule.split(":", 2).map(&:strip)
             found[name] = protocol if protocol && found.key?(name)
           end
           found
         end
 
+        def generic_bounds
+          match = @text.match(/\bfunc (?:`\w+`|\w+)\s*</)
+          return nil unless match
+
+          from = match.end(0) - 1
+          close = closing_index(from, "<", ">")
+          close ? [from, close] : nil
+        end
+
         # The text between the bracket at `from` and the one that closes it.
         def between(from, open, shut)
+          close = closing_index(from, open, shut)
+          close ? @text[(from + 1)...close] : nil
+        end
+
+        def closing_index(from, open, shut)
+          return nil unless from && @text[from] == open
+
           depth = 0
           (from...@text.length).each do |at|
             depth += 1 if @text[at] == open
-            depth -= 1 if @text[at] == shut
-            return @text[(from + 1)...at] if depth.zero?
+            depth -= 1 if @text[at] == shut && !(shut == ">" && at.positive? && @text[at - 1] == "-")
+            return at if depth.zero?
           end
-          ""
+          nil
         end
 
         # At the commas (or `by`) that no bracket holds. "->" closes nothing.
         def split(text, by = ",")
+          source = text.to_s
           depth = 0
           parts = [+""]
-          text.to_s.each_char.with_index do |char, at|
-            depth += 1 if "([<".include?(char)
-            depth -= 1 if ")]".include?(char) || (char == ">" && text[at - 1] != "-")
+          source.each_char.with_index do |char, at|
+            if "([<".include?(char)
+              depth += 1
+            elsif ")]".include?(char) || (char == ">" && (at.zero? || source[at - 1] != "-"))
+              depth -= 1 if depth.positive?
+            end
             depth.zero? && char == by ? parts << +"" : parts.last << char
           end
           parts.map(&:strip).reject(&:empty?)
@@ -177,7 +224,8 @@ module InstantRecord
       # have a default of Swift's, and are left to it.
       def modifier(reader, name, forms)
         usable = forms.filter_map do |symbol|
-          params = whole_words(Signature.new(reader, symbol).params) or next
+          raw_params = Signature.new(reader, symbol).params or next
+          params = whole_words(raw_params) or next
           given, left = params.partition { |one| !%i[closure designed].include?(one.kind) }
           next if left.any?(&:required?) || (given.empty? && !left.empty?) || given.count(&:protocol) > 1
 

@@ -141,6 +141,78 @@ class NativeSdkAuditTest < ActiveSupport::TestCase
     ENV["PATH"] = path
   end
 
+  test "Coverage rejects empty or non-Hash YAML and non-Hash kind sections" do
+    Dir.mktmpdir do |dir|
+      ["", "# just a comment\n", "- Button\n", "just a string\n", "views:\n  - Button\n"].each_with_index do |yaml, idx|
+        file = File.join(dir, "bad_#{idx}.yml")
+        File.write(file, yaml)
+        assert_raises(ArgumentError, "expected ArgumentError for #{yaml.inspect}") { Audit::Coverage.load(file) }
+      end
+    end
+
+    [nil, [], "bad", 42].each do |data|
+      assert_raises(ArgumentError) { Audit::Coverage.new(data) }
+    end
+
+    [
+      { "views" => ["Button"] },
+      { "modifiers" => "padding" },
+      { "frameworks" => 123 }
+    ].each do |data|
+      err = assert_raises(ArgumentError) { Audit::Coverage.new(data) }
+      assert_match(/must be a Hash/, err.message)
+    end
+  end
+
+  test "Sources#ruby_methods handles empty files and private markers with trailing spaces or comments" do
+    Dir.mktmpdir do |root|
+      FileUtils.mkdir_p(File.join(root, "lib/instant_record/native/screen"))
+      File.write(File.join(root, "lib/instant_record/native/screen.rb"), "")
+      File.write(File.join(root, "lib/instant_record/native/screen/a.rb"), <<~RUBY)
+        module A
+          private_constant :X
+          def pub_one; end
+          private   
+          def priv_one; end
+        end
+      RUBY
+      File.write(File.join(root, "lib/instant_record/native/screen/b.rb"), <<~RUBY)
+        module B
+          def pub_two; end
+          private # internal helpers
+          def priv_two; end
+        end
+      RUBY
+
+      methods = Audit::Sources.new(root).names("screen")
+      assert_equal %w[pub_one pub_two], methods
+    end
+  end
+
+  test "Graph.views resolves conforming types efficiently with duplicate and large relationship sets" do
+    symbols = (0...500).map do |i|
+      {
+        "kind" => { "identifier" => "swift.struct" },
+        "identifier" => { "precise" => "s:View#{i}" },
+        "pathComponents" => ["View#{i}"],
+        "accessLevel" => "public",
+        "availability" => []
+      }
+    end
+    relationships = (0...500).flat_map do |i|
+      next [] unless i.even?
+
+      [
+        { "kind" => "conformsTo", "source" => "s:View#{i}", "target" => Audit::VIEW },
+        { "kind" => "conformsTo", "source" => "s:View#{i}", "target" => Audit::VIEW }
+      ]
+    end
+    views = Audit::Graph.views([{ "symbols" => symbols, "relationships" => relationships }])
+    assert_equal 250, views.size
+    assert_includes views, "View0"
+    refute_includes views, "View1"
+  end
+
   private
 
   def coverage(data) = Audit::Coverage.new(data)

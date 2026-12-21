@@ -1,3 +1,5 @@
+require "set"
+
 module InstantRecord
   module Native
     module SdkAudit
@@ -9,8 +11,12 @@ module InstantRecord
         # Every public type that is a View and is not deprecated on iOS. One
         # inside another is named with it: "ButtonStyleConfiguration.Label".
         def views(graphs)
-          conforming = graphs.flat_map { |graph| graph.fetch("relationships", []) }
-            .select { |one| one["kind"] == "conformsTo" && one["target"] == VIEW }.map { |one| one["source"] }
+          conforming = Set.new
+          graphs.each do |graph|
+            graph.fetch("relationships", []).each do |one|
+              conforming << one["source"] if one["kind"] == "conformsTo" && one["target"] == VIEW
+            end
+          end
           named(symbols(graphs).select { |one| TYPES.include?(one.dig("kind", "identifier")) && conforming.include?(one.dig("identifier", "precise")) }) { |path| path.join(".") }
         end
 
