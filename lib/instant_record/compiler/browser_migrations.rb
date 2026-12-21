@@ -39,20 +39,27 @@ module InstantRecord
         { version: planned["version"], statements: statements }
       end
 
+      def self.schema_version(root)
+        schema_path = File.join(root.to_s, "db/schema.rb")
+        return unless File.file?(schema_path)
+
+        schema_head = File.read(schema_path, SCHEMA_HEAD_BYTES).to_s
+        stripped_head = schema_head.gsub(/#[^\r\n]*/, "")
+        version_match = stripped_head.match(SCHEMA_VERSION_PATTERN)
+        version_may_be_cut = schema_head.bytesize >= SCHEMA_HEAD_BYTES &&
+          (version_match.nil? || version_match.end(0) >= stripped_head.length)
+        if version_may_be_cut
+          version_match = File.read(schema_path).gsub(/#[^\r\n]*/, "").match(SCHEMA_VERSION_PATTERN)
+        end
+        version_match ? Integer(version_match[1].delete("_"), 10) : nil
+      end
+
       def self.plan(root:, baseline: nil, migration_paths: nil, only_files: nil)
         schema_path = File.join(root, "db/schema.rb")
         raise BuildError, "Missing #{schema_path}" unless File.file?(schema_path)
 
-        schema_head = File.read(schema_path, SCHEMA_HEAD_BYTES).to_s
-        version_match = schema_head.match(SCHEMA_VERSION_PATTERN)
-        version_may_be_cut = schema_head.bytesize >= SCHEMA_HEAD_BYTES &&
-          (version_match.nil? || version_match.end(0) >= schema_head.bytesize)
-        if version_may_be_cut
-          version_match = File.read(schema_path).match(SCHEMA_VERSION_PATTERN)
-        end
-        raise BuildError, "Missing db/schema.rb version" unless version_match
-
-        version = Integer(version_match[1], 10)
+        version = schema_version(root)
+        raise BuildError, "Missing db/schema.rb version" unless version
         baseline_int = Integer(baseline.to_s, 10) unless baseline.to_s.empty?
         raise BuildError, "Invalid browser migration baseline" if baseline_int && !(0..version).cover?(baseline_int)
 

@@ -1,5 +1,6 @@
 require "fileutils"
 require "json"
+require "securerandom"
 
 module InstantRecord
   module Native
@@ -28,7 +29,7 @@ module InstantRecord
         # a release's pages too, and every ship is deployed.
         def since(route)
           case route
-          when :build then self[:build]&.fetch("commit")
+          when :build then newest(self[:build])
           when :release then newest(self[:release], self[:build])
           else newest(self[:deploy], self[:release], self[:build])
           end
@@ -53,32 +54,37 @@ module InstantRecord
 
         # Phones left it for what they had. Its changes have not reached them.
         def recalled(number)
-          if pending && pending["kind"] == "release" && pending["number"] == number
+          if pending.is_a?(Hash) && pending["kind"] == "release" && pending["number"] == number
             keep("release", pending.except("kind"))
             @data.delete("pending")
           end
           list = Array(@data["releases"])
-          return unless list.any? { |entry| entry["number"] == number } || self[:release]&.fetch("number", nil) == number
+          current_matches = self[:release].is_a?(Hash) && self[:release]["number"] == number
+          return unless list.any? { |entry| entry.is_a?(Hash) && entry["number"] == number } || current_matches
 
-          list.each { |entry| entry["recalled"] = true if entry["number"] == number }
-          left = list.reject { |entry| entry["recalled"] || entry["commit"].nil? }.last
-          left ? @data["release"] = left : @data.delete("release")
+          updated = list.map do |entry|
+            if entry.is_a?(Hash) && entry["number"] == number
+              entry.merge("recalled" => true)
+            elsif entry.is_a?(Hash)
+              entry.dup
+            else
+              entry
+            end
+          end
+          @data["releases"] = updated if @data.key?("releases")
+          left = updated.reject { |entry| !entry.is_a?(Hash) || entry["recalled"] || !present_commit?(entry) }.last
+          left ? @data["release"] = left.dup : @data.delete("release")
           write
         end
 
         def pend(kind, **entry)
-          raise ArgumentError, "#{FILE} has something pending. Confirm it or drop it first" if pending
-
-          @data["pending"] = { "kind" => kind.to_s, **entry.transform_keys(&:to_s) }
+          stage(kind, entry)
           write
         end
 
         # It had reached phones before this file was kept.
         def record(kind, **entry)
-          raise ArgumentError, "Choose of #{KINDS.join(", ")}: #{kind}" unless KINDS.include?(kind.to_s)
-          raise ArgumentError, "#{FILE} has something pending. Confirm it or drop it first" if pending
-
-          @data["pending"] = { "kind" => kind.to_s, **entry.transform_keys(&:to_s) }
+          stage(kind, entry)
           confirm
         end
 
@@ -89,7 +95,7 @@ module InstantRecord
 
           kind = entry["kind"]
           shipped = entry.except("kind")
-          @data[kind] = shipped
+          @data[kind] = shipped.dup
           @data["deploy"] = shipped.slice("commit", "at")
           # Phones keep old builds for as long as they like. Take one out of
           # this list by hand once the app no longer answers it.
@@ -109,18 +115,54 @@ module InstantRecord
 
         private
 
+        def stage(kind, entry)
+          raise ArgumentError, "Choose of #{KINDS.join(", ")}: #{kind}" unless KINDS.include?(kind.to_s)
+          raise ArgumentError, "#{FILE} has something pending. Confirm it or drop it first" if pending
+
+          @data["pending"] = entry.transform_keys(&:to_s).merge("kind" => kind.to_s)
+        end
+
         def keep(kind, entry)
           return if kind == "deploy"
 
-          @data["#{kind}s"] = Array(@data["#{kind}s"]) + [entry]
+          @data["#{kind}s"] = Array(@data["#{kind}s"]) + [entry.dup]
         end
 
-        def newest(*entries) = entries.compact.max_by { |entry| entry["at"].to_i }&.fetch("commit")
+        def present_commit?(entry)
+          commit = entry["commit"]
+          commit.is_a?(String) && !commit.empty?
+        end
+
+        def timestamp(value)
+          case value
+          when Integer then value
+          when Float then value.finite? ? value.to_i : 0
+          when String, Time then value.to_i
+          else 0
+          end
+        end
+
+        def newest(*entries)
+          entries
+            .select { |entry| entry.is_a?(Hash) && present_commit?(entry) }
+            .max_by { |entry| timestamp(entry["at"]) }
+            &.[]("commit")
+        end
 
         def write
-          FileUtils.mkdir_p(File.dirname(@path))
-          File.write("#{@path}.tmp", "#{JSON.pretty_generate(@data)}\n")
-          File.rename("#{@path}.tmp", @path)
+          payload = "#{JSON.pretty_generate(@data)}\n"
+          dir = File.dirname(@path)
+          FileUtils.mkdir_p(dir)
+          candidate = File.join(dir, ".#{File.basename(@path)}.#{Process.pid}.#{SecureRandom.hex(8)}.tmp")
+          tmp = nil
+          File.open(candidate, File::WRONLY | File::CREAT | File::EXCL) do |file|
+            tmp = candidate
+            file.write(payload)
+          end
+          File.rename(tmp, @path)
+          tmp = nil
+        ensure
+          FileUtils.rm_f(tmp) if tmp
         end
       end
     end

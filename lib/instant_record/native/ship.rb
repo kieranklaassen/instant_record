@@ -55,6 +55,7 @@ module InstantRecord
 
       def decide
         return Decision.new(route: :build, places: [], first: true) unless marker[:build]
+        raise Refused, "#{Marker::FILE} has a build entry without a commit" unless marker.since(:build)
 
         # What a build alone carries has waited since the last build, what a
         # release does since the last release, and so on.

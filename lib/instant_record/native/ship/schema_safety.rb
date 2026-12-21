@@ -20,14 +20,24 @@ module InstantRecord
 
         # The schema version now, or nil for an app with none.
         def self.version(root)
-          file = File.join(root.to_s, "db/schema.rb")
-          File.file?(file) ? File.read(file)[/\.define\s*\(\s*version:\s*([\d_]+)/, 1]&.delete("_")&.to_i : nil
+          InstantRecord::Compiler::BrowserMigrations.schema_version(root)
         end
 
         # The migrations the lock has, to be recorded with what is shipped.
         def self.versions(root)
           lock = InstantRecord::Compiler::SchemaLock.path(root)
-          File.file?(lock) ? JSON.parse(File.read(lock))["versions"].map { |entry| entry["version"].to_i } : nil
+          return unless File.file?(lock)
+
+          data = JSON.parse(File.read(lock))
+          versions = data.is_a?(Hash) ? data["versions"] : nil
+          valid = versions.is_a?(Array) && versions.all? do |entry|
+            entry.is_a?(Hash) && (entry["version"].is_a?(Integer) || (entry["version"].is_a?(String) && entry["version"].match?(/\A\d+\z/)))
+          end
+          raise ArgumentError, "#{InstantRecord::Compiler::SchemaLock::FILENAME} is not a valid schema lock" unless valid
+
+          versions.map { |entry| entry["version"].to_i }
+        rescue JSON::ParserError
+          raise ArgumentError, "#{InstantRecord::Compiler::SchemaLock::FILENAME} is not JSON"
         end
 
         # Why a release would not be safe. None when it is.
@@ -52,8 +62,16 @@ module InstantRecord
           versions = lock["versions"].sort_by { |entry| entry["version"].to_i }
           head = schema_at(lock, versions, versions.last&.fetch("version").to_i)
           late = @phones.flat_map do |phone|
+            raw_versions = phone["versions"]
+            next [] if raw_versions.nil?
+
+            unless raw_versions.is_a?(Array) && raw_versions.all? { |v| v.is_a?(Integer) || (v.is_a?(String) && v.match?(/\A\d+\z/)) }
+              raise ArgumentError, "Invalid versions for build with schema #{phone["schema"]}"
+            end
+
             # A phone runs no migration with a number below its own.
-            missing = phone["versions"] ? versions.map { |entry| entry["version"].to_i }.select { |version| version <= phone["schema"].to_i } - phone["versions"] : []
+            known = raw_versions.map(&:to_i)
+            missing = versions.map { |entry| entry["version"].to_i }.select { |version| version <= phone["schema"].to_i } - known
             missing.map { |version| "Migration #{version} was not in a build with schema #{phone["schema"]}, which will never run it: give it a newer number" }
           end
           return late.uniq if late.any?
@@ -98,7 +116,116 @@ module InstantRecord
           end
           foreign = db.execute("PRAGMA foreign_key_list(#{quoted})").map { |_, _, to, from| "a #{to} for #{from}" }
           sql = db.get_first_value("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", [table]).to_s
-          unique + foreign + sql.scan(/\bCHECK\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)/i)
+          unique + foreign + check_constraints(sql)
+        end
+
+        def check_constraints(sql)
+          constraints = []
+          i = 0
+          len = sql.length
+
+          while i < len
+            if (next_i = skip_sql_token(sql, i))
+              i = next_i
+            elsif (close_paren = match_check_constraint(sql, i))
+              constraints << sql[i..close_paren]
+              i = close_paren + 1
+            else
+              i += 1
+            end
+          end
+
+          constraints
+        end
+
+        def match_check_constraint(sql, i)
+          return unless check_keyword_at?(sql, i)
+
+          open_paren = skip_whitespace_and_comments(sql, i + 5)
+          return unless sql[open_paren] == "("
+
+          find_matching_paren(sql, open_paren)
+        end
+
+        def find_matching_paren(sql, open_paren)
+          depth = 1
+          i = open_paren + 1
+          len = sql.length
+
+          while i < len
+            if (next_i = skip_sql_token(sql, i))
+              i = next_i
+            elsif sql[i] == "("
+              depth += 1
+              i += 1
+            elsif sql[i] == ")"
+              depth -= 1
+              return i if depth.zero?
+
+              i += 1
+            else
+              i += 1
+            end
+          end
+
+          nil
+        end
+
+        def skip_sql_token(sql, i)
+          ch = sql[i]
+          case ch
+          when "'", '"', "`"
+            skip_quoted(sql, i, ch)
+          when "["
+            close = sql.index("]", i + 1)
+            close ? close + 1 : sql.length
+          when "-"
+            return unless sql[i + 1] == "-"
+
+            nl = sql.index("\n", i + 2)
+            nl ? nl + 1 : sql.length
+          when "/"
+            return unless sql[i + 1] == "*"
+
+            close = sql.index("*/", i + 2)
+            close ? close + 2 : sql.length
+          end
+        end
+
+        def skip_quoted(sql, start, quote)
+          i = start + 1
+          len = sql.length
+          while i < len
+            if sql[i] == quote
+              return i + 1 unless sql[i + 1] == quote
+
+              i += 2
+            else
+              i += 1
+            end
+          end
+          len
+        end
+
+        def skip_whitespace_and_comments(sql, i)
+          len = sql.length
+          while i < len
+            if sql[i].match?(/\s/)
+              i += 1
+            elsif (sql[i] == "-" || sql[i] == "/") && (next_i = skip_sql_token(sql, i))
+              i = next_i
+            else
+              break
+            end
+          end
+          i
+        end
+
+        def check_keyword_at?(sql, i)
+          return false unless sql[i] == "C" || sql[i] == "c"
+          return false if i.positive? && sql[i - 1].match?(/\w/)
+
+          sql[i, 5].casecmp?("CHECK")
         end
 
         def differences(phone, olds, news)
