@@ -17,6 +17,10 @@ struct Photo: View {
             self.encode = encode
         }
 
+        deinit {
+            active.cancel()
+        }
+
         @discardableResult
         func select(_ load: Load?, put: @escaping @MainActor (String) -> Void) -> Task<Void, Never>? {
             guard let load else {

@@ -68,6 +68,7 @@ final class SheetViewTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testSheetViewDetentsExtractionHandlesScreenNavigationNestedEmptyInvalidAndFallbackCases() async {
         XCTAssertEqual(SheetView.detents(for: nil), [])
         XCTAssertEqual(SheetView.detents(for: makeNode("screen")), [])
@@ -161,16 +162,18 @@ final class SheetViewTests: XCTestCase {
         ])
         XCTAssertEqual(cache.resolve(route: routeA, screen: nil), [])
         XCTAssertEqual(changeCount, 0)
+        // resolve() is read-only and must not populate cache state or fire objectWillChange.
         XCTAssertEqual(cache.resolve(route: routeA, screen: navWrapped), [.medium, .large])
         XCTAssertEqual(changeCount, 0)
-        XCTAssertFalse(cache.update(route: routeA, screen: navWrapped))
-        XCTAssertEqual(changeCount, 0)
-        XCTAssertFalse(cache.update(route: routeA, screen: sameDetentsScreen))
-        XCTAssertEqual(changeCount, 0)
-        XCTAssertEqual(cache.resolve(route: routeA, screen: nil), [.medium, .large])
-        XCTAssertEqual(cache.resolve(route: routeB, screen: nil), [])
-        XCTAssertEqual(cache.resolve(route: routeA, screen: nil), [])
         XCTAssertTrue(cache.update(route: routeA, screen: navWrapped))
+        XCTAssertEqual(changeCount, 1)
+        XCTAssertFalse(cache.update(route: routeA, screen: navWrapped))
+        XCTAssertEqual(changeCount, 1)
+        XCTAssertFalse(cache.update(route: routeA, screen: sameDetentsScreen))
+        XCTAssertEqual(changeCount, 1)
+        // A nil screen always resolves to empty detents without mutating cache.
+        XCTAssertEqual(cache.resolve(route: routeA, screen: nil), [])
+        XCTAssertEqual(cache.resolve(route: routeB, screen: nil), [])
         XCTAssertEqual(changeCount, 1)
         XCTAssertTrue(cache.update(route: routeA, screen: largeScreen))
         XCTAssertEqual(changeCount, 2)
@@ -179,6 +182,27 @@ final class SheetViewTests: XCTestCase {
         XCTAssertTrue(cache.update(route: routeB, screen: makeNode("screen")))
         XCTAssertEqual(changeCount, 3)
         XCTAssertEqual(cache.resolve(route: routeB, screen: nil), [])
+        // Updating with nil when already empty is a no-op; updating with nil when non-empty clears and notifies.
+        XCTAssertFalse(cache.update(route: routeB, screen: nil))
+        XCTAssertEqual(changeCount, 3)
+        XCTAssertTrue(cache.update(route: routeA, screen: navWrapped))
+        XCTAssertEqual(changeCount, 4)
+        XCTAssertTrue(cache.update(route: routeA, screen: nil))
+        XCTAssertEqual(changeCount, 5)
+        XCTAssertFalse(cache.update(route: routeA, screen: nil))
+        XCTAssertEqual(changeCount, 5)
+        // Switching route with nil screen clears previously cached route's detents and notifies.
+        XCTAssertTrue(cache.update(route: routeA, screen: largeScreen))
+        XCTAssertEqual(changeCount, 6)
+        XCTAssertTrue(cache.update(route: routeB, screen: nil))
+        XCTAssertEqual(changeCount, 7)
+        // Switching route to a screen with identical detents updates cached route without spurious objectWillChange.
+        XCTAssertTrue(cache.update(route: routeA, screen: navWrapped))
+        XCTAssertEqual(changeCount, 8)
+        XCTAssertFalse(cache.update(route: routeB, screen: sameDetentsScreen))
+        XCTAssertEqual(changeCount, 8)
+        XCTAssertTrue(cache.update(route: routeB, screen: nil))
+        XCTAssertEqual(changeCount, 9)
     }
 
     #if os(macOS)
@@ -315,6 +339,81 @@ final class SheetViewTests: XCTestCase {
         )
         defer { swiftWindow.orderOut(nil) }
         XCTAssertGreaterThan(swiftHosting.fittingSize.height, 0)
+    }
+
+    @MainActor
+    func testObservedSheetDetentsClearsWhenScreenEvictedAndResetsWhenRouteSwitches() {
+        final class RouteDriver: ObservableObject {
+            @Published var route: Route
+            init(route: Route) { self.route = route }
+        }
+        struct DetentDriverView: View {
+            @ObservedObject var driver: RouteDriver
+            let host: AppHost
+            let onDetents: (Set<PresentationDetent>) -> Void
+
+            var body: some View {
+                Text("Sheet \(driver.route.screen)")
+                    .modifier(SheetDetents(route: driver.route, host: host))
+                    .onPreferenceChange(AppliedSheetDetentsKey.self, perform: onDetents)
+            }
+        }
+
+        let engine = DetentsSheetEngine()
+        engine.screensJSON["options"] = Self.sheetScreenJSON(detents: "detents medium large", withProbe: false)
+        engine.screensJSON["other"] = Self.sheetScreenJSON(detents: "detents 0.4", withProbe: false)
+        let host = makeHost(engine: engine)
+        host.start()
+        host.settle()
+
+        let routeA = Route("options")
+        let routeB = Route("other")
+        host.sheet = routeA
+        host.settle()
+        XCTAssertNotNil(host.screens[routeA])
+
+        let driver = RouteDriver(route: routeA)
+        var currentApplied: Set<PresentationDetent> = []
+        let (window, hosting) = hostInWindow(
+            DetentDriverView(driver: driver, host: host) { currentApplied = $0 },
+            height: 300
+        )
+        defer { window.orderOut(nil) }
+
+        func pump() {
+            host.settle()
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            hosting.layoutSubtreeIfNeeded()
+        }
+
+        pump()
+        XCTAssertEqual(currentApplied, [.medium, .large])
+
+        // Evicting routeA from host.screens must clear applied detents instead of retaining stale ones.
+        host.sheet = nil
+        pump()
+        XCTAssertNil(host.screens[routeA])
+        XCTAssertEqual(currentApplied, [], "ObservedSheetDetents must clear cached detents when host.screens[route] becomes nil")
+
+        // Re-populate routeA, then switch route to routeB (unloaded first -> loaded -> evicted).
+        host.sheet = routeA
+        pump()
+        XCTAssertEqual(currentApplied, [.medium, .large])
+
+        driver.route = routeB
+        pump()
+        XCTAssertNil(host.screens[routeB])
+        XCTAssertEqual(currentApplied, [], "Switching to an unloaded route must clear previous route's detents")
+
+        host.sheet = routeB
+        pump()
+        XCTAssertEqual(currentApplied, [.fraction(0.4)], "Loading the switched route must apply its detents")
+
+        host.sheet = nil
+        pump()
+        XCTAssertNil(host.screens[routeB])
+        XCTAssertEqual(currentApplied, [], "Evicting the switched route must clear its detents")
     }
     #endif
 

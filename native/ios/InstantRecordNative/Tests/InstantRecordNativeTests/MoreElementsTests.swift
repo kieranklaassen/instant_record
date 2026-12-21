@@ -2151,6 +2151,306 @@ final class MoreElementsTests: XCTestCase {
     }
 
     @MainActor
+    func testSplitTokensClearsVisitedRoutesOnDeinitAndHostRebind() throws {
+        let engineA = SplitScreenEngine()
+        let engineB = SplitScreenEngine()
+        let detailRoute = Route("thread", ["id": "31"])
+        let sidebarRoute = Route("thread", ["id": "32"])
+
+        let hostA = makeSplitHost(engine: engineA)
+        hostA.start()
+        hostA.settle()
+
+        // 1. Deallocating SplitTokens without clear(from:) must evict detail and column routes on hostA.
+        do {
+            let scoped = SplitTokens()
+            scoped.detail.record([detailRoute], on: hostA)
+            scoped.tracker(for: "split-sidebar").enter(UUID(), route: sidebarRoute, on: hostA)
+            hostA.settle()
+            XCTAssertNotNil(hostA.screens[detailRoute])
+            XCTAssertNotNil(hostA.screens[sidebarRoute])
+        }
+        hostA.settle()
+        XCTAssertNil(hostA.screens[detailRoute], "SplitTokens.deinit must clear visited detail routes")
+        XCTAssertNil(hostA.screens[sidebarRoute], "SplitTokens.deinit must clear visited column routes")
+
+        // 2. Re-binding SplitTokens from hostA to hostB clears hostA and registers active routes on hostB.
+        let hostB = makeSplitHost(engine: engineB)
+        hostB.start()
+        hostB.settle()
+
+        let tokens = SplitTokens()
+        tokens.detail.record([detailRoute], on: hostA)
+        tokens.tracker(for: "split-sidebar").enter(UUID(), route: sidebarRoute, on: hostA)
+        hostA.settle()
+        XCTAssertNotNil(hostA.screens[detailRoute])
+        XCTAssertNotNil(hostA.screens[sidebarRoute])
+
+        engineB.calls = []
+        tokens.restore(to: hostB)
+        hostA.settle()
+        hostB.settle()
+        XCTAssertNil(hostA.screens[detailRoute], "Rebinding SplitTokens to hostB must clear detail routes from hostA")
+        XCTAssertNil(hostA.screens[sidebarRoute], "Rebinding SplitTokens to hostB must clear column routes from hostA")
+        XCTAssertNotNil(hostB.screens[detailRoute], "Rebinding SplitTokens to hostB must register detail routes on hostB")
+        XCTAssertNotNil(hostB.screens[sidebarRoute], "Rebinding SplitTokens to hostB must register column routes on hostB")
+        XCTAssertEqual(engineB.calls.filter { $0.contains(" open") }, [], "Restoring onto hostB must not spuriously fire open")
+
+        tokens.clear(from: hostB)
+        hostB.settle()
+        XCTAssertNil(hostB.screens[detailRoute])
+        XCTAssertNil(hostB.screens[sidebarRoute])
+
+        // 3. Live SplitNavigation re-bound to another AppHost transfers active detail routes off old host.
+        final class HostSwitchDriver: ObservableObject {
+            @Published var host: AppHost
+            init(host: AppHost) { self.host = host }
+        }
+        struct HostSwitchSplitView: View {
+            @ObservedObject var driver: HostSwitchDriver
+            let node: Node
+            var body: some View {
+                SplitNavigation(node: node, route: driver.host.root, host: driver.host)
+            }
+        }
+
+        var capturedOpens: Opens?
+        var views = Screens()
+        views.register("RebindProbe") { _, _ in SplitOpensProbe { capturedOpens = $0 } }
+        let liveHostA = makeSplitHost(engine: engineA, views: views)
+        let liveHostB = makeSplitHost(engine: engineB, views: views)
+        liveHostA.start()
+        liveHostA.settle()
+        liveHostB.start()
+        liveHostB.settle()
+
+        let splitNode = node("split-navigation", props: ["visibility": "all"], children: [
+            node("split-sidebar", children: [node("text", text: "Sidebar")]),
+            node("split-detail", children: [node("swift", text: "RebindProbe")]),
+        ])
+        let driver = HostSwitchDriver(host: liveHostA)
+        let (window, _) = hostInWindow(
+            HostSwitchSplitView(driver: driver, node: splitNode),
+            width: 520,
+            height: 320,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+        pump(liveHostA)
+
+        let pushed = Route("thread", ["id": "33"])
+        try XCTUnwrap(capturedOpens?.push)(pushed)
+        pump(liveHostA)
+        XCTAssertNotNil(liveHostA.screens[pushed])
+
+        driver.host = liveHostB
+        pump(liveHostA)
+        pump(liveHostB)
+        XCTAssertNil(liveHostA.screens[pushed], "Re-binding live SplitNavigation to hostB must evict routes from hostA")
+        XCTAssertNotNil(liveHostB.screens[pushed], "Re-binding live SplitNavigation to hostB must register routes on hostB")
+    }
+
+    @MainActor
+    func testSplitTokensOffMainDeinitClearsVisitedRoutesWithoutReusingFreedIdentifier() {
+        final class UncheckedBox<Value>: @unchecked Sendable {
+            var value: Value?
+            init(_ value: Value) { self.value = value }
+        }
+
+        let engine = SplitScreenEngine()
+        let host = makeSplitHost(engine: engine)
+        host.start()
+        host.settle()
+
+        let detailRoute = Route("thread", ["id": "41"])
+        let sidebarRoute = Route("thread", ["id": "42"])
+        let survivingRoute = Route("thread", ["id": "43"])
+
+        let box = UncheckedBox(SplitTokens())
+        box.value?.detail.record([detailRoute], on: host)
+        box.value?.tracker(for: "split-sidebar").enter(UUID(), route: sidebarRoute, on: host)
+        host.settle()
+        XCTAssertNotNil(host.screens[detailRoute])
+        XCTAssertNotNil(host.screens[sidebarRoute])
+
+        let releasedOffMain = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.value = nil
+            releasedOffMain.signal()
+        }
+        XCTAssertEqual(releasedOffMain.wait(timeout: .now() + 2), .success)
+
+        // Allocate fresh tokens immediately before the queued MainActor cleanup runs.
+        let survivor = SplitTokens()
+        survivor.detail.record([survivingRoute], on: host)
+        host.settle()
+        XCTAssertNotNil(host.screens[survivingRoute])
+
+        // Drain the MainActor cleanup Task enqueued by off-main deinit.
+        let deadline = Date().addingTimeInterval(2)
+        while (host.screens[detailRoute] != nil || host.screens[sidebarRoute] != nil) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            host.settle()
+        }
+
+        XCTAssertNil(host.screens[detailRoute], "Off-main SplitTokens.deinit must evict detail routes")
+        XCTAssertNil(host.screens[sidebarRoute], "Off-main SplitTokens.deinit must evict sidebar routes")
+        XCTAssertNotNil(host.screens[survivingRoute], "Off-main cleanup must not evict routes owned by a newly allocated SplitTokens")
+        survivor.clear(from: host)
+    }
+
+    @MainActor
+    func testSplitColumnDestinationIgnoresRouteChangeWhileDisappearedAndHandlesHostChange() {
+        let engineA = SplitScreenEngine()
+        let engineB = SplitScreenEngine()
+        let hostA = makeSplitHost(engine: engineA)
+        let hostB = makeSplitHost(engine: engineB)
+        hostA.start()
+        hostA.settle()
+        hostB.start()
+        hostB.settle()
+
+        final class DestinationDriver: ObservableObject {
+            @Published var route: Route
+            @Published var host: AppHost
+            @Published var tab = 0
+            init(route: Route, host: AppHost) {
+                self.route = route
+                self.host = host
+            }
+        }
+        struct TabbedHostDestination: View {
+            @ObservedObject var driver: DestinationDriver
+            let tracker: SplitTokens.DestinationTracker
+
+            var body: some View {
+                TabView(selection: $driver.tab) {
+                    SplitColumnDestination(route: driver.route, host: driver.host, tracker: tracker)
+                        .tabItem { Text("One") }
+                        .tag(0)
+                    Text("Other")
+                        .tabItem { Text("Two") }
+                        .tag(1)
+                }
+            }
+        }
+
+        let tokens = SplitTokens()
+        let tracker = tokens.tracker(for: "split-sidebar")
+        let route1 = Route("thread", ["id": "41"])
+        let route2 = Route("thread", ["id": "42"])
+        let driver = DestinationDriver(route: route1, host: hostA)
+
+        engineA.calls = []
+        let (window, _) = hostInWindow(
+            TabbedHostDestination(driver: driver, tracker: tracker),
+            width: 320,
+            height: 200,
+            fixedHeight: true
+        )
+        defer { window.orderOut(nil) }
+        pump(hostA)
+        XCTAssertEqual(tracker.routes, [route1])
+        XCTAssertNotNil(hostA.screens[route1])
+        XCTAssertEqual(engineA.calls.filter { $0 == "action thread id=41 open" }.count, 1)
+
+        // Disappear (switch to another tab), then change route while disappeared: must NOT register or open.
+        driver.tab = 1
+        pump(hostA)
+        XCTAssertEqual(tracker.routes, [])
+        XCTAssertNil(hostA.screens[route1])
+
+        engineA.calls = []
+        driver.route = route2
+        pump(hostA)
+        XCTAssertEqual(tracker.routes, [], "Changing route while SplitColumnDestination is disappeared must not register in tracker")
+        XCTAssertNil(hostA.screens[route2], "Changing route while SplitColumnDestination is disappeared must not register on host")
+        XCTAssertEqual(engineA.calls.filter { $0 == "action thread id=42 open" }.count, 0, "Changing route while disappeared must not fire open")
+
+        // Re-appearing with the updated route registers and opens it once.
+        driver.tab = 0
+        pump(hostA)
+        XCTAssertEqual(tracker.routes, [route2])
+        XCTAssertNotNil(hostA.screens[route2])
+        XCTAssertEqual(engineA.calls.filter { $0 == "action thread id=42 open" }.count, 1)
+
+        // Switching host while appeared clears old host and registers on new host without re-firing open.
+        engineB.calls = []
+        driver.host = hostB
+        pump(hostA)
+        pump(hostB)
+        XCTAssertNil(hostA.screens[route2], "Switching SplitColumnDestination host must evict route from old host")
+        XCTAssertNotNil(hostB.screens[route2], "Switching SplitColumnDestination host must register route on new host")
+        XCTAssertEqual(engineB.calls.filter { $0.contains(" open") }, [], "Host transfer must not spuriously fire open")
+
+        // Switching host while disappeared must NOT register on the new host.
+        driver.tab = 1
+        pump(hostB)
+        XCTAssertEqual(tracker.routes, [])
+        XCTAssertNil(hostB.screens[route2])
+
+        driver.host = hostA
+        pump(hostA)
+        pump(hostB)
+        XCTAssertEqual(tracker.routes, [])
+        XCTAssertNil(hostA.screens[route2], "Switching host while disappeared must not register route on new host")
+    }
+
+    @MainActor
+    func testSplitTokensDetailRecordSkipsRedundantVisitedCallsForMatchingRoutes() {
+        let engineA = SplitScreenEngine()
+        let engineB = SplitScreenEngine()
+        let hostA = makeSplitHost(engine: engineA)
+        let hostB = makeSplitHost(engine: engineB)
+        hostA.start()
+        hostA.settle()
+        hostB.start()
+        hostB.settle()
+
+        let tokens = SplitTokens()
+        let route1 = Route("thread", ["id": "51"])
+        let route2 = Route("thread", ["id": "52"])
+
+        // Recording via openingRoute (as columnOpens.replace does) followed by record(sameRoutes) (as onChange(detailPath) does)
+        // must skip redundant host.visited calls.
+        engineA.calls = []
+        tokens.detail.record([route1], on: hostA, openingRoute: route1)
+        hostA.settle()
+        XCTAssertNotNil(hostA.screens[route1])
+        XCTAssertEqual(engineA.calls.filter { $0 == "action thread id=51 open" }.count, 1)
+
+        // Remove the guest entry directly on hostA to detect whether a duplicate record() touches hostA.visited.
+        hostA.visited([], in: tokens.detail.id, opening: false)
+        hostA.settle()
+        XCTAssertNil(hostA.screens[route1])
+
+        tokens.detail.record([route1], on: hostA)
+        hostA.settle()
+        XCTAssertNil(hostA.screens[route1], "StackEntry.record must skip redundant host.visited when routes and host already match")
+
+        // Recording the same routes on a different host still clears old host and registers on the new host.
+        tokens.detail.record([route1], on: hostB)
+        hostB.settle()
+        XCTAssertNotNil(hostB.screens[route1], "StackEntry.record must register routes when host changes")
+
+        // Recording a different route updates and opens the new route once.
+        engineB.calls = []
+        tokens.detail.record([route2], on: hostB)
+        hostB.settle()
+        XCTAssertNil(hostB.screens[route1])
+        XCTAssertNotNil(hostB.screens[route2])
+        XCTAssertEqual(engineB.calls.filter { $0 == "action thread id=52 open" }.count, 1)
+
+        // After clear(from:), recording the same routes again re-registers them.
+        tokens.detail.clear(from: hostB)
+        hostB.settle()
+        XCTAssertNil(hostB.screens[route2])
+        tokens.detail.record([route2], on: hostB, opening: false)
+        hostB.settle()
+        XCTAssertNotNil(hostB.screens[route2])
+    }
+
+    @MainActor
     func testSplitColumnWrapsMultipleChildrenSoStylesApplyToContainerOnce() throws {
         let host = makeHost()
         let route = Route("split")

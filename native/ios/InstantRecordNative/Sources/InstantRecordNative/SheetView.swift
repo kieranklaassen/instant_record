@@ -89,29 +89,32 @@ struct SheetView: View {
         return []
     }
 
+    @MainActor
     final class DetentCache: ObservableObject {
         private var cached: (route: Route, screen: Node, detents: Set<PresentationDetent>)?
 
         func resolve(route: Route, screen: Node?) -> Set<PresentationDetent> {
-            if let screen {
-                if let cached, cached.route == route, cached.screen == screen {
-                    return cached.detents
-                }
-                let parsed = SheetView.detents(for: screen)
-                cached = (route, screen, parsed)
-                return parsed
+            guard let screen else { return [] }
+            if let cached, cached.route == route, cached.screen == screen {
+                return cached.detents
             }
-            if cached?.route != route {
-                cached = nil
-                return []
-            }
-            return cached?.detents ?? []
+            return SheetView.detents(for: screen)
         }
 
         @discardableResult
-        func update(route: Route, screen: Node) -> Bool {
-            let previous = cached.flatMap { $0.route == route ? $0.detents : nil } ?? []
-            let next = resolve(route: route, screen: screen)
+        func update(route: Route, screen: Node?) -> Bool {
+            let previous = cached?.detents ?? []
+            guard let screen else {
+                cached = nil
+                guard !previous.isEmpty else { return false }
+                objectWillChange.send()
+                return true
+            }
+            if let cached, cached.route == route, cached.screen == screen {
+                return false
+            }
+            let next = SheetView.detents(for: screen)
+            cached = (route, screen, next)
             guard previous != next else { return false }
             objectWillChange.send()
             return true
@@ -211,9 +214,17 @@ private struct ObservedSheetDetents<Content: View>: View {
                         .reportAppliedSheetDetents(current)
                 }
             }
+            .onAppear {
+                cache.update(route: route, screen: host.screens[route])
+            }
+            .onChange(of: route) { _, next in
+                cache.update(route: next, screen: host.screens[next])
+            }
+            .onChange(of: ObjectIdentifier(host)) { _, _ in
+                cache.update(route: route, screen: host.screens[route])
+            }
             .onReceive(host.$screens) { screens in
-                guard let screen = screens[route] else { return }
-                cache.update(route: route, screen: screen)
+                cache.update(route: route, screen: screens[route])
             }
     }
 }
