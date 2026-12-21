@@ -189,34 +189,15 @@ class NativeCodegenTest < ActiveSupport::TestCase
   end
 
   test "SwiftCodegen handles snapshot collision, keyword state storage, optional action params, and empty contracts" do
-    contracts = [
-      InstantRecord::Native::Contract.new(
-        component: "EdgeView",
-        fields: [
-          InstantRecord::Native::ContractField.new(name: "snapshot", kind: :scalar, type: "string"),
-          InstantRecord::Native::ContractField.new(name: "default", kind: :scalar, type: "int"),
-          InstantRecord::Native::ContractField.new(name: "class", kind: :scalar, type: "string", optional: true)
-        ],
-        actions: [
-          InstantRecord::Native::ContractAction.new(
-            name: "default",
-            params: [
-              InstantRecord::Native::ActionParam.new(name: "target_id", type: "string", slot: :arg),
-              InstantRecord::Native::ActionParam.new(name: "retry_count", type: "int", slot: :arg, optional: true),
-              InstantRecord::Native::ActionParam.new(name: "active", type: "bool", slot: :value)
-            ]
-          )
-        ]
-      ),
-      InstantRecord::Native::Contract.new(component: "EmptyView", fields: [], actions: [])
-    ]
+    contracts = [edge_view_contract, empty_view_contract]
 
     swift = InstantRecord::Compiler::SwiftCodegen.generate(contracts)
 
     assert_includes swift, "public private(set) var snapshot: String"
-    assert_includes swift, "public private(set) var _snapshot: EdgeViewProps"
-    assert_includes swift, "guard self._snapshot != props else { return }"
-    assert_includes swift, "self._snapshot = props"
+    assert_includes swift, "public private(set) var _propsSnapshot: EdgeViewProps"
+    refute_includes swift, "public private(set) var _snapshot:"
+    assert_includes swift, "guard self._propsSnapshot != props else { return }"
+    assert_includes swift, "self._propsSnapshot = props"
 
     assert_includes swift, "private var _defaultValue: Int"
     assert_includes swift, "public var `default`: Int { _defaultValue }"
@@ -233,6 +214,177 @@ class NativeCodegenTest < ActiveSupport::TestCase
     assert_includes swift, "public struct EmptyViewProps: NativeProps, Codable, Equatable, Sendable {\n    public static let componentName = \"EmptyView\"\n\n    public init() {}\n}"
     refute_includes swift, "EmptyViewAction"
     refute_includes swift, "CodingKeys"
+  end
+
+  test "SwiftCodegen avoids @Observable backing collisions for actions, snapshot, and keyword storage" do
+    swift = InstantRecord::Compiler::SwiftCodegen.generate([state_collision_contract])
+
+    assert_includes swift, "public private(set) var snapshot: String"
+    assert_includes swift, "public private(set) var propsSnapshot: String"
+    assert_includes swift, "public private(set) var _propsSnapshot2: StateCollisionViewProps"
+    assert_includes swift, "guard self._propsSnapshot2 != props else { return }"
+    assert_includes swift, "self._propsSnapshot2 = props"
+
+    assert_includes swift, "public private(set) var actions: String"
+    assert_includes swift, "public private(set) var typedActions: String"
+    assert_includes swift, "@ObservationIgnored private let _typedActions2: TypedActions<StateCollisionViewProps.Action>"
+    assert_includes swift, "self._typedActions2 = actions"
+    assert_includes swift, "_typedActions2.send(action)"
+
+    assert_includes swift, "private var _defaultValue2: Int"
+    assert_includes swift, "public var `default`: Int { _defaultValue2 }"
+    assert_includes swift, "public private(set) var defaultValue: Int"
+    assert_includes swift, "self._defaultValue2 = props.`default`"
+  end
+
+  test "SwiftCodegen avoids self parameter shadowing in Props#init while preserving external self label" do
+    swift = InstantRecord::Compiler::SwiftCodegen.generate([self_field_contract])
+
+    assert_includes swift, "public init(other: String, `self` _selfParam: String, nested: Nested) {"
+    assert_includes swift, "        self.other = other"
+    assert_includes swift, "        self.`self` = _selfParam"
+    assert_includes swift, "public init(`self` _selfParam: String? = nil) {"
+    assert_includes swift, "            self.`self` = _selfParam"
+  end
+
+  test "SwiftCodegen escapes nested Swift type keywords in declarations and qualified references" do
+    swift = InstantRecord::Compiler::SwiftCodegen.generate([keyword_nested_contract, keyword_many_contract])
+
+    assert_includes swift, "public struct `Type`: Codable, Equatable, Sendable {"
+    assert_includes swift, "public struct `Self`: Codable, Equatable, Sendable {"
+    assert_includes swift, "public struct `Protocol`: Codable, Equatable, Sendable {"
+    assert_includes swift, "public struct `Any`: Codable, Equatable, Sendable {"
+    assert_includes swift, "public let type: `Type`"
+    assert_includes swift, "public let `self`: `Self`"
+    assert_includes swift, "public let `protocol`: `Protocol`"
+    assert_includes swift, "public let `any`: `Any`"
+    assert_includes swift, "public let `await`: String"
+    assert_includes swift, "public private(set) var type: KeywordNestedViewProps.`Type`"
+    assert_includes swift, "private var _selfValue: KeywordNestedViewProps.`Self`"
+    assert_includes swift, "private var _protocolValue: KeywordNestedViewProps.`Protocol`"
+    assert_includes swift, "private var _anyValue: KeywordNestedViewProps.`Any`"
+    assert_includes swift, "private var _awaitValue: String"
+    assert_includes swift, "public let types: [`Type`]"
+    assert_includes swift, "public private(set) var types: [KeywordManyViewProps.`Type`]"
+    assert_includes swift, "public let protocols: [`Protocol`]?"
+    assert_includes swift, "public private(set) var protocols: [KeywordManyViewProps.`Protocol`]?"
+  end
+
+  test "SwiftCodegen avoids out variable shadowing in optional action dictionary builders" do
+    swift = InstantRecord::Compiler::SwiftCodegen.generate([out_param_contract])
+
+    assert_includes swift, "        case .sendArgs(let out, let note):\n            var _out: [String: String] = [:]\n            _out[\"out\"] = out\n            if let note { _out[\"note\"] = note }\n            return _out"
+    assert_includes swift, "        case .sendOptionalOut(let out):\n            var _out: [String: String] = [:]\n            if let out { _out[\"out\"] = out }\n            return _out"
+    assert_includes swift, "        case .separateSlots(_, let note):\n            var out: [String: String] = [:]\n            if let note { out[\"note\"] = note }\n            return out"
+  end
+
+  test "SwiftCodegen rejects colliding nested types, reserved nested types, and duplicate camelCase identifiers" do
+    cf = InstantRecord::Native::ContractField
+    ca = InstantRecord::Native::ContractAction
+    ap = InstantRecord::Native::ActionParam
+    ct = InstantRecord::Native::Contract
+
+    cases = [
+      [
+        "sibling inferred nested type collision",
+        ct.new(component: "DupNested", fields: [
+          cf.new(name: "item", kind: :one, fields: [cf.new(name: "id", kind: :scalar, type: "string")]),
+          cf.new(name: "items", kind: :many, fields: [cf.new(name: "id", kind: :scalar, type: "string")])
+        ]),
+        /Duplicate Swift nested type "Item".*DupNestedProps.*as:/
+      ],
+      [
+        "sibling explicit as: collision",
+        ct.new(component: "DupAs", fields: [
+          cf.new(name: "billing", kind: :one, type_name: "Address", fields: [cf.new(name: "city", kind: :scalar, type: "string")]),
+          cf.new(name: "shipping", kind: :one, type_name: "Address", fields: [cf.new(name: "city", kind: :scalar, type: "string")])
+        ]),
+        /Duplicate Swift nested type "Address".*DupAsProps.*as:/
+      ],
+      [
+        "deeply nested sibling type collision",
+        ct.new(component: "DeepDup", fields: [
+          cf.new(name: "outer", kind: :one, fields: [
+            cf.new(name: "row", kind: :one, fields: [cf.new(name: "id", kind: :scalar, type: "string")]),
+            cf.new(name: "rows", kind: :many, fields: [cf.new(name: "id", kind: :scalar, type: "string")])
+          ])
+        ]),
+        /Duplicate Swift nested type "Row".*Outer.*as:/
+      ],
+      [
+        "top-level nested Action collision with actions",
+        ct.new(component: "ActionCollision", fields: [
+          cf.new(name: "action", kind: :one, fields: [cf.new(name: "label", kind: :scalar, type: "string")])
+        ], actions: [ca.new(name: "submit")]),
+        /Nested type name "Action".*ActionCollisionProps.*as:/
+      ],
+      [
+        "top-level nested Action collision without actions",
+        ct.new(component: "NoActionCollision", fields: [
+          cf.new(name: "action", kind: :one, fields: [cf.new(name: "label", kind: :scalar, type: "string")])
+        ]),
+        /Nested type name "Action".*NoActionCollisionProps.*as:/
+      ],
+      [
+        "top-level nested CodingKeys collision with snake_case",
+        ct.new(component: "CodingKeysSnake", fields: [
+          cf.new(name: "coding_keys", kind: :one, fields: [cf.new(name: "k", kind: :scalar, type: "string")])
+        ]),
+        /Nested type name "CodingKeys".*CodingKeysSnakeProps.*as:/
+      ],
+      [
+        "nested CodingKeys collision without snake_case",
+        ct.new(component: "CodingKeysExplicit", fields: [
+          cf.new(name: "box", kind: :one, fields: [
+            cf.new(name: "keys", kind: :one, type_name: "CodingKeys", fields: [cf.new(name: "k", kind: :scalar, type: "string")])
+          ])
+        ]),
+        /Nested type name "CodingKeys".*Box.*as:/
+      ],
+      [
+        "duplicate camelCase top-level fields",
+        ct.new(component: "DupField", fields: [
+          cf.new(name: "foo_bar", kind: :scalar, type: "string"),
+          cf.new(name: "fooBar", kind: :scalar, type: "string")
+        ]),
+        /Duplicate Swift property "fooBar".*DupFieldProps/
+      ],
+      [
+        "duplicate camelCase nested fields",
+        ct.new(component: "DupNestedField", fields: [
+          cf.new(name: "meta", kind: :one, fields: [
+            cf.new(name: "foo_bar", kind: :scalar, type: "string"),
+            cf.new(name: "fooBar", kind: :scalar, type: "string")
+          ])
+        ]),
+        /Duplicate Swift property "fooBar".*Meta/
+      ],
+      [
+        "duplicate camelCase actions",
+        ct.new(component: "DupAction", actions: [
+          ca.new(name: "mark_paid"),
+          ca.new(name: "markPaid")
+        ]),
+        /Duplicate Swift action case "markPaid".*DupActionAction/
+      ],
+      [
+        "duplicate camelCase action params",
+        ct.new(component: "DupParam", actions: [
+          ca.new(name: "refund", params: [
+            ap.new(name: "order_id", type: "string", slot: :arg),
+            ap.new(name: "orderId", type: "string", slot: :value)
+          ])
+        ]),
+        /Duplicate Swift action parameter "orderId".*DupParamAction\.refund/
+      ]
+    ]
+
+    cases.each do |label, contract, pattern|
+      err = assert_raises(ArgumentError, "expected ArgumentError for #{label}") do
+        InstantRecord::Compiler::SwiftCodegen.generate([contract])
+      end
+      assert_match(pattern, err.message, "unexpected message for #{label}")
+    end
   end
 
   test "KotlinCodegen handles keyword collisions, SerialName import scoping, empty classes, and action maps" do
@@ -350,11 +502,197 @@ class NativeCodegenTest < ActiveSupport::TestCase
       contracts = InstantRecord::Compiler::NativeContracts.extract_source(SAMPLE_SCREEN)
       File.write(sample_swift, InstantRecord::Compiler::SwiftCodegen.generate(contracts))
 
+      edge_swift = File.join(dir, "EdgeContracts.swift")
+      edge_contracts = [
+        edge_view_contract,
+        empty_view_contract,
+        state_collision_contract,
+        self_field_contract,
+        keyword_nested_contract,
+        keyword_many_contract,
+        out_param_contract
+      ]
+      File.write(edge_swift, InstantRecord::Compiler::SwiftCodegen.generate(edge_contracts))
+
+      callsite_swift = File.join(dir, "EdgeCallSites.swift")
+      File.write(callsite_swift, <<~SWIFT)
+        import InstantRecordNative
+
+        func exerciseGeneratedEdgeContracts(actions: Actions) {
+            let props = SelfFieldViewProps(other: "a", self: "b", nested: .init(self: "c"))
+            let state = SelfFieldViewState(props: props, actions: TypedActions(actions))
+            state.apply(props)
+            let nested = KeywordNestedViewProps(
+                type: .init(name: "t"),
+                self: .init(name: "s"),
+                protocol: .init(name: "p"),
+                any: .init(name: "a"),
+                await: "done",
+                card: .init(action: .init(label: "go"))
+            )
+            let nestedState = KeywordNestedViewState(props: nested, actions: TypedActions(actions))
+            nestedState.apply(nested)
+        }
+      SWIFT
+
       demo_contracts = File.join(GEM_ROOT, "native/ios/Inbox/Inbox/InstantRecordContracts.swift")
       inbox_summary = File.join(GEM_ROOT, "native/ios/Inbox/Inbox/InboxSummary.swift")
       swiftc = InstantRecord::Compiler::Toolchain.which("swiftc")
-      out, st = Open3.capture2e(swiftc, "-typecheck", "-I", modules_dir, "-I", bin_path.strip, sample_swift, demo_contracts, inbox_summary)
+      out, st = Open3.capture2e(
+        swiftc, "-typecheck", "-strict-concurrency=complete",
+        "-I", modules_dir, "-I", bin_path.strip,
+        sample_swift, edge_swift, callsite_swift, demo_contracts, inbox_summary
+      )
       assert st.success?, "swiftc -typecheck failed on generated contracts:\n#{out}"
     end
+  end
+
+  private
+
+  def edge_view_contract
+    InstantRecord::Native::Contract.new(
+      component: "EdgeView",
+      fields: [
+        InstantRecord::Native::ContractField.new(name: "snapshot", kind: :scalar, type: "string"),
+        InstantRecord::Native::ContractField.new(name: "default", kind: :scalar, type: "int"),
+        InstantRecord::Native::ContractField.new(name: "class", kind: :scalar, type: "string", optional: true)
+      ],
+      actions: [
+        InstantRecord::Native::ContractAction.new(
+          name: "default",
+          params: [
+            InstantRecord::Native::ActionParam.new(name: "target_id", type: "string", slot: :arg),
+            InstantRecord::Native::ActionParam.new(name: "retry_count", type: "int", slot: :arg, optional: true),
+            InstantRecord::Native::ActionParam.new(name: "active", type: "bool", slot: :value)
+          ]
+        )
+      ]
+    )
+  end
+
+  def empty_view_contract
+    InstantRecord::Native::Contract.new(component: "EmptyView", fields: [], actions: [])
+  end
+
+  def state_collision_contract
+    InstantRecord::Native::Contract.new(
+      component: "StateCollisionView",
+      fields: [
+        InstantRecord::Native::ContractField.new(name: "snapshot", kind: :scalar, type: "string"),
+        InstantRecord::Native::ContractField.new(name: "props_snapshot", kind: :scalar, type: "string"),
+        InstantRecord::Native::ContractField.new(name: "actions", kind: :scalar, type: "string"),
+        InstantRecord::Native::ContractField.new(name: "typed_actions", kind: :scalar, type: "string"),
+        InstantRecord::Native::ContractField.new(name: "default", kind: :scalar, type: "int"),
+        InstantRecord::Native::ContractField.new(name: "default_value", kind: :scalar, type: "int")
+      ],
+      actions: [
+        InstantRecord::Native::ContractAction.new(name: "refresh")
+      ]
+    )
+  end
+
+  def self_field_contract
+    InstantRecord::Native::Contract.new(
+      component: "SelfFieldView",
+      fields: [
+        InstantRecord::Native::ContractField.new(name: "other", kind: :scalar, type: "string"),
+        InstantRecord::Native::ContractField.new(name: "self", kind: :scalar, type: "string"),
+        InstantRecord::Native::ContractField.new(
+          name: "nested",
+          kind: :one,
+          fields: [
+            InstantRecord::Native::ContractField.new(name: "self", kind: :scalar, type: "string", optional: true)
+          ]
+        )
+      ]
+    )
+  end
+
+  def keyword_nested_contract
+    InstantRecord::Native::Contract.new(
+      component: "KeywordNestedView",
+      fields: [
+        InstantRecord::Native::ContractField.new(
+          name: "type",
+          kind: :one,
+          fields: [InstantRecord::Native::ContractField.new(name: "name", kind: :scalar, type: "string")]
+        ),
+        InstantRecord::Native::ContractField.new(
+          name: "self",
+          kind: :one,
+          fields: [InstantRecord::Native::ContractField.new(name: "name", kind: :scalar, type: "string")]
+        ),
+        InstantRecord::Native::ContractField.new(
+          name: "protocol",
+          kind: :one,
+          fields: [InstantRecord::Native::ContractField.new(name: "name", kind: :scalar, type: "string")]
+        ),
+        InstantRecord::Native::ContractField.new(
+          name: "any",
+          kind: :one,
+          fields: [InstantRecord::Native::ContractField.new(name: "name", kind: :scalar, type: "string")]
+        ),
+        InstantRecord::Native::ContractField.new(name: "await", kind: :scalar, type: "string"),
+        InstantRecord::Native::ContractField.new(
+          name: "card",
+          kind: :one,
+          fields: [
+            InstantRecord::Native::ContractField.new(
+              name: "action",
+              kind: :one,
+              fields: [InstantRecord::Native::ContractField.new(name: "label", kind: :scalar, type: "string")]
+            )
+          ]
+        )
+      ]
+    )
+  end
+
+  def keyword_many_contract
+    InstantRecord::Native::Contract.new(
+      component: "KeywordManyView",
+      fields: [
+        InstantRecord::Native::ContractField.new(
+          name: "types",
+          kind: :many,
+          fields: [InstantRecord::Native::ContractField.new(name: "name", kind: :scalar, type: "string")]
+        ),
+        InstantRecord::Native::ContractField.new(
+          name: "protocols",
+          kind: :many,
+          optional: true,
+          fields: [InstantRecord::Native::ContractField.new(name: "name", kind: :scalar, type: "string")]
+        )
+      ]
+    )
+  end
+
+  def out_param_contract
+    InstantRecord::Native::Contract.new(
+      component: "OutParamView",
+      fields: [],
+      actions: [
+        InstantRecord::Native::ContractAction.new(
+          name: "send_args",
+          params: [
+            InstantRecord::Native::ActionParam.new(name: "out", type: "string", slot: :arg),
+            InstantRecord::Native::ActionParam.new(name: "note", type: "string", slot: :arg, optional: true)
+          ]
+        ),
+        InstantRecord::Native::ContractAction.new(
+          name: "send_optional_out",
+          params: [
+            InstantRecord::Native::ActionParam.new(name: "out", type: "string", slot: :value, optional: true)
+          ]
+        ),
+        InstantRecord::Native::ContractAction.new(
+          name: "separate_slots",
+          params: [
+            InstantRecord::Native::ActionParam.new(name: "out", type: "string", slot: :arg),
+            InstantRecord::Native::ActionParam.new(name: "note", type: "string", slot: :value, optional: true)
+          ]
+        )
+      ]
+    )
   end
 end
