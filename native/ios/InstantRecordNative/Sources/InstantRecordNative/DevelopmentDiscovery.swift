@@ -63,9 +63,7 @@ extension DevelopmentEngine {
         return Link(url: engine, key: key)
     }
 
-    /// The app's server says where the key is, and whoever runs a simulator
-    /// can read it.
-    static func find(_ server: String) -> Link? {
+    private static func discoveryRequest(for server: String) -> URLRequest? {
         #if os(iOS) && !targetEnvironment(simulator)
         return nil
         #else
@@ -77,10 +75,29 @@ extension DevelopmentEngine {
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "X-Instant-Record-Development")
-        guard case .answered(200, let data) = send(request),
-              let path = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["path"] as? String else { return nil }
-        return readLink(at: path)
+        return request
         #endif
+    }
+
+    private static func decodeDiscoveredLink(from data: Data) -> Link? {
+        guard let path = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["path"] as? String else { return nil }
+        return readLink(at: path)
+    }
+
+    /// The app's server says where the key is, and whoever runs a simulator
+    /// can read it.
+    static func find(_ server: String, session: URLSession = DevelopmentEngine.session) -> Link? {
+        guard let request = discoveryRequest(for: server),
+              case .answered(200, let data) = send(request, session: session) else { return nil }
+        return decodeDiscoveredLink(from: data)
+    }
+
+    static func findAgain(server: String, session: URLSession = DevelopmentEngine.session) async -> Link? {
+        guard !Task.isCancelled, let request = discoveryRequest(for: server) else { return nil }
+        guard let (data, response) = try? await session.data(for: request),
+              !Task.isCancelled,
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return decodeDiscoveredLink(from: data)
     }
 
     private static func readMarker(_ read: (UnsafeMutablePointer<UInt8>, Int) -> Int) -> UUID? {

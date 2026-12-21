@@ -21,6 +21,7 @@ private final class DevTransportURLProtocol: URLProtocol {
         case fail(Error)
         case failAfterResponse(status: Int, partialBody: Data, error: Error)
         case stream(status: Int, chunks: [Data], keepOpen: Bool)
+        case hang
     }
 
     private struct State: Sendable {
@@ -87,6 +88,8 @@ private final class DevTransportURLProtocol: URLProtocol {
             if !keepOpen {
                 client?.urlProtocolDidFinishLoading(self)
             }
+        case .hang:
+            break
         }
     }
 
@@ -1406,5 +1409,338 @@ final class DevelopmentTests: XCTestCase {
 
         DevTransportURLProtocol.use { _ in .respond(status: 403) }
         XCTAssertEqual(DevelopmentEngine.send(request, session: session), .answered(403, Data()))
+    }
+
+    func testFollowNormalizesLineEndingsAndRejectsOversizedEventLine() async {
+        defer { DevTransportURLProtocol.reset() }
+        let link = DevelopmentEngine.Link(url: "http://127.0.0.1:4567", key: "stream-token")
+        let limit = DevelopmentEngine.maxEventLineBytes
+        XCTAssertEqual(limit, 64 * 1024)
+
+        // 1. Mixed \r\n, \r, \n (including CRLF split across chunks), exact-limit line, and trailing line without newline.
+        let exactPrefix = "data: {\"type\":\"redraw\",\"number\":42,\"pad\":\""
+        let exactSuffix = "\"}"
+        let exactPadding = String(repeating: "a", count: limit - exactPrefix.utf8.count - exactSuffix.utf8.count)
+        let exactLine = exactPrefix + exactPadding + exactSuffix
+        XCTAssertEqual(exactLine.utf8.count, limit)
+
+        let chunks = [
+            Data("data: {\"type\":\"hello\",\"offline\":true}\r".utf8),
+            Data("\ndata: {\"type\":\"offline\",\"on\":false}\rdata: {\"type\":\"redraw\",\"number\":1}\r\r".utf8),
+            Data("\(exactLine)\n".utf8),
+            Data("data: {\"type\":\"redraw\",\"number\":7}".utf8),
+        ]
+        DevTransportURLProtocol.use { _ in .stream(status: 200, chunks: chunks, keepOpen: false) }
+        let validSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { validSession.invalidateAndCancel() }
+        let received = OSAllocatedUnfairLock(initialState: [DevelopmentEngine.News]())
+        await DevelopmentEngine.follow(link, session: validSession) { news in
+            received.withLock { $0.append(news) }
+        }
+        XCTAssertEqual(received.withLock { $0 }, [.offline(true), .offline(false), .redraw(1), .redraw(42), .redraw(7)])
+
+        // 2. Oversized line (> maxEventLineBytes) must cancel bytes.task and exit without delivering the event.
+        let oversizedPrefix = "data: {\"type\":\"redraw\",\"number\":99,\"pad\":\""
+        let oversizedSuffix = "\"}"
+        let oversizedPadding = String(repeating: "b", count: limit - oversizedPrefix.utf8.count - oversizedSuffix.utf8.count + 1)
+        let oversizedLine = oversizedPrefix + oversizedPadding + oversizedSuffix
+        XCTAssertEqual(oversizedLine.utf8.count, limit + 1)
+
+        let oversizedStopped = DispatchSemaphore(value: 0)
+        DevTransportURLProtocol.use(
+            { _ in .stream(status: 200, chunks: [Data("\(oversizedLine)\n".utf8)], keepOpen: false) },
+            onStop: { _ in oversizedStopped.signal() }
+        )
+        let oversizedSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { oversizedSession.invalidateAndCancel() }
+        let oversizedNews = OSAllocatedUnfairLock(initialState: [DevelopmentEngine.News]())
+        await DevelopmentEngine.follow(link, session: oversizedSession) { news in
+            oversizedNews.withLock { $0.append(news) }
+        }
+        XCTAssertEqual(oversizedNews.withLock { $0 }, [], "oversized SSE line must be rejected instead of delivered")
+        XCTAssertEqual(oversizedStopped.wait(timeout: .now() + 2), .success, "oversized SSE line must cancel bytes.task")
+
+        // 3. Unterminated oversized chunk on an open stream cancels bytes.task and exits promptly.
+        let unterminatedStopped = DispatchSemaphore(value: 0)
+        let unterminatedChunk = Data(repeating: UInt8(ascii: "x"), count: limit + 1)
+        DevTransportURLProtocol.use(
+            { _ in .stream(status: 200, chunks: [unterminatedChunk], keepOpen: true) },
+            onStop: { _ in unterminatedStopped.signal() }
+        )
+        let unterminatedSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { unterminatedSession.invalidateAndCancel() }
+        await DevelopmentEngine.follow(link, session: unterminatedSession) { _ in
+            XCTFail("unterminated oversized stream must not emit events")
+        }
+        XCTAssertEqual(unterminatedStopped.wait(timeout: .now() + 2), .success, "unterminated oversized stream must cancel bytes.task")
+    }
+
+    func testPostUsesShortTimeoutForDrawnAndLongTimeoutForCallAndAnswer() {
+        defer { DevTransportURLProtocol.reset() }
+        let link = DevelopmentEngine.Link(url: "http://127.0.0.1:4567", key: "timeout-token")
+        let timeouts = OSAllocatedUnfairLock(initialState: [String: TimeInterval]())
+        DevTransportURLProtocol.use { request in
+            if let path = request.url?.path {
+                timeouts.withLock { $0[path] = request.timeoutInterval }
+            }
+            return .respond(status: 200, body: Data("{\"ok\":true}".utf8))
+        }
+        let session = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { session.invalidateAndCancel() }
+
+        XCTAssertEqual(DevelopmentEngine.post(link, "/drawn", Data("{}".utf8), session: session), .answered(200, Data("{\"ok\":true}".utf8)))
+        XCTAssertEqual(DevelopmentEngine.post(link, "/call", Data("{}".utf8), session: session), .answered(200, Data("{\"ok\":true}".utf8)))
+        XCTAssertEqual(DevelopmentEngine.post(link, "/answer", Data("{}".utf8), session: session), .answered(200, Data("{\"ok\":true}".utf8)))
+
+        let recorded = timeouts.withLock { $0 }
+        XCTAssertEqual(recorded["/drawn"], 5, "/drawn heartbeat should use a short timeout")
+        XCTAssertEqual(recorded["/call"], 120, "/call should preserve the 120s debugger timeout")
+        XCTAssertEqual(recorded["/answer"], 120, "/answer should preserve the 120s debugger timeout")
+    }
+
+    func testStalledDrawnDoesNotPinDevelopmentEnginePastDeinit() {
+        let drawnEntered = DispatchSemaphore(value: 0)
+        let releaseDrawn = DispatchSemaphore(value: 0)
+        let drawnFinished = DispatchSemaphore(value: 0)
+        let drawnNumbers = OSAllocatedUnfairLock(initialState: [Int]())
+        let ok = DevelopmentEngine.Sent.answered(200, try! JSONSerialization.data(withJSONObject: ["ok": true, "out": "", "notice": "", "error": ""]))
+
+        weak var weakEngine: DevelopmentEngine?
+        do {
+            let transient = DevelopmentEngine(
+                server: "http://localhost:3000/instant_record",
+                library: library,
+                looks: true,
+                find: { _ in .init(url: "http://127.0.0.1:1", key: "k") },
+                post: { _, path, data in
+                    guard path == "/drawn",
+                          let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let number = body["redraw"] as? Int else { return ok }
+                    drawnNumbers.withLock { $0.append(number) }
+                    drawnEntered.signal()
+                    _ = releaseDrawn.wait(timeout: .now() + 5)
+                    drawnFinished.signal()
+                    return ok
+                },
+                listens: false
+            )
+            weakEngine = transient
+            XCTAssertTrue(transient.boot(database: folder + "/stalled-drawn.sqlite3"))
+            transient.drew(1)
+            XCTAssertEqual(drawnEntered.wait(timeout: .now() + 2), .success, "first /drawn post must enter")
+            transient.drew(2)
+        }
+
+        XCTAssertNil(weakEngine, "stalled /drawn post must not retain DevelopmentEngine past deinit")
+        releaseDrawn.signal()
+        XCTAssertEqual(drawnFinished.wait(timeout: .now() + 2), .success)
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertEqual(drawnNumbers.withLock { $0 }, [1], "pending draw queued before deinit must not be posted after deallocation")
+    }
+
+    func testBootClearsStaleStateAndResetsOfflineOnLibraryFallback() {
+        let mode = OSAllocatedUnfairLock(initialState: (allowFind: true, bootOffline: true, bootReads: "", bootError: ""))
+        let devEngine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            find: { _ in mode.withLock { $0.allowFind } ? .init(url: "http://127.0.0.1:1", key: "k") : nil },
+            post: { _, path, data in
+                let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+                let entry = body["entry"] as? String ?? path
+                func reply(_ payload: [String: Any]) -> DevelopmentEngine.Sent {
+                    .answered(200, try! JSONSerialization.data(withJSONObject: payload))
+                }
+                if entry == "boot" {
+                    let cfg = mode.withLock { $0 }
+                    return reply(["ok": cfg.bootError.isEmpty, "reads": cfg.bootReads, "error": cfg.bootError, "offline": cfg.bootOffline])
+                }
+                if entry == "sync" {
+                    return reply(["ok": true, "out": "changed", "notice": "records_changed", "error": ""])
+                }
+                return reply(["ok": false, "error": "NameError: stale"])
+            },
+            listens: false
+        )
+
+        // 1. Initial dev boot sets offline = true; calls populate notice and problem.
+        XCTAssertTrue(devEngine.boot(database: folder + "/stale-state.sqlite3"))
+        XCTAssertTrue(devEngine.developing)
+        XCTAssertTrue(Development.offline)
+        XCTAssertEqual(devEngine.call("sync", "{}"), "changed")
+        XCTAssertEqual(devEngine.notice(), "records_changed")
+
+        // 2. Clean dev re-boot clears stale last.notice before any call is made.
+        mode.withLock { $0.bootOffline = false }
+        XCTAssertTrue(devEngine.boot(database: folder + "/stale-state.sqlite3"))
+        XCTAssertTrue(devEngine.developing)
+        XCTAssertEqual(devEngine.notice(), "", "boot must clear stale last Answer notice")
+        XCTAssertEqual(devEngine.error(), "", "boot must clear stale problem")
+
+        // 3. Populate problem and offline, then fall back to library via nil discovery.
+        XCTAssertNil(devEngine.call("render", "{}"))
+        XCTAssertEqual(devEngine.error(), "NameError: stale")
+        Development.offline = true
+        mode.withLock { $0.allowFind = false }
+        XCTAssertTrue(devEngine.boot(database: folder + "/stale-state.sqlite3"))
+        XCTAssertFalse(devEngine.developing)
+        XCTAssertFalse(Development.offline, "falling back to compiled library must clear Development.offline")
+
+        // 4. Boot response with reads == "none" and offline == true also clears Development.offline on fallback.
+        mode.withLock {
+            $0.allowFind = true
+            $0.bootOffline = true
+            $0.bootReads = "none"
+            $0.bootError = "No db/schema.rb"
+        }
+        XCTAssertTrue(devEngine.boot(database: folder + "/stale-state.sqlite3"))
+        XCTAssertFalse(devEngine.developing)
+        XCTAssertFalse(Development.offline, "reads == none fallback must clear Development.offline even if server sent offline: true")
+    }
+
+    func testDefaultFindAgainIsCancellationAwareAndAbortsUnderlyingDiscoveryRequest() async throws {
+        defer { DevTransportURLProtocol.reset() }
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let linkPath = folder + "/dev-link.json"
+        let expectedLink = DevelopmentEngine.Link(url: "http://127.0.0.1:4567", key: "dev-token")
+        try Data("{\"url\":\"\(expectedLink.url)\",\"key\":\"\(expectedLink.key)\"}".utf8)
+            .write(to: URL(fileURLWithPath: linkPath))
+        let discoveryPayload = try JSONSerialization.data(withJSONObject: ["path": linkPath])
+
+        // 1. Pre-cancelled task never starts a discovery request.
+        let preCancelledRequests = OSAllocatedUnfairLock(initialState: 0)
+        DevTransportURLProtocol.use { _ in
+            preCancelledRequests.withLock { $0 += 1 }
+            return .respond(status: 200, body: discoveryPayload)
+        }
+        let preCancelledSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { preCancelledSession.invalidateAndCancel() }
+        let preCancelled = Task<DevelopmentEngine.Link?, Never> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await DevelopmentEngine.findAgain(server: "http://localhost:3000/instant_record", session: preCancelledSession)
+        }
+        let preCancelledResult = await preCancelled.value
+        XCTAssertNil(preCancelledResult)
+        XCTAssertEqual(preCancelledRequests.withLock { $0 }, 0, "pre-cancelled findAgain must not issue HTTP requests")
+
+        // 2. Direct async findAgain decodes valid 200 response and rejects 302 redirects.
+        DevTransportURLProtocol.use { request in
+            XCTAssertEqual(request.url?.absoluteString, "http://localhost:3000/instant_record/native/dev")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Instant-Record-Development"), "1")
+            return .respond(status: 200, body: discoveryPayload)
+        }
+        let okSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { okSession.invalidateAndCancel() }
+        let discovered = await DevelopmentEngine.findAgain(server: "http://localhost:3000/instant_record", session: okSession)
+        XCTAssertEqual(discovered, expectedLink)
+
+        DevTransportURLProtocol.use { _ in
+            .redirect(to: URL(string: "https://attacker.example/native/dev")!, status: 302)
+        }
+        let redirectSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { redirectSession.invalidateAndCancel() }
+        let redirected = await DevelopmentEngine.findAgain(server: "http://localhost:3000/instant_record", session: redirectSession)
+        XCTAssertNil(redirected, "findAgain must reject redirected /native/dev responses")
+
+        // 3. Cancelling a listener running the default discovery path aborts the in-flight /native/dev HTTP request.
+        let okBoot = try JSONSerialization.data(withJSONObject: ["ok": true, "out": "", "notice": "", "error": ""])
+        let reconnectStarted = DispatchSemaphore(value: 0)
+        let reconnectStopped = DispatchSemaphore(value: 0)
+        let discoveryCalls = OSAllocatedUnfairLock(initialState: 0)
+
+        DevTransportURLProtocol.use(
+            { request in
+                let path = request.url?.path ?? ""
+                if path == "/instant_record/native/dev" {
+                    let count = discoveryCalls.withLock { current -> Int in
+                        current += 1
+                        return current
+                    }
+                    if count == 1 {
+                        return .respond(status: 200, body: discoveryPayload)
+                    }
+                    reconnectStarted.signal()
+                    return .hang
+                }
+                if path == "/call" {
+                    return .respond(status: 200, body: okBoot)
+                }
+                return .respond(status: 503)
+            },
+            onStop: { request in
+                if request.url?.path == "/instant_record/native/dev" {
+                    reconnectStopped.signal()
+                }
+            }
+        )
+
+        let listenSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { listenSession.invalidateAndCancel() }
+        let engine = DevelopmentEngine(
+            server: "http://localhost:3000/instant_record",
+            library: library,
+            looks: true,
+            listens: true,
+            reconnectDelay: 0,
+            session: listenSession
+        )
+        XCTAssertTrue(engine.boot(database: folder + "/cancel-default-find.sqlite3"))
+        XCTAssertTrue(engine.developing)
+        XCTAssertEqual(reconnectStarted.wait(timeout: .now() + 3), .success, "listener must issue reconnect /native/dev request")
+
+        let cancelledListener = try XCTUnwrap(engine.replaceListener())
+        await cancelledListener.value
+        XCTAssertEqual(reconnectStopped.wait(timeout: .now() + 2), .success, "cancelling listener must abort the underlying /native/dev URLSession task")
+
+        // 4. Deallocating DevelopmentEngine during reconnect discovery aborts the in-flight /native/dev request without retaining self.
+        let deinitReconnectStarted = DispatchSemaphore(value: 0)
+        let deinitReconnectStopped = DispatchSemaphore(value: 0)
+        let deinitDiscoveryCalls = OSAllocatedUnfairLock(initialState: 0)
+        DevTransportURLProtocol.use(
+            { request in
+                let path = request.url?.path ?? ""
+                if path == "/instant_record/native/dev" {
+                    let count = deinitDiscoveryCalls.withLock { current -> Int in
+                        current += 1
+                        return current
+                    }
+                    if count == 1 {
+                        return .respond(status: 200, body: discoveryPayload)
+                    }
+                    deinitReconnectStarted.signal()
+                    return .hang
+                }
+                if path == "/call" {
+                    return .respond(status: 200, body: okBoot)
+                }
+                return .respond(status: 503)
+            },
+            onStop: { request in
+                if request.url?.path == "/instant_record/native/dev" {
+                    deinitReconnectStopped.signal()
+                }
+            }
+        )
+        let deinitSession = DevelopmentEngine.makeSession(configuration: stubConfiguration())
+        defer { deinitSession.invalidateAndCancel() }
+        weak var weakEngine: DevelopmentEngine?
+        let listenerTask: Task<Void, Never>
+        do {
+            let transient = DevelopmentEngine(
+                server: "http://localhost:3000/instant_record",
+                library: library,
+                looks: true,
+                listens: true,
+                reconnectDelay: 0,
+                session: deinitSession
+            )
+            weakEngine = transient
+            XCTAssertTrue(transient.boot(database: folder + "/deinit-default-find.sqlite3"))
+            XCTAssertEqual(deinitReconnectStarted.wait(timeout: .now() + 3), .success, "transient listener must enter reconnect /native/dev request")
+            listenerTask = try XCTUnwrap(transient.currentListener)
+        }
+        XCTAssertNil(weakEngine, "in-flight default discovery must not retain DevelopmentEngine")
+        await listenerTask.value
+        XCTAssertEqual(deinitReconnectStopped.wait(timeout: .now() + 2), .success, "deinit must abort the underlying /native/dev URLSession task")
     }
 }

@@ -162,5 +162,85 @@ final class DevelopmentViewTests: XCTestCase {
         XCTAssertEqual(host.trouble, multiLine)
         XCTAssertEqual(multiLineSnapshot, try XCTUnwrap(snapshotPixels(hosting)), "re-setting the same message shows the card again")
     }
+
+    @MainActor
+    private func clickHideButton(in hosting: NSHostingView<AnyView>, window: NSWindow) throws {
+        let focusView = try XCTUnwrap(
+            hosting.subviews.first { $0.frame.width > 0 && $0.frame.height > 0 },
+            "Hide button focus view must be laid out in hosting subviews: \(hosting.subviews.map { "\($0.className):\($0.frame)" })"
+        )
+        let centerInHosting = NSPoint(x: focusView.frame.midX, y: focusView.frame.midY)
+        let pointInWindow = hosting.convert(centerInHosting, to: nil)
+        let down = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: pointInWindow,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: pointInWindow,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0
+        ))
+        window.sendEvent(down)
+        window.sendEvent(up)
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        hosting.layoutSubtreeIfNeeded()
+    }
+
+    @MainActor
+    func testHidingTroubleResetsAcrossInterveningErrorWithoutNil() throws {
+        let trouble = TroubleBox()
+        let (host, engine) = makeDevHost(trouble: trouble)
+
+        let view = Color.white
+            .frame(width: 360, height: 300)
+            .developmentTrouble(host)
+        let (window, hosting) = hostInWindow(view, width: 360, height: 300, fixedHeight: true)
+        window.orderFront(nil)
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        defer { tearDownHostedWindow(window, hosting: hosting) }
+
+        let cleanSnapshot = try XCTUnwrap(snapshotPixels(hosting))
+
+        // 1. Show error A.
+        let errorA = "NameError: first failure"
+        let errorB = "SyntaxError: intervening failure"
+        trouble.set(errorA)
+        redraw(engine, host: host, hosting: hosting)
+        XCTAssertEqual(host.trouble, errorA)
+        let errorASnapshot = try XCTUnwrap(snapshotPixels(hosting))
+        XCTAssertNotEqual(cleanSnapshot, errorASnapshot, "error A must render the trouble card")
+
+        // 2. Press Hide on error A.
+        try clickHideButton(in: hosting, window: window)
+        XCTAssertEqual(cleanSnapshot, try XCTUnwrap(snapshotPixels(hosting)), "pressing Hide must dismiss error A")
+
+        // 3. Transition directly A -> B without passing through nil.
+        trouble.set(errorB)
+        redraw(engine, host: host, hosting: hosting)
+        XCTAssertEqual(host.trouble, errorB)
+        let errorBSnapshot = try XCTUnwrap(snapshotPixels(hosting))
+        XCTAssertNotEqual(cleanSnapshot, errorBSnapshot, "intervening error B must render the trouble card")
+
+        // 4. Transition directly B -> A without passing through nil: error A must reappear.
+        trouble.set(errorA)
+        redraw(engine, host: host, hosting: hosting)
+        XCTAssertEqual(host.trouble, errorA)
+        XCTAssertEqual(errorASnapshot, try XCTUnwrap(snapshotPixels(hosting)), "error A recurring after error B must reappear")
+    }
 }
 #endif
