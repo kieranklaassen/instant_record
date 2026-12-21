@@ -328,12 +328,14 @@ final class SyncNoticeTests: XCTestCase {
         XCTAssertEqual("true", decoded.attemptedChanges["pinned"])
         XCTAssertEqual("", decoded.attemptedChanges["empty"])
         XCTAssertNil(decoded.attemptedChanges["ignored"])
-        XCTAssertNil(decoded.attemptedChanges["nested"])
-        XCTAssertNil(decoded.attemptedChanges["list"])
+        XCTAssertEqual("{\"a\":1}", decoded.attemptedChanges["nested"])
+        XCTAssertEqual("[1,2]", decoded.attemptedChanges["list"])
         XCTAssertEqual(
             [
                 SyncNotice.FieldDiff(field: "count", localValue: "3", serverValue: nil),
                 SyncNotice.FieldDiff(field: "empty", localValue: "", serverValue: nil),
+                SyncNotice.FieldDiff(field: "list", localValue: "[1,2]", serverValue: nil),
+                SyncNotice.FieldDiff(field: "nested", localValue: "{\"a\":1}", serverValue: nil),
                 SyncNotice.FieldDiff(field: "pinned", localValue: "true", serverValue: nil),
                 SyncNotice.FieldDiff(field: "score", localValue: "1.5", serverValue: nil),
                 SyncNotice.FieldDiff(field: "title", localValue: "New", serverValue: "Old"),
@@ -382,6 +384,112 @@ final class SyncNoticeTests: XCTestCase {
             reason: "Gone"
         )
         XCTAssertTrue(emptyDestroy.fieldDiffs.isEmpty)
+    }
+
+    func testSyncNoticeStructuredJSONColumnsFormatDeterministicallyAndCompareAccurately() throws {
+        let json = """
+        {
+          "id": "n-json",
+          "mutation_id": "m-json",
+          "kind": "conflict",
+          "record_type": "Document",
+          "record_id": "d-1",
+          "operation": "update",
+          "reason": "Structured column conflict",
+          "attempted_changes": {
+            "id": "d-1",
+            "same_meta": {"z": 2, "a": {"d": true, "c": "https://example.test/a/b"}},
+            "changed_meta": {"b": [1, null, {"y": false, "x": 0}], "a": {}},
+            "tags": ["urgent", "vip"],
+            "empty_list": [],
+            "empty_obj": {},
+            "cleared": null
+          },
+          "server_attributes": {
+            "id": "d-1",
+            "same_meta": {"a": {"c": "https://example.test/a/b", "d": true}, "z": 2},
+            "changed_meta": {"a": {}, "b": [1, null, {"x": 1, "y": false}]},
+            "tags": ["vip", "urgent"],
+            "empty_list": ["old"],
+            "empty_obj": {"k": "v"}
+          },
+          "server_version": 5
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(SyncNotice.self, from: Data(json.utf8))
+        XCTAssertEqual("{\"a\":{\"c\":\"https://example.test/a/b\",\"d\":true},\"z\":2}", decoded.attemptedChanges["same_meta"])
+        XCTAssertEqual(decoded.attemptedChanges["same_meta"], decoded.serverAttributes["same_meta"])
+        XCTAssertEqual("{\"a\":{},\"b\":[1,null,{\"x\":0,\"y\":false}]}", decoded.attemptedChanges["changed_meta"])
+        XCTAssertEqual("{\"a\":{},\"b\":[1,null,{\"x\":1,\"y\":false}]}", decoded.serverAttributes["changed_meta"])
+        XCTAssertEqual("[\"urgent\",\"vip\"]", decoded.attemptedChanges["tags"])
+        XCTAssertEqual("[\"vip\",\"urgent\"]", decoded.serverAttributes["tags"])
+        XCTAssertEqual("[]", decoded.attemptedChanges["empty_list"])
+        XCTAssertEqual("{}", decoded.attemptedChanges["empty_obj"])
+        XCTAssertNil(decoded.attemptedChanges["cleared"])
+
+        XCTAssertEqual(
+            [
+                SyncNotice.FieldDiff(
+                    field: "changed_meta",
+                    localValue: "{\"a\":{},\"b\":[1,null,{\"x\":0,\"y\":false}]}",
+                    serverValue: "{\"a\":{},\"b\":[1,null,{\"x\":1,\"y\":false}]}"
+                ),
+                SyncNotice.FieldDiff(field: "empty_list", localValue: "[]", serverValue: "[\"old\"]"),
+                SyncNotice.FieldDiff(field: "empty_obj", localValue: "{}", serverValue: "{\"k\":\"v\"}"),
+                SyncNotice.FieldDiff(field: "tags", localValue: "[\"urgent\",\"vip\"]", serverValue: "[\"vip\",\"urgent\"]"),
+            ],
+            decoded.fieldDiffs
+        )
+    }
+
+    func testSyncNoticePreserves64BitIntegersAndNumericTypes() throws {
+        let json = """
+        {
+          "id": "n-nums",
+          "kind": "conflict",
+          "record_type": "Metric",
+          "record_id": "m-1",
+          "operation": "update",
+          "reason": "Numeric conflict",
+          "attempted_changes": {
+            "exact_53_plus_1": 9007199254740993,
+            "int64_max": 9223372036854775807,
+            "int64_min": -9223372036854775808,
+            "uint64_max": 18446744073709551615,
+            "flag_true": true,
+            "flag_false": false,
+            "zero": 0,
+            "one": 1,
+            "fraction": -0.25,
+            "nested_nums": {"b": [true, false, 1, 0, 9007199254740993], "a": 18446744073709551615}
+          },
+          "server_attributes": {}
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(SyncNotice.self, from: Data(json.utf8))
+        XCTAssertEqual("9007199254740993", decoded.attemptedChanges["exact_53_plus_1"])
+        XCTAssertEqual("9223372036854775807", decoded.attemptedChanges["int64_max"])
+        XCTAssertEqual("-9223372036854775808", decoded.attemptedChanges["int64_min"])
+        XCTAssertEqual("18446744073709551615", decoded.attemptedChanges["uint64_max"])
+        XCTAssertEqual("true", decoded.attemptedChanges["flag_true"])
+        XCTAssertEqual("false", decoded.attemptedChanges["flag_false"])
+        XCTAssertEqual("0", decoded.attemptedChanges["zero"])
+        XCTAssertEqual("1", decoded.attemptedChanges["one"])
+        XCTAssertEqual("-0.25", decoded.attemptedChanges["fraction"])
+        XCTAssertEqual(
+            "{\"a\":18446744073709551615,\"b\":[true,false,1,0,9007199254740993]}",
+            decoded.attemptedChanges["nested_nums"]
+        )
+
+        let signal = NoticeSignal.parse("records_changed\nsync_notice:{\"id\":\"n-utf8\",\"kind\":\"conflict\",\"record_type\":\"Note\",\"record_id\":\"n-9\",\"operation\":\"update\",\"reason\":\"Café\",\"attempted_changes\":{\"meta\":{\"b\":\"✓\",\"a\":[\"héllo\"]}},\"server_attributes\":{\"meta\":{\"a\":[\"héllo\"],\"b\":\"✗\"}}}\n")
+        XCTAssertTrue(signal.recordsChanged)
+        XCTAssertEqual(1, signal.syncNotices.count)
+        XCTAssertEqual(
+            [SyncNotice.FieldDiff(field: "meta", localValue: "{\"a\":[\"héllo\"],\"b\":\"✓\"}", serverValue: "{\"a\":[\"héllo\"],\"b\":\"✗\"}")],
+            signal.syncNotices[0].fieldDiffs
+        )
     }
 }
 

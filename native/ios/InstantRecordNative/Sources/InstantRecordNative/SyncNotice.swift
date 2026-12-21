@@ -117,11 +117,14 @@ public struct SyncNotice: Identifiable, Equatable, Decodable, Sendable {
     }
 }
 
-private enum JSONValue: Decodable {
+private enum JSONValue: Codable {
     case string(String)
-    case int(Int)
+    case int(Int64)
+    case uint(UInt64)
     case double(Double)
     case bool(Bool)
+    case array([JSONValue])
+    case object([String: JSONValue])
     case null
 
     init(from decoder: Decoder) throws {
@@ -130,14 +133,34 @@ private enum JSONValue: Decodable {
             self = .null
         } else if let bool = try? single.decode(Bool.self) {
             self = .bool(bool)
-        } else if let int = try? single.decode(Int.self) {
+        } else if let int = try? single.decode(Int64.self) {
             self = .int(int)
+        } else if let uint = try? single.decode(UInt64.self) {
+            self = .uint(uint)
         } else if let double = try? single.decode(Double.self) {
             self = .double(double)
         } else if let string = try? single.decode(String.self) {
             self = .string(string)
+        } else if let array = try? single.decode([JSONValue].self) {
+            self = .array(array)
+        } else if let object = try? single.decode([String: JSONValue].self) {
+            self = .object(object)
         } else {
             self = .null
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var single = encoder.singleValueContainer()
+        switch self {
+        case .string(let value): try single.encode(value)
+        case .int(let value): try single.encode(value)
+        case .uint(let value): try single.encode(value)
+        case .double(let value): try single.encode(value)
+        case .bool(let value): try single.encode(value)
+        case .array(let value): try single.encode(value)
+        case .object(let value): try single.encode(value)
+        case .null: try single.encodeNil()
         }
     }
 
@@ -145,10 +168,19 @@ private enum JSONValue: Decodable {
         switch self {
         case .string(let value): value
         case .int(let value): String(value)
+        case .uint(let value): String(value)
         case .double(let value): String(value)
         case .bool(let value): value ? "true" : "false"
+        case .array, .object: encodedJSONString()
         case .null: nil
         }
+    }
+
+    private func encodedJSONString() -> String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 }
 
