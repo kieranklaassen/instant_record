@@ -26,6 +26,18 @@ module InstantRecord
         "date" => "Date"
       }.freeze
 
+      CONFORMANCE_PROTOCOLS = %w[Codable Equatable Sendable].freeze
+      private_constant :CONFORMANCE_PROTOCOLS
+
+      CODING_KEYS_TYPES = %w[String CodingKey].freeze
+      private_constant :CODING_KEYS_TYPES
+
+      RESERVED_COMPONENT_NAMES = {
+        "Native" => "InstantRecordNative.NativeProps",
+        "NativeProps" => "InstantRecordNative.NativePropsState"
+      }.freeze
+      private_constant :RESERVED_COMPONENT_NAMES
+
       StateField = Data.define(:ident, :target, :type, :keyword)
       private_constant :StateField
 
@@ -49,6 +61,7 @@ module InstantRecord
       end
 
       def render_contract(contract)
+        validate_component_name!(contract.component)
         lines = []
         props_name = "#{contract.component}Props"
         action_name = contract.actions.empty? ? nil : "#{contract.component}Action"
@@ -74,9 +87,9 @@ module InstantRecord
       end
 
       def render_props_struct(name:, fields:, indent:, top_level:, component_name: nil, action_type: nil)
-        validate_struct_fields!(name, fields, top_level: top_level)
+        validate_struct_fields!(name, fields, top_level: top_level, action_type: action_type)
 
-        protocols = top_level ? "NativeProps, Codable, Equatable, Sendable" : "Codable, Equatable, Sendable"
+        protocols = (top_level ? ["NativeProps", *CONFORMANCE_PROTOCOLS] : CONFORMANCE_PROTOCOLS).join(", ")
         inner = "#{indent}    "
         sections = []
 
@@ -99,9 +112,17 @@ module InstantRecord
         ["#{indent}public struct #{swift_ident(name)}: #{protocols} {", *join_sections(sections), "#{indent}}"]
       end
 
-      def validate_struct_fields!(struct_name, fields, top_level:)
+      def validate_component_name!(component)
+        return unless (collision = RESERVED_COMPONENT_NAMES[component])
+
+        raise ArgumentError,
+          "Component name #{component.inspect} collides with #{collision}; rename the component"
+      end
+
+      def validate_struct_fields!(struct_name, fields, top_level:, action_type: nil)
         seen_props = {}
         seen_nested_types = {}
+        shadow_cache = {}
 
         fields.each do |field|
           camel = camel_case(field.name)
@@ -115,16 +136,9 @@ module InstantRecord
           next unless field.one? || field.many?
 
           type_name = nested_type_name(field)
-          if type_name == "CodingKeys"
-            raise ArgumentError,
-              "Nested type name \"CodingKeys\" for field #{field.name.inspect} in #{struct_name} " \
-              "collides with Codable CodingKeys; specify an explicit as: type name"
-          end
-          if top_level && type_name == "Action"
-            raise ArgumentError,
-              "Nested type name \"Action\" for field #{field.name.inspect} in #{struct_name} " \
-              "collides with NativeProps.Action; specify an explicit as: type name"
-          end
+          validate_nested_type_name!(type_name, field, struct_name, top_level: top_level, action_type: action_type)
+          validate_nested_type_shadowing!(type_name, field, struct_name, fields, shadow_cache)
+
           if (previous = seen_nested_types[type_name])
             raise ArgumentError,
               "Duplicate Swift nested type #{type_name.inspect} in #{struct_name} " \
@@ -132,6 +146,60 @@ module InstantRecord
           end
           seen_nested_types[type_name] = field.name
         end
+      end
+
+      def validate_nested_type_name!(type_name, field, struct_name, top_level:, action_type:)
+        if type_name == "CodingKeys"
+          raise ArgumentError,
+            "Nested type name \"CodingKeys\" for field #{field.name.inspect} in #{struct_name} " \
+            "collides with Codable CodingKeys; specify an explicit as: type name"
+        end
+        if CONFORMANCE_PROTOCOLS.include?(type_name)
+          raise ArgumentError,
+            "Nested type name #{type_name.inspect} for field #{field.name.inspect} in #{struct_name} " \
+            "collides with Swift protocol #{type_name}; specify an explicit as: type name"
+        end
+        if top_level && type_name == "Action"
+          raise ArgumentError,
+            "Nested type name \"Action\" for field #{field.name.inspect} in #{struct_name} " \
+            "collides with NativeProps.Action; specify an explicit as: type name"
+        end
+        if top_level && action_type && type_name == action_type
+          raise ArgumentError,
+            "Nested type name #{type_name.inspect} for field #{field.name.inspect} in #{struct_name} " \
+            "collides with #{action_type} in Action typealias; specify an explicit as: type name"
+        end
+      end
+
+      def validate_nested_type_shadowing!(type_name, field, struct_name, fields, cache = {})
+        if SCALAR_TYPES.value?(type_name) &&
+            (cache[:scalar_types] ||= subtree_scalar_types(fields)).key?(type_name)
+          raise ArgumentError,
+            "Nested type name #{type_name.inspect} for field #{field.name.inspect} in #{struct_name} " \
+            "shadows Swift scalar type #{type_name} used in #{struct_name}; specify an explicit as: type name"
+        end
+        if CODING_KEYS_TYPES.include?(type_name) &&
+            cache.fetch(:coding_keys) { cache[:coding_keys] = subtree_needs_coding_keys?(fields) }
+          raise ArgumentError,
+            "Nested type name #{type_name.inspect} for field #{field.name.inspect} in #{struct_name} " \
+            "shadows Swift.#{type_name} in CodingKeys; specify an explicit as: type name"
+        end
+      end
+
+      def subtree_scalar_types(fields, types = {})
+        fields.each do |field|
+          if field.scalar? || field.many_scalar?
+            types[SCALAR_TYPES.fetch(field.type)] = true
+          elsif field.one? || field.many?
+            subtree_scalar_types(field.fields, types)
+          end
+        end
+        types
+      end
+
+      def subtree_needs_coding_keys?(fields)
+        needs_coding_keys?(fields) ||
+          fields.any? { |field| (field.one? || field.many?) && subtree_needs_coding_keys?(field.fields) }
       end
 
       def render_props_header(inner, component_name, action_type)
