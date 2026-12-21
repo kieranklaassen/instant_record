@@ -425,6 +425,52 @@ final class TypedContractsTests: XCTestCase {
         XCTAssertEqual(detachedError.errorDescription, "Prop ratio expected float, got nan")
     }
 
+    func testPropsJsonObjectAndDecodePreserveLastWinsAcrossMixedDuplicateLists() throws {
+        struct Entry: Decodable, Equatable {
+            let id: String
+        }
+        struct MixedListsProps: Decodable, Equatable {
+            let cleared: [String]
+            let entries: [Entry]
+            let tags: [String]
+        }
+
+        let mixedNode = try Node(json: Self.node("swift", text: "MixedLists", [
+            Self.node("props", props: ["name": "cleared"], [
+                Self.node("prop", text: "stale", props: ["type": "string"]),
+            ]),
+            Self.node("props", props: ["name": "cleared"], []),
+            Self.node("props", props: ["name": "entries"], [
+                Self.node("prop", text: "stale", props: ["type": "string"]),
+            ]),
+            Self.node("props", props: ["name": "entries"], [
+                Self.node("record", [
+                    Self.node("prop", text: "e1", props: ["name": "id", "type": "string"]),
+                ]),
+            ]),
+            Self.node("props", props: ["name": "tags"], [
+                Self.node("record", [
+                    Self.node("prop", text: "bad", props: ["name": "count", "type": "int"]),
+                ]),
+            ]),
+            Self.node("props", props: ["name": "tags"], [
+                Self.node("prop", text: "alpha", props: ["type": "string"]),
+                Self.node("prop", text: "beta", props: ["type": "string"]),
+            ]),
+        ]))
+
+        let props = Props(mixedNode)
+        let json = try props.jsonObject()
+        XCTAssertEqual((json["cleared"] as? [Any])?.count, 0)
+        XCTAssertEqual(json["tags"] as? [String], ["alpha", "beta"])
+
+        let decoded = try props.decode(MixedListsProps.self)
+        XCTAssertEqual(
+            decoded,
+            MixedListsProps(cleared: [], entries: [Entry(id: "e1")], tags: ["alpha", "beta"])
+        )
+    }
+
     #if os(macOS)
     private final class InitCounter: @unchecked Sendable {
         private let lock = NSLock()

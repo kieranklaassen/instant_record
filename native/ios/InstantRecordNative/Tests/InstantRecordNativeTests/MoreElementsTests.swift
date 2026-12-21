@@ -1247,16 +1247,32 @@ final class MoreElementsTests: XCTestCase {
 
     @MainActor
     func testRatingSkeletonAndGradientHelpers() {
+        XCTAssertEqual(MoreElementView.amount(""), 0)
+        XCTAssertEqual(MoreElementView.amount("   \t\n "), 0)
+        XCTAssertEqual(MoreElementView.amount("120"), 120)
+        XCTAssertEqual(MoreElementView.amount(" 120 "), 120)
+        XCTAssertEqual(MoreElementView.amount("\t42.5\n"), 42.5)
+        XCTAssertEqual(MoreElementView.amount(" -12 "), -12)
+        XCTAssertEqual(MoreElementView.amount(" nan "), 0)
+        XCTAssertEqual(MoreElementView.amount(" inf "), 0)
+        XCTAssertEqual(MoreElementView.amount(" -inf "), 0)
+        XCTAssertEqual(MoreElementView.amount(" 1e999 "), 0)
+        XCTAssertEqual(MoreElementView.amount("abc"), 0)
+
         XCTAssertEqual(MoreElementView.clampedRating(""), 0)
         XCTAssertEqual(MoreElementView.clampedRating("abc"), 0)
         XCTAssertEqual(MoreElementView.clampedRating("-3"), 0)
         XCTAssertEqual(MoreElementView.clampedRating("3"), 3)
+        XCTAssertEqual(MoreElementView.clampedRating(" 4 "), 4)
+        XCTAssertEqual(MoreElementView.clampedRating("\t2\n"), 2)
         XCTAssertEqual(MoreElementView.clampedRating("99"), 5)
 
         XCTAssertEqual(MoreElementView.adjustedRating("", increment: true), 1)
         XCTAssertEqual(MoreElementView.adjustedRating("", increment: false), 1)
         XCTAssertEqual(MoreElementView.adjustedRating("3", increment: true), 4)
         XCTAssertEqual(MoreElementView.adjustedRating("3", increment: false), 2)
+        XCTAssertEqual(MoreElementView.adjustedRating(" 4 ", increment: true), 5)
+        XCTAssertEqual(MoreElementView.adjustedRating(" 4 ", increment: false), 3)
         XCTAssertEqual(MoreElementView.adjustedRating("5", increment: true), 5)
         XCTAssertEqual(MoreElementView.adjustedRating("99", increment: false), 4)
 
@@ -1266,6 +1282,9 @@ final class MoreElementsTests: XCTestCase {
         XCTAssertEqual(MoreElementView.skeletonLines("nan"), 1)
         XCTAssertEqual(MoreElementView.skeletonLines("inf"), 1)
         XCTAssertEqual(MoreElementView.skeletonLines("4"), 4)
+        XCTAssertEqual(MoreElementView.skeletonLines(" 5 "), 5)
+        XCTAssertEqual(MoreElementView.skeletonLines("\t7\n"), 7)
+        XCTAssertEqual(MoreElementView.skeletonLines(" 50 "), 20)
         XCTAssertEqual(MoreElementView.skeletonLines("50"), 20)
 
         XCTAssertEqual(MoreElementView.gradientColors("", theme: .system).count, 1)
@@ -1283,6 +1302,7 @@ final class MoreElementsTests: XCTestCase {
         let nodes: [Node] = [
             node("secure", text: "Password", props: ["name": "pw"]),
             node("editor", text: "Notes", props: ["name": "notes", "height": "nan"]),
+            node("editor", text: "Padded", props: ["name": "padded", "height": " 120 "]),
             node("editor", text: "Tall", props: ["name": "tall", "height": "-20"]),
             node("search", text: "Search", props: ["name": "q", "value": "mail"]),
             node("context", children: [

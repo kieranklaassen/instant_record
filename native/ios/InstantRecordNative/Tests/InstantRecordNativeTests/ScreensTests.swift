@@ -118,6 +118,17 @@ final class ScreensTests: XCTestCase {
         XCTAssertNil(props.date("missing"))
     }
 
+    func testPropsDoubleRejectsNonFiniteFloatValues() {
+        for raw in ["nan", "NaN", "inf", "+inf", "-inf", "1e999", "-1e999"] {
+            let root = node("swift", text: "FloatView", children: [
+                prop("metric", type: "float", text: raw),
+            ])
+            let props = Props(root)
+            XCTAssertEqual(props.double("metric"), 0, "Expected 0 for non-finite float '\(raw)'")
+            XCTAssertTrue(props.double("metric").isFinite, "Expected finite value for '\(raw)'")
+        }
+    }
+
     func testPropsDuplicateKeysUseLastValue() {
         let root = node("swift", text: "DupView", children: [
             prop("title", type: "string", text: "Old"),
@@ -139,6 +150,34 @@ final class ScreensTests: XCTestCase {
         XCTAssertEqual(props.nested("owner")?["name"], "Second")
         XCTAssertEqual(props.list("items").map { $0["id"] }, ["2"])
         XCTAssertEqual(props.scalarLists["labels"], [Props.Value(type: "string", text: "new")])
+    }
+
+    func testPropsMixedDuplicateListsClearOpposingEntriesSoLastWins() {
+        let root = node("swift", text: "MixedDupLists", children: [
+            node("props", props: ["name": "cleared"], children: [prop("", type: "string", text: "stale")]),
+            node("props", props: ["name": "cleared"], children: []),
+            node("props", props: ["name": "scalar_to_record"], children: [prop("", type: "string", text: "stale")]),
+            node("props", props: ["name": "scalar_to_record"], children: [
+                node("record", children: [prop("id", type: "string", text: "r1")]),
+            ]),
+            node("props", props: ["name": "record_to_scalar"], children: [
+                node("record", children: [prop("id", type: "string", text: "stale")]),
+            ]),
+            node("props", props: ["name": "record_to_scalar"], children: [prop("", type: "string", text: "fresh")]),
+        ])
+
+        let props = Props(root)
+
+        XCTAssertEqual(props.list("cleared"), [])
+        XCTAssertEqual(props.lists["cleared"], [])
+        XCTAssertNil(props.scalarLists["cleared"])
+
+        XCTAssertEqual(props.list("scalar_to_record").map { $0["id"] }, ["r1"])
+        XCTAssertNil(props.scalarLists["scalar_to_record"])
+
+        XCTAssertEqual(props.list("record_to_scalar"), [])
+        XCTAssertNil(props.lists["record_to_scalar"])
+        XCTAssertEqual(props.scalarLists["record_to_scalar"], [Props.Value(type: "string", text: "fresh")])
     }
 
     func testPropsInitFromParamsTreatsAllEntriesAsStrings() {

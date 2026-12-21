@@ -47,24 +47,45 @@ public struct Props: Equatable {
     let scalarLists: [String: [Value]]
 
     public init(_ node: Node) {
-        values = Dictionary(node.children(of: "prop").map { ($0.prop("name"), Value(type: $0.prop("type"), text: $0.text)) }) { $1 }
-        nestedObjects = Dictionary(
-            node.children(of: "record")
-                .filter { !$0.prop("name").isEmpty }
-                .map { ($0.prop("name"), Props($0)) }
-        ) { $1 }
-
+        var values: [String: Value] = [:]
+        var nestedObjects: [String: Props] = [:]
         var recordLists: [String: [Props]] = [:]
         var valueLists: [String: [Value]] = [:]
-        for listNode in node.children(of: "props") {
-            let name = listNode.prop("name")
-            let propItems = listNode.children(of: "prop")
-            if !propItems.isEmpty && listNode.children(of: "record").isEmpty {
-                valueLists[name] = propItems.map { Value(type: $0.prop("type"), text: $0.text) }
-            } else {
-                recordLists[name] = listNode.children(of: "record").map(Props.init)
+        for child in node.children {
+            switch child.kind {
+            case "prop":
+                values[child.prop("name")] = Value(type: child.prop("type"), text: child.text)
+            case "record":
+                let name = child.prop("name")
+                if !name.isEmpty { nestedObjects[name] = Props(child) }
+            case "props":
+                let name = child.prop("name")
+                var records: [Props] = []
+                var scalars: [Value] = []
+                for item in child.children {
+                    switch item.kind {
+                    case "record":
+                        records.append(Props(item))
+                        if !scalars.isEmpty { scalars.removeAll(keepingCapacity: false) }
+                    case "prop" where records.isEmpty:
+                        scalars.append(Value(type: item.prop("type"), text: item.text))
+                    default:
+                        break
+                    }
+                }
+                if !scalars.isEmpty && records.isEmpty {
+                    valueLists[name] = scalars
+                    recordLists.removeValue(forKey: name)
+                } else {
+                    recordLists[name] = records
+                    valueLists.removeValue(forKey: name)
+                }
+            default:
+                break
             }
         }
+        self.values = values
+        self.nestedObjects = nestedObjects
         lists = recordLists
         scalarLists = valueLists
     }
@@ -80,7 +101,7 @@ public struct Props: Equatable {
     public subscript(name: String) -> String { values[name]?.text ?? "" }
     public func bool(_ name: String) -> Bool { value(name, "bool") == "true" }
     public func int(_ name: String) -> Int { Int(value(name, "int") ?? "") ?? 0 }
-    public func double(_ name: String) -> Double { Double(value(name, "float") ?? "") ?? 0 }
+    public func double(_ name: String) -> Double { value(name, "float").flatMap(Motion.number) ?? 0 }
     public func date(_ name: String) -> Date? { value(name, "date").flatMap(Moment.date) }
     public func nested(_ name: String) -> Props? { nestedObjects[name] }
     public func list(_ name: String) -> [Props] { lists[name] ?? [] }

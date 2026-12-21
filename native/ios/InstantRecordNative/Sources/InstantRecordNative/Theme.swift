@@ -150,6 +150,21 @@ public struct Theme: Equatable, Sendable {
     }
 
     #if canImport(UIKit)
+    typealias BarSystemDesign = UIFontDescriptor.SystemDesign
+    #else
+    typealias BarSystemDesign = NSFontDescriptor.SystemDesign
+    #endif
+
+    static func barSystemDesign(for design: Font.Design) -> BarSystemDesign {
+        switch design {
+        case .rounded: .rounded
+        case .serif: .serif
+        case .monospaced: .monospaced
+        default: .default
+        }
+    }
+
+    #if canImport(UIKit)
     /// A face of the app's own for a title in the bar. It grows with the reader's
     /// letters from the size it has at the usual one, and no further than a bar
     /// has room for.
@@ -169,7 +184,7 @@ public struct Theme: Equatable, Sendable {
         let title = Self.named(titleFont)
         let interface = Self.named(uiFont)
         guard ui != .default || title != nil || interface != nil else { return }
-        let design: UIFontDescriptor.SystemDesign = ui == .rounded ? .rounded : ui == .serif ? .serif : .default
+        let design = Self.barSystemDesign(for: ui)
         func face(_ style: UIFont.TextStyle, named: String?) -> UIFont {
             if let named, let font = Self.barFace(named, style) { return font }
             let plain = UIFontDescriptor.preferredFontDescriptor(withTextStyle: style).withSymbolicTraits(.traitBold)
