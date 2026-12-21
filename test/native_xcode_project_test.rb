@@ -100,6 +100,84 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
     end
   end
 
+  test "development_region falls back to en on binary plists, invalid UTF-8, and unreadable Info.plist" do
+    Dir.mktmpdir do |folder|
+      FileUtils.mkdir_p(File.join(folder, "Shop"))
+      File.write(File.join(folder, "Shop/ShopApp.swift"), "")
+      project = InstantRecord::Native::XcodeProject.new(folder: folder, name: "Shop", bundle_id: "com.example.Shop", package: "../pkg")
+      info = File.join(folder, "Shop/Info.plist")
+
+      File.binwrite(info, "bplist00\xD1\x01\x02\xFF\xFE\x00".b)
+      assert_equal "en", project.development_region
+
+      File.binwrite(info, "\xFF\xFE\x80\x81".b)
+      assert_equal "en", project.development_region
+
+      File.binwrite(info, "<dict><!-- \xFF\xFE --><key>CFBundleDevelopmentRegion</key><string>fr</string></dict>".b)
+      assert_equal "fr", project.development_region
+
+      if Process.euid != 0
+        File.chmod(0o000, info)
+        begin
+          assert_equal "en", project.development_region
+        ensure
+          File.chmod(0o644, info)
+        end
+      end
+
+      File.delete(info)
+      FileUtils.mkdir_p(info)
+      assert_equal "en", project.development_region
+    end
+  end
+
+  test "files and folders skip entries that vanish mid-scan and propagate unreadable directory errors" do
+    Dir.mktmpdir do |folder|
+      app_dir = File.join(folder, "Shop")
+      FileUtils.mkdir_p(File.join(app_dir, "nl.lproj"))
+      File.write(File.join(app_dir, "App.swift"), "")
+      File.write(File.join(app_dir, "Display.ttf"), "")
+      File.symlink(File.join(app_dir, "missing.swift"), File.join(app_dir, "Broken.swift"))
+      File.symlink(File.join(app_dir, "missing.lproj"), File.join(app_dir, "broken.lproj"))
+      File.symlink(File.join(app_dir, "LoopB.swift"), File.join(app_dir, "LoopA.swift"))
+      File.symlink(File.join(app_dir, "LoopA.swift"), File.join(app_dir, "LoopB.swift"))
+
+      project = InstantRecord::Native::XcodeProject.new(folder: folder, name: "Shop", bundle_id: "com.example.Shop", package: "../pkg")
+
+      assert_equal ["App.swift"], project.sources
+      assert_equal ["Display.ttf"], project.fonts
+      assert_equal ["nl.lproj"], project.languages
+
+      with_dir_children(->(path, original) {
+        list = original.call(path)
+        File.realpath(path.to_s) == File.realpath(app_dir) ? list + ["Vanished.swift", "vanished.lproj"] : list
+      }) do
+        assert_equal ["App.swift"], project.sources
+        assert_equal ["nl.lproj"], project.languages
+      end
+
+      if Process.euid != 0
+        [0o000, 0o444].each do |mode|
+          File.chmod(mode, app_dir)
+          begin
+            assert_raises(Errno::EACCES) { project.sources }
+            assert_raises(Errno::EACCES) { project.fonts }
+            assert_raises(Errno::EACCES) { project.languages }
+            assert_raises(Errno::EACCES) { project.write }
+          ensure
+            File.chmod(0o755, app_dir)
+          end
+        end
+      end
+
+      with_dir_children(->(_path, _original) { raise Errno::EACCES, "denied" }) do
+        assert_raises(Errno::EACCES) { project.sources }
+        assert_raises(Errno::EACCES) { project.fonts }
+        assert_raises(Errno::EACCES) { project.languages }
+      end
+    end
+  end
+
   test "an app with no libraries links none, and headers and libraries come together" do
     Dir.mktmpdir do |folder|
       FileUtils.mkdir_p(File.join(folder, "Shop"))
@@ -400,5 +478,21 @@ class NativeXcodeProjectTest < ActiveSupport::TestCase
   def assert_unique_object_ids(pbxproj)
     ids = pbxproj.scan(/^\t\t(1D\h{22}) /).flatten
     assert_equal ids.size, ids.uniq.size, "two objects share an id"
+  end
+
+  def with_dir_children(replacement)
+    original = Dir.method(:children)
+    Dir.singleton_class.class_eval do
+      alias_method :__orig_children_for_test__, :children
+      remove_method :children
+      define_method(:children) { |path| replacement.call(path, original) }
+    end
+    yield
+  ensure
+    Dir.singleton_class.class_eval do
+      remove_method :children
+      alias_method :children, :__orig_children_for_test__
+      remove_method :__orig_children_for_test__
+    end
   end
 end

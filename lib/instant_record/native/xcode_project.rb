@@ -88,8 +88,12 @@ module InstantRecord
       # from there.
       def development_region
         info = @folder.join(@name, "Info.plist")
-        named = info.read(encoding: "UTF-8")[%r{<key>CFBundleDevelopmentRegion</key>\s*<string>([\w-]+)</string>}, 1] if info.file?
-        named || "en"
+        return "en" unless info.file?
+
+        content = File.binread(info).force_encoding(Encoding::UTF_8).scrub
+        content[%r{<key>CFBundleDevelopmentRegion</key>\s*<string>([\w-]+)</string>}, 1] || "en"
+      rescue SystemCallError, EncodingError
+        "en"
       end
 
       def ui_tests = swift_files("#{@name}UITests")
@@ -184,16 +188,20 @@ module InstantRecord
 
       def swift_files(subfolder) = files(subfolder, ".swift")
 
-      def files(subfolder, *endings)
-        dir = @folder.join(subfolder)
-        Dir.children(dir).select { |file| file.end_with?(*endings) && dir.join(file).file? }.sort
-      rescue Errno::ENOENT, Errno::ENOTDIR
-        []
-      end
+      def files(subfolder, *endings) = entries(subfolder, endings, :file?)
+      def folders(subfolder, *endings) = entries(subfolder, endings, :directory?)
 
-      def folders(subfolder, *endings)
+      def entries(subfolder, endings, predicate)
         dir = @folder.join(subfolder)
-        Dir.children(dir).select { |folder| folder.end_with?(*endings) && dir.join(folder).directory? }.sort
+        Dir.children(dir).select do |entry|
+          next false unless entry.end_with?(*endings)
+
+          begin
+            dir.join(entry).stat.public_send(predicate)
+          rescue Errno::ENOENT, Errno::ENOTDIR, Errno::ELOOP
+            false
+          end
+        end.sort
       rescue Errno::ENOENT, Errno::ENOTDIR
         []
       end
