@@ -565,4 +565,225 @@ final class LocalStateTests: XCTestCase {
         let boxes = try boxesMap(for: knownState)
         XCTAssertNil(boxes["ghost"], "off-main local() must not allocate a Box for a missing key")
     }
+
+    func testOffMainHeldReadDoesNotAllocateAndReturnsLiveOrUsualValues() throws {
+        func statesMap() throws -> [Route: LocalState] {
+            try XCTUnwrap(Mirror(reflecting: host.locals).children.first { $0.label == "states" }?.value as? [Route: LocalState])
+        }
+        func boxesMap(for state: LocalState) throws -> [String: LocalState.Box] {
+            try XCTUnwrap(Mirror(reflecting: state).children.first { $0.label == "boxes" }?.value as? [String: LocalState.Box])
+        }
+
+        let unknownRoute = Route("held-unknown")
+        let knownRoute = Route("held-known")
+        let forgottenRoute = Route("held-forgotten")
+        host.locals.declare(node("screen", ["local": "open false\ntab 1\nactioned yes"]), on: knownRoute)
+        host.write("3", to: "tab", on: knownRoute)
+        host.locals.declare(node("screen", ["local": "open true"]), on: forgottenRoute)
+        host.locals.forget(forgottenRoute)
+
+        let openControl = node("toggle", ["name": "open", "value": "fallback"])
+        let tabControl = node("toggle", ["name": "tab", "value": "fallback"])
+        let ghostControl = node("toggle", ["name": "ghost", "value": "fallback"])
+        let actionControl = node("toggle", action: "save", ["name": "actioned", "value": "fallback"])
+
+        let bgHost = host
+        let done = DispatchSemaphore(value: 0)
+        let observed = OSAllocatedUnfairLock<[String]>(initialState: [])
+        DispatchQueue.global(qos: .userInitiated).async {
+            let results = [
+                bgHost.held(openControl, on: unknownRoute, usual: "fallback"),
+                bgHost.held(openControl, on: forgottenRoute, usual: "fallback"),
+                bgHost.held(ghostControl, on: knownRoute, usual: "fallback"),
+                bgHost.held(openControl, on: knownRoute, usual: "fallback"),
+                bgHost.held(tabControl, on: knownRoute, usual: "fallback"),
+                bgHost.held(actionControl, on: knownRoute, usual: "fallback"),
+            ]
+            observed.withLock { $0 = results }
+            done.signal()
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+
+        XCTAssertEqual(
+            observed.withLock { $0 },
+            ["fallback", "fallback", "fallback", "false", "3", "fallback"]
+        )
+
+        let states = try statesMap()
+        XCTAssertNil(states[unknownRoute], "off-main held() must not allocate LocalState for an unknown route")
+        XCTAssertNil(states[forgottenRoute], "off-main held() must not resurrect LocalState for a forgotten route")
+        let knownState = try XCTUnwrap(states[knownRoute])
+        let boxes = try boxesMap(for: knownState)
+        XCTAssertNil(boxes["ghost"], "off-main held() must not allocate a Box for an undeclared key")
+        XCTAssertNotNil(boxes["tab"])
+
+        host.typed[knownRoute] = ["open": "typed-true"]
+        let typedDone = DispatchSemaphore(value: 0)
+        let typedRead = OSAllocatedUnfairLock<String>(initialState: "")
+        DispatchQueue.global(qos: .userInitiated).async {
+            typedRead.withLock { $0 = bgHost.held(openControl, on: knownRoute, usual: "fallback") }
+            typedDone.signal()
+        }
+        XCTAssertEqual(typedDone.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(typedRead.withLock { $0 }, "typed-true")
+        host.typed[knownRoute] = nil
+
+        let tracked = expectation(description: "main-thread held() tracks Box mutations")
+        withObservationTracking {
+            XCTAssertEqual(host.held(openControl, on: knownRoute, usual: "fallback"), "false")
+        } onChange: {
+            tracked.fulfill()
+        }
+        host.write("true", to: "open", on: knownRoute)
+        wait(for: [tracked], timeout: 2)
+        XCTAssertEqual(host.held(openControl, on: knownRoute, usual: "fallback"), "true")
+
+        let racingRoute = Route("held-racing")
+        let racingScreen = node("screen", ["local": "open declared"])
+        let stopFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let readCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let unexpected = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let started = DispatchGroup()
+        let readers = DispatchGroup()
+        for _ in 0..<2 {
+            started.enter()
+            readers.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                var signaled = false
+                while !stopFlag.withLock({ $0 }) {
+                    let value = bgHost.held(openControl, on: racingRoute, usual: "fallback")
+                    readCount.withLock { $0 += 1 }
+                    if !signaled {
+                        signaled = true
+                        started.leave()
+                    }
+                    if value != "declared" && value != "fallback" {
+                        unexpected.withLock { $0.append(value) }
+                    }
+                }
+                if !signaled { started.leave() }
+                readers.leave()
+            }
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+        for _ in 0..<400 {
+            host.locals.declare(racingScreen, on: racingRoute)
+            host.locals.forget(racingRoute)
+        }
+        stopFlag.withLock { $0 = true }
+        XCTAssertEqual(readers.wait(timeout: .now() + 5), .success)
+        XCTAssertGreaterThan(readCount.withLock { $0 }, 0)
+        XCTAssertEqual(unexpected.withLock { $0 }, [], "off-main held() racing with forget() must only return declared value or usual")
+        XCTAssertNil(try statesMap()[racingRoute], "off-main held() racing with forget() must not resurrect LocalState")
+
+        // Re-declaring a key whose Box already exists from a prior undeclare must not expose the stale value.
+        let redeclareRoute = Route("held-redeclare")
+        let oldScreen = node("screen", ["local": "open stale"])
+        let emptyScreen = node("screen", ["local": ""])
+        let freshScreen = node("screen", ["local": "open fresh"])
+        host.locals.declare(oldScreen, on: redeclareRoute)
+        host.locals.declare(emptyScreen, on: redeclareRoute)
+
+        let redeclareStop = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let redeclareReads = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let redeclareUnexpected = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let redeclareStarted = DispatchGroup()
+        let redeclareReaders = DispatchGroup()
+        for _ in 0..<2 {
+            redeclareStarted.enter()
+            redeclareReaders.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                var signaled = false
+                while !redeclareStop.withLock({ $0 }) {
+                    let value = bgHost.held(openControl, on: redeclareRoute, usual: "fallback")
+                    redeclareReads.withLock { $0 += 1 }
+                    if !signaled {
+                        signaled = true
+                        redeclareStarted.leave()
+                    }
+                    if value != "fresh" && value != "fallback" {
+                        redeclareUnexpected.withLock { $0.append(value) }
+                    }
+                }
+                if !signaled { redeclareStarted.leave() }
+                redeclareReaders.leave()
+            }
+        }
+        XCTAssertEqual(redeclareStarted.wait(timeout: .now() + 5), .success)
+        for _ in 0..<400 {
+            host.locals.declare(freshScreen, on: redeclareRoute)
+            host.locals.declare(emptyScreen, on: redeclareRoute)
+        }
+        redeclareStop.withLock { $0 = true }
+        XCTAssertEqual(redeclareReaders.wait(timeout: .now() + 5), .success)
+        XCTAssertGreaterThan(redeclareReads.withLock { $0 }, 0)
+        XCTAssertEqual(redeclareUnexpected.withLock { $0 }, [], "re-declaring an existing Box must not expose a stale undeclared value to off-main held()")
+    }
+
+    func testLocalStateValuesSnapshotDoesNotAllocateBoxesAndPreservesLifecycle() throws {
+        func statesMap() throws -> [Route: LocalState] {
+            try XCTUnwrap(Mirror(reflecting: host.locals).children.first { $0.label == "states" }?.value as? [Route: LocalState])
+        }
+        func boxesMap(for state: LocalState) throws -> [String: LocalState.Box] {
+            try XCTUnwrap(Mirror(reflecting: state).children.first { $0.label == "boxes" }?.value as? [String: LocalState.Box])
+        }
+
+        let unknownRoute = Route("values-unknown")
+        XCTAssertEqual(host.locals.values(unknownRoute), [:])
+        XCTAssertNil(try statesMap()[unknownRoute], "Locals.values() must not allocate LocalState for an unknown route")
+
+        let state = LocalState()
+        state.declare("tab 1\nopen false\nempty ")
+        let boxesBeforeValues = try boxesMap(for: state)
+        XCTAssertEqual(Set(boxesBeforeValues.keys), ["tab", "open", "empty"], "declare() initializes boxes for declared locals")
+        XCTAssertEqual(state.values, ["tab": "1", "open": "false", "empty": ""])
+        let boxesAfterValues = try boxesMap(for: state)
+        XCTAssertEqual(Set(boxesAfterValues.keys), Set(boxesBeforeValues.keys))
+        for (key, beforeBox) in boxesBeforeValues {
+            XCTAssertTrue(boxesAfterValues[key] === beforeBox, "reading LocalState.values must preserve existing Box identity for \(key)")
+        }
+
+        state.write("2", to: "tab")
+        state.write("draft", to: "extra")
+        let boxesBeforeWrittenValues = try boxesMap(for: state)
+        XCTAssertEqual(state.values, ["tab": "2", "open": "false", "empty": "", "extra": "draft"])
+        XCTAssertEqual(Set(try boxesMap(for: state).keys), Set(boxesBeforeWrittenValues.keys))
+
+        state.declare("tab 1\nopen true\nempty ")
+        XCTAssertEqual(state.values, ["tab": "2", "open": "true", "empty": "", "extra": "draft"])
+
+        let openBox = state.box("open")
+        XCTAssertEqual(openBox.value, "true")
+        let observedDeclare = expectation(description: "subsequent declare notifies observed Box")
+        withObservationTracking {
+            _ = openBox.value
+        } onChange: {
+            observedDeclare.fulfill()
+        }
+        state.declare("tab 9\nopen false\nempty ")
+        wait(for: [observedDeclare], timeout: 2)
+        XCTAssertEqual(openBox.value, "false")
+        XCTAssertEqual(state.values, ["tab": "9", "open": "false", "empty": "", "extra": "draft"])
+
+        state.declare("")
+        XCTAssertFalse(state.declares("tab"))
+        XCTAssertNil(state.declaredValue("tab"), "declaredValue() must return nil after undeclaring even when a Box exists")
+        XCTAssertNil(state.declaredValue("extra"), "declaredValue() must return nil for written-only locals")
+        XCTAssertEqual(state.values, ["tab": "9", "extra": "draft"])
+
+        let declaredOnly = LocalState()
+        declaredOnly.declare("open false\nempty ")
+        let declaredBoxesBefore = try boxesMap(for: declaredOnly)
+        XCTAssertEqual(declaredOnly.declaredValue("open"), "false")
+        XCTAssertEqual(declaredOnly.declaredValue("empty"), "")
+        XCTAssertNil(declaredOnly.declaredValue("missing"))
+        XCTAssertEqual(Set(try boxesMap(for: declaredOnly).keys), Set(declaredBoxesBefore.keys), "declaredValue() must not allocate new Box entries")
+
+        declaredOnly.write("true", to: "open")
+        XCTAssertEqual(declaredOnly.declaredValue("open"), "true")
+
+        let directUnknown = Route("declared-value-unknown")
+        XCTAssertNil(host.locals.declaredValue("open", on: directUnknown))
+        XCTAssertNil(try statesMap()[directUnknown], "Locals.declaredValue() must not allocate LocalState for an unknown route")
+    }
 }
