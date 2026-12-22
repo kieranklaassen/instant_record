@@ -4440,6 +4440,589 @@ final class FileStoreTests: XCTestCase {
         }
     }
 
+    #if DEBUG
+    private func waitForLockWaiters(
+        in store: FileStore,
+        type: String,
+        id: String,
+        atLeast expected: Int,
+        timeoutSeconds: TimeInterval = 5
+    ) async throws -> Int {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        var waiters = await store.lockWaiterCount(type: type, id: id)
+        while waiters < expected && Date() < deadline {
+            try await Task.sleep(nanoseconds: 1_000_000)
+            waiters = await store.lockWaiterCount(type: type, id: id)
+        }
+        return waiters
+    }
+
+    func testAttachFileURLStreamsOffActorKeepingStoreResponsiveAndPreservingRecordLock() async throws {
+        let store = try makeStore(chunkSize: 4)
+        let sourceURL = root.appendingPathComponent("off-actor-source.bin")
+        let payload = Data("0123456789abcdef".utf8)
+        try payload.write(to: sourceURL)
+
+        let gate = SyncStreamGate()
+        let pausedOnce = LockedFlag()
+        store.setStreamChunkHook { written in
+            if written == 4, pausedOnce.testAndSet() {
+                gate.enterAndBlock()
+            }
+        }
+        defer {
+            gate.release()
+            store.setStreamChunkHook(nil)
+        }
+
+        let streamingAttach = Task {
+            try await store.attach(type: "Clip", id: "slow", fileURL: sourceURL, contentType: "audio/wav")
+        }
+        await gate.waitUntilEntered()
+
+        let partialPath = store.root.appendingPathComponent("type-Clip/slow/partial").path
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partialPath))
+
+        // While streamFile is blocked on the background queue, the FileStore actor must stay
+        // responsive for reads and writes on unrelated records.
+        let slowStatDuringStream = await store.stat(type: "Clip", id: "slow")
+        XCTAssertNil(slowStatDuringStream)
+        let listDuringStream = await store.list()
+        XCTAssertTrue(listDuringStream.isEmpty)
+
+        let unrelated = try await store.attach(type: "Clip", id: "quick", data: Data("fast".utf8))
+        XCTAssertEqual(unrelated.byteSize, 4)
+
+        // Operations targeting the same record still serialize behind the per-record lock.
+        let removeDone = LockedBox(false)
+        let concurrentRemove = Task {
+            await store.remove(type: "Clip", id: "slow")
+            removeDone.set(true)
+        }
+        let waiters = try await waitForLockWaiters(in: store, type: "Clip", id: "slow", atLeast: 1)
+        XCTAssertEqual(waiters, 1, "remove should queue on the per-record lock while streaming")
+        XCTAssertFalse(removeDone.get(), "remove must wait for the per-record lock while streaming")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partialPath), "record lock must protect partial while streaming")
+
+        // A queued attach(fileURL:) cancelled before acquiring the per-record lock aborts cleanly.
+        let queuedAttach = Task {
+            try await store.attach(type: "Clip", id: "slow", fileURL: sourceURL, contentType: "audio/wav")
+        }
+        let queuedWaiters = try await waitForLockWaiters(in: store, type: "Clip", id: "slow", atLeast: 2)
+        XCTAssertEqual(queuedWaiters, 2)
+        queuedAttach.cancel()
+
+        gate.release()
+        let attached = try await streamingAttach.value
+        XCTAssertEqual(attached.byteSize, Int64(payload.count))
+
+        await concurrentRemove.value
+        XCTAssertTrue(removeDone.get())
+        do {
+            _ = try await queuedAttach.value
+            XCTFail("Expected CancellationError for attach cancelled while awaiting record lock")
+        } catch is CancellationError {
+            // Expected
+        }
+        let slowAfterRemove = try await store.get(type: "Clip", id: "slow")
+        XCTAssertNil(slowAfterRemove)
+        let quickBytes = try await store.get(type: "Clip", id: "quick")
+        XCTAssertEqual(quickBytes, Data("fast".utf8))
+    }
+
+    func testAttachFileURLMidStreamCancellationInterruptsOffActorCopyAndCleansPartial() async throws {
+        let store = try makeStore(chunkSize: 4)
+        let sourceURL = root.appendingPathComponent("cancel-mid-source.bin")
+        let payload = Data("0123456789abcdef".utf8)
+        try payload.write(to: sourceURL)
+
+        let gate = SyncStreamGate()
+        let chunksObserved = LockedCounter()
+        store.setStreamChunkHook { _ in
+            if chunksObserved.increment() == 1 {
+                gate.enterAndBlock()
+            }
+        }
+        defer {
+            gate.release()
+            store.setStreamChunkHook(nil)
+        }
+
+        let attachTask = Task {
+            try await store.attach(type: "Clip", id: "cancel-mid", fileURL: sourceURL, contentType: "audio/wav")
+        }
+        await gate.waitUntilEntered()
+
+        let folderURL = store.root.appendingPathComponent("type-Clip/cancel-mid", isDirectory: true)
+        let partialURL = folderURL.appendingPathComponent("partial")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partialURL.path))
+
+        attachTask.cancel()
+        gate.release()
+
+        do {
+            _ = try await attachTask.value
+            XCTFail("Expected CancellationError for mid-stream cancellation")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        XCTAssertEqual(chunksObserved.value, 1, "cancelled off-actor stream must stop before reading further chunks")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folderURL.path))
+        let cancelledStat = await store.stat(type: "Clip", id: "cancel-mid")
+        XCTAssertNil(cancelledStat)
+
+        // Lock was released cleanly, so attaching the same record again succeeds.
+        store.setStreamChunkHook(nil)
+        let retry = try await store.attach(type: "Clip", id: "cancel-mid", fileURL: sourceURL, contentType: "audio/wav")
+        XCTAssertEqual(retry.byteSize, Int64(payload.count))
+        let retryBytes = try await store.get(type: "Clip", id: "cancel-mid")
+        XCTAssertEqual(retryBytes, payload)
+    }
+
+    func testStreamFileMidStreamCancellationRemovesPartialFile() async throws {
+        let store = try makeStore(chunkSize: 4)
+        let sourceURL = root.appendingPathComponent("direct-cancel-source.bin")
+        try Data("0123456789abcdef".utf8).write(to: sourceURL)
+        let partialURL = root.appendingPathComponent("direct-cancel-partial")
+
+        let cancelled = LockedBox(false)
+        store.setStreamChunkHook { _ in
+            cancelled.set(true)
+        }
+        defer { store.setStreamChunkHook(nil) }
+
+        do {
+            _ = try store.streamFile(from: sourceURL, to: partialURL, isCancelled: { cancelled.get() })
+            XCTFail("Expected CancellationError when streamFile is cancelled mid-stream")
+        } catch is CancellationError {
+            // Expected
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partialURL.path))
+    }
+
+    func testCancelledQueuedAttachFileURLSkipsEvictionAndReturnsCancellationError() async throws {
+        // 1. When the prior lock holder cancels (so readMeta == nil when the queued attach runs),
+        // a cancelled queued attach whose size exceeds the budget must abort before ensureRoom
+        // without evicting cached files.
+        do {
+            let server = FakeFilesServer(records: ["Clip/cached"])
+            let store = try makeStore(server: server, chunkSize: 4, budget: 24, name: "cancel-skip-eviction")
+            // Occupy 16 of 24 bytes: 8B uploaded/evictable ("cached") + 8B unuploaded/non-evictable ("held").
+            try await store.attach(type: "Clip", id: "cached", data: Data("01234567".utf8))
+            _ = await store.sync()
+            try await store.attach(type: "Clip", id: "held", data: Data("abcdefgh".utf8))
+
+            let recorder = EventRecorder()
+            let token = await store.subscribe { recorder.record($0) }
+            defer { Task { await store.unsubscribe(token) } }
+
+            let smallURL = root.appendingPathComponent("budget-small-8b.bin")
+            try Data("12345678".utf8).write(to: smallURL) // 8 + 8 + 8 == 24 fits without eviction
+            let largeURL = root.appendingPathComponent("budget-large-16b.bin")
+            try Data("0123456789abcdef".utf8).write(to: largeURL) // 8 + 8 + 16 == 32 > 24 would evict "cached"
+
+            let gate = SyncStreamGate()
+            let pausedOnce = LockedFlag()
+            store.setStreamChunkHook { written in
+                if written == 4, pausedOnce.testAndSet() {
+                    gate.enterAndBlock()
+                }
+            }
+            defer {
+                gate.release()
+                store.setStreamChunkHook(nil)
+            }
+
+            let firstAttach = Task {
+                try await store.attach(type: "Clip", id: "target", fileURL: smallURL, contentType: "audio/wav")
+            }
+            await gate.waitUntilEntered()
+
+            let queuedAttach = Task {
+                try await store.attach(type: "Clip", id: "target", fileURL: largeURL, contentType: "audio/wav")
+            }
+            let waiters = try await waitForLockWaiters(in: store, type: "Clip", id: "target", atLeast: 1)
+            XCTAssertEqual(waiters, 1)
+
+            // Cancel both before releasing so Clip/target is dropped (readMeta == nil) before queuedAttach resumes.
+            queuedAttach.cancel()
+            firstAttach.cancel()
+            gate.release()
+
+            do {
+                _ = try await firstAttach.value
+                XCTFail("Expected CancellationError for cancelled firstAttach")
+            } catch is CancellationError {
+                // Expected
+            }
+            do {
+                _ = try await queuedAttach.value
+                XCTFail("Expected CancellationError for cancelled queuedAttach")
+            } catch is CancellationError {
+                // Expected
+            }
+
+            let targetStat = await store.stat(type: "Clip", id: "target")
+            XCTAssertNil(targetStat)
+            let cachedAfter = try await store.get(type: "Clip", id: "cached")
+            XCTAssertEqual(cachedAfter, Data("01234567".utf8), "cancelled queued attach must not evict cached files")
+            XCTAssertFalse(
+                recorder.events.contains(where: {
+                    if case .evicted = $0 { return true }
+                    return false
+                }),
+                "cancelled queued attach must not emit .evicted"
+            )
+        }
+
+        // 2. When the prior lock holder commits, a cancelled queued attach throws CancellationError
+        // rather than FileStoreError.alreadyAttached.
+        do {
+            let store = try makeStore(chunkSize: 4, name: "cancel-before-already-attached")
+            let sourceURL = root.appendingPathComponent("cancel-commit-source.bin")
+            let payload = Data("0123456789abcdef".utf8)
+            try payload.write(to: sourceURL)
+
+            let gate = SyncStreamGate()
+            let pausedOnce = LockedFlag()
+            store.setStreamChunkHook { written in
+                if written == 4, pausedOnce.testAndSet() {
+                    gate.enterAndBlock()
+                }
+            }
+            defer {
+                gate.release()
+                store.setStreamChunkHook(nil)
+            }
+
+            let firstAttach = Task {
+                try await store.attach(type: "Clip", id: "target", fileURL: sourceURL, contentType: "audio/wav")
+            }
+            await gate.waitUntilEntered()
+
+            let queuedAttach = Task {
+                try await store.attach(type: "Clip", id: "target", fileURL: sourceURL, contentType: "audio/wav")
+            }
+            let waiters = try await waitForLockWaiters(in: store, type: "Clip", id: "target", atLeast: 1)
+            XCTAssertEqual(waiters, 1)
+
+            queuedAttach.cancel()
+            gate.release()
+
+            let committed = try await firstAttach.value
+            XCTAssertEqual(committed.byteSize, Int64(payload.count))
+            do {
+                _ = try await queuedAttach.value
+                XCTFail("Expected CancellationError rather than alreadyAttached")
+            } catch is CancellationError {
+                // Expected
+            }
+        }
+
+        // 3. Cancellation arriving after writePartial returns aborts before keepPartial commits the record.
+        do {
+            let store = try makeStore(chunkSize: 4, name: "cancel-post-write-partial")
+            let enteredWrite = AsyncGate()
+            let allowReturn = AsyncGate()
+            let postWriteTask = Task {
+                try await store.attachStream(
+                    type: "Clip",
+                    id: "post-write",
+                    size: 4,
+                    filename: "a.bin",
+                    contentType: "application/octet-stream",
+                    pinned: false,
+                    checkCancellation: true
+                ) { partialURL in
+                    try Data("1234".utf8).write(to: partialURL)
+                    await enteredWrite.enterAndWait()
+                    await allowReturn.enterAndWait()
+                    return 4
+                }
+            }
+            await enteredWrite.waitUntilEntered()
+            postWriteTask.cancel()
+            await enteredWrite.release()
+            await allowReturn.release()
+            do {
+                _ = try await postWriteTask.value
+                XCTFail("Expected CancellationError after writePartial before keepPartial")
+            } catch is CancellationError {
+                // Expected
+            }
+            let postWriteStat = await store.stat(type: "Clip", id: "post-write")
+            XCTAssertNil(postWriteStat)
+        }
+    }
+    #endif
+
+    func testPrepareDownloadFilesRejectsNonRegularPartialAndChecksCreateFileFailure() async throws {
+        func plantResumableMeta(in store: FileStore, id: String, received: Int64 = 4, size: Int64 = 16) throws -> URL {
+            let folder = store.root
+                .appendingPathComponent("type-Clip", isDirectory: true)
+                .appendingPathComponent(id, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let json = """
+            {"type":"Clip","id":"\(id)","name":"","contentType":"application/octet-stream","size":\(size),"piece":4,"received":\(received),"complete":false,"uploaded":true,"pinned":false,"addedAt":1,"usedAt":1}
+            """
+            try Data(json.utf8).write(to: folder.appendingPathComponent("meta.json"))
+            return folder
+        }
+
+        let server = FakeFilesServer(records: ["Clip/cached"])
+        let remotePayload = Data("0123456789abcdef".utf8)
+        for id in ["bad-dir", "bad-symlink", "bad-dangling", "bad-fifo", "readonly-dir"] {
+            server.hold(type: "Clip", id: id, data: remotePayload)
+        }
+        let store = try makeStore(server: server, chunkSize: 4, budget: 20)
+        try await store.attach(type: "Clip", id: "cached", data: Data("0123456789".utf8))
+        _ = await store.sync()
+        server.clearRequests()
+
+        // 1. Directory occupying partialURL is rejected with EISDIR before evicting cached files.
+        let dirFolder = try plantResumableMeta(in: store, id: "bad-dir")
+        let dirPartial = dirFolder.appendingPathComponent("partial", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirPartial, withIntermediateDirectories: true)
+        do {
+            _ = try await store.download(type: "Clip", id: "bad-dir")
+            XCTFail("Expected EISDIR when partial is a directory")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .EISDIR)
+        }
+        let cachedAfterDir = try await store.get(type: "Clip", id: "cached")
+        XCTAssertEqual(cachedAfterDir, Data("0123456789".utf8), "non-regular partial must fail before evicting cache")
+        XCTAssertTrue(server.asked("GET").isEmpty)
+
+        // 2. Symlink to an external regular file is rejected with EINVAL without modifying the target.
+        let outsideTarget = root.appendingPathComponent("outside-target.bin")
+        let outsideData = Data("outside-untouched-data".utf8)
+        try outsideData.write(to: outsideTarget)
+        let symFolder = try plantResumableMeta(in: store, id: "bad-symlink")
+        let symPartial = symFolder.appendingPathComponent("partial")
+        try FileManager.default.createSymbolicLink(atPath: symPartial.path, withDestinationPath: outsideTarget.path)
+        do {
+            _ = try await store.download(type: "Clip", id: "bad-symlink")
+            XCTFail("Expected EINVAL when partial is a symlink")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .EINVAL)
+        }
+        XCTAssertEqual(try Data(contentsOf: outsideTarget), outsideData, "symlink target must remain untouched")
+
+        // 2b. createEmptyFile itself uses O_NOFOLLOW and refuses an existing symlink without truncating its target.
+        do {
+            try FileStore.createEmptyFile(at: symPartial)
+            XCTFail("Expected POSIXError(.ELOOP) when createEmptyFile targets a symlink")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .ELOOP)
+        }
+        XCTAssertEqual(try Data(contentsOf: outsideTarget), outsideData, "createEmptyFile must not follow symlinks")
+
+        // 3. Dangling symlink at partialURL is rejected with EINVAL without creating its target.
+        let missingTarget = root.appendingPathComponent("must-not-be-created.bin")
+        let danglingFolder = try plantResumableMeta(in: store, id: "bad-dangling")
+        let danglingPartial = danglingFolder.appendingPathComponent("partial")
+        try FileManager.default.createSymbolicLink(atPath: danglingPartial.path, withDestinationPath: missingTarget.path)
+        do {
+            _ = try await store.download(type: "Clip", id: "bad-dangling")
+            XCTFail("Expected EINVAL when partial is a dangling symlink")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .EINVAL)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missingTarget.path))
+
+        // 4. Named FIFO at partialURL is rejected immediately with EINVAL without blocking.
+        let fifoFolder = try plantResumableMeta(in: store, id: "bad-fifo")
+        let fifoPartial = fifoFolder.appendingPathComponent("partial")
+        XCTAssertEqual(mkfifo(fifoPartial.path, 0o600), 0)
+        do {
+            _ = try await store.download(type: "Clip", id: "bad-fifo")
+            XCTFail("Expected EINVAL when partial is a FIFO")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .EINVAL)
+        }
+
+        // 5. createFile failure (read-only record folder with missing partial) throws a POSIXError
+        // instead of silently returning .ready and sending GET requests.
+        if geteuid() != 0 {
+            let roStore = try makeStore(server: server, chunkSize: 4, name: "ro-partial")
+            let roFolder = try plantResumableMeta(in: roStore, id: "readonly-dir", received: 0, size: 16)
+            try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roFolder.path)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roFolder.path)
+            }
+            server.clearRequests()
+            do {
+                _ = try await roStore.download(type: "Clip", id: "readonly-dir")
+                XCTFail("Expected POSIXError when partial file cannot be created")
+            } catch let error as POSIXError {
+                XCTAssertEqual(error.code, .EACCES)
+            } catch let error as NSError where error.domain == NSPOSIXErrorDomain {
+                XCTAssertEqual(error.code, Int(EACCES))
+            }
+            XCTAssertTrue(server.asked("GET").isEmpty, "failed createFile must abort before requesting chunks")
+        }
+    }
+
+    func testAttachRejectsRecordWhileDownloadIsInFlightIncludingDuringHead() async throws {
+        let remotePayload = Data("0123456789abcdef".utf8)
+        let headGate = AsyncGate()
+        let getGate = AsyncGate()
+        let pausedFirstGet = LockedFlag()
+
+        let client = ScriptedFileHTTPClient { request in
+            let url = request.url!
+            if request.httpMethod == "HEAD" {
+                await headGate.enterAndWait()
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": String(remotePayload.count),
+                    ]
+                )!
+                return (Data(), http)
+            }
+            if pausedFirstGet.testAndSet() {
+                await getGate.enterAndWait()
+            }
+            return rangeResponse(url: url, request: request, payload: remotePayload)
+        }
+
+        let store = try FileStore(
+            directory: root.appendingPathComponent("attach-vs-download"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: client
+        )
+
+        let sourceURL = root.appendingPathComponent("local-attach.bin")
+        try Data("local-file-bytes".utf8).write(to: sourceURL)
+
+        let downloadTask = Task { try await store.download(type: "Clip", id: "race") }
+        await headGate.waitUntilEntered()
+
+        // During HEAD, meta.json does not exist on disk yet, but attach must still reject.
+        let metaURL = store.root.appendingPathComponent("type-Clip/race/meta.json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: metaURL.path))
+
+        do {
+            _ = try await store.attach(type: "Clip", id: "race", data: Data("local-data".utf8))
+            await headGate.release()
+            await getGate.release()
+            _ = try? await downloadTask.value
+            XCTFail("Expected alreadyAttached during in-flight HEAD")
+            return
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .alreadyAttached(type: "Clip", id: "race"))
+        }
+
+        do {
+            _ = try await store.attach(type: "Clip", id: "race", fileURL: sourceURL)
+            await headGate.release()
+            await getGate.release()
+            _ = try? await downloadTask.value
+            XCTFail("Expected alreadyAttached for attach(fileURL:) during in-flight HEAD")
+            return
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .alreadyAttached(type: "Clip", id: "race"))
+        }
+
+        // Unrelated records can still be attached concurrently.
+        let unrelated = try await store.attach(type: "Clip", id: "other", data: Data("other".utf8))
+        XCTAssertEqual(unrelated.byteSize, 5)
+
+        // Advance past HEAD into chunk GET: attach must still reject.
+        await headGate.release()
+        await getGate.waitUntilEntered()
+        do {
+            _ = try await store.attach(type: "Clip", id: "race", data: Data("local-mid-get".utf8))
+            XCTFail("Expected alreadyAttached during chunk GET")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .alreadyAttached(type: "Clip", id: "race"))
+        }
+
+        await getGate.release()
+        let downloadedURL = try await downloadTask.value
+        XCTAssertEqual(try Data(contentsOf: downloadedURL), remotePayload)
+
+        // After a failed or cancelled HEAD finishes, attaching the same record succeeds cleanly.
+        let failingHeadGate = AsyncGate()
+        let failingClient = ScriptedFileHTTPClient { request in
+            await failingHeadGate.enterAndWait()
+            let http = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 404,
+                httpVersion: "HTTP/1.1",
+                headerFields: nil
+            )!
+            return (Data(), http)
+        }
+        let recoveryStore = try FileStore(
+            directory: root.appendingPathComponent("attach-after-head-end"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: failingClient
+        )
+
+        let missingDownload = Task { try await recoveryStore.download(type: "Clip", id: "missing") }
+        await failingHeadGate.waitUntilEntered()
+        do {
+            _ = try await recoveryStore.attach(type: "Clip", id: "missing", data: Data("blocked".utf8))
+            XCTFail("Expected alreadyAttached while missing HEAD is in flight")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .alreadyAttached(type: "Clip", id: "missing"))
+        }
+
+        await failingHeadGate.release()
+        do {
+            _ = try await missingDownload.value
+            XCTFail("Expected fileMissing after 404 HEAD")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .fileMissing(type: "Clip", id: "missing"))
+        }
+
+        let attachedAfterFailure = try await recoveryStore.attach(type: "Clip", id: "missing", data: Data("now-local".utf8))
+        XCTAssertEqual(attachedAfterFailure.byteSize, 9)
+        let storedAfterFailure = try await recoveryStore.get(type: "Clip", id: "missing")
+        XCTAssertEqual(storedAfterFailure, Data("now-local".utf8))
+
+        // Cancelling an in-flight download during HEAD also clears active download state for attach.
+        let cancelHeadGate = CancellableGate()
+        let cancellingClient = ScriptedFileHTTPClient { request in
+            try await cancelHeadGate.enterAndWait()
+            let http = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "4"]
+            )!
+            return (Data(), http)
+        }
+        let cancelStore = try FileStore(
+            directory: root.appendingPathComponent("attach-after-head-cancel"),
+            endpoint: "http://rails.test/instant_record",
+            chunkSize: 4,
+            client: cancellingClient
+        )
+        let cancelledDownload = Task { try await cancelStore.download(type: "Clip", id: "aborted") }
+        await cancelHeadGate.waitUntilEntered()
+        cancelledDownload.cancel()
+        do {
+            _ = try await cancelledDownload.value
+            XCTFail("Expected CancellationError for cancelled HEAD download")
+        } catch is CancellationError {
+            // Expected
+        }
+        let attachedAfterCancel = try await cancelStore.attach(type: "Clip", id: "aborted", data: Data("after-cancel".utf8))
+        XCTAssertEqual(attachedAfterCancel.byteSize, 12)
+        let storedAfterCancel = try await cancelStore.get(type: "Clip", id: "aborted")
+        XCTAssertEqual(storedAfterCancel, Data("after-cancel".utf8))
+    }
+
     private func hasPendingDownloadState(in store: FileStore) async -> Bool {
         let hasActive = await !store.downloads.isEmpty
         let hasInvalidated = await !store.invalidatedDownloadTokens.isEmpty
@@ -4658,6 +5241,55 @@ private final class ConditionBarrier: @unchecked Sendable {
         }
     }
 }
+
+#if DEBUG
+private final class SyncStreamGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var entered = false
+    private var released = false
+    private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndBlock(timeout: TimeInterval = 5) {
+        let waiters: [CheckedContinuation<Void, Never>]
+        condition.lock()
+        entered = true
+        waiters = enterWaiters
+        enterWaiters.removeAll()
+        condition.unlock()
+        for waiter in waiters { waiter.resume() }
+
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        condition.lock()
+        while !released {
+            if !condition.wait(until: deadline) { break }
+        }
+        condition.unlock()
+    }
+
+    func waitUntilEntered() async {
+        await withCheckedContinuation { continuation in
+            var shouldResumeNow = false
+            condition.lock()
+            if entered {
+                shouldResumeNow = true
+            } else {
+                enterWaiters.append(continuation)
+            }
+            condition.unlock()
+            if shouldResumeNow {
+                continuation.resume()
+            }
+        }
+    }
+
+    func release() {
+        condition.lock()
+        released = true
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+#endif
 
 private final class FileSessionInvalidationSpy: NSObject, URLSessionDelegate, @unchecked Sendable {
     private struct TagWaiter {

@@ -83,16 +83,16 @@ extension FileStore {
         }
         let partialURL = partialURL(in: folder)
 
-        let diskSize = fileSize(at: partialURL)
+        let existingPartialSize = try Self.existingRegularFileSizeNoFollow(at: partialURL)
+        let diskSize = existingPartialSize ?? 0
         let committed = max(0, min(meta.received, min(diskSize, meta.size)))
         meta.received = committed
 
         try ensureRoom(for: meta, bytesToWrite: meta.size - meta.received)
 
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-        try writeMeta(meta, in: folder)
-        if !fileManager.fileExists(atPath: partialURL.path) {
-            fileManager.createFile(atPath: partialURL.path, contents: nil)
+        if existingPartialSize == nil {
+            try Self.createEmptyFile(at: partialURL)
         }
         if diskSize > committed {
             let handle = try FileHandle(forUpdating: partialURL)
@@ -103,6 +103,7 @@ extension FileStore {
             let contentURL = try finishDownloadFile(meta: meta, folder: folder, partialURL: partialURL)
             return .finished(contentURL)
         }
+        try writeMeta(meta, in: folder)
         return .ready(meta: meta, folder: folder, partialURL: partialURL)
     }
 
