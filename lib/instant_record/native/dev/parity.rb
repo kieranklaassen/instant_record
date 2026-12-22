@@ -105,12 +105,14 @@ module InstantRecord
         def run
           FileUtils.rm_rf(@folder)
           FileUtils.mkdir_p(@folder, mode: 0o700)
-          source = @database || Dir[File.join(Dev.replicas(@root), "*.sqlite3")].max_by { |path| [path, "#{path}-wal"].filter_map { |file| File.mtime(file) if File.exist?(file) }.max }
+          source = @database || latest_replica
           raise Unready, "No database at #{source}" if @database && !File.file?(@database)
 
           @out.puts source ? "Rows from #{source}" : "No replica yet, so every screen is drawn with no rows. Open the app with bin/rails instant_record:dev first, or give DATABASE=."
           copy(source, "cruby") if source
-          @out.puts "The library is older than #{newer}. Build it again before trusting this." if newer
+          if (stale = newer)
+            @out.puts "The library is older than #{stale}. Build it again before trusting this."
+          end
           boot
           copy(path("cruby"), "library")
           compare
@@ -122,8 +124,28 @@ module InstantRecord
 
         def path(name) = File.join(@folder, "#{name}.sqlite3")
 
+        def latest_replica
+          dir = Dev.replicas(@root)
+          entries =
+            begin
+              Dir.children(dir)
+            rescue SystemCallError
+              return nil
+            end
+          entries.filter_map do |entry|
+            next if entry.start_with?(".") || !entry.end_with?(".sqlite3")
+
+            file = File.join(dir, entry)
+            file_mtime = mtime(file)
+            next unless file_mtime
+
+            stamp = [file_mtime, mtime("#{file}-wal")].compact.max
+            [stamp, file]
+          end.max&.last
+        end
+
         def copy(from, name)
-          db = SQLite3::Database.new(from)
+          db = SQLite3::Database.new(from, readonly: true)
           db.busy_timeout = BUSY_TIMEOUT_MS
           db.execute("VACUUM INTO ?", [path(name)])
         ensure
@@ -132,10 +154,26 @@ module InstantRecord
 
         # A source that was saved after the library was built.
         def newer
-          built = File.mtime(@library)
-          saved = COMPILED.flat_map { |folder| Dir[File.join(@root, folder, "**/*.rb")] }.find { |file| File.mtime(file) > built }
+          built = mtime(@library) or return nil
+          saved = source_files.find do |file|
+            file_mtime = mtime(file)
+            file_mtime && file_mtime > built
+          end
           saved&.delete_prefix("#{@root}/")
-        rescue Errno::ENOENT
+        end
+
+        def source_files
+          COMPILED.flat_map do |folder|
+            dir = File.join(@root, folder)
+            Dir.glob("**/*.rb", base: dir).map { |relative| File.join(dir, relative) }
+          rescue SystemCallError
+            []
+          end
+        end
+
+        def mtime(file)
+          File.mtime(file)
+        rescue SystemCallError
           nil
         end
 

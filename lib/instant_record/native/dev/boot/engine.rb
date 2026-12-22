@@ -76,14 +76,14 @@ module InstantRecord
         end
 
         def saved(paths)
-          at = paths.filter_map { |path| File.mtime(path) if File.exist?(path) }.max || Time.now
+          at = paths.filter_map { |path| mtime(path) }.max || Time.now
           # A screen that never ends is what this save may put right.
           @runner.interrupt
           @runner.run do
             whole = @app.executor.wrap { @runtime.changes(paths) }
             names = paths.map { |path| path.delete_prefix("#{@root}/") }
             number = remember(at, names)
-            say "#{names.first(3).join(", ")}: #{whole ? "reloaded in #{((Time.now - at) * 1000).round} ms" : @runtime.trouble}"
+            say "#{names.first(3).join(", ")}: #{whole ? "reloaded in #{elapsed_ms(at)} ms" : @runtime.trouble}"
             @server.tell("type" => "redraw", "number" => number)
           end
         end
@@ -99,7 +99,17 @@ module InstantRecord
 
         def drawn(number)
           redraw = @lock.synchronize { @redraws[number] } or return
-          say "#{redraw[:names].first}: on the screen #{((Time.now - redraw[:at]) * 1000).round} ms after the save"
+          say "#{redraw[:names].first}: on the screen #{elapsed_ms(redraw[:at])} ms after the save"
+        end
+
+        def mtime(path)
+          File.mtime(path)
+        rescue SystemCallError
+          nil
+        end
+
+        def elapsed_ms(since)
+          [((Time.now - since) * 1000).round, 0].max
         end
       end
     end

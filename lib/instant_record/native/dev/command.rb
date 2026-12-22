@@ -1,6 +1,7 @@
 require "json"
 require "net/http"
 require "rbconfig"
+require "uri"
 require "instant_record/native/dev"
 
 module InstantRecord
@@ -14,13 +15,28 @@ module InstantRecord
 
         # Ask the running engine to simulate no network, or to stop doing so.
         def self.switch(root, offline:)
-          state = Dev.running(root) or return
-          uri = URI("#{state.fetch("url")}/switch")
-          reply = Net::HTTP.start(uri.host, uri.port, open_timeout: 2, read_timeout: 5) do |http|
-            http.post(uri.path, JSON.generate("offline" => offline), "Content-Type" => "application/json", HEADER => "1", KEY_HEADER => state.fetch("key"))
+          state = Dev.running(root)
+          return nil unless state.is_a?(Hash)
+
+          url = state.fetch("url")
+          key = state.fetch("key")
+          return nil unless url.is_a?(String) && !url.empty? && key.is_a?(String) && !key.empty?
+          return nil unless key.valid_encoding? && !key.match?(/[\r\n\0]/)
+
+          uri = URI.parse(url)
+          return nil unless uri.is_a?(URI::HTTP) && uri.scheme == "http" && uri.hostname && !uri.hostname.empty? && uri.port&.between?(1, 65_535)
+
+          path = "#{uri.path.to_s.sub(%r{/+\z}, "")}/switch"
+          reply = Net::HTTP.start(uri.hostname, uri.port, open_timeout: 2, read_timeout: 5) do |http|
+            http.post(path, JSON.generate("offline" => offline), "Content-Type" => "application/json", HEADER => "1", KEY_HEADER => key)
           end
-          JSON.parse(reply.body) if reply.is_a?(Net::HTTPSuccess)
-        rescue SystemCallError, Net::OpenTimeout, Net::ReadTimeout, EOFError
+          return nil unless reply.is_a?(Net::HTTPSuccess) && reply.body.is_a?(String)
+
+          parsed = JSON.parse(reply.body)
+          parsed if parsed.is_a?(Hash)
+        rescue SystemCallError, IOError, SocketError, Timeout::Error,
+               Net::HTTPBadResponse, Net::HTTPHeaderSyntaxError, Net::ProtocolError,
+               JSON::ParserError, URI::InvalidURIError, KeyError
           nil
         end
 
@@ -80,12 +96,17 @@ module InstantRecord
 
         # The first child to end ends the others.
         def watch
+          return 0 if @children.empty?
+
           pid, status = Process.wait2(-1)
           until @children.key?(pid)
             pid, status = Process.wait2(-1)
           end
           @out.puts "[native] #{@children.delete(pid)} stopped."
           status.success? ? 0 : 1
+        rescue Errno::ECHILD
+          @children.clear
+          1
         end
 
         def stop

@@ -422,10 +422,12 @@ class NativeDevEngineTest < ActiveSupport::TestCase
     assert_match(/\A302\n/, said["out"])
     assert_includes said["notice"], "From a page"
     cookie = said["out"][/set-cookie: ([^;]+)/i, 1]
-    page = call("request", "GET /notes HTTP/1.1\r\nHost: app\r\nCookie: #{cookie}\r\n\r\n")["out"]
+    page = call("request", "GET /notes HTTP/1.1\r\nHost: app\r\nCookie: extra=1\r\nCookie: #{cookie}\r\n\r\n")["out"]
     assert_includes page, "<p>kept</p><i>From a page</i>"
     assert_includes page, "X-Instant-Record-Reads:"
     assert_match(/\A404\n/, call("request", "GET /secret HTTP/1.1\r\nHost: app\r\n\r\n")["out"])
+    assert_match(/\A400\n/, call("request", "GET /notes HTTP/1.1\r\nHost: app\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n")["out"])
+    assert_match(/\A400\n/, call("request", "GET /notes?q=a\0b HTTP/1.1\r\nHost: app\r\n\r\n")["out"])
   end
 
   test "the server's database is neither read nor written, by whatever road" do
