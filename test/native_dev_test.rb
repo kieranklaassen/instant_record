@@ -100,6 +100,86 @@ class NativeDevTest < ActiveSupport::TestCase
       refute received.key?("HTTP_")
       refute received.key?("HTTP_BAD_NAME")
     end
+    ensure
+      Dev::Pages.routes = previous_routes || []
+    end
+
+  test "pages combines duplicate HTTP headers per RFC 9110 and rejects invalid Content-Length, UTF-8, or NUL fields" do
+    previous_routes = Dev::Pages.routes
+    received = []
+    app = ->(env) do
+      received << env
+      [200, { "content-type" => "text/plain" }, ["ok"]]
+    end
+
+    with_rails_application(app) do
+      Dev::Pages.routes = ["GET /notes", "POST /notes"]
+
+      req = [
+        "POST /notes?q=caf%C3%A9&tag=café HTTP/1.1",
+        "Host: app",
+        "Cookie: a=1",
+        "cookie: b=2",
+        "Cookie: ",
+        "Accept: text/html",
+        "accept: application/json",
+        "X-Custom: one",
+        "X-Custom: ",
+        "X-Custom: two",
+        "X-Lead: ",
+        "X-Lead: kept",
+        "Content-Type: text/plain; charset=utf-8",
+        "Content-Length: 4",
+        "X-Note: café",
+        "",
+        "body"
+      ].join("\r\n")
+
+      head, body = Dev::Pages.answer(req)
+      assert_match(/\A200\n/, head)
+      assert_equal "ok", body
+      assert_equal 1, received.size
+      env = received.first
+      assert_equal "a=1; b=2", env["HTTP_COOKIE"]
+      assert_equal "text/html, application/json", env["HTTP_ACCEPT"]
+      assert_equal "one, two", env["HTTP_X_CUSTOM"]
+      assert_equal "kept", env["HTTP_X_LEAD"]
+      assert_equal "text/plain; charset=utf-8", env["CONTENT_TYPE"]
+      assert_equal "4", env["CONTENT_LENGTH"]
+      assert_equal "café", env["HTTP_X_NOTE"]
+      assert_equal Encoding::UTF_8, env["QUERY_STRING"].encoding
+      assert_equal "q=caf%C3%A9&tag=café", env["QUERY_STRING"]
+
+      received.clear
+      bad_requests = [
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Length: 2\r\ncontent-length: 4\r\n\r\nhi",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Length: 2\r\nContent_Length: 2\r\n\r\nhi",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Length: abc\r\n\r\n",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Length: -5\r\n\r\n",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Length: +5\r\n\r\n",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Length: 2, 2\r\n\r\nhi",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Length: 2a\r\n\r\nhi",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Length: 2\n\r\n\r\nhi",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Length: \r\n\r\n",
+        "GET /notes?q=\xFF HTTP/1.1\r\nHost: app\r\n\r\n".b,
+        "GET /notes?q=a\0b HTTP/1.1\r\nHost: app\r\n\r\n",
+        "GET /notes HTTP/1.1\r\nHost: app\r\nX-Note: \xFF\xFE\r\n\r\n".b,
+        "GET /notes HTTP/1.1\r\nHost: app\r\nX-Note: a\0b\r\n\r\n",
+        "GET /notes HTTP/1.1\r\nHost: app\r\nX-Note: trailing\0\r\n\r\n",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Type: text/plain\0\r\n\r\n",
+        "GET /notes HTTP/1.1\r\nHost: app\n\r\n\r\n",
+        "GET /notes HTTP/1.1\r\nHost: app\r\nCookie: a=1\n\r\n\r\n",
+        "POST /notes HTTP/1.1\r\nHost: app\r\nContent-Type: application/x-www-form-urlencoded\n\r\n\r\ntitle=hi",
+        "GET /notes HTTP/1.1\r\nHost: app\r\nX-Note: a\rb\r\n\r\n",
+        "GET /notes?q=a\nb HTTP/1.1\r\nHost: app\r\n\r\n",
+        "GET /notes\r HTTP/1.1\r\nHost: app\r\n\r\n"
+      ]
+      bad_requests.each do |bad|
+        assert_equal Dev::Pages::BAD_REQUEST, Dev::Pages.answer(bad), bad.inspect
+      end
+      assert_empty received
+    end
   ensure
     Dev::Pages.routes = previous_routes || []
   end
@@ -334,6 +414,80 @@ class NativeDevTest < ActiveSupport::TestCase
     runner&.stop
   end
 
+  test "Engine#saved rescues SystemCallError per path and clamps reload and redraw elapsed durations" do
+    Dir.mktmpdir do |root|
+      engine = Dev::Engine.allocate
+      engine.instance_variable_set(:@root, root)
+      engine.instance_variable_set(:@redraws, {})
+      engine.instance_variable_set(:@count, 0)
+      engine.instance_variable_set(:@lock, Mutex.new)
+
+      interrupted = 0
+      changed = []
+      told = []
+      said = []
+      runner = Object.new
+      runner.define_singleton_method(:interrupt) { interrupted += 1 }
+      runner.define_singleton_method(:run) { |&block| block.call; true }
+      executor = Object.new
+      executor.define_singleton_method(:wrap) { |&block| block.call }
+      app = Object.new
+      app.define_singleton_method(:executor) { executor }
+      runtime = Object.new
+      runtime.define_singleton_method(:changes) { |paths| changed << paths; true }
+      server = Object.new
+      server.define_singleton_method(:tell) { |news| told << news }
+
+      engine.instance_variable_set(:@runner, runner)
+      engine.instance_variable_set(:@app, app)
+      engine.instance_variable_set(:@runtime, runtime)
+      engine.instance_variable_set(:@server, server)
+      engine.define_singleton_method(:say) { |line| said << line }
+
+      vanished = File.join(root, "app/screens/vanished_screen.rb")
+      unreadable = File.join(root, "app/screens/unreadable_screen.rb")
+      surviving = File.join(root, "app/screens/surviving_screen.rb")
+      FileUtils.mkdir_p(File.dirname(surviving))
+      File.write(surviving, "class SurvivingScreen; end\n")
+
+      # Future mtime on surviving file plus SystemCallError on sibling paths clamps to 0 ms.
+      future = Time.now + 60
+      with_singleton_override(File, :mtime, ->(orig, path) {
+        raise Errno::ENOENT, path if path == vanished
+        raise Errno::EACCES, path if path == unreadable
+        return future if path == surviving
+
+        orig.call(path)
+      }) do
+        engine.send(:saved, [vanished, unreadable, surviving])
+      end
+
+      assert_equal 1, interrupted
+      assert_equal [[vanished, unreadable, surviving]], changed
+      assert_equal 1, told.size
+      assert_equal "redraw", told.first["type"]
+      assert_match(/reloaded in 0 ms\z/, said.last)
+
+      engine.send(:drawn, told.first["number"])
+      assert_match(/on the screen 0 ms after the save\z/, said.last)
+
+      # When all paths raise SystemCallError and Time.now moves backward before drawn, duration still clamps to 0 ms.
+      t_save = Time.utc(2026, 12, 20, 12, 0, 10)
+      t_earlier = Time.utc(2026, 12, 20, 12, 0, 5)
+      with_singleton_override(File, :mtime, ->(_orig, path) { raise Errno::ENOENT, path }) do
+        with_singleton_override(Time, :now, ->(_orig) { t_save }) do
+          engine.send(:saved, [vanished])
+        end
+      end
+      assert_match(/reloaded in 0 ms\z/, said.last)
+
+      with_singleton_override(Time, :now, ->(_orig) { t_earlier }) do
+        engine.send(:drawn, told.last["number"])
+      end
+      assert_match(/on the screen 0 ms after the save\z/, said.last)
+    end
+  end
+
   test "parity guards non-Hash children, rescues malformed CRuby JSON, and uses busy_timeout on copy" do
     # Non-Hash entries in children and non-Array children do not raise.
     left = { "kind" => "stack", "children" => ["oops", 123, nil, false] }
@@ -396,6 +550,162 @@ class NativeDevTest < ActiveSupport::TestCase
       assert_equal [["1", "hello"]], copied.execute("SELECT id, title FROM notes")
     ensure
       copied&.close
+    end
+  end
+
+  test "parity rescues SystemCallError per file in replica discovery and staleness scan" do
+    Dir.mktmpdir do |root|
+      replicas = Dev.replicas(root)
+      FileUtils.mkdir_p(replicas)
+      older = File.join(replicas, "older.sqlite3")
+      newer_db = File.join(replicas, "newer.sqlite3")
+      vanished = File.join(replicas, "vanished.sqlite3")
+      unreadable = File.join(replicas, "unreadable.sqlite3")
+      hidden = File.join(replicas, ".hidden.sqlite3")
+      [older, newer_db, vanished, unreadable, hidden].each { |file| File.write(file, "") }
+
+      t1 = Time.utc(2026, 12, 20, 10, 0, 0)
+      t2 = Time.utc(2026, 12, 20, 10, 1, 0)
+      t3 = Time.utc(2026, 12, 20, 10, 2, 0)
+      t4 = Time.utc(2026, 12, 20, 10, 3, 0)
+
+      parity = Dev::Parity.new(root: root, folder: root, library: File.join(root, "host"), out: StringIO.new)
+
+      # Vanished and unreadable candidates are dropped before max_by, hidden dotfiles are ignored, and WAL mtime promotes older.
+      with_singleton_override(File, :mtime, ->(_orig, path) {
+        case path
+        when vanished then raise Errno::ENOENT, path
+        when unreadable then raise Errno::EACCES, path
+        when hidden then t4
+        when older then t1
+        when "#{older}-wal" then t3
+        when newer_db then t2
+        when "#{newer_db}-wal" then raise Errno::ENOENT, path
+        else raise Errno::ENOENT, path
+        end
+      }) do
+        assert_equal older, parity.send(:latest_replica)
+      end
+
+      # All candidates vanishing returns nil instead of raising on nil comparison.
+      with_singleton_override(File, :mtime, ->(_orig, path) { raise Errno::ENOENT, path }) do
+        assert_nil parity.send(:latest_replica)
+      end
+
+      # Unreadable replicas directory returns nil cleanly.
+      with_singleton_override(Dir, :children, ->(_orig, _path) { raise Errno::EACCES, replicas }) do
+        assert_nil parity.send(:latest_replica)
+      end
+
+      # Staleness scan skips per-file SystemCallError and still finds a newer source file.
+      library = File.join(root, "host")
+      File.write(library, "")
+      screens = File.join(root, "app/screens")
+      FileUtils.mkdir_p(screens)
+      gone_screen = File.join(screens, "a_gone_screen.rb")
+      denied_screen = File.join(screens, "b_denied_screen.rb")
+      fresh_screen = File.join(screens, "c_fresh_screen.rb")
+      [gone_screen, denied_screen, fresh_screen].each { |file| File.write(file, "") }
+
+      with_singleton_override(File, :mtime, ->(_orig, path) {
+        case path
+        when library then t1
+        when gone_screen then raise Errno::ENOENT, path
+        when denied_screen then raise Errno::EACCES, path
+        when fresh_screen then t2
+        else t1
+        end
+      }) do
+        assert_equal "app/screens/c_fresh_screen.rb", parity.send(:newer)
+      end
+
+      # Unreadable library returns nil cleanly.
+      with_singleton_override(File, :mtime, ->(_orig, path) { raise Errno::EACCES, path }) do
+        assert_nil parity.send(:newer)
+      end
+    end
+  end
+
+  test "parity copy reads rollback and WAL sources read-only without mutating source files" do
+    Dir.mktmpdir do |root|
+      parity = Dev::Parity.new(root: root, folder: root, library: File.join(root, "host"), out: StringIO.new)
+      FileUtils.mkdir_p(File.join(root, "parity"))
+
+      # 1. Rollback journal mode in a read-only directory (0444 file in 0555 dir).
+      rb_dir = File.join(root, "ro_rollback")
+      FileUtils.mkdir_p(rb_dir)
+      rb_source = File.join(rb_dir, "source.sqlite3")
+      db = SQLite3::Database.new(rb_source)
+      db.execute("CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT)")
+      db.execute("INSERT INTO notes VALUES ('1', 'rollback-row')")
+      db.close
+      rb_bytes = File.binread(rb_source)
+      File.chmod(0o444, rb_source)
+      File.chmod(0o555, rb_dir)
+
+      observed_readonly = []
+      with_singleton_override(SQLite3::Database, :new, ->(orig, *args, **kwargs) {
+        observed_readonly << kwargs[:readonly]
+        orig.call(*args, **kwargs)
+      }) do
+        parity.send(:copy, rb_source, "rb_copy")
+      end
+      assert_equal [true], observed_readonly
+      assert_equal rb_bytes, File.binread(rb_source)
+      rb_copied = SQLite3::Database.new(File.join(root, "parity", "rb_copy.sqlite3"))
+      assert_equal [["1", "rollback-row"]], rb_copied.execute("SELECT id, title FROM notes")
+      rb_copied.close
+      rb_copied = nil
+
+      # 2. Uncheckpointed WAL source (0444 main + 0444 -wal in writable dir) is copied without mutating or checkpointing.
+      wal_builder_dir = File.join(root, "wal_builder")
+      FileUtils.mkdir_p(wal_builder_dir)
+      wal_build = File.join(wal_builder_dir, "build.sqlite3")
+      writer = SQLite3::Database.new(wal_build)
+      writer.execute("PRAGMA journal_mode = WAL")
+      writer.execute("CREATE TABLE notes (id TEXT PRIMARY KEY, title TEXT)")
+      writer.execute("INSERT INTO notes VALUES ('1', 'base-row')")
+      writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+      reader = SQLite3::Database.new(wal_build)
+      reader.execute("BEGIN")
+      reader.execute("SELECT * FROM notes")
+      writer.execute("INSERT INTO notes VALUES ('2', 'wal-row')")
+      main_bytes = File.binread(wal_build)
+      wal_bytes = File.binread("#{wal_build}-wal")
+      reader.execute("ROLLBACK")
+      reader.close
+      reader = nil
+      writer.close
+      writer = nil
+
+      wal_rw_dir = File.join(root, "wal_rw")
+      FileUtils.mkdir_p(wal_rw_dir)
+      wal_source = File.join(wal_rw_dir, "source.sqlite3")
+      File.binwrite(wal_source, main_bytes)
+      File.binwrite("#{wal_source}-wal", wal_bytes)
+      File.chmod(0o444, wal_source, "#{wal_source}-wal")
+
+      parity.send(:copy, wal_source, "wal_rw_copy")
+      assert_equal main_bytes, File.binread(wal_source)
+      assert_equal wal_bytes, File.binread("#{wal_source}-wal")
+      wal_rw_copied = SQLite3::Database.new(File.join(root, "parity", "wal_rw_copy.sqlite3"))
+      assert_equal [["1", "base-row"], ["2", "wal-row"]], wal_rw_copied.execute("SELECT id, title FROM notes ORDER BY id")
+      wal_rw_copied.close
+      wal_rw_copied = nil
+
+      # 3. Missing source raises without creating an empty database file on disk.
+      missing = File.join(root, "does_not_exist.sqlite3")
+      assert_raises(SQLite3::CantOpenException) { parity.send(:copy, missing, "missing_copy") }
+      refute File.exist?(missing)
+    ensure
+      reader&.close
+      writer&.close
+      rb_copied&.close
+      wal_rw_copied&.close
+      File.chmod(0o755, rb_dir) if rb_dir && Dir.exist?(rb_dir)
+      File.chmod(0o644, rb_source) if rb_source && File.exist?(rb_source)
+      File.chmod(0o644, wal_source) if wal_source && File.exist?(wal_source)
+      File.chmod(0o644, "#{wal_source}-wal") if wal_source && File.exist?("#{wal_source}-wal")
     end
   end
 
@@ -1727,6 +2037,100 @@ class NativeDevTest < ActiveSupport::TestCase
       assert_nil Dev::Command.switch(root, offline: true)
       File.write(File.join(Dev.replicas(root), "a.sqlite3"), "")
       assert_equal 1, Dev::Command.reset(root)
+    end
+  end
+
+  test "Command.switch validates running state, handles HTTP and JSON errors, and requires a Hash reply" do
+    Dir.mktmpdir do |root|
+      bad_states = [
+        nil,
+        "not-a-hash",
+        {},
+        { "url" => "http://127.0.0.1:4000" },
+        { "key" => "k" },
+        { "url" => 123, "key" => "k" },
+        { "url" => "", "key" => "k" },
+        { "url" => "http://127.0.0.1:4000", "key" => "" },
+        { "url" => "http://127.0.0.1:4000", "key" => "bad\r\nkey" },
+        { "url" => "http://127.0.0.1:4000", "key" => "bad\0key" },
+        { "url" => "x", "key" => "k" },
+        { "url" => "https://127.0.0.1:4000", "key" => "k" },
+        { "url" => "http://bad host", "key" => "k" },
+        { "url" => "http://127.0.0.1:0", "key" => "k" },
+        { "url" => "http://127.0.0.1:99999", "key" => "k" }
+      ]
+      bad_states.each do |state|
+        with_singleton_override(Dev, :running, ->(_orig, _root) { state }) do
+          assert_nil Dev::Command.switch(root, offline: true), state.inspect
+        end
+      end
+
+      responses = Queue.new
+      request_lines = []
+      server = TCPServer.new("127.0.0.1", 0)
+      url = "http://127.0.0.1:#{server.addr[1]}"
+      responder = Thread.new do
+        loop do
+          peer = server.accept
+          begin
+            first = peer.gets
+            request_lines << first if first
+            while (line = peer.gets)
+              break if line == "\r\n" || line == "\n"
+            end
+            raw = responses.pop
+            peer.write(raw) if raw
+          ensure
+            peer.close
+          end
+        end
+      rescue IOError
+        nil
+      end
+
+      with_singleton_override(Dev, :running, ->(_orig, _root) { { "url" => "#{url}/", "key" => "k" } }) do
+        # Valid JSON Hash reply succeeds and normalizes trailing slashes before /switch.
+        ok_body = JSON.generate("offline" => true, "listening" => 0)
+        responses << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{ok_body.bytesize}\r\nConnection: close\r\n\r\n#{ok_body}"
+        assert_equal({ "offline" => true, "listening" => 0 }, Dev::Command.switch(root, offline: true))
+        assert_match(%r{\APOST /switch HTTP/1\.1\r\n\z}, request_lines.last)
+
+        # Invalid JSON, non-Hash JSON replies, non-2xx HTTP responses, malformed HTTP, and premature EOF all return nil.
+        [
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{broken",
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrue",
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 3\r\nConnection: close\r\n\r\n123",
+          "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+          "NOT AN HTTP RESPONSE\r\n\r\n",
+          nil
+        ].each do |raw|
+          responses << raw
+          assert_nil Dev::Command.switch(root, offline: true), raw.inspect
+        end
+      end
+    ensure
+      server&.close
+      responder&.kill
+      responder&.join(1)
+    end
+  end
+
+  test "Command#watch returns cleanly on empty children and rescues Errno::ECHILD" do
+    Dir.mktmpdir do |root|
+      out = StringIO.new
+      command = Dev::Command.new(root: root, port: 3000, out: out, input: StringIO.new)
+
+      # Empty @children returns 0 immediately without calling Process.wait2.
+      assert_equal 0, command.send(:watch)
+
+      # Non-empty @children encountering Errno::ECHILD clears @children and returns 1.
+      command.instance_variable_set(:@children, { 999_999 => "The development engine" })
+      with_singleton_override(Process, :wait2, ->(_orig, *_args) { raise Errno::ECHILD }) do
+        assert_equal 1, command.send(:watch)
+      end
+      assert_empty command.instance_variable_get(:@children)
     end
   end
 

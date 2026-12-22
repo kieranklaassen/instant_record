@@ -12,6 +12,8 @@ module InstantRecord
         NOT_FOUND = ["404\nContent-Type: text/plain; charset=utf-8\n", "This app draws no such page."].freeze
         HEADER_NAME = /\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\z/
         METHOD_NAME = /\A[A-Z]+\z/
+        CONTENT_LENGTH = /\A[0-9]+\z/
+        OWS = /\A[ \t]+|[ \t]+\z/
 
         class << self
           # "VERB /path/:param" for each page a compiled app draws.
@@ -66,7 +68,7 @@ module InstantRecord
           def environment(request)
             head, body = request.split("\r\n\r\n", 2)
             line, *rest = head.to_s.split("\r\n")
-            return nil if line.nil? || line.empty?
+            return nil if line.nil? || line.empty? || line.match?(/[\r\n\0]/)
 
             method, target, = line.split(/ /, 3)
             return nil unless method && target && METHOD_NAME.match?(method) && target.start_with?("/")
@@ -75,10 +77,13 @@ module InstantRecord
             return nil if raw_path.match?(/%(?![0-9A-Fa-f]{2})/)
 
             path = Rack::Utils.unescape_path(raw_path).dup.force_encoding(Encoding::UTF_8)
-            return nil unless path.valid_encoding? && !path.include?("\0")
+            return nil unless valid_text?(path)
+
+            query_string = query.to_s.dup.force_encoding(Encoding::UTF_8)
+            return nil unless valid_http_field?(query_string)
 
             env = {
-              "REQUEST_METHOD" => method.dup.force_encoding(Encoding::UTF_8), "SCRIPT_NAME" => "", "PATH_INFO" => path, "QUERY_STRING" => query.to_s,
+              "REQUEST_METHOD" => method.dup.force_encoding(Encoding::UTF_8), "SCRIPT_NAME" => "", "PATH_INFO" => path, "QUERY_STRING" => query_string,
               "SERVER_NAME" => "app", "SERVER_PORT" => "80", "SERVER_PROTOCOL" => "HTTP/1.1", "REMOTE_ADDR" => "127.0.0.1",
               "rack.url_scheme" => "http", "rack.input" => StringIO.new(body.to_s.b), "rack.errors" => $stderr,
               # What a controller raises is shown over the screen.
@@ -90,13 +95,43 @@ module InstantRecord
               name, value = header.split(":", 2)
               next if value.nil? || !HEADER_NAME.match?(name)
 
+              raw_value = value.dup.force_encoding(Encoding::UTF_8)
+              return nil unless valid_http_field?(raw_value)
+
+              cleaned = raw_value.gsub(OWS, "")
               key = name.upcase.tr("-", "_")
-              env[%w[CONTENT_TYPE CONTENT_LENGTH].include?(key) ? key : "HTTP_#{key}"] = value.strip.dup.force_encoding(Encoding::UTF_8)
+              case key
+              when "CONTENT_LENGTH"
+                return nil if env.key?("CONTENT_LENGTH") || !CONTENT_LENGTH.match?(cleaned)
+
+                env["CONTENT_LENGTH"] = cleaned
+              when "CONTENT_TYPE"
+                env["CONTENT_TYPE"] = cleaned
+              else
+                merge_header(env, "HTTP_#{key}", cleaned)
+              end
             end
             env["CONTENT_LENGTH"] ||= body.to_s.bytesize.to_s
             env
           rescue ArgumentError
             nil
+          end
+
+          def merge_header(env, rack_key, cleaned)
+            existing = env[rack_key]
+            return env[rack_key] = cleaned if existing.nil? || existing.empty?
+            return if cleaned.empty?
+
+            separator = rack_key == "HTTP_COOKIE" ? "; " : ", "
+            env[rack_key] = "#{existing}#{separator}#{cleaned}"
+          end
+
+          def valid_http_field?(value)
+            valid_text?(value) && !value.match?(/[\r\n]/)
+          end
+
+          def valid_text?(value)
+            value.valid_encoding? && !value.include?("\0")
           end
         end
       end
