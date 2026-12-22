@@ -29,6 +29,7 @@ static void put(int slot, const char *value) {
 }
 
 static int slot_named(const char *name) {
+  if (!name) return -1;
   for (int slot = 0; slot < SLOTS; slot++)
     if (strcmp(names[slot], name) == 0) return slot;
   return -1;
@@ -43,7 +44,10 @@ void ir_host_give(const char *name, const char *value) {
   int slot = slot_named(name);
   if (slot < 0) return;
   put(slot, value);
-  if (slot == REQUEST) put(RESPONSE, exchange ? exchange(slots[REQUEST], exchange_context) : "0\n");
+  if (slot == REQUEST) {
+    const char *reply = exchange ? exchange(slots[REQUEST], exchange_context) : NULL;
+    put(RESPONSE, reply ? reply : "0\n");
+  }
 }
 
 static void call_request(void *ctx)   { (void)ctx; sp_NativeBridge_s_handle_request(); }
@@ -122,6 +126,7 @@ static int asleep(void) {
 
 int ir_boot(const char *database_path) {
   if (state != ASLEEP) return refuse("The app boots once. Open another database with ir_open");
+  if (!database_path || !database_path[0]) return refuse("Database path is required");
   setenv("BLOG_DB", database_path, 1);
   fresh_secret();
   state = run_guarded(call_boot) ? BROKEN : UP;
@@ -134,6 +139,14 @@ int ir_open(const char *database_path) {
 
 const char *ir_call(const char *entry, const char *input) {
   if (asleep()) return NULL;
+  if (!entry || !entry[0]) {
+    refuse("Entry name is required");
+    return NULL;
+  }
+  if (strcmp(entry, "open") == 0 && (!input || !input[0])) {
+    refuse("Database path is required");
+    return NULL;
+  }
   for (size_t i = 0; i < sizeof entries / sizeof entries[0]; i++) {
     if (strcmp(entries[i].name, entry) != 0) continue;
     put(IN, input);
