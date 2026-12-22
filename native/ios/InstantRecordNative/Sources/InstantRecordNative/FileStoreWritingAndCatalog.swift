@@ -40,6 +40,7 @@ extension FileStore {
         contentType: String = "application/octet-stream",
         pinned: Bool = false
     ) async throws -> AttachedFile {
+        try Task.checkCancellation()
         try Self.requireValidKey(type: type, id: id)
         let size = try Self.regularFileSize(at: sourceURL)
         guard size > 0 else { throw FileStoreError.emptyFile }
@@ -50,9 +51,10 @@ extension FileStore {
             size: size,
             filename: resolvedName,
             contentType: contentType,
-            pinned: pinned
+            pinned: pinned,
+            checkCancellation: true
         ) { partialURL in
-            try self.streamFile(from: sourceURL, to: partialURL)
+            try await self.streamFileOffActor(from: sourceURL, to: partialURL)
         }
     }
 
@@ -63,6 +65,7 @@ extension FileStore {
         filename: String,
         contentType: String,
         pinned: Bool,
+        checkCancellation: Bool = false,
         writePartial: @Sendable (URL) async throws -> Int64
     ) async throws -> AttachedFile {
         guard let key = Self.recordKey(type, id) else {
@@ -87,7 +90,10 @@ extension FileStore {
         )
 
         let attached = try await withRecordLock(key) { () async throws -> AttachedFile in
-            if readMeta(type: type, id: id) != nil {
+            if checkCancellation {
+                try Task.checkCancellation()
+            }
+            if isDownloading(key) || readMeta(type: type, id: id) != nil {
                 throw FileStoreError.alreadyAttached(type: type, id: id)
             }
             try ensureRoom(for: meta, bytesToWrite: size)
@@ -97,6 +103,9 @@ extension FileStore {
                 try writeMeta(meta, in: folder)
                 let partialURL = partialURL(in: folder)
                 let written = try await writePartial(partialURL)
+                if checkCancellation {
+                    try Task.checkCancellation()
+                }
                 guard written > 0 else {
                     throw FileStoreError.emptyFile
                 }

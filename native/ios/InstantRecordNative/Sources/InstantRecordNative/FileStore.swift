@@ -78,6 +78,33 @@ public actor FileStore {
     private var lockedKeys: Set<String> = []
     private var lockWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
 
+    #if DEBUG
+    final class StreamTestHookBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var onChunkWritten: (@Sendable (Int64) -> Void)?
+
+        func set(_ hook: (@Sendable (Int64) -> Void)?) {
+            lock.withLock { onChunkWritten = hook }
+        }
+
+        func invoke(written: Int64) {
+            let hook = lock.withLock { onChunkWritten }
+            hook?(written)
+        }
+    }
+
+    nonisolated let streamTestHooks = StreamTestHookBox()
+
+    nonisolated func setStreamChunkHook(_ hook: (@Sendable (Int64) -> Void)?) {
+        streamTestHooks.set(hook)
+    }
+
+    func lockWaiterCount(type: String, id: String) -> Int {
+        guard let key = Self.recordKey(type, id) else { return 0 }
+        return lockWaiters[key]?.count ?? 0
+    }
+    #endif
+
     public init(
         directory: URL,
         endpoint: String,
