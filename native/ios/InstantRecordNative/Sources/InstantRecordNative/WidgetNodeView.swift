@@ -44,7 +44,7 @@ struct WidgetNodeView: View {
         case "progress": progress
         case "divider": Divider()
         case "grid":
-            let item = GridItem(.adaptive(minimum: max(16, amount("width"))), spacing: 6)
+            let item = GridItem(.adaptive(minimum: Self.gridMinimumWidth(node.prop("width"))), spacing: 6)
             if node.prop("axis") == "horizontal" {
                 LazyHGrid(rows: [item], spacing: 6) { children }
             } else {
@@ -104,7 +104,9 @@ struct WidgetNodeView: View {
         VStack(alignment: .leading, spacing: 3) {
             if !node.text.isEmpty { Text(node.text).lineLimit(1) }
             GeometryReader { room in
-                Capsule().fill(.tint.opacity(0.2)).overlay(alignment: .leading) { Capsule().fill(.tint).frame(width: room.size.width * portion) }
+                Capsule().fill(.tint.opacity(0.2)).overlay(alignment: .leading) {
+                    Capsule().fill(.tint).frame(width: Self.progressFillWidth(containerWidth: room.size.width, portion: portion))
+                }
             }
             .frame(height: 6)
         }
@@ -182,7 +184,7 @@ struct WidgetNodeView: View {
     private var avatar: some View {
         let side = side("width") ?? 40
         let initials = node.text.split(separator: " ").prefix(2).compactMap(\.first).map(String.init).joined()
-        return Text(initials).font(.system(size: side * 0.4, weight: .semibold)).foregroundStyle(.tint).frame(width: side, height: side)
+        return Text(initials).font(.system(size: max(1, side * 0.4), weight: .semibold)).foregroundStyle(.tint).frame(width: side, height: side)
             .background(.tint.opacity(0.18), in: Circle())
             .accessibilityLabel(node.text)
     }
@@ -220,9 +222,48 @@ struct WidgetNodeView: View {
         }
     }
 
-    private func amount(_ name: String) -> Double { Double(node.prop(name)).flatMap { $0.isFinite ? $0 : nil } ?? 0 }
-    private func side(_ name: String) -> CGFloat? { amount(name) > 0 ? min(amount(name), 1000) : nil }
-    private var portion: Double { min(max(amount("value") / (amount("total") > 0 ? amount("total") : 1), 0), 1) }
+    nonisolated static let minGridWidth: Double = 16
+    nonisolated static let maxDimension: Double = 1000
+
+    nonisolated static func amount(_ raw: String) -> Double {
+        guard !raw.isEmpty else { return 0 }
+        if let value = Double(raw) {
+            return value.isFinite ? value : 0
+        }
+        guard let value = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)), value.isFinite else {
+            return 0
+        }
+        return value
+    }
+
+    nonisolated static func clampedSide(_ raw: String) -> CGFloat? {
+        let value = amount(raw)
+        guard value > 0 else { return nil }
+        return CGFloat(min(value, maxDimension))
+    }
+
+    nonisolated static func gridMinimumWidth(_ raw: String) -> CGFloat {
+        CGFloat(min(max(minGridWidth, amount(raw)), maxDimension))
+    }
+
+    nonisolated static func portion(value rawValue: String, total rawTotal: String) -> Double {
+        let value = amount(rawValue)
+        let parsedTotal = amount(rawTotal)
+        let total = parsedTotal > 0 ? parsedTotal : 1
+        let ratio = value / total
+        guard !ratio.isNaN else { return 0 }
+        return min(max(ratio, 0), 1)
+    }
+
+    nonisolated static func progressFillWidth(containerWidth: CGFloat, portion: Double) -> CGFloat {
+        guard containerWidth.isFinite, containerWidth > 0, portion.isFinite else { return 0 }
+        let clampedPortion = min(max(portion, 0), 1)
+        let width = containerWidth * CGFloat(clampedPortion)
+        return width.isFinite ? max(0, width) : 0
+    }
+
+    private func side(_ name: String) -> CGFloat? { Self.clampedSide(node.prop(name)) }
+    private var portion: Double { Self.portion(value: node.prop("value"), total: node.prop("total")) }
 }
 
 /// The style and tone Ruby gave. Without one, what is around it decides:

@@ -9,9 +9,129 @@ struct PathSpec: Equatable, Sendable {
         case close
     }
 
-    private enum Token {
-        case command(Character)
-        case number(CGFloat)
+    private enum Command {
+        case move(relative: Bool)
+        case line(relative: Bool)
+        case horizontal(relative: Bool)
+        case vertical(relative: Bool)
+        case quad(relative: Bool)
+        case curve(relative: Bool)
+        case close
+
+        nonisolated init?(byte: UInt8) {
+            switch byte {
+            case UInt8(ascii: "M"): self = .move(relative: false)
+            case UInt8(ascii: "m"): self = .move(relative: true)
+            case UInt8(ascii: "L"): self = .line(relative: false)
+            case UInt8(ascii: "l"): self = .line(relative: true)
+            case UInt8(ascii: "H"): self = .horizontal(relative: false)
+            case UInt8(ascii: "h"): self = .horizontal(relative: true)
+            case UInt8(ascii: "V"): self = .vertical(relative: false)
+            case UInt8(ascii: "v"): self = .vertical(relative: true)
+            case UInt8(ascii: "Q"): self = .quad(relative: false)
+            case UInt8(ascii: "q"): self = .quad(relative: true)
+            case UInt8(ascii: "C"): self = .curve(relative: false)
+            case UInt8(ascii: "c"): self = .curve(relative: true)
+            case UInt8(ascii: "Z"), UInt8(ascii: "z"): self = .close
+            default: return nil
+            }
+        }
+    }
+
+    private struct Scanner {
+        let utf8: String.UTF8View
+        var index: String.UTF8View.Index
+        let end: String.UTF8View.Index
+
+        nonisolated init(_ raw: String) {
+            self.utf8 = raw.utf8
+            self.index = utf8.startIndex
+            self.end = utf8.endIndex
+        }
+
+        nonisolated private static func isDigit(_ byte: UInt8) -> Bool {
+            byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9")
+        }
+
+        nonisolated private static func isNumberStart(_ byte: UInt8) -> Bool {
+            byte == UInt8(ascii: "-") || byte == UInt8(ascii: "+") || byte == UInt8(ascii: ".") || isDigit(byte)
+        }
+
+        nonisolated mutating func skipSeparators() {
+            while index < end {
+                switch utf8[index] {
+                case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\n"), UInt8(ascii: "\r"), 0x0C, UInt8(ascii: ","):
+                    utf8.formIndex(after: &index)
+                default:
+                    return
+                }
+            }
+        }
+
+        nonisolated mutating func isAtEnd() -> Bool {
+            skipSeparators()
+            return index >= end
+        }
+
+        nonisolated mutating func peekIsNumberStart() -> Bool {
+            skipSeparators()
+            guard index < end else { return false }
+            return Self.isNumberStart(utf8[index])
+        }
+
+        nonisolated mutating func takeCommand() -> Command? {
+            skipSeparators()
+            guard index < end, let command = Command(byte: utf8[index]) else { return nil }
+            utf8.formIndex(after: &index)
+            return command
+        }
+
+        nonisolated mutating func takeNumber() -> CGFloat? {
+            skipSeparators()
+            guard index < end, Self.isNumberStart(utf8[index]) else { return nil }
+            let start = index
+            var sawDigit = false
+            var sawDot = false
+            var sawExp = false
+
+            if utf8[index] == UInt8(ascii: "-") || utf8[index] == UInt8(ascii: "+") {
+                utf8.formIndex(after: &index)
+            }
+
+            while index < end {
+                let byte = utf8[index]
+                if Self.isDigit(byte) {
+                    sawDigit = true
+                    utf8.formIndex(after: &index)
+                } else if byte == UInt8(ascii: ".") && !sawDot && !sawExp {
+                    sawDot = true
+                    utf8.formIndex(after: &index)
+                } else if (byte == UInt8(ascii: "e") || byte == UInt8(ascii: "E")) && sawDigit && !sawExp {
+                    sawExp = true
+                    utf8.formIndex(after: &index)
+                    if index < end && (utf8[index] == UInt8(ascii: "+") || utf8[index] == UInt8(ascii: "-")) {
+                        utf8.formIndex(after: &index)
+                    }
+                    var expDigits = false
+                    while index < end && Self.isDigit(utf8[index]) {
+                        expDigits = true
+                        utf8.formIndex(after: &index)
+                    }
+                    guard expDigits else { return nil }
+                } else {
+                    break
+                }
+            }
+
+            guard sawDigit,
+                  let parsed = Double(Substring(utf8[start..<index])),
+                  parsed.isFinite else {
+                return nil
+            }
+            let value = CGFloat(parsed)
+            guard value.isFinite else { return nil }
+            return value
+        }
     }
 
     static let maxSegments = 4096
@@ -19,23 +139,11 @@ struct PathSpec: Equatable, Sendable {
     let segments: [Segment]
 
     nonisolated static func parse(_ raw: String) -> PathSpec? {
-        guard let tokens = tokenize(raw), !tokens.isEmpty else { return nil }
+        var scanner = Scanner(raw)
         var segments: [Segment] = []
-        var index = 0
         var current = CGPoint.zero
         var subpathStart = CGPoint.zero
         var hasCurrent = false
-
-        func takeNumber() -> CGFloat? {
-            guard index < tokens.count, case let .number(value) = tokens[index] else { return nil }
-            index += 1
-            return value
-        }
-
-        func hasMoreNumbers() -> Bool {
-            guard index < tokens.count, case .number = tokens[index] else { return false }
-            return true
-        }
 
         func append(_ segment: Segment) -> Bool {
             guard segments.count < maxSegments else { return false }
@@ -48,18 +156,16 @@ struct PathSpec: Equatable, Sendable {
             return CGPoint(x: x, y: y)
         }
 
-        while index < tokens.count {
-            guard case let .command(cmd) = tokens[index] else { return nil }
-            index += 1
-            if !hasCurrent && cmd != "M" && cmd != "m" {
-                return nil
+        while !scanner.isAtEnd() {
+            guard let command = scanner.takeCommand() else { return nil }
+            if !hasCurrent {
+                guard case .move = command else { return nil }
             }
-            switch cmd {
-            case "M", "m":
-                let relative = cmd == "m"
+            switch command {
+            case let .move(relative):
                 var first = true
                 repeat {
-                    guard let dx = takeNumber(), let dy = takeNumber() else { return nil }
+                    guard let dx = scanner.takeNumber(), let dy = scanner.takeNumber() else { return nil }
                     let nextX = relative && hasCurrent ? current.x + dx : dx
                     let nextY = relative && hasCurrent ? current.y + dy : dy
                     guard let point = finitePoint(x: nextX, y: nextY) else { return nil }
@@ -72,127 +178,56 @@ struct PathSpec: Equatable, Sendable {
                     }
                     current = point
                     hasCurrent = true
-                } while hasMoreNumbers()
-            case "L", "l":
-                let relative = cmd == "l"
+                } while scanner.peekIsNumberStart()
+            case let .line(relative):
                 repeat {
-                    guard let dx = takeNumber(), let dy = takeNumber() else { return nil }
+                    guard let dx = scanner.takeNumber(), let dy = scanner.takeNumber() else { return nil }
                     guard let point = finitePoint(x: relative ? current.x + dx : dx, y: relative ? current.y + dy : dy) else { return nil }
                     guard append(.line(point)) else { return nil }
                     current = point
-                } while hasMoreNumbers()
-            case "H", "h":
-                let relative = cmd == "h"
+                } while scanner.peekIsNumberStart()
+            case let .horizontal(relative):
                 repeat {
-                    guard let dx = takeNumber() else { return nil }
+                    guard let dx = scanner.takeNumber() else { return nil }
                     guard let point = finitePoint(x: relative ? current.x + dx : dx, y: current.y) else { return nil }
                     guard append(.line(point)) else { return nil }
                     current = point
-                } while hasMoreNumbers()
-            case "V", "v":
-                let relative = cmd == "v"
+                } while scanner.peekIsNumberStart()
+            case let .vertical(relative):
                 repeat {
-                    guard let dy = takeNumber() else { return nil }
+                    guard let dy = scanner.takeNumber() else { return nil }
                     guard let point = finitePoint(x: current.x, y: relative ? current.y + dy : dy) else { return nil }
                     guard append(.line(point)) else { return nil }
                     current = point
-                } while hasMoreNumbers()
-            case "Q", "q":
-                let relative = cmd == "q"
+                } while scanner.peekIsNumberStart()
+            case let .quad(relative):
                 repeat {
-                    guard let cx = takeNumber(), let cy = takeNumber(),
-                          let dx = takeNumber(), let dy = takeNumber() else { return nil }
+                    guard let cx = scanner.takeNumber(), let cy = scanner.takeNumber(),
+                          let dx = scanner.takeNumber(), let dy = scanner.takeNumber() else { return nil }
                     guard let control = finitePoint(x: relative ? current.x + cx : cx, y: relative ? current.y + cy : cy),
                           let end = finitePoint(x: relative ? current.x + dx : dx, y: relative ? current.y + dy : dy) else { return nil }
                     guard append(.quad(control: control, to: end)) else { return nil }
                     current = end
-                } while hasMoreNumbers()
-            case "C", "c":
-                let relative = cmd == "c"
+                } while scanner.peekIsNumberStart()
+            case let .curve(relative):
                 repeat {
-                    guard let c1x = takeNumber(), let c1y = takeNumber(),
-                          let c2x = takeNumber(), let c2y = takeNumber(),
-                          let dx = takeNumber(), let dy = takeNumber() else { return nil }
+                    guard let c1x = scanner.takeNumber(), let c1y = scanner.takeNumber(),
+                          let c2x = scanner.takeNumber(), let c2y = scanner.takeNumber(),
+                          let dx = scanner.takeNumber(), let dy = scanner.takeNumber() else { return nil }
                     guard let control1 = finitePoint(x: relative ? current.x + c1x : c1x, y: relative ? current.y + c1y : c1y),
                           let control2 = finitePoint(x: relative ? current.x + c2x : c2x, y: relative ? current.y + c2y : c2y),
                           let end = finitePoint(x: relative ? current.x + dx : dx, y: relative ? current.y + dy : dy) else { return nil }
                     guard append(.curve(control1: control1, control2: control2, to: end)) else { return nil }
                     current = end
-                } while hasMoreNumbers()
-            case "Z", "z":
-                guard !hasMoreNumbers() else { return nil }
+                } while scanner.peekIsNumberStart()
+            case .close:
+                guard !scanner.peekIsNumberStart() else { return nil }
                 guard append(.close) else { return nil }
                 current = subpathStart
-            default:
-                return nil
             }
         }
 
         return segments.isEmpty ? nil : PathSpec(segments: segments)
-    }
-
-    private nonisolated static func tokenize(_ raw: String) -> [Token]? {
-        var tokens: [Token] = []
-        var i = raw.startIndex
-        let end = raw.endIndex
-
-        func isCommand(_ ch: Character) -> Bool {
-            switch ch {
-            case "M", "m", "L", "l", "H", "h", "V", "v", "Q", "q", "C", "c", "Z", "z": true
-            default: false
-            }
-        }
-
-        while i < end {
-            let ch = raw[i]
-            if ch.isWhitespace || ch == "," {
-                i = raw.index(after: i)
-                continue
-            }
-            if isCommand(ch) {
-                tokens.append(.command(ch))
-                i = raw.index(after: i)
-                continue
-            }
-            if ch == "-" || ch == "+" || ch == "." || (ch >= "0" && ch <= "9") {
-                let start = i
-                var sawDigit = false
-                var sawDot = false
-                var sawExp = false
-                if ch == "-" || ch == "+" {
-                    i = raw.index(after: i)
-                }
-                while i < end {
-                    let c = raw[i]
-                    if c >= "0" && c <= "9" {
-                        sawDigit = true
-                        i = raw.index(after: i)
-                    } else if c == "." && !sawDot && !sawExp {
-                        sawDot = true
-                        i = raw.index(after: i)
-                    } else if (c == "e" || c == "E") && sawDigit && !sawExp {
-                        sawExp = true
-                        i = raw.index(after: i)
-                        if i < end && (raw[i] == "+" || raw[i] == "-") {
-                            i = raw.index(after: i)
-                        }
-                        var expDigits = false
-                        while i < end && raw[i] >= "0" && raw[i] <= "9" {
-                            expDigits = true
-                            i = raw.index(after: i)
-                        }
-                        guard expDigits else { return nil }
-                    } else {
-                        break
-                    }
-                }
-                guard sawDigit, let value = Modified.number(raw[start..<i]) else { return nil }
-                tokens.append(.number(value))
-                continue
-            }
-            return nil
-        }
-        return tokens
     }
 
     nonisolated func makePath() -> Path {

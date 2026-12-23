@@ -518,6 +518,64 @@ final class WidgetTests: XCTestCase {
         XCTAssertNotNil(renderer.cgImage)
     }
 
+    @MainActor func testWidgetNodeViewClampsLayoutDimensionsAndProgressWidth() throws {
+        // Adaptive grid minimum width clamps cleanly to [16, 1000].
+        XCTAssertEqual(WidgetNodeView.gridMinimumWidth(""), 16)
+        XCTAssertEqual(WidgetNodeView.gridMinimumWidth("-50"), 16)
+        XCTAssertEqual(WidgetNodeView.gridMinimumWidth("0"), 16)
+        XCTAssertEqual(WidgetNodeView.gridMinimumWidth("12"), 16)
+        XCTAssertEqual(WidgetNodeView.gridMinimumWidth("64"), 64)
+        XCTAssertEqual(WidgetNodeView.gridMinimumWidth(" 72 "), 72)
+        XCTAssertEqual(WidgetNodeView.gridMinimumWidth("1000"), 1000)
+        XCTAssertEqual(WidgetNodeView.gridMinimumWidth("1e20"), 1000)
+        XCTAssertEqual(WidgetNodeView.gridMinimumWidth("nan"), 16)
+        XCTAssertEqual(WidgetNodeView.gridMinimumWidth("inf"), 16)
+
+        // Side dimensions clamp to (0, 1000] and reject non-positive or non-finite values.
+        XCTAssertNil(WidgetNodeView.clampedSide(""))
+        XCTAssertNil(WidgetNodeView.clampedSide("0"))
+        XCTAssertNil(WidgetNodeView.clampedSide("-20"))
+        XCTAssertNil(WidgetNodeView.clampedSide("nan"))
+        XCTAssertNil(WidgetNodeView.clampedSide("inf"))
+        XCTAssertEqual(WidgetNodeView.clampedSide("48"), 48)
+        XCTAssertEqual(WidgetNodeView.clampedSide(" 48 "), 48)
+        XCTAssertEqual(WidgetNodeView.clampedSide("1e20"), 1000)
+
+        // Portion clamps cleanly to [0, 1] including overflow and non-finite inputs.
+        XCTAssertEqual(WidgetNodeView.portion(value: "3", total: "4"), 0.75, accuracy: 0.0001)
+        XCTAssertEqual(WidgetNodeView.portion(value: "-5", total: "10"), 0)
+        XCTAssertEqual(WidgetNodeView.portion(value: "1e308", total: "1e-308"), 1)
+        XCTAssertEqual(WidgetNodeView.portion(value: "-1e308", total: "1e-308"), 0)
+        XCTAssertEqual(WidgetNodeView.portion(value: "nan", total: "10"), 0)
+        XCTAssertEqual(WidgetNodeView.portion(value: "0.5", total: "0"), 0.5, accuracy: 0.0001)
+
+        // Progress fill width guards non-finite and negative container widths and portions.
+        XCTAssertEqual(WidgetNodeView.progressFillWidth(containerWidth: 200, portion: 0.25), 50)
+        XCTAssertEqual(WidgetNodeView.progressFillWidth(containerWidth: 200, portion: 1.5), 200)
+        XCTAssertEqual(WidgetNodeView.progressFillWidth(containerWidth: 200, portion: -0.5), 0)
+        XCTAssertEqual(WidgetNodeView.progressFillWidth(containerWidth: -40, portion: 0.5), 0)
+        XCTAssertEqual(WidgetNodeView.progressFillWidth(containerWidth: 0, portion: 0.5), 0)
+        XCTAssertEqual(WidgetNodeView.progressFillWidth(containerWidth: .nan, portion: 0.5), 0)
+        XCTAssertEqual(WidgetNodeView.progressFillWidth(containerWidth: .infinity, portion: 0.5), 0)
+        XCTAssertEqual(WidgetNodeView.progressFillWidth(containerWidth: -.infinity, portion: 0.5), 0)
+        XCTAssertEqual(WidgetNodeView.progressFillWidth(containerWidth: 200, portion: .nan), 0)
+        XCTAssertEqual(WidgetNodeView.progressFillWidth(containerWidth: 200, portion: .infinity), 0)
+
+        // Rendering extreme layout values in a widget succeeds cleanly without crashing.
+        let extremeGrid = node("grid", props: #"{"width":"1e20"}"#, children: [node("text", text: "A"), node("text", text: "B")])
+        let extremeProgress = node("progress", text: "Sync", props: #"{"value":"1e308","total":"1e-308"}"#)
+        let extremeShape = node("shape", props: #"{"style":"circle","color":"blue","width":"1e20","height":"1e20"}"#)
+        let extremeAvatar = node("avatar", text: "Ada Lovelace", props: #"{"width":"1e20"}"#)
+        let extremeGradient = node("gradient", props: #"{"colors":"red blue","height":"1e20"}"#)
+        let extremeMesh = node("mesh", props: #"{"colors":"red blue","columns":"99","rows":"99","height":"1e20"}"#)
+        let widget = try Node(json: node("screen", children: [
+            extremeGrid, extremeProgress, extremeShape, extremeAvatar, extremeGradient, extremeMesh,
+        ]))
+
+        let renderer = ImageRenderer(content: WidgetNodeView(node: widget, size: .large, scheme: "s").frame(width: 300, height: 300))
+        XCTAssertNotNil(renderer.cgImage)
+    }
+
     func testDrawAfreshNonSteadfastEarlyReturnStillReloadsAllKindsWithoutDuplicates() {
         let allFail = widgets(kinds: ["gamma": [.small], "alpha": [.small, .medium], "beta": [.small]])
         allFail.snapshots.give(to: "old-owner")
