@@ -250,6 +250,214 @@ final class FileDialogModifiersTests: XCTestCase {
         XCTAssertNotNil(files[6]["error"] as? String)
     }
 
+    func testReadImportedURLsFollowsSymlinksForRegularFilesAndDirectories() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("instant-record-importer-symlinks-\(UUID().uuidString)", isDirectory: true)
+        let nested = dir.appendingPathComponent("deep/nested/subdir", isDirectory: true)
+        let folder = dir.appendingPathComponent("real-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let smallTarget = nested.appendingPathComponent("real-note.txt")
+        try "ok".write(to: smallTarget, atomically: true, encoding: .utf8)
+        let smallLink = dir.appendingPathComponent("small-link.txt")
+        try FileManager.default.createSymbolicLink(
+            atPath: smallLink.path,
+            withDestinationPath: "deep/nested/subdir/real-note.txt"
+        )
+
+        let largeTarget = dir.appendingPathComponent("big.txt")
+        try String(repeating: "x", count: 64).write(to: largeTarget, atomically: true, encoding: .utf8)
+        let largeLink = dir.appendingPathComponent("large-link.txt")
+        try FileManager.default.createSymbolicLink(atPath: largeLink.path, withDestinationPath: "big.txt")
+
+        let binaryTarget = nested.appendingPathComponent("pixel.png")
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: binaryTarget)
+        let binaryLink = dir.appendingPathComponent("pixel-link.png")
+        try FileManager.default.createSymbolicLink(
+            atPath: binaryLink.path,
+            withDestinationPath: "deep/nested/subdir/pixel.png"
+        )
+
+        let dirLink = dir.appendingPathComponent("dir-link")
+        try FileManager.default.createSymbolicLink(at: dirLink, withDestinationURL: folder)
+
+        let dirLinkWithTextExt = dir.appendingPathComponent("dir-link.txt")
+        try FileManager.default.createSymbolicLink(at: dirLinkWithTextExt, withDestinationURL: folder)
+
+        let danglingLink = dir.appendingPathComponent("dangling.txt")
+        try FileManager.default.createSymbolicLink(atPath: danglingLink.path, withDestinationPath: "missing.txt")
+
+        let loopLink = dir.appendingPathComponent("loop.txt")
+        try FileManager.default.createSymbolicLink(atPath: loopLink.path, withDestinationPath: "loop.txt")
+
+        let noExtLinkToText = dir.appendingPathComponent("alias-without-ext")
+        try FileManager.default.createSymbolicLink(at: noExtLinkToText, withDestinationURL: smallTarget)
+
+        let noExtTarget = dir.appendingPathComponent("plain-without-ext")
+        try "hello-no-ext".write(to: noExtTarget, atomically: true, encoding: .utf8)
+        let textExtLinkToNoExt = dir.appendingPathComponent("alias-with-ext.txt")
+        try FileManager.default.createSymbolicLink(at: textExtLinkToNoExt, withDestinationURL: noExtTarget)
+
+        let payload = FileDialogModifiers.readImportedURLs(
+            [smallLink, largeLink, binaryLink, dirLink, dirLinkWithTextExt, danglingLink, loopLink, noExtLinkToText, textExtLinkToNoExt],
+            maxInlineTextBytes: 32
+        )
+
+        XCTAssertEqual(payload["status"], "ok")
+        XCTAssertEqual(payload["count"], "9")
+        XCTAssertEqual(payload["name"], "small-link.txt")
+        XCTAssertEqual(payload["size"], "2")
+        XCTAssertEqual(payload["content_type"], UTType.plainText.identifier)
+        XCTAssertEqual(payload["text"], "ok")
+        XCTAssertNil(payload["error"])
+
+        let filesData = try XCTUnwrap(payload["files"]?.data(using: .utf8))
+        let files = try XCTUnwrap(JSONSerialization.jsonObject(with: filesData) as? [[String: Any]])
+        XCTAssertEqual(files.count, 9)
+
+        XCTAssertEqual(files[0]["name"] as? String, "small-link.txt")
+        XCTAssertEqual(files[0]["size"] as? Int, 2)
+        XCTAssertEqual(files[0]["content_type"] as? String, UTType.plainText.identifier)
+        XCTAssertEqual(files[0]["is_directory"] as? Bool, false)
+        XCTAssertEqual(files[0]["text"] as? String, "ok")
+        XCTAssertEqual(files[0]["truncated"] as? Bool, false)
+        XCTAssertNil(files[0]["error"])
+
+        XCTAssertEqual(files[1]["name"] as? String, "large-link.txt")
+        XCTAssertEqual(files[1]["size"] as? Int, 64)
+        XCTAssertEqual(files[1]["content_type"] as? String, UTType.plainText.identifier)
+        XCTAssertEqual(files[1]["is_directory"] as? Bool, false)
+        XCTAssertNil(files[1]["text"])
+        XCTAssertEqual(files[1]["truncated"] as? Bool, true)
+        XCTAssertNil(files[1]["error"])
+
+        XCTAssertEqual(files[2]["name"] as? String, "pixel-link.png")
+        XCTAssertEqual(files[2]["size"] as? Int, 4)
+        XCTAssertEqual(files[2]["content_type"] as? String, UTType.png.identifier)
+        XCTAssertEqual(files[2]["is_directory"] as? Bool, false)
+        XCTAssertNil(files[2]["text"])
+        XCTAssertNil(files[2]["error"])
+
+        XCTAssertEqual(files[3]["name"] as? String, "dir-link")
+        XCTAssertEqual(files[3]["is_directory"] as? Bool, true)
+        XCTAssertEqual(files[3]["size"] as? Int, 0)
+        XCTAssertEqual(files[3]["content_type"] as? String, UTType.folder.identifier)
+        XCTAssertNil(files[3]["text"])
+        XCTAssertNil(files[3]["error"])
+
+        XCTAssertEqual(files[4]["name"] as? String, "dir-link.txt")
+        XCTAssertEqual(files[4]["is_directory"] as? Bool, true)
+        XCTAssertEqual(files[4]["size"] as? Int, 0)
+        XCTAssertEqual(files[4]["content_type"] as? String, UTType.folder.identifier)
+        XCTAssertNil(files[4]["text"])
+        XCTAssertNil(files[4]["error"])
+
+        XCTAssertEqual(files[5]["name"] as? String, "dangling.txt")
+        XCTAssertEqual(files[5]["is_directory"] as? Bool, false)
+        XCTAssertEqual(files[5]["size"] as? Int, 0)
+        XCTAssertNil(files[5]["text"])
+        XCTAssertNotNil(files[5]["error"] as? String)
+
+        XCTAssertEqual(files[6]["name"] as? String, "loop.txt")
+        XCTAssertEqual(files[6]["is_directory"] as? Bool, false)
+        XCTAssertEqual(files[6]["size"] as? Int, 0)
+        XCTAssertNil(files[6]["text"])
+        XCTAssertNotNil(files[6]["error"] as? String)
+
+        XCTAssertEqual(files[7]["name"] as? String, "alias-without-ext")
+        XCTAssertEqual(files[7]["size"] as? Int, 2)
+        XCTAssertEqual(files[7]["content_type"] as? String, UTType.plainText.identifier)
+        XCTAssertEqual(files[7]["text"] as? String, "ok")
+        XCTAssertEqual(files[7]["truncated"] as? Bool, false)
+        XCTAssertNil(files[7]["error"])
+
+        XCTAssertEqual(files[8]["name"] as? String, "alias-with-ext.txt")
+        XCTAssertEqual(files[8]["size"] as? Int, 12)
+        XCTAssertEqual(files[8]["content_type"] as? String, UTType.plainText.identifier)
+        XCTAssertEqual(files[8]["text"] as? String, "hello-no-ext")
+        XCTAssertEqual(files[8]["truncated"] as? Bool, false)
+        XCTAssertNil(files[8]["error"])
+    }
+
+    func testReadImportedURLsRejectsNonRegularFilesWithoutBlockingAndHandlesByteLimitBounds() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("instant-record-importer-nonreg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fifoFile = dir.appendingPathComponent("stream.txt")
+        XCTAssertEqual(mkfifo(fifoFile.path, 0o600), 0)
+
+        let fifoLink = dir.appendingPathComponent("stream-link.txt")
+        try FileManager.default.createSymbolicLink(at: fifoLink, withDestinationURL: fifoFile)
+
+        let devZeroLink = dir.appendingPathComponent("zero.txt")
+        try FileManager.default.createSymbolicLink(atPath: devZeroLink.path, withDestinationPath: "/dev/zero")
+
+        let remoteURL = try XCTUnwrap(URL(string: "https://example.com/note.txt"))
+
+        let nonRegPayload = FileDialogModifiers.readImportedURLs([fifoFile, fifoLink, devZeroLink, remoteURL])
+        XCTAssertEqual(nonRegPayload["status"], "ok")
+        XCTAssertEqual(nonRegPayload["count"], "4")
+        XCTAssertNotNil(nonRegPayload["error"])
+        XCTAssertNil(nonRegPayload["text"])
+
+        let nonRegData = try XCTUnwrap(nonRegPayload["files"]?.data(using: .utf8))
+        let nonRegFiles = try XCTUnwrap(JSONSerialization.jsonObject(with: nonRegData) as? [[String: Any]])
+        XCTAssertEqual(nonRegFiles.count, 4)
+        for entry in nonRegFiles {
+            XCTAssertEqual(entry["is_directory"] as? Bool, false)
+            XCTAssertEqual(entry["size"] as? Int, 0)
+            XCTAssertNil(entry["text"])
+            XCTAssertNotNil(entry["error"] as? String)
+        }
+
+        let smallFile = dir.appendingPathComponent("small.txt")
+        try "hi".write(to: smallFile, atomically: true, encoding: .utf8)
+
+        let emptyFile = dir.appendingPathComponent("empty.txt")
+        try "".write(to: emptyFile, atomically: true, encoding: .utf8)
+
+        let maxLimitPayload = FileDialogModifiers.readImportedURLs([smallFile], maxInlineTextBytes: Int.max)
+        XCTAssertEqual(maxLimitPayload["status"], "ok")
+        XCTAssertEqual(maxLimitPayload["text"], "hi")
+        XCTAssertEqual(maxLimitPayload["size"], "2")
+        XCTAssertNil(maxLimitPayload["error"])
+
+        let zeroLimitPayload = FileDialogModifiers.readImportedURLs([emptyFile, smallFile], maxInlineTextBytes: 0)
+        let zeroData = try XCTUnwrap(zeroLimitPayload["files"]?.data(using: .utf8))
+        let zeroFiles = try XCTUnwrap(JSONSerialization.jsonObject(with: zeroData) as? [[String: Any]])
+        XCTAssertEqual(zeroFiles[0]["text"] as? String, "")
+        XCTAssertEqual(zeroFiles[0]["truncated"] as? Bool, false)
+        XCTAssertNil(zeroFiles[1]["text"])
+        XCTAssertEqual(zeroFiles[1]["truncated"] as? Bool, true)
+
+        let negativeLimitPayload = FileDialogModifiers.readImportedURLs([emptyFile, smallFile], maxInlineTextBytes: -5)
+        let negData = try XCTUnwrap(negativeLimitPayload["files"]?.data(using: .utf8))
+        let negFiles = try XCTUnwrap(JSONSerialization.jsonObject(with: negData) as? [[String: Any]])
+        XCTAssertEqual(negFiles[0]["text"] as? String, "")
+        XCTAssertEqual(negFiles[0]["truncated"] as? Bool, false)
+        XCTAssertNil(negFiles[1]["text"])
+        XCTAssertEqual(negFiles[1]["truncated"] as? Bool, true)
+
+        let multiChunkText = String(repeating: "a", count: 20 * 1024)
+        let multiChunkFile = dir.appendingPathComponent("multi-chunk.txt")
+        try multiChunkText.write(to: multiChunkFile, atomically: true, encoding: .utf8)
+
+        let exactPayload = FileDialogModifiers.readImportedURLs([multiChunkFile], maxInlineTextBytes: 20 * 1024)
+        XCTAssertEqual(exactPayload["text"], multiChunkText)
+        XCTAssertEqual(exactPayload["size"], String(20 * 1024))
+        XCTAssertNil(exactPayload["error"])
+
+        let overByOnePayload = FileDialogModifiers.readImportedURLs([multiChunkFile], maxInlineTextBytes: 20 * 1024 - 1)
+        XCTAssertNil(overByOnePayload["text"])
+        let overData = try XCTUnwrap(overByOnePayload["files"]?.data(using: .utf8))
+        let overFiles = try XCTUnwrap(JSONSerialization.jsonObject(with: overData) as? [[String: Any]])
+        XCTAssertEqual(overFiles[0]["truncated"] as? Bool, true)
+    }
+
     @MainActor
     func testFileImporterHandleDeliversSuccessErrorAndCancelOnMainActor() throws {
         let dir = FileManager.default.temporaryDirectory
