@@ -1,3 +1,4 @@
+require "pathname"
 require "instant_record/native/dev/runner"
 require "instant_record/native/dev/replica"
 require "instant_record/native/dev/bridge"
@@ -30,7 +31,7 @@ module InstantRecord
         # `models` and `routes` say, at each reload, what the compiled app
         # would sync and draw.
         def initialize(root:, folder:, models:, routes:, reload: -> {})
-          @root = root.to_s
+          @root = root.to_s.sub(%r{(?<!\A)/+\z}, "")
           @folder = folder
           @models = models
           @routes = routes
@@ -82,7 +83,7 @@ module InstantRecord
           @serious = false
           @reload.call(paths)
           load_app
-          @connected = nil if paths.any? { |path| path.end_with?("db/schema.rb") }
+          @connected = nil if @connected && schema_changed?(paths)
           settle_models if @connected
           @waiting = []
           true
@@ -113,10 +114,12 @@ module InstantRecord
 
         # What went wrong, and where in the app.
         def describe(error)
-          line = error.is_a?(SyntaxError) ? nil : (error.backtrace || []).find { |entry| entry.start_with?("#{@root}/app/", "#{@root}/lib/") }
-          message = error.message.to_s.gsub("#{@root}/", "")
+          prefix = root_prefix
+          prefixes = ["#{prefix}app/", "#{prefix}lib/"]
+          line = error.is_a?(SyntaxError) ? nil : (error.backtrace || []).find { |entry| entry.start_with?(*prefixes) }
+          message = prefix.empty? || prefix == "/" ? error.message.to_s : error.message.to_s.gsub(prefix, "")
           # Ruby's detailed message may already hold the line.
-          [("#{error.class}: " unless error.is_a?(SyntaxError)), message, ("\n#{line.delete_prefix("#{@root}/")[/\A[^:]+:\d+/]}" if line)].compact.join
+          [("#{error.class}: " unless error.is_a?(SyntaxError)), message, ("\n#{line.delete_prefix(prefix)[/\A[^:]+:\d+/]}" if line)].compact.join
         end
 
         private
@@ -204,6 +207,23 @@ module InstantRecord
           InstantRecord::SyncMetadata.set("compiled_models", set)
         end
 
+        def root_prefix
+          return "" if @root.empty?
+          return "/" if @root == "/"
+
+          "#{@root}/"
+        end
+
+        def schema_changed?(paths)
+          return false unless paths.any? { |path| path.to_s.include?("schema.rb") }
+
+          expected = Pathname(File.join(@root, "db/schema.rb")).cleanpath.to_s
+          paths.any? do |path|
+            clean = Pathname(path.to_s).cleanpath.to_s
+            clean == expected || clean == "db/schema.rb"
+          end
+        end
+
         def syntax_error(path)
           return unless path.end_with?(".rb") && File.file?(path)
 
@@ -211,7 +231,9 @@ module InstantRecord
           return if result.success?
 
           error = result.errors.first
-          "SyntaxError: #{error.message}\n#{path.delete_prefix("#{@root}/")}:#{error.location.start_line}"
+          "SyntaxError: #{error.message}\n#{path.delete_prefix(root_prefix)}:#{error.location.start_line}"
+        rescue Errno::ENOENT, Errno::EISDIR, Errno::ENOTDIR
+          nil
         end
       end
     end

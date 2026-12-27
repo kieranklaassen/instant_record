@@ -17,7 +17,7 @@ class IosGeneratorTest < Rails::Generators::TestCase
 
     assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
       assert_includes content, "struct ShopApp: App"
-      assert_includes content, 'let server = defaults.string(forKey: "server") ?? "http://localhost:3000"'
+      assert_includes content, 'let server = normalizedServer(defaults.string(forKey: "server") ?? "http://localhost:3000")'
       assert_includes content, 'root: Route("catalog")'
       assert_includes content, 'server + "/instant_record"'
       refute_includes content, "syncs: false"
@@ -276,7 +276,7 @@ class IosGeneratorTest < Rails::Generators::TestCase
     end
 
     assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
-      assert_includes content, 'let server = defaults.string(forKey: "server") ?? "https://shop.example.com:8443"'
+      assert_includes content, 'let server = normalizedServer(defaults.string(forKey: "server") ?? "https://shop.example.com:8443")'
       assert_includes content, 'server + "/instant_record"'
     end
     assert_file "native/ios/Shop/Shop.xcodeproj/project.pbxproj" do |content|
@@ -456,14 +456,14 @@ class IosGeneratorTest < Rails::Generators::TestCase
     run_generator %w[Shop --screen catalog --server https://shop.example.com/]
     assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
       assert_includes content, '///   -server https://shop.example.com'
-      assert_includes content, 'let server = defaults.string(forKey: "server") ?? "https://shop.example.com"'
+      assert_includes content, 'let server = normalizedServer(defaults.string(forKey: "server") ?? "https://shop.example.com")'
       refute_includes content, "https://shop.example.com/"
     end
 
     run_generator %w[HybridShop --hybrid --server https://shop.example.com///]
     assert_file "native/ios/HybridShop/HybridShop/HybridShopApp.swift" do |content|
       assert_includes content, '///   -server https://shop.example.com'
-      assert_includes content, 'let address = defaults.string(forKey: "server") ?? "https://shop.example.com"'
+      assert_includes content, 'let address = normalizedServer(defaults.string(forKey: "server") ?? "https://shop.example.com")'
       refute_includes content, "https://shop.example.com/"
     end
   end
@@ -554,6 +554,76 @@ class IosGeneratorTest < Rails::Generators::TestCase
         end
       end
       assert_match(/mount_path/i, error.message)
+    end
+  end
+
+  test "generated App and HybridApp normalize runtime -server URLs and HybridApp enforces http or https schemes" do
+    run_generator %w[CompiledShop --screen catalog]
+    run_generator %w[HybridShop --hybrid --screen catalog]
+
+    compiled_swift = File.read(File.join(destination_root, "native/ios/CompiledShop/CompiledShop/CompiledShopApp.swift"))
+    hybrid_swift = File.read(File.join(destination_root, "native/ios/HybridShop/HybridShop/HybridShopApp.swift"))
+
+    [compiled_swift, hybrid_swift].each do |swift|
+      assert_includes swift, "private func normalizedServer(_ raw: String) -> String"
+      assert_includes swift, ".trimmingCharacters(in: .whitespacesAndNewlines)"
+      assert_includes swift, 'while trimmed.hasSuffix("/") { trimmed.removeLast() }'
+    end
+
+    assert_includes hybrid_swift, "let scheme = server.scheme?.lowercased()"
+    assert_includes hybrid_swift, 'scheme == "http" || scheme == "https"'
+    assert_includes hybrid_swift, "let host = server.host, !host.isEmpty"
+
+    swiftc = system("command -v swiftc >/dev/null 2>&1")
+    if swiftc
+      [
+        File.join(destination_root, "native/ios/CompiledShop/CompiledShop/CompiledShopApp.swift"),
+        File.join(destination_root, "native/ios/HybridShop/HybridShop/HybridShopApp.swift")
+      ].each do |path|
+        out, status = Open3.capture2e("swiftc", "-parse", path)
+        assert status.success?, "swiftc -parse failed for #{path}:\n#{out}"
+      end
+    end
+
+    if system("command -v swift >/dev/null 2>&1")
+      helper_def = compiled_swift[/private func normalizedServer\(_ raw: String\) -> String \{.*?\n\}/m]
+      hybrid_helper_def = hybrid_swift[/private func normalizedServer\(_ raw: String\) -> String \{.*?\n\}/m]
+      refute_nil helper_def
+      assert_equal helper_def, hybrid_helper_def
+      guard_expr = hybrid_swift[/guard let server = URL\(string: address\),.*?else \{ fatalError\("Not a server's address: \\\(address\)"\) \}/m]
+      refute_nil guard_expr
+
+      probe_guard = guard_expr.sub(/fatalError\("Not a server's address: \\\(address\)"\)/, "return nil")
+      refute_equal guard_expr, probe_guard
+
+      probe = <<~SWIFT
+        import Foundation
+
+        #{helper_def}
+
+        func checkHybrid(_ raw: String) -> String? {
+            let address = normalizedServer(raw)
+            #{probe_guard}
+            _ = (server, scheme, host)
+            return address + "/instant_record"
+        }
+
+        assert(normalizedServer("http://localhost:3000/") == "http://localhost:3000")
+        assert(normalizedServer("  https://shop.example.com/// \\n") == "https://shop.example.com")
+        assert(normalizedServer("http://localhost:3000/app/") == "http://localhost:3000/app")
+        assert(checkHybrid("http://localhost:3000/") == "http://localhost:3000/instant_record")
+        assert(checkHybrid("  HTTPS://Shop.Example.com///  ") == "HTTPS://Shop.Example.com/instant_record")
+        assert(checkHybrid("file://host") == nil)
+        assert(checkHybrid("ftp://example.com") == nil)
+        assert(checkHybrid("javascript://alert(1)") == nil)
+        assert(checkHybrid("http://:3000") == nil)
+        assert(checkHybrid("http:///") == nil)
+        assert(checkHybrid("   ") == nil)
+        print("OK")
+      SWIFT
+      out, status = Open3.capture2e("swift", "-", stdin_data: probe)
+      assert status.success?, "Swift runtime probe failed:\n#{out}"
+      assert_equal "OK", out.strip
     end
   end
 

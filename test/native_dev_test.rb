@@ -1190,7 +1190,7 @@ class NativeDevTest < ActiveSupport::TestCase
   test "runtime cleans up current session on failed boot after resume and preserves primary open error on broken rollback" do
     saved_client_ivars = InstantRecord::Client.instance_variables.to_h { |name| [name, InstantRecord::Client.instance_variable_get(name)] }
     Dir.mktmpdir do |root|
-      runtime = Dev::Runtime.new(root: root, folder: root, models: -> { [] }, routes: -> { [] })
+      runtime = Dev::Runtime.new(root: root, folder: root, models: -> { [] }, routes: -> { [] }, reload: ->(_paths) {})
       behaviors = {}
       runtime.define_singleton_method(:prepared) do |name|
         action = behaviors[:prepared]&.call(name)
@@ -1254,6 +1254,108 @@ class NativeDevTest < ActiveSupport::TestCase
       InstantRecord::Client.remove_instance_variable(name)
     end
     saved_client_ivars.each { |name, value| InstantRecord::Client.instance_variable_set(name, value) }
+  end
+
+  test "runtime normalizes trailing slashes on root without changing relative or symlink roots and matches only app db/schema.rb" do
+    Dir.mktmpdir do |base|
+      app_dir = File.join(base, "app_root")
+      other_dir = File.join(base, "other_root")
+      alias_dir = File.join(base, "app_alias")
+      FileUtils.mkdir_p([File.join(app_dir, "app/screens"), File.join(app_dir, "lib"), File.join(app_dir, "db"), other_dir])
+      File.symlink(app_dir, alias_dir)
+
+      # Trailing slashes are stripped; relative and symlinked roots are not expanded or dereferenced.
+      rel_runtime = Dev::Runtime.new(root: "rel_app///", folder: base, models: -> { [] }, routes: -> { [] })
+      assert_equal "rel_app", rel_runtime.instance_variable_get(:@root)
+      rel_error = RuntimeError.new("boom in rel_app/app/screens/home_screen.rb")
+      rel_error.set_backtrace(["rel_app/app/screens/home_screen.rb:3:in 'body'"])
+      assert_equal "RuntimeError: boom in app/screens/home_screen.rb\napp/screens/home_screen.rb:3", rel_runtime.describe(rel_error)
+
+      alias_runtime = Dev::Runtime.new(root: "#{alias_dir}/", folder: base, models: -> { [] }, routes: -> { [] })
+      assert_equal alias_dir, alias_runtime.instance_variable_get(:@root)
+      alias_error = RuntimeError.new("boom in #{alias_dir}/app/screens/home_screen.rb")
+      alias_error.set_backtrace(["#{alias_dir}/app/screens/home_screen.rb:5:in 'body'"])
+      assert_equal "RuntimeError: boom in app/screens/home_screen.rb\napp/screens/home_screen.rb:5", alias_runtime.describe(alias_error)
+
+      slash_runtime = Dev::Runtime.new(root: "/", folder: base, models: -> { [] }, routes: -> { [] })
+      assert_equal "/", slash_runtime.instance_variable_get(:@root)
+      slash_error = RuntimeError.new("boom in /app/models/note.rb")
+      slash_error.set_backtrace(["/app/models/note.rb:7:in 'boom'"])
+      assert_equal "RuntimeError: boom in /app/models/note.rb\napp/models/note.rb:7", slash_runtime.describe(slash_error)
+
+      runtime = Dev::Runtime.new(root: "#{app_dir}///", folder: base, models: -> { [] }, routes: -> { [] }, reload: ->(_paths) {})
+      runtime.define_singleton_method(:load_app) { nil }
+      runtime.define_singleton_method(:settle_models) { nil }
+
+      error = RuntimeError.new("failed at #{app_dir}/app/screens/home_screen.rb")
+      error.set_backtrace(["#{app_dir}/app/screens/home_screen.rb:12:in 'body'"])
+      assert_equal "RuntimeError: failed at app/screens/home_screen.rb\napp/screens/home_screen.rb:12", runtime.describe(error)
+
+      lib_error = RuntimeError.new("failed in #{app_dir}/lib/helper.rb")
+      lib_error.set_backtrace(["#{app_dir}/lib/helper.rb:4:in 'run'"])
+      assert_equal "RuntimeError: failed in lib/helper.rb\nlib/helper.rb:4", runtime.describe(lib_error)
+
+      broken_file = File.join(app_dir, "app/screens/broken_screen.rb")
+      File.write(broken_file, "def broken(\n")
+      refute runtime.changes([broken_file])
+      assert_match(/\ASyntaxError: .*\napp\/screens\/broken_screen\.rb:\d+\z/m, runtime.trouble)
+      refute runtime.instance_variable_get(:@serious)
+      File.write(broken_file, "class BrokenScreen; end\n")
+      assert runtime.changes([broken_file])
+
+      # Unrelated files ending in db/schema.rb do not drop @connected.
+      [
+        File.join(app_dir, "foo_db/schema.rb"),
+        File.join(app_dir, "app/models/db/schema.rb"),
+        File.join(other_dir, "db/schema.rb"),
+        "foo_db/schema.rb",
+        "app/models/db/schema.rb"
+      ].each do |unrelated|
+        runtime.instance_variable_set(:@connected, "/fake/connected.sqlite3")
+        assert runtime.changes([unrelated]), unrelated
+        assert_equal "/fake/connected.sqlite3", runtime.instance_variable_get(:@connected), "expected #{unrelated.inspect} not to reset @connected"
+      end
+
+      # App's actual db/schema.rb (clean, double-slashed, or relative) resets @connected.
+      [
+        File.join(app_dir, "db/schema.rb"),
+        "#{app_dir}//db/schema.rb",
+        "db/schema.rb",
+        "./db/schema.rb"
+      ].each do |schema_path|
+        runtime.instance_variable_set(:@connected, "/fake/connected.sqlite3")
+        assert runtime.changes([schema_path]), schema_path
+        assert_nil runtime.instance_variable_get(:@connected), "expected #{schema_path.inspect} to reset @connected"
+      end
+    end
+  end
+
+  test "runtime syntax_error handles transient file disappearance and type-change races without wedging serious" do
+    Dir.mktmpdir do |root|
+      screen = File.join(root, "app/screens/editing_screen.rb")
+      FileUtils.mkdir_p(File.dirname(screen))
+      File.write(screen, "class EditingScreen; end\n")
+
+      runtime = Dev::Runtime.new(root: root, folder: root, models: -> { [] }, routes: -> { [] }, reload: ->(_paths) {})
+      runtime.define_singleton_method(:load_app) { nil }
+      runtime.define_singleton_method(:settle_models) { nil }
+
+      [Errno::ENOENT, Errno::EISDIR, Errno::ENOTDIR].each do |race_error|
+        with_singleton_override(Prism, :parse_file, ->(_orig, _path) { raise race_error, screen }) do
+          assert runtime.changes([screen]), "expected #{race_error} race not to fail changes"
+        end
+        assert_nil runtime.trouble, "expected nil trouble after #{race_error}"
+        refute runtime.instance_variable_get(:@serious), "expected @serious false after #{race_error}"
+        assert_empty runtime.instance_variable_get(:@waiting)
+      end
+
+      # Non-race permission errors still surface as broken rather than being silently swallowed.
+      with_singleton_override(Prism, :parse_file, ->(_orig, _path) { raise Errno::EACCES, screen }) do
+        refute runtime.changes([screen])
+      end
+      assert_match(/Errno::EACCES/, runtime.trouble)
+      assert runtime.instance_variable_get(:@serious)
+    end
   end
 
   test "the watcher says what was saved, added and removed, and nothing a bundler or an editor leaves" do
