@@ -190,4 +190,102 @@ final class HTTPEngineTests: XCTestCase {
             }
         }
     }
+
+    func testInvalidServerAddressesFailClosedWithoutCallingExchange() {
+        let invalidServers = [
+            "",
+            "   \n\t ",
+            "http://localhost:3000/instant record",
+            "http://localhost:3000/instant\nrecord",
+            "http://localhost:3000/instant\rrecord",
+            "file:///tmp",
+            "javascript:alert(1)",
+            "http://localhost:3000/instant_record?a=1",
+            "http://localhost:3000/instant_record?",
+            "http://localhost:3000/instant_record?%FF",
+            "http://localhost:3000/instant_record#x",
+            "http://localhost:3000/instant_record#",
+            "http://localhost:3000/instant_record#%FF",
+            "http://user:pass@localhost:3000/instant_record",
+            "http://user@localhost:3000/instant_record",
+            "http://@localhost:3000/instant_record",
+            "http://:pass@localhost:3000/instant_record",
+            "http://%FF@localhost:3000/instant_record",
+            "http://user:%FF@localhost:3000/instant_record",
+            "http://:%FF@localhost:3000/instant_record",
+            "http://%FF:%FF@localhost:3000/instant_record",
+            "http://localhost:0/instant_record",
+            "https://localhost:0/instant_record",
+            "http://localhost:70000/instant_record",
+            "http://localhost:9223372036854775808/instant_record",
+            "http://localhost:9223372036854775808/instant_record/café",
+            "http://localhost:9223372036854775808/instant_record[1]",
+            "http://localhost:9223372036854775808/instant_record/%ZZ",
+        ]
+
+        for server in invalidServers {
+            var exchanges = 0
+            let engine = HTTPEngine(server: server) { _ in
+                exchanges += 1
+                return "200\n{}"
+            }
+
+            XCTAssertNil(engine.call("render", "{}"), "render should reject \(server.debugDescription)")
+            XCTAssertEqual(engine.error(), "Invalid server address.", server.debugDescription)
+            XCTAssertNil(engine.call("action", "{}"), "action should reject \(server.debugDescription)")
+            XCTAssertEqual(engine.error(), "Invalid server address.", server.debugDescription)
+            XCTAssertEqual(engine.call("sync", ""), "", server.debugDescription)
+            XCTAssertEqual(engine.error(), "Invalid server address.", server.debugDescription)
+            XCTAssertEqual(exchanges, 0, "exchange must not be called for \(server.debugDescription)")
+        }
+    }
+
+    func testHeaderLikeRequestBodiesFailClosedAndValidBodiesPassThrough() {
+        var sent: [String] = []
+        let engine = HTTPEngine(server: "http://localhost:3000/instant_record") { request in
+            sent.append(request)
+            return "200\n{\"ok\":true}"
+        }
+
+        let rejectedBodies = [
+            "Authorization: Bearer secret\n\n{}",
+            "X-Test: 1",
+            "X-Test: 1\r\n\r\n{}",
+            "not a token: value\n\n{}",
+        ]
+        for body in rejectedBodies {
+            XCTAssertNil(engine.call("render", body), "render should reject \(body.debugDescription)")
+            XCTAssertEqual(engine.error(), "Invalid request body.", body.debugDescription)
+            XCTAssertNil(engine.call("action", body), "action should reject \(body.debugDescription)")
+            XCTAssertEqual(engine.error(), "Invalid request body.", body.debugDescription)
+        }
+        XCTAssertTrue(sent.isEmpty)
+
+        let allowedBodies = [
+            "{\"a\":1}",
+            "{\"a\": 1}",
+            "",
+            "plain text",
+            "key=value&other=1",
+            "X-No-Space:value",
+            "  {\"Authorization\": \"Bearer x\"}",
+            "[\"a: b\"]",
+            "\"hello: world\"",
+            "<p>a: b</p>",
+            "{\n  \"Authorization\": \"Bearer x\"\n}",
+            "hello\nAuthorization: Bearer x\n\nworld",
+            "\nAuthorization: Bearer x\n\n{}",
+        ]
+        let transport = Transport()
+        for body in allowedBodies {
+            XCTAssertEqual(engine.call("render", body), "{\"ok\":true}", body.debugDescription)
+            XCTAssertEqual(engine.error(), "", body.debugDescription)
+            XCTAssertEqual(sent.last, "POST http://localhost:3000/instant_record/native/render\n\(body)")
+            let request = transport.request(sent.last!)
+            XCTAssertNotNil(request, body.debugDescription)
+            XCTAssertNil(request?.value(forHTTPHeaderField: "Authorization"), body.debugDescription)
+            XCTAssertEqual(request?.httpBody.map { String(decoding: $0, as: UTF8.self) }, body, body.debugDescription)
+        }
+        XCTAssertEqual(sent.count, allowedBodies.count)
+    }
 }

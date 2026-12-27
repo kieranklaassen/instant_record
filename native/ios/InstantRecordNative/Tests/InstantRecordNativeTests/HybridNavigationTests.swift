@@ -80,4 +80,37 @@ final class HybridNavigationTests: XCTestCase {
             XCTAssertEqual(decide(external), .outside, external)
         }
     }
+
+    func testOriginPortBoundsAndHostCharacterValidation() {
+        XCTAssertEqual(Origin(scheme: "http", host: "app.test", port: 0)?.port, 80)
+        XCTAssertEqual(Origin(scheme: "https", host: "app.test", port: 0)?.port, 443)
+        XCTAssertEqual(Origin(URL(string: "http://app.test")!)?.port, 80)
+        XCTAssertEqual(Origin(URL(string: "https://app.test/path")!)?.port, 443)
+        XCTAssertEqual(Origin(URL(string: "https://app.test:/path")!)?.port, 443)
+        XCTAssertEqual(Origin(URL(string: "https://[::1]:/path")!)?.port, 443)
+        for port in [1, 80, 443, 65535] {
+            XCTAssertEqual(Origin(scheme: "https", host: "app.test", port: port)?.port, port)
+        }
+
+        XCTAssertNil(Origin(URL(string: "http://localhost:0")!))
+        XCTAssertNil(Origin(URL(string: "https://app.test:0/path")!))
+        XCTAssertNil(Origin(URL(string: "https://app.test:9223372036854775808/")!))
+        XCTAssertEqual(decide("https://app.test:0/"), .refuse)
+        XCTAssertEqual(decide("https://app.test:0/", method: "POST"), .refuse)
+        XCTAssertEqual(decide("https://app.test:9223372036854775808/", method: "POST"), .refuse)
+
+        let malformedPortURL = URL(dataRepresentation: Data("https://app.test:bad/path".utf8), relativeTo: nil)!
+        XCTAssertNil(Origin(malformedPortURL))
+        XCTAssertEqual(HybridNavigation.decide(malformedPortURL, server: server), .refuse)
+        XCTAssertEqual(HybridNavigation.decide(malformedPortURL, server: server, method: "POST"), .refuse)
+
+        for port in [-1, -80, 65536, Int.max, Int.min] {
+            XCTAssertNil(Origin(scheme: "https", host: "app.test", port: port), "port \(port) must be rejected")
+            XCTAssertNil(Origin(scheme: "http", host: "app.test", port: port), "port \(port) must be rejected")
+        }
+
+        for host in ["", "app test", "app\ntest", "app\rtest", "app\0test", "app\ttest", "app\u{7F}test", "app\u{00A0}test"] {
+            XCTAssertNil(Origin(scheme: "https", host: host, port: 443), "host \(host.debugDescription) must be rejected")
+        }
+    }
 }

@@ -96,7 +96,7 @@ public struct Transport {
         return call
     }
 
-    private static func splitLine(_ text: Substring) -> (line: Substring, rest: Substring?) {
+    static func splitLine(_ text: Substring) -> (line: Substring, rest: Substring?) {
         let utf8 = text.utf8
         guard let lf = utf8.firstIndex(of: 0x0A) else {
             return (text, nil)
@@ -153,7 +153,7 @@ public struct Transport {
         }
     }
 
-    private static func isBodyOnlyPrefix(_ name: Substring) -> Bool {
+    static func isBodyOnlyPrefix(_ name: Substring) -> Bool {
         let trimmed = name.drop(while: { $0 == " " || $0 == "\t" })
         guard let first = trimmed.first else { return false }
         return first == "{" || first == "[" || first == "\"" || first == "<"

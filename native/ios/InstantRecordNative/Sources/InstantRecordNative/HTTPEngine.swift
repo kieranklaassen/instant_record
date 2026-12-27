@@ -7,6 +7,8 @@ import Foundation
 /// no database on the phone in this mode and nothing to sync.
 public final class HTTPEngine: Engine {
     private let server: String
+    private let renderEndpoint: String?
+    private let actionEndpoint: String?
     private let exchange: (String) -> String
     private let lock = NSLock()
     private var problem = ""
@@ -21,6 +23,8 @@ public final class HTTPEngine: Engine {
         var trimmed = server.trimmingCharacters(in: .whitespacesAndNewlines)
         while trimmed.hasSuffix("/") { trimmed.removeLast() }
         self.server = trimmed
+        self.renderEndpoint = Self.validatedEndpoint(server: trimmed, entry: "render")
+        self.actionEndpoint = Self.validatedEndpoint(server: trimmed, entry: "action")
         self.exchange = exchange
     }
 
@@ -33,8 +37,21 @@ public final class HTTPEngine: Engine {
 
     public func call(_ entry: String, _ input: String) -> String? {
         // Nothing is kept on the phone in this mode: only screens and taps go to the server.
-        guard entry == "render" || entry == "action" else { return "" }
-        let reply = Reply(exchange("POST \(server)/native/\(entry)\n\(input)"))
+        let endpoint: String?
+        switch entry {
+        case "render": endpoint = renderEndpoint
+        case "action": endpoint = actionEndpoint
+        default: return ""
+        }
+        guard let endpoint else {
+            lock.withLock { problem = "Invalid server address." }
+            return nil
+        }
+        guard Self.firstLineCannotBeParsedAsHeader(input) else {
+            lock.withLock { problem = "Invalid request body." }
+            return nil
+        }
+        let reply = Reply(exchange("POST \(endpoint)\n\(input)"))
         // An action answers with no content, a render with the screen.
         if reply.ok {
             lock.withLock { problem = "" }
@@ -50,5 +67,30 @@ public final class HTTPEngine: Engine {
         }
         lock.withLock { problem = message }
         return nil
+    }
+
+    private static func validatedOrigin(for address: String) -> Origin? {
+        guard HTTPHeader.isAddress(address),
+              let components = URLComponents(string: address, encodingInvalidCharacters: false),
+              components.percentEncodedUser == nil,
+              components.percentEncodedPassword == nil,
+              components.percentEncodedQuery == nil,
+              components.percentEncodedFragment == nil,
+              let url = URL(string: address, encodingInvalidCharacters: false)
+        else { return nil }
+        return Origin(url)
+    }
+
+    private static func validatedEndpoint(server: String, entry: String) -> String? {
+        guard let serverOrigin = validatedOrigin(for: server) else { return nil }
+        let endpoint = "\(server)/native/\(entry)"
+        guard Origin.matches(validatedOrigin(for: endpoint), serverOrigin) else { return nil }
+        return endpoint
+    }
+
+    private static func firstLineCannotBeParsedAsHeader(_ input: String) -> Bool {
+        if Transport.isBodyOnlyPrefix(input[...]) { return true }
+        let (firstLine, _) = Transport.splitLine(input[...])
+        return firstLine.range(of: ": ") == nil
     }
 }
