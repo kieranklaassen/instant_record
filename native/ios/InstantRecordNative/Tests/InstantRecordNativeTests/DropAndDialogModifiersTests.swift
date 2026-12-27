@@ -608,6 +608,55 @@ final class DropAndDialogModifiersTests: XCTestCase {
         XCTAssertTrue(pendingProgress.isCancelled, "Pending provider Progress must be cancelled")
     }
 
+    @MainActor
+    func testTextDropCollectorHandlesZeroAndNegativeCountsWithoutTrappingOrLeaking() async {
+        final class LifetimeToken: @unchecked Sendable {}
+
+        for invalidCount in [0, -1, Int.min] {
+            let syncDeliveries = LockedBox<[[String]]>([])
+            weak var weakSyncToken: LifetimeToken?
+            let syncCollector: DropAndDialogModifiers.TextDropCollector
+            do {
+                let token = LifetimeToken()
+                weakSyncToken = token
+                syncCollector = DropAndDialogModifiers.TextDropCollector(count: invalidCount) { items in
+                    _ = token
+                    syncDeliveries.withValue { $0.append(items) }
+                }
+            }
+            XCTAssertNil(weakSyncToken, "Non-positive count (\(invalidCount)) sync collector must release completion closure immediately")
+            syncCollector.record("ignored", at: 0)
+            syncCollector.record("ignored", at: -1)
+            let preCancelProgress = Progress(totalUnitCount: 1)
+            syncCollector.register(preCancelProgress, at: 0)
+            XCTAssertFalse(preCancelProgress.isCancelled)
+            XCTAssertFalse(syncCollector.cancel())
+            XCTAssertTrue(syncCollector.isCancelled)
+            let postCancelProgress = Progress(totalUnitCount: 1)
+            syncCollector.register(postCancelProgress, at: 0)
+            XCTAssertTrue(postCancelProgress.isCancelled)
+            XCTAssertTrue(syncDeliveries.withValue { $0.isEmpty })
+
+            let mainDeliveries = LockedBox<[[String]]>([])
+            weak var weakMainToken: LifetimeToken?
+            let mainCollector: DropAndDialogModifiers.TextDropCollector
+            do {
+                let token = LifetimeToken()
+                weakMainToken = token
+                mainCollector = DropAndDialogModifiers.TextDropCollector(count: invalidCount, mainActorCompletion: { items in
+                    _ = token
+                    mainDeliveries.withValue { $0.append(items) }
+                })
+            }
+            XCTAssertNil(weakMainToken, "Non-positive count (\(invalidCount)) main-actor collector must release completion closure immediately")
+            mainCollector.record("ignored", at: 0)
+            mainCollector.record("ignored", at: -1)
+            XCTAssertFalse(mainCollector.cancel())
+            await drainMainActor()
+            XCTAssertTrue(mainDeliveries.withValue { $0.isEmpty })
+        }
+    }
+
     // MARK: - file-dialog-directory Parser Parity
 
     func testFileDialogDirectoryMapsSafeEnumValuesAndRejectsArbitraryPaths() {

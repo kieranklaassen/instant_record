@@ -22,18 +22,20 @@ extension DropAndDialogModifiers {
         private var deliveryTask: Task<Void, Never>?
         private var delivery: Delivery?
 
-        nonisolated init(count: Int, completion: @escaping @Sendable ([String]) -> Void) {
-            self.results = Array(repeating: nil, count: count)
-            self.settled = Array(repeating: false, count: count)
-            self.remaining = count
-            self.delivery = .sync(completion)
+        private nonisolated init(count: Int, delivery: Delivery) {
+            let safeCount = max(0, count)
+            self.results = Array(repeating: nil, count: safeCount)
+            self.settled = Array(repeating: false, count: safeCount)
+            self.remaining = safeCount
+            self.delivery = safeCount > 0 ? delivery : nil
         }
 
-        nonisolated init(count: Int, mainActorCompletion: @escaping @MainActor @Sendable ([String]) -> Void) {
-            self.results = Array(repeating: nil, count: count)
-            self.settled = Array(repeating: false, count: count)
-            self.remaining = count
-            self.delivery = .mainActor(mainActorCompletion)
+        nonisolated convenience init(count: Int, completion: @escaping @Sendable ([String]) -> Void) {
+            self.init(count: count, delivery: .sync(completion))
+        }
+
+        nonisolated convenience init(count: Int, mainActorCompletion: @escaping @MainActor @Sendable ([String]) -> Void) {
+            self.init(count: count, delivery: .mainActor(mainActorCompletion))
         }
 
         nonisolated var isCancelled: Bool {
@@ -63,6 +65,7 @@ extension DropAndDialogModifiers {
                 remaining -= 1
                 guard remaining == 0 else { return nil }
                 let items = results.compactMap { $0 }
+                results.removeAll()
                 let callback = delivery
                 delivery = nil
                 progresses.removeAll()
@@ -95,6 +98,7 @@ extension DropAndDialogModifiers {
                 let hadWork = !cancelled && (remaining > 0 || (deliveryPending && !deliveryFinished))
                 cancelled = true
                 remaining = 0
+                results.removeAll()
                 delivery = nil
                 let activeProgresses = progresses
                 progresses.removeAll()

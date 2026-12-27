@@ -1,6 +1,11 @@
 import CoreTransferable
 import Foundation
 import UniformTypeIdentifiers
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Transferable export document, symlink-confined sandbox path resolution,
 /// security-scoped file reading, and action payloads for `FileDialogModifiers`.
@@ -71,7 +76,7 @@ extension FileDialogModifiers {
         }
 
         private nonisolated static func probeSymlink(atPath path: String) -> SymlinkProbe {
-            var st = stat()
+            var st = FileDialogStat()
             if lstat(path, &st) == 0 {
                 if (st.st_mode & S_IFMT) == S_IFLNK {
                     guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path),
@@ -265,7 +270,13 @@ extension FileDialogModifiers {
             guard !isCancelled(), !Task.isCancelled else { return nil }
             onBeforeReadURL?(url)
             guard !isCancelled(), !Task.isCancelled else { return nil }
-            let record = readImportedURL(url, maxInlineTextBytes: maxInlineTextBytes)
+            guard let record = readImportedURL(
+                url,
+                maxInlineTextBytes: maxInlineTextBytes,
+                isCancelled: isCancelled
+            ) else {
+                return nil
+            }
             if first == nil {
                 first = record
             }
@@ -289,10 +300,153 @@ extension FileDialogModifiers {
         return payload
     }
 
+    private enum ImportedPathTarget {
+        case directory
+        case regularFile(size: Int)
+        case nonRegular
+        case statFailed(Int32)
+    }
+
+    private enum BoundedReadResult {
+        case data(Data, size: Int)
+        case truncated(size: Int)
+        case becameDirectory
+        case becameNonRegular
+        case cancelled
+        case failure(Error)
+    }
+
+    private nonisolated static func posixError(_ code: Int32) -> Error {
+        if let posixCode = POSIXErrorCode(rawValue: code) {
+            return POSIXError(posixCode)
+        }
+        return NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+
+    private nonisolated static func inspectTarget(at url: URL) -> ImportedPathTarget {
+        var info = FileDialogStat()
+        let errorCode: Int32 = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return EINVAL }
+            return fstatat(AT_FDCWD, path, &info, 0) == 0 ? 0 : errno
+        }
+        guard errorCode == 0 else {
+            return .statFailed(errorCode)
+        }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR:
+            return .directory
+        case S_IFREG:
+            return .regularFile(size: Int(clamping: max(0, info.st_size)))
+        default:
+            return .nonRegular
+        }
+    }
+
+    private nonisolated static func resolveContentType(
+        for url: URL,
+        values: URLResourceValues?,
+        isDirectory: Bool,
+        statSucceeded: Bool
+    ) -> UTType? {
+        let rawType = values?.contentType
+        let isSymlink = values?.isSymbolicLink == true || rawType == .symbolicLink
+        let resolvedTargetType: UTType?
+        if isSymlink {
+            if statSucceeded {
+                let candidate = (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.contentTypeKey]))?.contentType
+                resolvedTargetType = candidate == .symbolicLink ? nil : candidate
+            } else {
+                resolvedTargetType = nil
+            }
+        } else {
+            resolvedTargetType = rawType == .symbolicLink ? nil : rawType
+        }
+
+        if isDirectory {
+            return resolvedTargetType ?? .folder
+        }
+        if isSymlink, let resolvedTargetType, resolvedTargetType != .data, resolvedTargetType != .item {
+            return resolvedTargetType
+        }
+        return (isSymlink ? nil : resolvedTargetType)
+            ?? UTType(filenameExtension: url.pathExtension)
+            ?? resolvedTargetType
+    }
+
+    private nonisolated static func readRegularFileBounded(
+        at url: URL,
+        limit: Int,
+        isCancelled: () -> Bool
+    ) -> BoundedReadResult {
+        guard !isCancelled(), !Task.isCancelled else { return .cancelled }
+
+        let openOutcome: (fd: Int32, errorCode: Int32) = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return (-1, EINVAL) }
+            let fd = openImportedReadOnlyNonBlocking(path)
+            return fd >= 0 ? (fd, 0) : (-1, errno)
+        }
+        guard openOutcome.fd >= 0 else {
+            return .failure(posixError(openOutcome.errorCode))
+        }
+        let fd = openOutcome.fd
+        defer { _ = close(fd) }
+
+        var info = FileDialogStat()
+        let fstatError: Int32 = fstat(fd, &info) == 0 ? 0 : errno
+        guard fstatError == 0 else {
+            return .failure(posixError(fstatError))
+        }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR:
+            return .becameDirectory
+        case S_IFREG:
+            break
+        default:
+            return .becameNonRegular
+        }
+
+        let openedSize = Int(clamping: max(0, info.st_size))
+        if openedSize > limit {
+            return .truncated(size: openedSize)
+        }
+
+        clearImportedNonBlocking(fd)
+
+        let chunkSize = min(limit, 16 * 1024 - 1) + 1
+        var data = Data()
+        data.reserveCapacity(min(openedSize, min(limit, 64 * 1024)))
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+
+        while true {
+            guard !isCancelled(), !Task.isCancelled else { return .cancelled }
+            let remaining = limit - data.count
+            let toRead = min(remaining, chunkSize - 1) + 1
+            let (bytesRead, readErrno): (Int, Int32) = buffer.withUnsafeMutableBytes { rawBuffer in
+                let count = read(fd, rawBuffer.baseAddress, toRead)
+                return count >= 0 ? (count, 0) : (count, errno)
+            }
+            if bytesRead > 0 {
+                if bytesRead > remaining {
+                    let (observedSize, overflow) = data.count.addingReportingOverflow(bytesRead)
+                    return .truncated(size: max(openedSize, overflow ? .max : observedSize))
+                }
+                data.append(contentsOf: buffer[..<bytesRead])
+            } else if bytesRead == 0 {
+                return .data(data, size: data.count)
+            } else if readErrno == EINTR {
+                continue
+            } else {
+                return .failure(posixError(readErrno))
+            }
+        }
+    }
+
     private nonisolated static func readImportedURL(
         _ url: URL,
-        maxInlineTextBytes: Int
-    ) -> ImportedFileRecord {
+        maxInlineTextBytes: Int,
+        isCancelled: () -> Bool
+    ) -> ImportedFileRecord? {
+        guard !isCancelled(), !Task.isCancelled else { return nil }
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
             if accessed {
@@ -301,47 +455,114 @@ extension FileDialogModifiers {
         }
 
         let name = url.lastPathComponent
-        let values = try? url.resourceValues(forKeys: [.contentTypeKey, .fileSizeKey, .isDirectoryKey])
-        let isDirectory = values?.isDirectory ?? url.hasDirectoryPath
-        let resolvedType = values?.contentType
-            ?? (isDirectory ? .folder : UTType(filenameExtension: url.pathExtension))
-        let contentTypeID = resolvedType?.identifier ?? ""
-
-        var fileSize = values?.fileSize ?? 0
-        if !isDirectory, values?.fileSize == nil,
-           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let number = attrs[.size] as? NSNumber {
-            fileSize = number.intValue
+        guard url.isFileURL else {
+            let isDirectory = url.hasDirectoryPath
+            let resolvedType = isDirectory ? UTType.folder : UTType(filenameExtension: url.pathExtension)
+            let contentTypeID = resolvedType?.identifier ?? ""
+            let errorMessage = CocoaError(.fileReadUnsupportedScheme).localizedDescription
+            let entry: [String: Any] = [
+                "name": name,
+                "content_type": contentTypeID,
+                "size": 0,
+                "is_directory": isDirectory,
+                "error": errorMessage,
+            ]
+            return ImportedFileRecord(
+                entry: entry,
+                name: name,
+                contentType: contentTypeID,
+                size: 0,
+                text: nil,
+                error: errorMessage
+            )
         }
 
-        let clampedSize = max(0, fileSize)
+        let values = try? url.resourceValues(forKeys: [.contentTypeKey, .isDirectoryKey, .isSymbolicLinkKey])
+        let target = inspectTarget(at: url)
+
+        let isDirectory: Bool
+        var clampedSize: Int
+        var readError: String?
+        let statSucceeded: Bool
+        let canReadRegularFile: Bool
+
+        switch target {
+        case .directory:
+            isDirectory = true
+            clampedSize = 0
+            statSucceeded = true
+            canReadRegularFile = false
+        case .regularFile(let size):
+            isDirectory = false
+            clampedSize = size
+            statSucceeded = true
+            canReadRegularFile = true
+        case .nonRegular:
+            isDirectory = false
+            clampedSize = 0
+            statSucceeded = true
+            canReadRegularFile = false
+            readError = POSIXError(.EINVAL).localizedDescription
+        case .statFailed(let code):
+            isDirectory = values?.isDirectory ?? url.hasDirectoryPath
+            clampedSize = 0
+            statSucceeded = false
+            canReadRegularFile = false
+            readError = posixError(code).localizedDescription
+        }
+
+        let resolvedType = resolveContentType(
+            for: url,
+            values: values,
+            isDirectory: isDirectory,
+            statSucceeded: statSucceeded
+        )
+        var contentTypeID = resolvedType?.identifier ?? ""
+        var inlineText: String?
+
         var entry: [String: Any] = [
             "name": name,
             "content_type": contentTypeID,
             "size": clampedSize,
             "is_directory": isDirectory,
         ]
+        if let readError {
+            entry["error"] = readError
+        }
 
-        var inlineText: String?
-        var readError: String?
-
-        if !isDirectory, isTextReadable(resolvedType) {
+        if canReadRegularFile, isTextReadable(resolvedType) {
             let limit = max(0, maxInlineTextBytes)
-            if fileSize > limit {
+            if clampedSize > limit {
                 entry["truncated"] = true
             } else {
-                do {
-                    let handle = try FileHandle(forReadingFrom: url)
-                    defer { try? handle.close() }
-                    let chunk = try handle.read(upToCount: limit + 1) ?? Data()
-                    if chunk.count > limit {
-                        entry["truncated"] = true
-                    } else if let decoded = String(data: chunk, encoding: .utf8) {
+                switch readRegularFileBounded(at: url, limit: limit, isCancelled: isCancelled) {
+                case .data(let data, let size):
+                    clampedSize = size
+                    entry["size"] = clampedSize
+                    if let decoded = String(data: data, encoding: .utf8) {
                         inlineText = decoded
                         entry["text"] = decoded
                         entry["truncated"] = false
                     }
-                } catch {
+                case .truncated(let size):
+                    clampedSize = size
+                    entry["size"] = clampedSize
+                    entry["truncated"] = true
+                case .becameDirectory:
+                    clampedSize = 0
+                    contentTypeID = UTType.folder.identifier
+                    entry["is_directory"] = true
+                    entry["size"] = 0
+                    entry["content_type"] = contentTypeID
+                case .becameNonRegular:
+                    clampedSize = 0
+                    entry["size"] = 0
+                    let errorMessage = POSIXError(.EINVAL).localizedDescription
+                    readError = errorMessage
+                    entry["error"] = errorMessage
+                case .cancelled:
+                    return nil
+                case .failure(let error):
                     readError = error.localizedDescription
                     entry["error"] = error.localizedDescription
                 }
@@ -374,3 +595,27 @@ extension FileDialogModifiers {
         return encoded
     }
 }
+
+#if canImport(Darwin)
+private typealias FileDialogStat = Darwin.stat
+private func openImportedReadOnlyNonBlocking(_ path: UnsafePointer<CChar>) -> Int32 {
+    Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+}
+private func clearImportedNonBlocking(_ fd: Int32) {
+    let flags = Darwin.fcntl(fd, F_GETFL)
+    if flags >= 0, (flags & O_NONBLOCK) != 0 {
+        _ = Darwin.fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+    }
+}
+#elseif canImport(Glibc)
+private typealias FileDialogStat = Glibc.stat
+private func openImportedReadOnlyNonBlocking(_ path: UnsafePointer<CChar>) -> Int32 {
+    Glibc.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+}
+private func clearImportedNonBlocking(_ fd: Int32) {
+    let flags = Glibc.fcntl(fd, F_GETFL)
+    if flags >= 0, (flags & O_NONBLOCK) != 0 {
+        _ = Glibc.fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+    }
+}
+#endif
