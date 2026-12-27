@@ -239,12 +239,22 @@ class ShellTest < ActiveSupport::TestCase
   test "decimals are stored as a client's write of the wire value stores them" do
     with_shell_rows_table do |rows|
       InstantRecord.sync(rows)
+      # SQLite 3.55.0 stores -0.0 in a NUMERIC-affinity column as real -0.0
+      # rather than coercing it to integer 0 as older and patched builds do.
+      negative_zero = SQLite3::Database.open(":memory:") do |db|
+        db.execute("CREATE TABLE probe (amount decimal)")
+        db.execute("INSERT INTO probe VALUES (?)", [-0.0])
+        db.get_first_row("SELECT amount, typeof(amount) FROM probe")
+      end
+      assert_includes [[0, "integer"], [-0.0, "real"]], negative_zero
+
       forms = {
         "12.50" => [12.5, "real"],
         "-0.005" => [-0.005, "real"],
         "10.00" => [10, "integer"],
         "-7" => [-7, "integer"],
-        "-0" => [0, "integer"],
+        "0" => [0, "integer"],
+        "-0" => negative_zero,
         "1E+2" => [100, "integer"],
         "1e-30" => [1e-30, "real"],
         "1e30" => [1e30, "real"],
