@@ -1,3 +1,4 @@
+require "ipaddr"
 require "rails/generators"
 require "uri"
 require "instant_record/native"
@@ -170,14 +171,55 @@ module InstantRecord
 
       def check_server
         server = options[:server].to_s
+        return if valid_server_url?(server)
+
+        raise Thor::Error, "Give --server as an http or https URL without credentials, query, or fragment: #{server.inspect}"
+      end
+
+      def valid_server_url?(server)
+        return false if server.empty? || server.match?(/[[:space:]]/) || server.match?(/["\\\x00-\x1f\x7f\u0080-\u009f]/)
+
+        match = server.match(%r{\Ahttps?://([^/?#]+)}i)
+        return false unless match
+
+        authority = match[1]
+        return false if authority.include?("@")
+
+        if authority.start_with?("[")
+          return false unless (parts = authority.match(/\A(\[[^\]]+\])(?::(.*))?\z/))
+
+          raw_host = parts[1]
+          explicit_port = parts[2]
+        else
+          raw_host, explicit_port = authority.split(":", 2)
+        end
+
+        return false unless valid_server_host?(raw_host)
+        if !explicit_port.nil?
+          return false unless explicit_port.match?(/\A\d+\z/) && (1..65_535).cover?(explicit_port.to_i)
+        end
+
         uri = begin
-          URI.parse(server) unless server.empty? || server.match?(/\s/) || server.match?(/["\\\x00-\x1f\x7f]/)
+          URI.parse(server)
         rescue URI::InvalidURIError
           nil
         end
-        return if uri.is_a?(URI::HTTP) && uri.host.present? && uri.userinfo.nil? && uri.query.nil? && uri.fragment.nil?
+        uri.is_a?(URI::HTTP) && uri.host.present? && uri.userinfo.nil? && uri.query.nil? && uri.fragment.nil? &&
+          (1..65_535).cover?(uri.port)
+      end
 
-        raise Thor::Error, "Give --server as an http or https URL without credentials, query, or fragment: #{server.inspect}"
+      def valid_server_host?(host)
+        return false if host.nil? || host.empty?
+        return false if host.match?(/[[:space:]]/) || host.match?(%r{[/\\?#@%\x00-\x1f\x7f\u0080-\u009f]})
+        return true unless host.match?(/[:\[\]]/)
+        return false unless host.start_with?("[") && host.end_with?("]")
+
+        inner = host[1..-2]
+        return false if inner.empty? || !inner.match?(/\A[0-9A-Fa-f:.]+\z/)
+
+        IPAddr.new(inner).ipv6?
+      rescue IPAddr::InvalidAddressError
+        false
       end
 
       def server_url

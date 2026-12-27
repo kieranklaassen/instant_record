@@ -2033,6 +2033,60 @@ final class HybridTabTests: XCTestCase {
             return visit?.first as? String == "http://localhost:3999/other"
         }
     }
+
+    func testDeepLinkNonASCIIPagesWithPercentEscapesResolveWithoutDoubleEncoding() async throws {
+        let cases: [(raw: String, expected: String)] = [
+            ("/orders/1?q=café%26tea", "http://localhost:3999/orders/1?q=caf%C3%A9%26tea"),
+            ("/orders/café/1%202", "http://localhost:3999/orders/caf%C3%A9/1%202"),
+            ("/orders/1#café%20top", "http://localhost:3999/orders/1#caf%C3%A9%20top"),
+        ]
+
+        let committedTab = page("<body><p>ready</p></body>")
+        try await wait("committed tab signals") { committedTab.signals != nil }
+        _ = try await js(committedTab, "window.recordedVisit = null; window.instantRecordHybrid.visit = (u, r) => { window.recordedVisit = [u, r] }")
+
+        for item in cases {
+            let deepLink = try XCTUnwrap(DeepLink.url(.page(item.raw), scheme: "com.example.shop"), item.raw)
+            let routed = try XCTUnwrap(
+                DeepLink.route(deepLink, scheme: "com.example.shop", opens: ["page:/orders"], views: Screens(), server: server),
+                item.raw
+            )
+            XCTAssertEqual(routed, .page(item.raw), item.raw)
+            let pagePath = try XCTUnwrap(routed.pagePath)
+
+            let freshTab = HybridTab(site: site, path: pagePath)
+            let spy = CancellingNavigationSpy(forwardingTo: freshTab)
+            freshTab.web.navigationDelegate = spy
+            freshTab.load()
+            XCTAssertEqual(freshTab.asked?.absoluteString, item.expected, item.raw)
+
+            _ = try await js(committedTab, "window.recordedVisit = null")
+            committedTab.visit(pagePath)
+            try await wait("JS visit for \(item.raw)") {
+                let visit = try await self.js(committedTab, "return window.recordedVisit") as? [Any]
+                return visit?.first as? String == item.expected
+            }
+        }
+
+        // Invalid ASCII characters still fall back to Foundation auto-encoding, and IDN hosts still punycode-encode.
+        let fallbackTab = HybridTab(site: site, path: "/orders/1?q=café 2")
+        let fallbackSpy = CancellingNavigationSpy(forwardingTo: fallbackTab)
+        fallbackTab.web.navigationDelegate = fallbackSpy
+        fallbackTab.load()
+        XCTAssertEqual(fallbackTab.asked?.absoluteString, "http://localhost:3999/orders/1?q=caf%C3%A9%202")
+
+        fallbackTab.visit("/orders/a[1]")
+        XCTAssertEqual(fallbackTab.asked?.absoluteString, "http://localhost:3999/orders/a%5B1%5D")
+
+        opened = []
+        fallbackTab.visit("https://café.test/orders/1")
+        XCTAssertEqual(opened.map(\.absoluteString), ["https://xn--caf-dma.test/orders/1"])
+
+        // Native place parameter matching also decodes %26 cleanly instead of %2526.
+        site.use([HybridConfig.Place(path: "/orders/:id", screen: "order", view: nil, sheet: false)])
+        committedTab.visit("/orders/1?q=café%26tea")
+        XCTAssertEqual(committedTab.path, [Route("order", ["id": "1", "q": "café&tea"])])
+    }
 }
 
 private final class SendableFlag: @unchecked Sendable {

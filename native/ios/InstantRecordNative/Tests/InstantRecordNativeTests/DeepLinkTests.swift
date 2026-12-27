@@ -85,13 +85,31 @@ final class DeepLinkTests: XCTestCase {
             "page:/orders/1%23%25FF",
             "page:/orders/%5B1%5D",
             "page:/orders/%7B1%7D",
-            "page:/orders/caf%C3%A9",
             "page:/orders/a%7Cb",
+            "page:/orders/a%20b",
+            "page:/orders/a%22b",
+            "page:/orders/a%3Cb",
+            "page:/orders/a%3Eb",
+            "page:/orders/a%60b",
+            "page:/orders/a%5Eb",
             "page:/orders/100%25",
             "page:/orders/%252",
             "page:/orders/%25ZZ",
             "page:/orders/%25C0%25AF",
             "page:/orders/%25ED%25A0%2580",
+            "page:/orders/a%C2%80b",
+            "page:/orders/a%C2%85b",
+            "page:/orders/a%C2%9Fb",
+            "page:/orders/1?q=a%C2%80b",
+            "page:/orders/1%23a%C2%9Fb",
+            "page:/orders/a%C2%A0b",
+            "page:/orders/a%E2%80%80b",
+            "page:/orders/a%E2%80%A8b",
+            "page:/orders/a%E3%80%80b",
+            "page:/orders/1?q=a%C2%A0b",
+            "page:/orders/1%23a%E2%80%80b",
+            "page:/orders/a%25C2%2580b",
+            "page:/orders/a%25C2%25A0b",
         ]
         for target in blocked {
             XCTAssertNil(try route("com.example.shop://open?to=" + target, opens: opens), target)
@@ -201,11 +219,22 @@ final class DeepLinkTests: XCTestCase {
     }
 
     func testValidUTF8PercentEncodedPathsAndPlusQueryValuesRoundTrip() throws {
-        let opens: Set<String> = ["product", "swift:MapView", "page:/orders"]
+        let opens: Set<String> = ["product", "swift:MapView", "page:/orders", "page:/café"]
+        let cafeURL = try XCTUnwrap(DeepLink.url(.page("/orders/café"), scheme: "com.example.shop"))
+        XCTAssertEqual(cafeURL.absoluteString, "com.example.shop://open?to=page:/orders/caf%C3%A9")
+        XCTAssertEqual(DeepLink.route(cafeURL, scheme: "com.example.shop", opens: opens, views: views, server: server), .page("/orders/café"))
+
         let routes = [
             Route("product", ["q": "a+b", "tag": "café & tea", "pct": "%41", "raw": "%2"]),
             Route("product", ["café": "1+2=3"]),
             .view("MapView", ["q": "a+b", "label": "über"]),
+            .page("/orders/café"),
+            .page("/orders/café?q=naïve#top"),
+            .page("/orders/café?q=naïve&lang=日本語#séction"),
+            .page("/orders/1?q=café%26tea"),
+            .page("/orders/café/1%202"),
+            .page("/orders/1#café%20top"),
+            .page("/café/menu"),
             .page("/orders/caf%C3%A9?q=a+b&next=https://app.test/ok#top"),
             .page("/orders/1?a=1+2&b=caf%C3%A9"),
         ]

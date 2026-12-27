@@ -133,7 +133,15 @@ public final class HybridTab: NSObject, ObservableObject {
     private func resolve(_ href: String) -> URL? {
         let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return URL(string: trimmed, relativeTo: web.url ?? server)?.absoluteURL
+        let base = web.url ?? server
+        if let encoded = HybridConfig.encodeNonASCIIForURI(trimmed),
+           URL(string: encoded, encodingInvalidCharacters: false) != nil,
+           let components = URLComponents(string: encoded, encodingInvalidCharacters: false),
+           !(components.encodedHost?.contains("%") ?? false),
+           let resolved = components.url(relativeTo: base)?.absoluteURL {
+            return resolved
+        }
+        return URL(string: trimmed, relativeTo: base)?.absoluteURL
     }
 
     /// Go to an address, written as a page would write it: a native place

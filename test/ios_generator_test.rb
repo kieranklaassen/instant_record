@@ -468,6 +468,53 @@ class IosGeneratorTest < Rails::Generators::TestCase
     end
   end
 
+  test "enforces HybridApp validatedServer parity for malformed and valid --server URLs" do
+    [
+      "https://@app.test",
+      "https://:@app.test",
+      "https://user@app.test",
+      "https://:pass@app.test",
+      "https://app.test:",
+      "https://app.test:/path",
+      "https://app.test:0",
+      "https://app.test:00",
+      "https://app.test:65536",
+      "https://app.test:9223372036854775808",
+      "http://[::1]:",
+      "http://[::1]:/path",
+      "http://[::1]:0",
+      "http://[::1]:65536",
+      "http://[bad]",
+      "http://[127.0.0.1]",
+      "https://app.test%2F",
+      "https://app.test%3A8080",
+      "https://%61pp.test",
+      "https://xn--caf-dma.test%2F",
+      "https://caf%C3%A9.test",
+      "https://app.test\u00a0",
+      "https://app.test\u0080"
+    ].each do |bad_server|
+      error = assert_raises(Thor::Error, "expected #{bad_server.inspect} to fail") do
+        run_generator ["Shop", "--hybrid", "--server", bad_server]
+      end
+      assert_match(/server/i, error.message)
+    end
+
+    [
+      ["Ipv4Shop", "http://127.0.0.1:3000"],
+      ["PortMinShop", "https://app.test:1"],
+      ["PortMaxShop", "https://app.test:65535"],
+      ["PunycodeShop", "https://xn--caf-dma.test"],
+      ["Ipv6PortShop", "http://[::1]:3000"],
+      ["Ipv6BareShop", "https://[2001:db8::1]"]
+    ].each do |app_name, valid_server|
+      run_generator [app_name, "--hybrid", "--server", valid_server]
+      assert_file "native/ios/#{app_name}/#{app_name}/#{app_name}App.swift" do |content|
+        assert_includes content, %(defaults.string(forKey: "server") ?? "#{valid_server}")
+      end
+    end
+  end
+
   test "normalizes and validates configured mount_path including on --force re-runs" do
     [
       ["", "/instant_record", "BlankMount"],
@@ -570,9 +617,10 @@ class IosGeneratorTest < Rails::Generators::TestCase
       assert_includes swift, 'while trimmed.hasSuffix("/") { trimmed.removeLast() }'
     end
 
-    assert_includes hybrid_swift, "let scheme = server.scheme?.lowercased()"
-    assert_includes hybrid_swift, 'scheme == "http" || scheme == "https"'
-    assert_includes hybrid_swift, "let host = server.host, !host.isEmpty"
+    assert_includes hybrid_swift, 'guard let server = validatedServer(address) else { fatalError("Not a server\'s address: \\(address)") }'
+    assert_includes hybrid_swift, "private func validatedServer(_ address: String) -> URL?"
+    assert_includes hybrid_swift, "URLComponents(string: address, encodingInvalidCharacters: false)"
+    assert_includes hybrid_swift, "URL(string: address, encodingInvalidCharacters: false)"
 
     swiftc = system("command -v swiftc >/dev/null 2>&1")
     if swiftc
@@ -590,21 +638,20 @@ class IosGeneratorTest < Rails::Generators::TestCase
       hybrid_helper_def = hybrid_swift[/private func normalizedServer\(_ raw: String\) -> String \{.*?\n\}/m]
       refute_nil helper_def
       assert_equal helper_def, hybrid_helper_def
-      guard_expr = hybrid_swift[/guard let server = URL\(string: address\),.*?else \{ fatalError\("Not a server's address: \\\(address\)"\) \}/m]
-      refute_nil guard_expr
-
-      probe_guard = guard_expr.sub(/fatalError\("Not a server's address: \\\(address\)"\)/, "return nil")
-      refute_equal guard_expr, probe_guard
+      validation_helpers = hybrid_swift[/private func validatedServer\(_ address: String\) -> URL\? \{.*?(?=\nprivate func register\()/m]
+      refute_nil validation_helpers
 
       probe = <<~SWIFT
         import Foundation
 
         #{helper_def}
 
+        #{validation_helpers}
+
         func checkHybrid(_ raw: String) -> String? {
             let address = normalizedServer(raw)
-            #{probe_guard}
-            _ = (server, scheme, host)
+            guard let server = validatedServer(address) else { return nil }
+            _ = server
             return address + "/instant_record"
         }
 
@@ -613,12 +660,48 @@ class IosGeneratorTest < Rails::Generators::TestCase
         assert(normalizedServer("http://localhost:3000/app/") == "http://localhost:3000/app")
         assert(checkHybrid("http://localhost:3000/") == "http://localhost:3000/instant_record")
         assert(checkHybrid("  HTTPS://Shop.Example.com///  ") == "HTTPS://Shop.Example.com/instant_record")
-        assert(checkHybrid("file://host") == nil)
-        assert(checkHybrid("ftp://example.com") == nil)
-        assert(checkHybrid("javascript://alert(1)") == nil)
-        assert(checkHybrid("http://:3000") == nil)
-        assert(checkHybrid("http:///") == nil)
-        assert(checkHybrid("   ") == nil)
+        assert(checkHybrid("https://shop.example.com:8443/app/") == "https://shop.example.com:8443/app/instant_record")
+        assert(checkHybrid("https://xn--caf-dma.test/") == "https://xn--caf-dma.test/instant_record")
+        assert(checkHybrid("http://127.0.0.1:3000") == "http://127.0.0.1:3000/instant_record")
+        assert(checkHybrid("http://[::1]:3000/") == "http://[::1]:3000/instant_record")
+        assert(checkHybrid("https://[2001:db8::1]") == "https://[2001:db8::1]/instant_record")
+
+        for rejected in [
+            "file://host",
+            "ftp://example.com",
+            "javascript://alert(1)",
+            "http://:3000",
+            "http:///",
+            "   ",
+            "https://user:pass@app.test",
+            "https://user@app.test",
+            "https://@app.test",
+            "https://:pass@app.test",
+            "https://app.test?a=1",
+            "https://app.test?",
+            "https://app.test#top",
+            "https://app.test#",
+            "https://app.test/has space",
+            "https://app.test/a[1]",
+            "https://app.test\\\\evil.test",
+            "https://app.test%2F",
+            "https://app.test%3A8080",
+            "https://%61pp.test",
+            "https://xn--caf-dma.test%2F",
+            "https://caf%C3%A9.test",
+            "http://[bad]",
+            "http://[127.0.0.1]",
+            "https://app.test:0",
+            "https://app.test:",
+            "https://app.test:/sub",
+            "http://[::1]:",
+            "http://[::1]:0",
+            "https://app.test:65536",
+            "https://app.test:9223372036854775808",
+            "https://app.test:bad",
+        ] {
+            assert(checkHybrid(rejected) == nil, "expected rejection for \\(rejected)")
+        }
         print("OK")
       SWIFT
       out, status = Open3.capture2e("swift", "-", stdin_data: probe)

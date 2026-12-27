@@ -81,7 +81,7 @@ final class HybridNavigationTests: XCTestCase {
         }
     }
 
-    func testOriginPortBoundsAndHostCharacterValidation() {
+    func testOriginPortBoundsAndHostCharacterValidation() throws {
         XCTAssertEqual(Origin(scheme: "http", host: "app.test", port: 0)?.port, 80)
         XCTAssertEqual(Origin(scheme: "https", host: "app.test", port: 0)?.port, 443)
         XCTAssertEqual(Origin(URL(string: "http://app.test")!)?.port, 80)
@@ -109,8 +109,59 @@ final class HybridNavigationTests: XCTestCase {
             XCTAssertNil(Origin(scheme: "http", host: "app.test", port: port), "port \(port) must be rejected")
         }
 
-        for host in ["", "app test", "app\ntest", "app\rtest", "app\0test", "app\ttest", "app\u{7F}test", "app\u{00A0}test"] {
+        for host in [
+            "", "app test", "app\ntest", "app\rtest", "app\0test", "app\ttest", "app\u{7F}test", "app\u{00A0}test",
+            "app\u{0080}test", "app\u{0085}test", "app\u{009F}test",
+            "app.test/", "app.test\\evil.test", "app.test?q=1", "app.test#frag", "app.test@evil.test",
+            "app.test%", "app.test%2F", "app.test:8080", "127.0.0.1:8080",
+            "[::1", "::1]", "app[1].test", "app].test", "[bad]", "[127.0.0.1]", "[[::1]]", "[::1]:3000", ":8080", ":::",
+        ] {
             XCTAssertNil(Origin(scheme: "https", host: host, port: 443), "host \(host.debugDescription) must be rejected")
         }
+
+        for malformedHostURL in [
+            "https://app.test%2F/path",
+            "https://app.test%3A8080/path",
+            "https://app.test%40evil.test/path",
+            "https://app.test%5Cevil.test/path",
+            "https://app.test%3Ffoo/path",
+            "https://app.test%23frag/path",
+            "https://app.test%25/path",
+            "https://%61pp.test/path",
+            "https://xn--caf-dma.test%2F/path",
+            "https://caf%C3%A9.test/path",
+            "http://[bad]/path",
+            "http://[127.0.0.1]/path",
+        ] {
+            let parsed = URL(string: malformedHostURL)!
+            XCTAssertNil(Origin(parsed), "Origin must reject \(malformedHostURL)")
+            XCTAssertEqual(decide(malformedHostURL), .refuse, "GET must refuse \(malformedHostURL)")
+            XCTAssertEqual(decide(malformedHostURL, method: "POST"), .refuse, "POST must refuse \(malformedHostURL)")
+        }
+
+        let ipv6URLOrigin = try XCTUnwrap(Origin(URL(string: "http://[::1]:3000/path")!))
+        XCTAssertEqual(ipv6URLOrigin.host, "::1")
+        XCTAssertEqual(ipv6URLOrigin, try XCTUnwrap(Origin(scheme: "http", host: "::1", port: 3000)))
+        XCTAssertEqual(ipv6URLOrigin, try XCTUnwrap(Origin(scheme: "http", host: "[::1]", port: 3000)))
+        XCTAssertEqual(ipv6URLOrigin, try XCTUnwrap(Origin(URL(string: "http://[0:0:0:0:0:0:0:1]:3000/path")!)))
+        XCTAssertEqual(
+            try XCTUnwrap(Origin(URL(string: "https://[2001:db8::1]/path")!)),
+            try XCTUnwrap(Origin(scheme: "https", host: "2001:DB8::1", port: 0))
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(Origin(URL(string: "http://127.0.0.1:3000/path")!)),
+            try XCTUnwrap(Origin(scheme: "http", host: "127.0.0.1", port: 3000))
+        )
+        XCTAssertEqual(
+            try XCTUnwrap(Origin(scheme: "https", host: "::ffff:7f00:1", port: 443)),
+            try XCTUnwrap(Origin(scheme: "https", host: "[::ffff:127.0.0.1]", port: 443))
+        )
+        let idnOrigin = try XCTUnwrap(Origin(URL(string: "https://xn--caf-dma.test/path")!))
+        XCTAssertEqual(idnOrigin, try XCTUnwrap(Origin(scheme: "https", host: "xn--caf-dma.test", port: 443)))
+        XCTAssertEqual(decide("https://xn--caf-dma.test/path"), .outside)
+        XCTAssertEqual(
+            HybridNavigation.decide(URL(string: "http://[::1]:3000/ok")!, server: URL(string: "http://[::1]:3000")!),
+            .stay
+        )
     }
 }
