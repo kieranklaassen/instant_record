@@ -2592,6 +2592,64 @@ final class MoreElementsTests: XCTestCase {
         XCTAssertEqual(emptyPixels, badLineWidthPixels)
     }
 
+    func testPathSpecStreamingBoundsStrictASCIIAndEdgeCases() throws {
+        // Exact maxSegments boundary succeeds; maxSegments + 1 fails cleanly.
+        let exactLimit = "M 0 0 " + Array(repeating: "L 1 1", count: PathSpec.maxSegments - 1).joined(separator: " ")
+        let parsedLimit = try XCTUnwrap(PathSpec.parse(exactLimit))
+        XCTAssertEqual(parsedLimit.segments.count, PathSpec.maxSegments)
+
+        let oneOverLimit = "M 0 0 " + Array(repeating: "L 1 1", count: PathSpec.maxSegments).joined(separator: " ")
+        XCTAssertNil(PathSpec.parse(oneOverLimit))
+
+        // Implicit repeated line pairs after M and huge adversarial strings fail fast.
+        let implicitOverLimit = "M 0 0" + String(repeating: " 1 1", count: PathSpec.maxSegments)
+        XCTAssertNil(PathSpec.parse(implicitOverLimit))
+        let hugeEarlyInvalid = "L 0 0 " + String(repeating: "L 1 1 ", count: 100_000)
+        XCTAssertNil(PathSpec.parse(hugeEarlyInvalid))
+        let hugeValidPrefix = "M 0 0 " + String(repeating: "L 1 1 ", count: 100_000)
+        XCTAssertNil(PathSpec.parse(hugeValidPrefix))
+
+        // ASCII whitespace and signed/compact numeric forms parse cleanly.
+        let asciiSeparators = try XCTUnwrap(PathSpec.parse("M\t+1.e+2\r\n-2.5e-1,\u{0C}L 1.2.3"))
+        XCTAssertEqual(asciiSeparators.segments, [
+            .move(CGPoint(x: 100, y: -0.25)),
+            .line(CGPoint(x: 1.2, y: 0.3)),
+        ])
+
+        // Z resets current point to subpathStart for subsequent relative commands without a new M.
+        let afterClose = try XCTUnwrap(PathSpec.parse("M 10 20 L 30 40 Z l 5 -5 m 2 3 L 20 20"))
+        XCTAssertEqual(afterClose.segments, [
+            .move(CGPoint(x: 10, y: 20)),
+            .line(CGPoint(x: 30, y: 40)),
+            .close,
+            .line(CGPoint(x: 15, y: 15)),
+            .move(CGPoint(x: 17, y: 18)),
+            .line(CGPoint(x: 20, y: 20)),
+        ])
+
+        // Unicode combining digit/command clusters, non-ASCII whitespace/digits, and malformed numbers are rejected.
+        for bad in [
+            "M 0\u{0301} 0",
+            "M 0 1\u{0300}",
+            "M 0 0 L 1e0\u{0301} 2",
+            "M\u{0301} 0 0",
+            "M\u{00A0}0 0",
+            "M 0\u{2003}0",
+            "M \u{0660} 0",
+            "M 0x1p2 0",
+            "M 1_000 0",
+            "M 0 0 L 1e+-2 0",
+            "M 0 0 L .e2 0",
+            "M 0 0 L . 0",
+            "M 0 0 L + 0",
+            "M 0 0 L - 0",
+            "M 0 0 L 1e2e3 0",
+            "M 0 0 Z foo",
+        ] {
+            XCTAssertNil(PathSpec.parse(bad), "Expected nil for invalid path '\(bad)'")
+        }
+    }
+
     @MainActor
     func testCanvasCommandParsingValidationAndRendering() throws {
         // DrawingPaint defaults and validation.
