@@ -21,8 +21,11 @@ struct <%= app_name %>App: App {
         register(&views)
 
         let defaults = UserDefaults.standard
-        let address = defaults.string(forKey: "server") ?? "<%= server_url %>"
-        guard let server = URL(string: address), server.host != nil else { fatalError("Not a server's address: \(address)") }
+        let address = normalizedServer(defaults.string(forKey: "server") ?? "<%= server_url %>")
+        guard let server = URL(string: address),
+              let scheme = server.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = server.host, !host.isEmpty else { fatalError("Not a server's address: \(address)") }
         // What Ruby, pages and views may ask of the device. Those that ask the
         // person are added by group: capabilities.allow(.location). Say why in
         // Info.plist.
@@ -62,6 +65,12 @@ struct <%= app_name %>App: App {
     var body: some Scene {
         WindowGroup { HybridView(host: host) }
     }
+}
+
+private func normalizedServer(_ raw: String) -> String {
+    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    while trimmed.hasSuffix("/") { trimmed.removeLast() }
+    return trimmed
 }
 
 private func register(_ views: inout Screens) {
