@@ -78,11 +78,25 @@ extension DevelopmentEngine {
     }
 
     static func endpoint(_ base: String, _ path: String) -> URL? {
-        guard let baseOrigin = URL(string: base).flatMap(Origin.init) else { return nil }
+        guard let parsedBase = Origin.validatedComponents(for: base),
+              HTTPHeader.isAddress(path),
+              path.hasPrefix("/"),
+              !path.hasPrefix("//"),
+              !path.contains("\\"),
+              let pathComponents = URLComponents(string: path, encodingInvalidCharacters: false),
+              pathComponents.scheme == nil,
+              pathComponents.percentEncodedHost == nil,
+              pathComponents.percentEncodedUser == nil,
+              pathComponents.percentEncodedPassword == nil,
+              pathComponents.rangeOfPort == nil,
+              pathComponents.percentEncodedQuery == nil,
+              pathComponents.percentEncodedFragment == nil,
+              pathComponents.percentEncodedPath == path else { return nil }
         var root = base
         while root.hasSuffix("/") { root.removeLast() }
-        guard let url = URL(string: root + path), Origin(url) == baseOrigin else { return nil }
-        return url
+        guard let parsed = Origin.validatedComponents(for: root + path),
+              parsed.origin == parsedBase.origin else { return nil }
+        return parsed.url
     }
 
     static func follow(_ link: Link, session: URLSession = DevelopmentEngine.session, _ tell: (News) -> Void) async {

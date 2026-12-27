@@ -130,6 +130,13 @@ public extension Props {
     }
 
     /// Decode this `Props` tree into a strongly typed `Decodable` struct.
+    ///
+    /// Compared to `jsonObject()` + `JSONDecoder`, direct decoding has two
+    /// deliberate differences:
+    /// - Wire values are validated lazily only for fields accessed during
+    ///   decoding; unrequested sibling keys are not validated.
+    /// - `Data` decodes from Base64-encoded strings as well as `UInt8` scalar
+    ///   lists and empty arrays.
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
         try PropsDecoder.decode(type, from: .object(self), path: .empty)
     }

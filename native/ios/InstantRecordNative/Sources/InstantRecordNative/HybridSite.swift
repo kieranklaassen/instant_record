@@ -161,7 +161,7 @@ public final class HybridSite {
 
     /// Whether an address is this app's: the server's, or the device's own.
     func owns(_ url: URL) -> Bool {
-        url.scheme == LocalPages.scheme ? local != nil && url.host == "app" : Origin.matches(url, server)
+        url.scheme?.lowercased() == LocalPages.scheme ? local != nil && LocalPages.isAppURL(url) : Origin.matches(url, server)
     }
 
     func use(_ routes: [HybridConfig.Place]) { self.routes = routes }

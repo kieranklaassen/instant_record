@@ -8,21 +8,21 @@ extension DevelopmentEngine {
 
     /// A server of this Mac's own.
     static func loopback(_ address: String) -> Bool {
-        guard let origin = URL(string: address).flatMap(Origin.init) else { return false }
-        return ["localhost", "127.0.0.1", "[::1]", "::1"].contains(origin.host)
+        guard let parsed = Origin.validatedComponents(for: address) else { return false }
+        let allowed = ["localhost", "127.0.0.1", "[::1]", "::1"]
+        return allowed.contains(parsed.origin.host) && allowed.contains(parsed.encodedHost.lowercased())
     }
 
     static func localEngine(_ address: String) -> Bool {
-        guard let components = URLComponents(string: address),
-              URL(string: address) != nil,
-              components.scheme?.lowercased() == "http",
-              components.host == "127.0.0.1",
-              let port = components.port, (1...65535).contains(port),
-              components.user == nil,
-              components.password == nil,
-              components.path.isEmpty,
-              components.query == nil,
-              components.fragment == nil else { return false }
+        guard let parsed = Origin.validatedComponents(for: address),
+              parsed.origin.scheme == "http",
+              parsed.encodedHost == "127.0.0.1",
+              parsed.components.percentEncodedPath.isEmpty,
+              let portRange = parsed.components.rangeOfPort,
+              !portRange.isEmpty,
+              let port = parsed.components.port,
+              (1...65535).contains(port),
+              parsed.origin.port == port else { return false }
         return true
     }
 
