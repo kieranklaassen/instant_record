@@ -307,7 +307,7 @@ final class TypedContractsTests: XCTestCase {
             XCTAssertTrue(context.debugDescription.contains("Invalid ISO 8601 date: not-a-date"), context.debugDescription)
         }
 
-        // Verify repeated and concurrent decoding via the shared decoder produces exact results.
+        // Verify repeated and concurrent direct lock-free decoding produces exact results.
         let fixtures: [(Int, Node)] = try (0..<32).map { index in
             (index, try sampleNode(unread: "\(index)", subtitle: "Inbox \(index)"))
         }

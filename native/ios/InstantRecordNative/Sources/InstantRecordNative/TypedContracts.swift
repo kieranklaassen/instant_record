@@ -129,56 +129,42 @@ public extension Props {
         return object
     }
 
-    private final class SharedDecoder: @unchecked Sendable {
-        private let lock = NSLock()
-        private let decoder: JSONDecoder = {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .custom { decoder in
-                let container = try decoder.singleValueContainer()
-                let raw = try container.decode(String.self)
-                guard let parsed = Moment.date(raw) else {
-                    throw DecodingError.dataCorruptedError(
-                        in: container,
-                        debugDescription: "Invalid ISO 8601 date: \(raw)"
-                    )
-                }
-                return parsed
-            }
-            return decoder
-        }()
-
-        func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
-            lock.lock()
-            defer { lock.unlock() }
-            return try decoder.decode(type, from: data)
-        }
-    }
-
-    private static let sharedDecoder = SharedDecoder()
-
     /// Decode this `Props` tree into a strongly typed `Decodable` struct.
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        let object = try jsonObject()
-        let data = try JSONSerialization.data(withJSONObject: object, options: [])
-        return try Self.sharedDecoder.decode(T.self, from: data)
+        try PropsDecoder.decode(type, from: .object(self), path: .empty)
     }
 
-    private static func wireValue(_ value: Value, name: @autoclosure () -> String) throws -> Any {
+    @inline(__always)
+    internal static func parseBool(_ text: String, name: @autoclosure () -> String) throws -> Bool {
+        if text == "true" { return true }
+        if text == "false" { return false }
+        throw PropsDecodingError.invalidValue(name: name(), expected: "bool", actual: text)
+    }
+
+    @inline(__always)
+    internal static func parseInt(_ text: String, name: @autoclosure () -> String) throws -> Int {
+        guard let parsed = Int(text) else {
+            throw PropsDecodingError.invalidValue(name: name(), expected: "int", actual: text)
+        }
+        return parsed
+    }
+
+    @inline(__always)
+    internal static func parseFloat(_ text: String, name: @autoclosure () -> String) throws -> Double {
+        guard let parsed = Double(text), parsed.isFinite else {
+            throw PropsDecodingError.invalidValue(name: name(), expected: "float", actual: text)
+        }
+        return parsed
+    }
+
+    internal static func wireValue(_ value: Value, name: @autoclosure () -> String) throws -> Any {
         switch value.type {
         case "bool":
-            if value.text == "true" { return true }
-            if value.text == "false" { return false }
-            throw PropsDecodingError.invalidValue(name: name(), expected: "bool", actual: value.text)
+            return try parseBool(value.text, name: name())
         case "int":
-            guard let parsed = Int(value.text) else {
-                throw PropsDecodingError.invalidValue(name: name(), expected: "int", actual: value.text)
-            }
-            return parsed
+            return try parseInt(value.text, name: name())
         case "float":
-            guard let parsed = Double(value.text), parsed.isFinite else {
-                throw PropsDecodingError.invalidValue(name: name(), expected: "float", actual: value.text)
-            }
-            return parsed
+            return try parseFloat(value.text, name: name())
         case "date", "string", "":
             return value.text
         default:
