@@ -7,13 +7,25 @@ struct Origin: Equatable, Sendable {
     let port: Int
 
     init?(_ url: URL) {
-        self.init(scheme: url.scheme ?? "", host: url.host ?? "", port: url.port ?? 0)
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
+            return nil
+        }
+        let port = url.port
+        guard port != 0 else { return nil }
+        if port == nil, let portRange = components.rangeOfPort, !portRange.isEmpty {
+            return nil
+        }
+        self.init(scheme: url.scheme ?? "", host: url.host ?? "", port: port ?? 0)
     }
 
     /// A port of 0 is the scheme's own, as WebKit writes it.
     init?(scheme: String, host: String, port: Int) {
         let scheme = scheme.lowercased()
-        guard ["http", "https"].contains(scheme), !host.isEmpty else { return nil }
+        guard ["http", "https"].contains(scheme),
+              !host.isEmpty,
+              !host.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F || $0.properties.isWhitespace }),
+              (0...65535).contains(port)
+        else { return nil }
         self.scheme = scheme
         self.host = host.lowercased()
         self.port = port > 0 ? port : scheme == "https" ? 443 : 80
