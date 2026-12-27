@@ -221,6 +221,14 @@ final class HTTPEngineTests: XCTestCase {
             "http://localhost:9223372036854775808/instant_record/café",
             "http://localhost:9223372036854775808/instant_record[1]",
             "http://localhost:9223372036854775808/instant_record/%ZZ",
+            "https://app.test%2F/instant_record",
+            "https://app.test%3A8080/instant_record",
+            "https://app.test%40evil.test/instant_record",
+            "https://%61pp.test/instant_record",
+            "https://xn--caf-dma.test%2F/instant_record",
+            "https://caf%C3%A9.test/instant_record",
+            "http://[bad]/instant_record",
+            "http://[127.0.0.1]/instant_record",
         ]
 
         for server in invalidServers {
@@ -238,6 +246,22 @@ final class HTTPEngineTests: XCTestCase {
             XCTAssertEqual(engine.error(), "Invalid server address.", server.debugDescription)
             XCTAssertEqual(exchanges, 0, "exchange must not be called for \(server.debugDescription)")
         }
+
+        var validSent: [String] = []
+        for server in ["http://[::1]:3000/instant_record", "https://xn--caf-dma.test/instant_record"] {
+            let engine = HTTPEngine(server: server) { request in
+                validSent.append(request)
+                return "200\n{}"
+            }
+            XCTAssertEqual(engine.call("render", "{}"), "{}", server)
+        }
+        XCTAssertEqual(
+            validSent,
+            [
+                "POST http://[::1]:3000/instant_record/native/render\n{}",
+                "POST https://xn--caf-dma.test/instant_record/native/render\n{}",
+            ]
+        )
     }
 
     func testHeaderLikeRequestBodiesFailClosedAndValidBodiesPassThrough() {

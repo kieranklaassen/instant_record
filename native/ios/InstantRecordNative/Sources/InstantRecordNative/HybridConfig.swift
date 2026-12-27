@@ -121,6 +121,22 @@ public struct HybridConfig: Equatable, Sendable {
         routes.filter { $0.page || ($0.screen.map(screens.contains) ?? $0.view.map(views.has) ?? false) }
     }
 
+    private static let asciiCharacters = CharacterSet(charactersIn: Unicode.Scalar(0 as UInt8)...Unicode.Scalar(0x7F as UInt8))
+
+    private static func isAllowedNonASCIIScalar(_ scalar: Unicode.Scalar) -> Bool {
+        !(0x80...0x9F).contains(scalar.value) && !scalar.properties.isWhitespace
+    }
+
+    static func hasAllowedNonASCII(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy { $0.value < 0x80 || isAllowedNonASCIIScalar($0) }
+    }
+
+    static func encodeNonASCIIForURI(_ text: String) -> String? {
+        guard text.utf8.contains(where: { $0 >= 0x80 }) else { return text }
+        guard hasAllowedNonASCII(text) else { return nil }
+        return text.addingPercentEncoding(withAllowedCharacters: asciiCharacters)
+    }
+
     static func isSafePath(_ path: String) -> Bool {
         let scalars = path.unicodeScalars
         guard let first = scalars.first, first == "/" else { return false }

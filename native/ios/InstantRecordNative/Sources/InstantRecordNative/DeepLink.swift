@@ -84,8 +84,9 @@ enum DeepLink {
     /// Whether `path` is an address of the server's own and nothing else.
     private static func owns(_ path: String, _ server: URL?) -> Bool {
         guard let server, HybridConfig.isSafePath(path),
-              URL(string: path, encodingInvalidCharacters: false) != nil,
-              let relative = URLComponents(string: path, encodingInvalidCharacters: false),
+              let encodedPath = HybridConfig.encodeNonASCIIForURI(path),
+              URL(string: encodedPath, encodingInvalidCharacters: false) != nil,
+              let relative = URLComponents(string: encodedPath, encodingInvalidCharacters: false),
               relative.scheme == nil,
               relative.percentEncodedHost == nil,
               relative.percentEncodedUser == nil,
@@ -97,9 +98,10 @@ enum DeepLink {
               parsed.percentEncodedPassword == nil,
               !parsed.percentEncodedPath.hasPrefix("//"),
               !url.path.hasPrefix("//"),
-              decodePercentEncoded(parsed.percentEncodedPath) != nil,
-              parsed.percentEncodedQuery.map({ decodePercentEncoded($0) != nil }) ?? true,
-              parsed.percentEncodedFragment.map({ decodePercentEncoded($0) != nil }) ?? true else { return false }
+              let decodedPath = decodePercentEncoded(parsed.percentEncodedPath),
+              HybridConfig.hasAllowedNonASCII(decodedPath),
+              parsed.percentEncodedQuery.map({ decodePercentEncoded($0).map(HybridConfig.hasAllowedNonASCII) ?? false }) ?? true,
+              parsed.percentEncodedFragment.map({ decodePercentEncoded($0).map(HybridConfig.hasAllowedNonASCII) ?? false }) ?? true else { return false }
         return Origin.matches(url, server)
     }
 
