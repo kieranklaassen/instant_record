@@ -257,7 +257,8 @@ extension FileStore {
     }
 
     func recordFolderURL(type: String, id: String) -> URL? {
-        guard let safeType = Self.safe(type), let safeID = Self.safe(id) else {
+        guard let safeType = Self.safeKeyComponent(type),
+              let safeID = Self.safeKeyComponent(id) else {
             return nil
         }
         return root
@@ -351,8 +352,13 @@ extension FileStore {
 
     private static let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
 
+    private static func safeKeyComponent(_ value: String) -> String? {
+        guard value != ".", value != ".." else { return nil }
+        return safe(value)
+    }
+
     static func hasValidKey(type: String, id: String) -> Bool {
-        safe(type) != nil && safe(id) != nil
+        safeKeyComponent(type) != nil && safeKeyComponent(id) != nil
     }
 
     static func requireValidKey(type: String, id: String) throws {
@@ -362,7 +368,8 @@ extension FileStore {
     }
 
     internal static func recordKey(_ type: String, _ id: String) -> String? {
-        guard let safeType = safe(type), let safeID = safe(id) else {
+        guard let safeType = safeKeyComponent(type),
+              let safeID = safeKeyComponent(id) else {
             return nil
         }
         return "\(safeType)/\(safeID)"

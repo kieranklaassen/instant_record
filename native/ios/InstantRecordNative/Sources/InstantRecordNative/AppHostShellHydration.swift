@@ -31,7 +31,9 @@ extension AppHost {
         }
         network.async {
             // Whose shell it is follows from the account's headers.
-            guard HTTPHeader.isAddress(grantAddress) else {
+            guard Origin.validatedEndpoint(store.endpoint) != nil,
+                  HTTPHeader.isAddress(grantAddress)
+            else {
                 fallbackToBootstrap()
                 return
             }
@@ -123,27 +125,30 @@ extension AppHost {
         }
     }
 
-    private static func isValidShellGrantPath(_ filePath: String, endpoint: String) -> Bool {
-        guard !filePath.contains("#"),
-              HTTPHeader.isAddress(filePath)
+    static func isValidShellGrantPath(_ filePath: String, endpoint: String) -> Bool {
+        guard let parsedEndpoint = Origin.validatedEndpoint(endpoint),
+              HTTPHeader.isAddress(filePath),
+              !filePath.contains("#")
         else { return false }
 
-        let pathPart = filePath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0]
-        guard pathPart == "/shell/file" || pathPart.hasPrefix("/shell/file/") else { return false }
-        guard !pathPart.contains("\\"),
-              !pathPart.split(separator: "/", omittingEmptySubsequences: false).contains("..")
+        let parts = filePath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let pathPart = parts[0]
+        guard pathPart == "/shell/file" || pathPart.hasPrefix("/shell/file/"),
+              Origin.hasSafePathSegments(pathPart)
         else { return false }
-        guard let decodedPath = String(pathPart).removingPercentEncoding,
-              !decodedPath.contains("\\"),
-              !decodedPath.split(separator: "/", omittingEmptySubsequences: false).contains("..")
-        else { return false }
+
+        if parts.count == 2 {
+            let queryPart = parts[1]
+            guard !queryPart.contains("\\"),
+                  Origin.decodeValidatedPercentEncoding(queryPart) != nil
+            else { return false }
+        }
 
         let address = endpoint + filePath
-        guard HTTPHeader.isAddress(address),
-              let endpointURL = URL(string: endpoint),
-              let downloadURL = URL(string: address),
-              downloadURL.fragment == nil,
-              Origin.matches(downloadURL, endpointURL)
+        guard let parsedDownload = Origin.validatedComponents(for: address, allowQuery: true),
+              parsedDownload.components.percentEncodedPath == parsedEndpoint.components.percentEncodedPath + String(pathPart),
+              parsedDownload.url.fragment == nil,
+              parsedDownload.origin == parsedEndpoint.origin
         else { return false }
 
         return true

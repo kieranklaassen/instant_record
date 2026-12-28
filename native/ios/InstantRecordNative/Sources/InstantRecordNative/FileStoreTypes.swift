@@ -20,7 +20,7 @@ public enum FileStoreError: Error, Equatable, LocalizedError {
         case .emptyFile:
             return "A file needs bytes"
         case .invalidRecord:
-            return "Record type and id must not be empty"
+            return "Record type and id must not be empty or dot segments ('.' or '..')"
         case let .alreadyAttached(type, id):
             return "\(type) \(id) already has a file. A new file is a new record."
         case let .invalidChunkSize(size):

@@ -1204,6 +1204,18 @@ final class AppHostShellTests: XCTestCase {
             ("http://example.test/maya-support", "https://evil.test/shell/file?token=signed"),
             ("http://example.test/maya-support", "//evil.test/shell/file?token=signed"),
             ("ftp://example.test/maya-support", "/shell/file?token=signed"),
+            ("http://example.test/maya-support/", "/shell/file?token=signed"),
+            ("http://user:pass@example.test/maya-support", "/shell/file?token=signed"),
+            ("http://example.test/maya-support?q=1", "/shell/file?token=signed"),
+            ("http://example.test/maya-support", "/shell/file/."),
+            ("http://example.test/maya-support", "/shell/file/%2e"),
+            ("http://example.test/maya-support", "/shell/file//bundle"),
+            ("http://example.test/maya-support", "/shell/file/%00"),
+            ("http://example.test/maya-support", "/shell/file?token=%ZZ"),
+            ("http://example.test/maya-support", "/shell/file?token=%0A"),
+            ("http://example.test/maya-support", "/shell/file/a%5Cb"),
+            ("http://example.test/maya-support", "/shell/file/a%2Fb"),
+            ("http://example.test/maya-support", "/shell/file/a%23frag"),
         ]
 
         for (index, testCase) in rejectedCases.enumerated() {
@@ -1699,6 +1711,217 @@ final class AppHostShellTests: XCTestCase {
 
         host.front(false)
         XCTAssertEqual(streamStopSignal.wait(timeout: .now() + 2), .success)
+    }
+
+    func testIsValidShellGrantPathRejectsMalformedEndpointsAndUnsafePaths() {
+        let rejectedEndpoints = [
+            "",
+            "/",
+            "example.test",
+            "//example.test",
+            "ftp://example.test/maya-support",
+            "file:///tmp",
+            "javascript://example.test",
+            "http://example.test/",
+            "http://example.test/maya-support/",
+            "http://example.test//",
+            "http://user@example.test/maya-support",
+            "http://user:pass@example.test/maya-support",
+            "http://@example.test/maya-support",
+            "http://example.test/maya-support?q=1",
+            "http://example.test/maya-support?",
+            "http://example.test/maya-support#frag",
+            "http://example.test/maya-support#",
+            "http://example.test/maya support",
+            "http://example.test/maya\nsupport",
+            "http://example.test/maya\0support",
+            "http://example.test:0/maya-support",
+            "http://example.test:70000/maya-support",
+            "http://example.test:bad/maya-support",
+            "http://example.test%2F/maya-support",
+            "http://example.test/maya%ZZ",
+            "http://example.test/maya%2",
+            "http://example.test/maya%",
+            "http://example.test/maya%FF",
+            "http://example.test/maya%00",
+            "http://example.test/maya%0A",
+            "http://example.test/maya%7F",
+            "http://example.test/maya%C2%85",
+            "http://example.test/a/../b",
+            "http://example.test/a/.",
+            "http://example.test/a/%2e%2e/b",
+            "http://example.test/a//b",
+            "http://example.test/a\\b",
+            "http://example.test/a%5Cb",
+            "http://example.test/a%2Fb",
+            "http://example.test/a%2F%CC%81b",
+            "http://example.test/a%2F%CD%8Fb",
+            "http://example.test/a%2F%E2%80%8Db",
+            "http://example.test/a%5C%CC%81b",
+            "http://example.test/a%23%CC%81b",
+            "http://example.test/a%3F%CC%81b",
+        ]
+
+        for endpoint in rejectedEndpoints {
+            XCTAssertFalse(
+                AppHost.isValidShellGrantPath("/shell/file?token=signed", endpoint: endpoint),
+                "malformed endpoint \(endpoint.debugDescription) must be rejected"
+            )
+        }
+
+        let validEndpoint = "https://example.com/instant_record"
+        let rejectedPaths = [
+            "",
+            "/",
+            "/shell",
+            "/shell/file_other",
+            "/shell/file/",
+            "/shell/file//bundle",
+            "/shell/file/.",
+            "/shell/file/..",
+            "/shell/file/a/./b",
+            "/shell/file/a/../b",
+            "/shell/file/%2e",
+            "/shell/file/%2E",
+            "/shell/file/%2e%2e",
+            "/shell/file/.%2e",
+            "/shell/file/%2e.",
+            "/shell/file/a\\b",
+            "/shell/file/a%5Cb",
+            "/shell/file/a%5cb",
+            "/shell/file/a%2Fb",
+            "/shell/file/a%2fb",
+            "/shell/file/a%2F%CC%81b",
+            "/shell/file/a%2F%CD%8Fb",
+            "/shell/file/a%2F%E2%80%8Db",
+            "/shell/file/a%5C%CC%81b",
+            "/shell/file/a%23%CC%81b",
+            "/shell/file/a%3F%CC%81b",
+            "/shell/file#frag",
+            "/shell/file?token=signed#frag",
+            "/shell/file#",
+            "/shell/file/a%23b",
+            "/shell/file/a%3Fb",
+            "/shell/file/%ZZ",
+            "/shell/file/%2",
+            "/shell/file/%",
+            "/shell/file/%FF",
+            "/shell/file?token=%ZZ",
+            "/shell/file?token=%2",
+            "/shell/file?token=%",
+            "/shell/file?token=%FF",
+            "/shell/file/%00",
+            "/shell/file/%0A",
+            "/shell/file/%1F",
+            "/shell/file/%7F",
+            "/shell/file/%C2%85",
+            "/shell/file?token=%00",
+            "/shell/file?token=%0A",
+            "/shell/file?token=%0D",
+            "/shell/file?token=%1F",
+            "/shell/file?token=%7F",
+            "/shell/file?token=%C2%85",
+            "/shell/file?token=a\\b",
+            "/shell/file?token=a b",
+            "/shell/file?token=a\nb",
+            "/shell/file/café",
+            "https://evil.test/shell/file?token=signed",
+            "//evil.test/shell/file?token=signed",
+            "@evil.test/shell/file",
+        ]
+
+        for path in rejectedPaths {
+            XCTAssertFalse(
+                AppHost.isValidShellGrantPath(path, endpoint: validEndpoint),
+                "unsafe grant path \(path.debugDescription) must be rejected"
+            )
+        }
+
+        let validCases: [(endpoint: String, path: String)] = [
+            ("https://example.com", "/shell/file"),
+            ("https://example.com", "/shell/file?token=signed"),
+            ("https://example.com/instant_record", "/shell/file?token=signed"),
+            ("https://example.com/instant_record", "/shell/file/v1/bundle.sqlite3?token=signed&sig=a%2Bb%3Dc%23d"),
+            ("https://example.com:8443/instant_record", "/shell/file/bundle%20v1.sqlite3?token=signed"),
+            ("http://[::1]:3000/instant_record", "/shell/file?token=signed"),
+            ("https://[2001:db8::1]/instant_record", "/shell/file/v1/caf%C3%A9.sqlite3?token=signed"),
+            ("https://example.com/instant_record", "/shell/file/bundle%2Esqlite3?token=signed"),
+            ("https://example.com/instant_record", "/shell/file/@v1/bundle%402x.sqlite3?token=signed"),
+            ("https://example.com/my%20app/instant_record", "/shell/file?token=signed"),
+            ("https://example.com/@team/instant_record", "/shell/file?token=signed"),
+        ]
+
+        for testCase in validCases {
+            XCTAssertTrue(
+                AppHost.isValidShellGrantPath(testCase.path, endpoint: testCase.endpoint),
+                "valid pair (\(testCase.endpoint), \(testCase.path)) must be accepted"
+            )
+        }
+    }
+
+    func testHydrateFromShellFallsBackToBootstrapWithoutRequestingShellForMalformedEndpoints() throws {
+        let malformedEndpoints = [
+            "http://example.test/maya-support/",
+            "http://user:pass@example.test/maya-support",
+            "ftp://example.test/maya-support",
+            "http://example.test/maya-support?q=1",
+            "http://example.test/a%2F%CC%81b",
+        ]
+
+        for (index, endpoint) in malformedEndpoints.enumerated() {
+            let target = dbPath("support-malformed-endpoint-\(index)")
+            try writeFile(target, text: "orig-db")
+
+            let engine = SpyEngine()
+            engine.shellFingerprint = fingerprint
+            engine.setState(for: target, bootstrapped: false, cursor: 0, identity: "", rows: [])
+
+            let clock = ManualClock()
+            let fetched = LockedArray<String>()
+            let downloads = LockedArray<String>()
+            let shellData = sqliteBytes
+
+            let host = AppHost(
+                engine: engine,
+                root: mailbox,
+                store: { _ in
+                    AppHost.Store(
+                        database: target,
+                        endpoint: endpoint,
+                        headers: ["Authorization": "Bearer secret-token"]
+                    )
+                },
+                follows: false,
+                exchange: { request in
+                    let line = String(request.prefix { $0 != "\n" })
+                    fetched.append(line)
+                    return "200\n"
+                },
+                download: { address in
+                    downloads.append(address)
+                    return (200, shellData)
+                },
+                clock: clock,
+                reachability: ManualReachability()
+            )
+            host.start()
+            pass(host, clock: clock)
+
+            XCTAssertEqual(
+                fetched.values.filter { $0.contains("/shell") },
+                [],
+                "malformed endpoint \(endpoint) must never dispatch a /shell request"
+            )
+            XCTAssertEqual(
+                downloads.values,
+                [],
+                "malformed endpoint \(endpoint) must never call download"
+            )
+            XCTAssertTrue(
+                fetched.values.contains { $0.contains("/bootstrap") },
+                "malformed endpoint \(endpoint) must fall back directly to /bootstrap"
+            )
+        }
     }
 }
 

@@ -164,4 +164,50 @@ final class HybridNavigationTests: XCTestCase {
             .stay
         )
     }
+
+    func testHasSafePathSegmentsChecksUnicodeScalarsNotGraphemeClusters() {
+        let rejectedAlways = [
+            "/a/./\u{0301}",
+            "/a/../\u{0301}",
+            "/a//\u{0301}",
+            "//\u{0301}",
+            "/a\\\u{0301}b",
+            "/a?\u{0301}b",
+            "/a#\u{0301}b",
+            "/a%2F%CC%81b",
+            "/a%2F%CD%8Fb",
+            "/a%2F%E2%80%8Db",
+            "/a%5C%CC%81b",
+            "/a%23%CC%81b",
+            "/a%3F%CC%81b",
+        ]
+
+        for path in rejectedAlways {
+            XCTAssertFalse(
+                Origin.hasSafePathSegments(path[...], allowAtSign: true),
+                "path \(path.debugDescription) must be rejected with allowAtSign: true"
+            )
+            XCTAssertFalse(
+                Origin.hasSafePathSegments(path[...], allowAtSign: false),
+                "path \(path.debugDescription) must be rejected with allowAtSign: false"
+            )
+        }
+
+        let atSignCases = [
+            "/a@\u{0301}b",
+            "/a%40%CC%81b",
+            "/a%40%CD%8Fb",
+            "/@team/bundle%402x",
+        ]
+        for path in atSignCases {
+            XCTAssertFalse(
+                Origin.hasSafePathSegments(path[...], allowAtSign: false),
+                "path \(path.debugDescription) must be rejected with allowAtSign: false"
+            )
+            XCTAssertTrue(
+                Origin.hasSafePathSegments(path[...], allowAtSign: true),
+                "path \(path.debugDescription) must be accepted with allowAtSign: true"
+            )
+        }
+    }
 }
