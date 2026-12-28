@@ -69,22 +69,10 @@ public final class HTTPEngine: Engine {
         return nil
     }
 
-    private static func validatedOrigin(for address: String) -> Origin? {
-        guard HTTPHeader.isAddress(address),
-              let components = URLComponents(string: address, encodingInvalidCharacters: false),
-              components.percentEncodedUser == nil,
-              components.percentEncodedPassword == nil,
-              components.percentEncodedQuery == nil,
-              components.percentEncodedFragment == nil,
-              let url = URL(string: address, encodingInvalidCharacters: false)
-        else { return nil }
-        return Origin(url)
-    }
-
     private static func validatedEndpoint(server: String, entry: String) -> String? {
-        guard let serverOrigin = validatedOrigin(for: server) else { return nil }
+        guard let serverOrigin = Origin.validatedComponents(for: server)?.origin else { return nil }
         let endpoint = "\(server)/native/\(entry)"
-        guard Origin.matches(validatedOrigin(for: endpoint), serverOrigin) else { return nil }
+        guard Origin.matches(Origin.validatedComponents(for: endpoint)?.origin, serverOrigin) else { return nil }
         return endpoint
     }
 

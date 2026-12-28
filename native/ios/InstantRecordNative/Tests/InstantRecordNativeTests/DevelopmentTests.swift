@@ -1743,4 +1743,99 @@ final class DevelopmentTests: XCTestCase {
         await listenerTask.value
         XCTAssertEqual(deinitReconnectStopped.wait(timeout: .now() + 2), .success, "deinit must abort the underlying /native/dev URLSession task")
     }
+
+    func testLoopbackLocalEngineAndEndpointHardenURLParsing() {
+        // Loopback valid cases
+        XCTAssertTrue(DevelopmentEngine.loopback("http://[::1]:3000/x"))
+        XCTAssertTrue(DevelopmentEngine.loopback("https://localhost:3000/x"))
+        XCTAssertTrue(DevelopmentEngine.loopback("http://127.0.0.1:3000"))
+        XCTAssertTrue(DevelopmentEngine.loopback("HTTP://LOCALHOST:3000/instant_record"))
+
+        // Loopback rejects auto-encoded invalid chars, userinfo, query, fragment, percent-encoded hosts, and invalid ports.
+        for bad in [
+            "http://localhost:3000/a b",
+            "http://127.0.0.1:3000/\n",
+            " http://localhost:3000",
+            "http://localhost:3000 ",
+            "http://user@localhost:3000/x",
+            "http://user:pass@127.0.0.1:3000/x",
+            "http://@localhost:3000/x",
+            "http://%FF@localhost:3000/x",
+            "http://:%FE@127.0.0.1:3000/x",
+            "http://%6cocalhost:3000/x",
+            "http://%3127.0.0.1:3000/x",
+            "http://localhost:3000?a=1",
+            "http://localhost:3000?",
+            "http://localhost:3000#frag",
+            "http://localhost:3000#",
+            "http://localhost:0/x",
+            "http://localhost:999999999999999999999/x",
+        ] {
+            XCTAssertFalse(DevelopmentEngine.loopback(bad), "expected loopback false for \(bad)")
+        }
+
+        // localEngine rejects auto-encoded invalid chars, percent-encoded host/user/password/query/fragment, and empty/overflowing ports.
+        for bad in [
+            "http://127.0.0.1:4567 ",
+            " http://127.0.0.1:4567",
+            "http://127.0.0.1:4567\t",
+            "http://127.0.0.1:4567\n",
+            "http://%3127.0.0.1:4567",
+            "http://%FF@127.0.0.1:4567",
+            "http://:%FE@127.0.0.1:4567",
+            "http://@127.0.0.1:4567",
+            "http://127.0.0.1:4567?%FF",
+            "http://127.0.0.1:4567#%FF",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:999999999999999999999",
+        ] {
+            XCTAssertFalse(DevelopmentEngine.localEngine(bad), "expected localEngine false for \(bad)")
+        }
+
+        // endpoint rejects userinfo, query/fragment injection, auto-encoded invalid chars, percent-encoded hosts, and bad paths while keeping valid IPv6/Punycode/trailing-slash cases.
+        XCTAssertEqual(DevelopmentEngine.endpoint("http://127.0.0.1:4567///", "/events")?.absoluteString, "http://127.0.0.1:4567/events")
+        XCTAssertEqual(DevelopmentEngine.endpoint("https://localhost:3000/instant_record/", "/native/dev")?.absoluteString, "https://localhost:3000/instant_record/native/dev")
+        XCTAssertEqual(DevelopmentEngine.endpoint("HTTP://[::1]:3000/", "/events")?.absoluteString, "HTTP://[::1]:3000/events")
+        XCTAssertEqual(DevelopmentEngine.endpoint("https://xn--caf-dma.test/instant_record", "/native/dev")?.absoluteString, "https://xn--caf-dma.test/instant_record/native/dev")
+        XCTAssertNil(DevelopmentEngine.endpoint("http://%3127.0.0.1:4567", "/events"))
+        XCTAssertNil(DevelopmentEngine.endpoint("http://%6cocalhost:3000", "/native/dev"))
+        XCTAssertNil(DevelopmentEngine.endpoint("http://localhost%2f.evil.test:3000", "/native/dev"))
+        XCTAssertFalse(DevelopmentEngine.loopback("http://localhost%2f.evil.test:3000/x"))
+
+        for badBase in [
+            "http://127.0.0.1:4567?a=1",
+            "http://127.0.0.1:4567?",
+            "http://127.0.0.1:4567#frag",
+            "http://127.0.0.1:4567#",
+            "http://user:pass@127.0.0.1:4567",
+            "http://user@127.0.0.1:4567",
+            "http://@127.0.0.1:4567",
+            "http://%FF@127.0.0.1:4567",
+            "http://:%FE@127.0.0.1:4567",
+            "http://127.0.0.1:4567/a b",
+            "http://127.0.0.1:4567\n",
+            " http://127.0.0.1:4567",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:999999999999999999999",
+        ] {
+            XCTAssertNil(DevelopmentEngine.endpoint(badBase, "/events"), "expected nil endpoint for base \(badBase)")
+        }
+
+        for badPath in [
+            "",
+            "events",
+            "@evil.test/events",
+            ".evil.test/events",
+            "//evil.test/events",
+            "/\\evil.test/events",
+            "/events?a=1",
+            "/events?",
+            "/events#frag",
+            "/events#",
+            "/events extra",
+            "/events\r\nX-Injected: 1",
+        ] {
+            XCTAssertNil(DevelopmentEngine.endpoint("http://127.0.0.1:4567", badPath), "expected nil endpoint for path \(badPath)")
+        }
+    }
 }

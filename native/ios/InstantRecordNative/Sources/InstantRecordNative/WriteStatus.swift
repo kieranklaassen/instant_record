@@ -112,7 +112,7 @@ struct WriteForm: Equatable, Sendable {
     let returnTo: String
 
     init?(path: String, mount: String, body: String) {
-        let normalizedMount = Self.normalizeMount(mount)
+        let normalizedMount = LocalPages.normalizeMount(mount)
         let prefix = normalizedMount + "/sync_notices/writes/"
         guard path.hasPrefix(prefix), let action = WriteAction(rawValue: String(path.dropFirst(prefix.count))) else { return nil }
         var fields: [String: String] = [:]
@@ -132,11 +132,6 @@ struct WriteForm: Equatable, Sendable {
         mutation = fields["mutation_id"] ?? ""
         self.overrides = overrides
         returnTo = Self.safeReturnTo(fields["return_to"] ?? "/")
-    }
-
-    private static func normalizeMount(_ mount: String) -> String {
-        let trimmed = mount.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return trimmed.isEmpty ? "" : "/" + trimmed
     }
 
     private static func safeReturnTo(_ back: String) -> String {

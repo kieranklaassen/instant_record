@@ -3133,6 +3133,395 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertEqual(enginePages.rollbackCount, 2)
         XCTAssertTrue(borrowPages.running.isEmpty)
     }
+
+    func testRemoteStripsUserinfoAndKeepsEmptyPathValid() {
+        let withUserinfo = URL(string: "instant-record://attacker:pw@app/orders?x=1")!
+        XCTAssertEqual(LocalPages.remote(withUserinfo, server: server).absoluteString, "http://localhost:1/orders?x=1")
+
+        let httpsUserinfo = URL(string: "https://attacker:pw@app/orders")!
+        XCTAssertEqual(LocalPages.remote(httpsUserinfo, server: server).absoluteString, "http://localhost:1/orders")
+
+        let rawPercentUserinfo = URL(string: "instant-record://%FF:%FE@app/orders")!
+        XCTAssertEqual(LocalPages.remote(rawPercentUserinfo, server: server).absoluteString, "http://localhost:1/orders")
+
+        let emptyPathWithUserinfo = URL(string: "instant-record://user@app")!
+        XCTAssertEqual(LocalPages.remote(emptyPathWithUserinfo, server: server).absoluteString, "http://localhost:1/")
+
+        let emptyPathWithQuery = URL(string: "instant-record://app?q=1")!
+        XCTAssertEqual(LocalPages.remote(emptyPathWithQuery, server: server).absoluteString, "http://localhost:1/?q=1")
+
+        let ipv6Server = URL(string: "http://[::1]:3000")!
+        XCTAssertEqual(LocalPages.remote(withUserinfo, server: ipv6Server).absoluteString, "http://[::1]:3000/orders?x=1")
+
+        let localWithRawPercentUserinfo = URL(string: "https://%FF:%FE@example.test/orders")!
+        XCTAssertEqual(LocalPages.local(localWithRawPercentUserinfo).absoluteString, "instant-record://app/orders")
+    }
+
+    func testAnswerAndWebViewStartRejectNonAppSchemePortAndUserinfo() async throws {
+        let rejectedURLs = [
+            "https://app/orders",
+            "http://app/orders",
+            "instant-record://other/orders",
+            "instant-record://app:8080/orders",
+            "instant-record://app:/orders",
+            "instant-record://app:999999999999999999999/orders",
+            "instant-record://user:pass@app/orders",
+            "instant-record://@app/orders",
+            "instant-record://%FF@app/orders",
+            "instant-record://:%FE@app/orders",
+            "instant-record://%61pp/orders",
+        ]
+
+        let before = engine.asked.count
+        for raw in rejectedURLs {
+            let url = try XCTUnwrap(URL(string: raw), "expected URL for \(raw)")
+            let answer = await pages.answer(URLRequest(url: url))
+            XCTAssertEqual(answer.status, 400, "expected 400 for \(raw)")
+        }
+        XCTAssertEqual(engine.asked.count, before, "rejected URLs must never reach the local app engine")
+
+        // Verify webView(_:start:) does not dispatch non-app URLs to proxy or lend.
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let proxyHits = OSAllocatedUnfairLock(initialState: 0)
+        StubURLProtocol.use { request in
+            proxyHits.withLock { $0 += 1 }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("proxied".utf8))
+        }
+
+        let releaseFolder = folder.appending(path: "url-guard-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        try Data("<h1>release</h1>".utf8).write(to: releaseFolder.appending(path: "index.html"))
+        let guardedPages = LocalPages(app: nil, server: server, bundled: nil, copies: folder.appending(path: "url-guard-copies"), session: session)
+        guardedPages.turn(to: (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: ["GET /orders"], files: [:])), shares: true)
+        let web = WKWebView()
+
+        let blockedStartURLs = [
+            "https://app/instant_record/records",
+            "instant-record://user:pass@app/instant_record/records",
+            "instant-record://app:8080/instant_record/records",
+            "instant-record://app:/instant_record/records",
+            "instant-record://%FF@app/instant_record/records",
+            "instant-record://user:pass@app/instant_record_database/open",
+            "instant-record://app:8080/instant_record_database/open",
+        ]
+        for raw in blockedStartURLs {
+            let url = try XCTUnwrap(URL(string: raw))
+            var req = URLRequest(url: url)
+            req.httpMethod = raw.contains("instant_record_database") ? "POST" : "GET"
+            req.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+            let done = expectation(description: "blocked start \(raw)")
+            let task = SchemeTaskStub(req) { done.fulfill() }
+            guardedPages.webView(web, start: task)
+            await fulfillment(of: [done], timeout: 5)
+            XCTAssertEqual((task.responses.first as? HTTPURLResponse)?.statusCode, 400, "expected 400 for \(raw)")
+            XCTAssertTrue(guardedPages.proxies.isEmpty)
+        }
+        XCTAssertEqual(proxyHits.withLock { $0 }, 0, "blocked URLs must never hit the remote proxy")
+    }
+
+    func testWebViewStartNormalizesMountForProxyRouting() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let seenPaths = OSAllocatedUnfairLock(initialState: [String]())
+        StubURLProtocol.use { request in
+            seenPaths.withLock { $0.append(request.url?.path ?? "") }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!, Data("proxied".utf8))
+        }
+
+        let releaseFolder = folder.appending(path: "mount-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        try Data("<h1>release shell</h1>".utf8).write(to: releaseFolder.appending(path: "index.html"))
+        let release = (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: ["GET /", "GET /orders"], files: [:]))
+        let web = WKWebView()
+
+        for rawMount in ["/instant_record/", "instant_record", "///instant_record///"] {
+            seenPaths.withLock { $0.removeAll() }
+            let mountPages = LocalPages(app: nil, server: server, mount: rawMount, bundled: nil, copies: folder.appending(path: "mount-copies"), session: session)
+            mountPages.turn(to: release)
+
+            for path in ["/instant_record", "/instant_record/records"] {
+                let done = expectation(description: "proxy \(rawMount) \(path)")
+                let task = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app" + path)!)) { done.fulfill() }
+                mountPages.webView(web, start: task)
+                await fulfillment(of: [done], timeout: 5)
+                XCTAssertEqual((task.responses.first as? HTTPURLResponse)?.statusCode, 200, "\(rawMount) \(path)")
+                XCTAssertEqual(String(decoding: task.body, as: UTF8.self), "proxied", "\(rawMount) \(path)")
+            }
+            XCTAssertEqual(seenPaths.withLock { $0 }, ["/instant_record", "/instant_record/records"], "expected proxy hits for mount \(rawMount)")
+
+            // Sibling prefix and local release page must not be proxied.
+            let siblingDone = expectation(description: "sibling \(rawMount)")
+            let siblingTask = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/instant_record_other/records")!)) { siblingDone.fulfill() }
+            mountPages.webView(web, start: siblingTask)
+            await fulfillment(of: [siblingDone], timeout: 5)
+            XCTAssertEqual((siblingTask.responses.first as? HTTPURLResponse)?.value(forHTTPHeaderField: LocalPages.elsewhere), "http://localhost:1/instant_record_other/records")
+
+            let pageDone = expectation(description: "page \(rawMount)")
+            let pageTask = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app/orders")!)) { pageDone.fulfill() }
+            mountPages.webView(web, start: pageTask)
+            await fulfillment(of: [pageDone], timeout: 5)
+            XCTAssertEqual(String(decoding: pageTask.body, as: UTF8.self), "<h1>release shell</h1>")
+            XCTAssertEqual(seenPaths.withLock { $0 }.count, 2, "non-mount paths must not hit proxy for mount \(rawMount)")
+        }
+
+        // Root/empty mount must not hijack local release pages into proxying every path.
+        for rootMount in ["/", "", "///"] {
+            seenPaths.withLock { $0.removeAll() }
+            let rootPages = LocalPages(app: nil, server: server, mount: rootMount, bundled: nil, copies: folder.appending(path: "root-mount-copies"), session: session)
+            rootPages.turn(to: release)
+
+            for path in ["/", "/orders"] {
+                let done = expectation(description: "local release \(rootMount) \(path)")
+                let task = SchemeTaskStub(URLRequest(url: URL(string: "instant-record://app" + path)!)) { done.fulfill() }
+                rootPages.webView(web, start: task)
+                await fulfillment(of: [done], timeout: 5)
+                XCTAssertEqual((task.responses.first as? HTTPURLResponse)?.statusCode, 200)
+                XCTAssertEqual(String(decoding: task.body, as: UTF8.self), "<h1>release shell</h1>", "mount \(rootMount) must not proxy \(path)")
+            }
+            XCTAssertTrue(seenPaths.withLock { $0 }.isEmpty, "mount \(rootMount) must not send release pages to proxy")
+        }
+    }
+
+    func testProxyPathRejectsDotSegmentsAndEncodedTraversal() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let seenPaths = OSAllocatedUnfairLock(initialState: [String]())
+        StubURLProtocol.use { request in
+            seenPaths.withLock { $0.append(request.url?.path ?? "") }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!, Data("proxied".utf8))
+        }
+
+        let releaseFolder = folder.appending(path: "proxy-traversal-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        try Data("<h1>release shell</h1>".utf8).write(to: releaseFolder.appending(path: "index.html"))
+        let release = (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: ["GET /orders"], files: [:]))
+        let proxyPages = LocalPages(app: nil, server: server, mount: "/instant_record", bundled: nil, copies: folder.appending(path: "proxy-traversal-copies"), session: session)
+        proxyPages.turn(to: release)
+        let web = WKWebView()
+
+        let blockedPaths = [
+            "/instant_record/../admin/users",
+            "/instant_record/..%2fadmin/users",
+            "/instant_record/..%2Fadmin/users",
+            "/instant_record/%2e%2e/admin/users",
+            "/instant_record/.%2e/admin/users",
+            "/instant_record/%2e./admin/users",
+            "/instant_record/./sync",
+            "/instant_record/%2e/sync",
+            "/instant_record%2frecords",
+            "/instant_record/%5cadmin",
+            "/instant_record/%5Cadmin",
+            "/instant_record//sync",
+            "/instant_record/%00sync",
+            "/instant_record/%0async",
+            "/instant_record/%7fsync",
+        ]
+
+        for rawPath in [
+            "",
+            "instant_record/sync",
+            "/instant_record/\\admin",
+            "/instant_record/%2",
+            "/instant_record/%ZZ",
+        ] {
+            XCTAssertFalse(LocalPages.isValidProxyPath(rawPath, mount: "/instant_record"), "isValidProxyPath must reject \(rawPath)")
+        }
+
+        for path in blockedPaths {
+            let url = try XCTUnwrap(URL(string: "instant-record://app" + path), "expected URL for \(path)")
+            XCTAssertFalse(proxyPages.matchesProxyPath(url), "matchesProxyPath must reject \(path)")
+
+            let done = expectation(description: "blocked proxy \(path)")
+            let task = SchemeTaskStub(URLRequest(url: url)) { done.fulfill() }
+            proxyPages.webView(web, start: task)
+            await fulfillment(of: [done], timeout: 5)
+            XCTAssertTrue(proxyPages.proxies.isEmpty)
+        }
+        XCTAssertTrue(seenPaths.withLock { $0 }.isEmpty, "traversal paths must never hit proxy: \(seenPaths.withLock { $0 })")
+
+        let emptyMountPages = LocalPages(app: nil, server: server, mount: "/", bundled: nil, copies: folder.appending(path: "proxy-empty-mount-copies"), session: session)
+        XCTAssertFalse(emptyMountPages.matchesProxyPath(URL(string: "instant-record://app/instant_record")!))
+        XCTAssertFalse(emptyMountPages.matchesProxyPath(URL(string: "instant-record://app/instant_record/sync")!))
+
+        for path in ["/instant_record", "/instant_record/sync"] {
+            let url = try XCTUnwrap(URL(string: "instant-record://app" + path))
+            XCTAssertTrue(proxyPages.matchesProxyPath(url), "matchesProxyPath must accept \(path)")
+
+            let done = expectation(description: "valid proxy \(path)")
+            let task = SchemeTaskStub(URLRequest(url: url)) { done.fulfill() }
+            proxyPages.webView(web, start: task)
+            await fulfillment(of: [done], timeout: 5)
+            XCTAssertEqual((task.responses.first as? HTTPURLResponse)?.statusCode, 200)
+            XCTAssertEqual(String(decoding: task.body, as: UTF8.self), "proxied")
+        }
+        XCTAssertEqual(seenPaths.withLock { $0 }, ["/instant_record", "/instant_record/sync"])
+    }
+
+    func testAnswerRedirectsRejectMalformedAppURLsAndSyntheticOrigins() async throws {
+        final class RedirectEngine: Engine, @unchecked Sendable {
+            private let lock = NSLock()
+            private var location = ""
+            private var askedList: [String] = []
+
+            var asked: [String] { lock.withLock { askedList } }
+
+            func setLocation(_ next: String) {
+                lock.withLock { location = next }
+            }
+
+            func boot(database: String) -> Bool { true }
+            func open(database: String) -> Bool { true }
+            func notice() -> String { "" }
+            func error() -> String { "" }
+            func onExchange(_ answer: @escaping (String) -> String) {}
+
+            func call(_ entry: String, _ input: String) -> String? {
+                if entry == "routes" {
+                    return "POST /go\nGET /orders"
+                }
+                guard entry == "request" else { return "" }
+                let target = lock.withLock { () -> String in
+                    askedList.append(input)
+                    return location
+                }
+                let line = input.components(separatedBy: "\r\n")[0]
+                if line == "POST /go HTTP/1.1" {
+                    return "303\nLocation: \(target)\n\n"
+                }
+                if line == "GET /orders HTTP/1.1" {
+                    return "200\nContent-Type: text/html\n\n<h1>local orders</h1>"
+                }
+                return "404\n\nnothing"
+            }
+        }
+
+        XCTAssertTrue(LocalPages.isSyntheticAppOrigin(URL(string: "http://app/orders")!))
+        XCTAssertTrue(LocalPages.isSyntheticAppOrigin(URL(string: "https://app/orders")!))
+        XCTAssertTrue(LocalPages.isSyntheticAppOrigin(URL(string: "HTTP://APP/orders")!))
+        XCTAssertTrue(LocalPages.isSyntheticAppOrigin(URL(string: "http://app")!))
+        for invalidSynthetic in [
+            "http://user:pass@app/orders",
+            "http://@app/orders",
+            "https://app:8443/orders",
+            "http://app:80/orders",
+            "http://app:/orders",
+            "http://%61pp/orders",
+            "instant-record://app/orders",
+            "http://app.evil.test/orders",
+        ] {
+            let url = try XCTUnwrap(URL(string: invalidSynthetic))
+            XCTAssertFalse(LocalPages.isSyntheticAppOrigin(url), "isSyntheticAppOrigin must reject \(invalidSynthetic)")
+        }
+
+        let redirectEngine = RedirectEngine()
+        let redirectApp = AppHost(
+            engine: redirectEngine,
+            root: Route("mailbox"),
+            store: { _ in AppHost.Store(database: "d", endpoint: "e") },
+            exchange: { _ in "0\n" },
+            reachability: ManualReachability()
+        )
+        redirectApp.start()
+        let redirectPages = LocalPages(app: redirectApp, server: server, bundled: nil, copies: folder.appending(path: "redirect-guard-copies"))
+
+        func postGo() async -> LocalPages.Answer {
+            var request = URLRequest(url: URL(string: "instant-record://app/go")!)
+            request.httpMethod = "POST"
+            request.setValue("instant-record://app", forHTTPHeaderField: "Origin")
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data("a=1".utf8)
+            return await redirectPages.answer(request)
+        }
+
+        let malformedAppSchemeTargets = [
+            "instant-record://app:/orders",
+            "instant-record://@app/orders",
+            "INSTANT-RECORD://app/orders",
+            "instant-record://user:pass@app/orders",
+            "instant-record://app:8080/orders",
+            "instant-record://%61pp/orders",
+        ]
+
+        for target in malformedAppSchemeTargets {
+            redirectEngine.setLocation(target)
+            let answer = await postGo()
+            XCTAssertEqual(answer.status, 400, "malformed app-scheme redirect \(target) must return 400")
+            XCTAssertNil(answer.headers[LocalPages.elsewhere], "malformed app-scheme redirect \(target) must not emit \(LocalPages.elsewhere)")
+            XCTAssertFalse(String(decoding: answer.body, as: UTF8.self).contains("local orders"), "malformed redirect \(target) must not follow locally")
+        }
+
+        let malformedSyntheticTargets = [
+            "http://user:pass@app/orders",
+            "https://app:8443/orders",
+            "http://app:/orders",
+            "http://%61pp/orders",
+            "http://user:pass@app/account",
+            "https://app:8443/account",
+        ]
+
+        for target in malformedSyntheticTargets {
+            redirectEngine.setLocation(target)
+            let answer = await postGo()
+            XCTAssertEqual(answer.status, 200, "expected away response for \(target)")
+            XCTAssertEqual(answer.headers[LocalPages.elsewhere], target, "malformed redirect \(target) must not be treated as internal or laundered")
+            XCTAssertFalse(String(decoding: answer.body, as: UTF8.self).contains("local orders"), "malformed redirect \(target) must not follow locally")
+        }
+        XCTAssertFalse(redirectEngine.asked.contains { $0.hasPrefix("GET /orders") }, "malformed redirects must never invoke local GET /orders")
+
+        for validLocalTarget in ["http://app/orders", "https://app/orders", "instant-record://app/orders"] {
+            redirectEngine.setLocation(validLocalTarget)
+            let answer = await postGo()
+            XCTAssertEqual(answer.status, 200, "expected local render for \(validLocalTarget)")
+            XCTAssertNil(answer.headers[LocalPages.elsewhere], "valid redirect \(validLocalTarget) should follow locally")
+            XCTAssertTrue(String(decoding: answer.body, as: UTF8.self).contains("local orders"), "valid redirect \(validLocalTarget) should render local orders")
+        }
+
+        for validRemoteTarget in ["http://app/account", "instant-record://app/account"] {
+            redirectEngine.setLocation(validRemoteTarget)
+            let answer = await postGo()
+            XCTAssertEqual(answer.headers[LocalPages.elsewhere], "http://localhost:1/account", "valid app redirect \(validRemoteTarget) for non-local route should map to server")
+        }
+    }
+
+    func testHybridSiteOwnsMatchesLocalPagesAppURLValidation() throws {
+        for valid in [
+            "instant-record://app/orders",
+            "instant-record://app",
+            "instant-record://app?q=1",
+            "http://localhost:1/orders",
+        ] {
+            let url = try XCTUnwrap(URL(string: valid))
+            XCTAssertTrue(site.owns(url), "site with local pages must own \(valid)")
+        }
+
+        for rejected in [
+            "instant-record://other/orders",
+            "instant-record://user:pass@app/orders",
+            "instant-record://@app/orders",
+            "instant-record://app:8080/orders",
+            "instant-record://app:/orders",
+            "instant-record://%61pp/orders",
+            "INSTANT-RECORD://app/orders",
+            "instant-record://APP/orders",
+            "https://evil.test/orders",
+        ] {
+            let url = try XCTUnwrap(URL(string: rejected))
+            XCTAssertFalse(site.owns(url), "site.owns must reject \(rejected)")
+        }
+
+        let remoteOnlySite = HybridSite(server: server, data: .nonPersistent(), outside: { _ in })
+        XCTAssertFalse(remoteOnlySite.owns(URL(string: "instant-record://app/orders")!))
+        XCTAssertTrue(remoteOnlySite.owns(URL(string: "http://localhost:1/orders")!))
+    }
 }
 
 private final class ChunkedMemoryInputStream: InputStream {

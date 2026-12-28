@@ -20,7 +20,7 @@ extension LocalPages {
         let head = requestMethod == "HEAD"
         let readOnly = requestMethod == "GET" || head
         guard !Task.isCancelled else { return cancelled(request.url, head: head) }
-        guard let url = request.url, url.host == "app" else { return plain(request.url, 400, "Not this app's.", head: head) }
+        guard let url = request.url, Self.isAppURL(url) else { return plain(request.url, 400, "Not this app's.", head: head) }
         guard Self.own(request) else { return plain(url, 403, "A write comes from this app's own pages.", head: head) }
         // A form still open on a page the library drew is the library's to take.
         if let release, readOnly { return await answer(url, from: release, head: head) }
@@ -103,7 +103,7 @@ extension LocalPages {
                 headers["content-length"] = String(said.body.count)
                 return Answer(url: at, status: said.status, headers: headers, body: said.body)
             }
-            let ours = (to.scheme == Self.scheme && to.host == "app") || Origin.matches(to, server) || (Origin(to) != nil && to.host == "app")
+            let ours = Self.isAppURL(to) || Origin.matches(to, server) || Self.isSyntheticAppOrigin(to)
             // Turbo takes a form's answer only as a GET redirect it saw itself;
             // 307/308 preserve method and body so they continue locally against the compiled library.
             let handOffToTurbo = turbo && !readOnly && said.status < 307
@@ -111,6 +111,9 @@ extension LocalPages {
             let localTarget = Self.local(to)
             let targetRoutes = handOffToTurbo ? routes : activeRoutes
             guard ours, Self.matches(localTarget, method: nextMethod, in: targetRoutes) else {
+                if to.scheme?.lowercased() == Self.scheme && !Self.isAppURL(to) {
+                    return plain(at, 400, "Not this app's.", head: head)
+                }
                 return away(to: ours ? Self.remote(to, server: server) : to, at: at, head: head)
             }
             if handOffToTurbo { return away(to: localTarget, at: at, head: head) }

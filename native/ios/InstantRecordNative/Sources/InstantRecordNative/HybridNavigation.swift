@@ -82,6 +82,22 @@ struct Origin: Equatable, Sendable {
         return String(decoding: buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
+    static func validatedComponents(for address: String) -> (url: URL, components: URLComponents, origin: Origin, encodedHost: String)? {
+        guard HTTPHeader.isAddress(address),
+              let components = URLComponents(string: address, encodingInvalidCharacters: false),
+              components.percentEncodedUser == nil,
+              components.percentEncodedPassword == nil,
+              components.percentEncodedQuery == nil,
+              components.percentEncodedFragment == nil,
+              let encodedHost = components.encodedHost,
+              !encodedHost.isEmpty,
+              !encodedHost.contains("%"),
+              let url = URL(string: address, encodingInvalidCharacters: false),
+              let origin = Origin(url)
+        else { return nil }
+        return (url, components, origin, encodedHost)
+    }
+
     static func matches(_ a: Origin?, _ b: Origin?) -> Bool {
         guard let a, let b else { return false }
         return a == b

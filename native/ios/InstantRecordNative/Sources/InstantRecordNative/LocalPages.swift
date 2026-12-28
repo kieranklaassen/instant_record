@@ -70,7 +70,7 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     init(app: AppHost?, server: URL, mount: String = "/instant_record", prepare: @escaping (inout URLRequest) -> Void = { _ in }, bundled: URL? = Bundle.main.url(forResource: "Pages", withExtension: nil),
          copies: URL = URL.cachesDirectory.appending(path: "instant-record-pages"), session: URLSession? = nil) {
         self.app = app
-        self.mount = mount
+        self.mount = Self.normalizeMount(mount)
         self.prepare = prepare
         self.server = server
         self.bundled = bundled
@@ -82,25 +82,137 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         active.cancelAll()
     }
 
+    nonisolated static func normalizeMount(_ mount: String) -> String {
+        let trimmed = mount.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return trimmed.isEmpty ? "" : "/" + trimmed
+    }
+
+    private nonisolated static func hasAppAuthority(_ url: URL, schemes: Set<String>, caseSensitive: Bool) -> Bool {
+        let resolved = url.absoluteURL
+        guard let rawScheme = resolved.scheme,
+              let rawHost = resolved.host,
+              resolved.port == nil,
+              resolved.user == nil,
+              resolved.password == nil,
+              let parts = URLComponents(url: resolved, resolvingAgainstBaseURL: true),
+              let rawPartsScheme = parts.scheme,
+              let encodedHost = parts.encodedHost,
+              parts.percentEncodedUser == nil,
+              parts.percentEncodedPassword == nil,
+              parts.port == nil,
+              parts.rangeOfPort == nil else {
+            return false
+        }
+        let matchedScheme = caseSensitive ? rawScheme : rawScheme.lowercased()
+        let partsScheme = caseSensitive ? rawPartsScheme : rawPartsScheme.lowercased()
+        let matchedHost = caseSensitive ? rawHost : rawHost.lowercased()
+        let matchedEncodedHost = caseSensitive ? encodedHost : encodedHost.lowercased()
+        guard schemes.contains(matchedScheme),
+              partsScheme == matchedScheme,
+              matchedHost == "app",
+              matchedEncodedHost == "app" else {
+            return false
+        }
+        // Foundation may leave port and rangeOfPort nil for an empty port (`<scheme>://app:/...`),
+        // so confirm the authority ends right after `<scheme>://app`.
+        let prefix = "\(matchedScheme)://app"
+        let raw = resolved.absoluteString
+        let matchesPrefix = caseSensitive ? raw.hasPrefix(prefix) : raw.prefix(prefix.count).lowercased() == prefix
+        guard matchesPrefix else { return false }
+        guard let next = raw.dropFirst(prefix.count).first else { return true }
+        return next == "/" || next == "?" || next == "#"
+    }
+
+    nonisolated static func isAppURL(_ url: URL) -> Bool {
+        hasAppAuthority(url, schemes: [scheme], caseSensitive: true)
+    }
+
+    nonisolated static func isSyntheticAppOrigin(_ url: URL) -> Bool {
+        hasAppAuthority(url, schemes: ["http", "https"], caseSensitive: false)
+    }
+
+    private nonisolated static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: byte - 0x30
+        case 0x41...0x46: byte - 0x41 + 10
+        case 0x61...0x66: byte - 0x61 + 10
+        default: nil
+        }
+    }
+
+    nonisolated static func isValidProxyPath(_ path: String, mount: String) -> Bool {
+        guard !mount.isEmpty,
+              !path.isEmpty,
+              path.hasPrefix("/"),
+              !path.contains("//"),
+              !path.contains("\\"),
+              path == mount || path.hasPrefix(mount + "/") else {
+            return false
+        }
+        for segment in path.dropFirst().split(separator: "/", omittingEmptySubsequences: false) {
+            let bytes = Array(segment.utf8)
+            var decoded: [UInt8] = []
+            decoded.reserveCapacity(bytes.count)
+            var index = 0
+            while index < bytes.count {
+                let byte = bytes[index]
+                if byte < 0x20 || byte == 0x7F || byte == 0x5C { return false }
+                if byte == 0x25 {
+                    guard index + 2 < bytes.count,
+                          let hi = Self.hexNibble(bytes[index + 1]),
+                          let lo = Self.hexNibble(bytes[index + 2]) else {
+                        return false
+                    }
+                    let value = (hi << 4) | lo
+                    if value < 0x20 || value == 0x7F || value == 0x2F || value == 0x5C {
+                        return false
+                    }
+                    decoded.append(value)
+                    index += 3
+                } else {
+                    decoded.append(byte)
+                    index += 1
+                }
+            }
+            if decoded == [0x2E] || decoded == [0x2E, 0x2E] {
+                return false
+            }
+        }
+        return true
+    }
+
+    func matchesProxyPath(_ url: URL) -> Bool {
+        guard let path = URLComponents(url: url.absoluteURL, resolvingAgainstBaseURL: true)?.percentEncodedPath else {
+            return false
+        }
+        return Self.isValidProxyPath(path, mount: mount)
+    }
+
     /// The same address on the device, for one of the server's.
     nonisolated static func local(_ url: URL) -> URL {
         var parts = URLComponents(url: url, resolvingAgainstBaseURL: true)
         parts?.scheme = scheme
         parts?.host = "app"
         parts?.port = nil
-        parts?.user = nil
-        parts?.password = nil
-        if parts?.path.isEmpty == true { parts?.path = "/" }
+        parts?.percentEncodedUser = nil
+        parts?.percentEncodedPassword = nil
+        if parts?.percentEncodedPath.isEmpty == true { parts?.percentEncodedPath = "/" }
         return parts?.url ?? root
     }
 
     /// And the other way.
     nonisolated static func remote(_ url: URL, server: URL) -> URL {
-        var parts = URLComponents(url: url, resolvingAgainstBaseURL: true)
-        parts?.scheme = server.scheme
-        parts?.host = server.host
-        parts?.port = server.port
-        return parts?.url ?? server
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let serverParts = URLComponents(url: server, resolvingAgainstBaseURL: true) else {
+            return server
+        }
+        parts.scheme = serverParts.scheme
+        parts.percentEncodedHost = serverParts.percentEncodedHost
+        parts.port = serverParts.port
+        parts.percentEncodedUser = nil
+        parts.percentEncodedPassword = nil
+        if parts.percentEncodedPath.isEmpty { parts.percentEncodedPath = "/" }
+        return parts.url ?? server
     }
 
     // The database each web view's document was drawn from. A document is
@@ -115,10 +227,12 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         let id = ObjectIdentifier(task)
         running[id] = task
-        if let url = task.request.url, url.host == "app", DatabaseLender.route(for: url) != nil { return lend(task, id, to: webView) }
-        // A release's own sync speaks to the server, through here, so that it
-        // is one origin with its pages and carries the app's token.
-        if release != nil, let url = task.request.url, url.host == "app", url.path == mount || url.path.hasPrefix(mount + "/") { return proxy(task, id) }
+        if let url = task.request.url, Self.isAppURL(url) {
+            if DatabaseLender.route(for: url) != nil { return lend(task, id, to: webView) }
+            // A release's own sync speaks to the server, through here, so that it
+            // is one origin with its pages and carries the app's token.
+            if release != nil, matchesProxyPath(url) { return proxy(task, id) }
+        }
         let epoch = cacheEpoch
         let database = documents.object(forKey: webView) as String?
         trackSchemeTask(id) { [weak self] token in
