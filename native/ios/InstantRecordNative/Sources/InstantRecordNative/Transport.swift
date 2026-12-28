@@ -66,7 +66,7 @@ public struct Transport {
         let rawURL = String(line[1])
         guard HTTPHeader.isToken(method),
               HTTPHeader.isAddress(rawURL),
-              let url = URL(string: rawURL)?.web else { return nil }
+              let url = URL.web(rawURL) else { return nil }
         #if DEBUG
         if Development.offline { return nil }
         #endif
@@ -399,7 +399,7 @@ enum HTTPHeader {
     static func isAddress<S: StringProtocol>(_ text: S) -> Bool {
         !text.isEmpty
             && isValue(text)
-            && !text.contains(where: \.isWhitespace)
+            && !text.unicodeScalars.contains(where: \.properties.isWhitespace)
     }
 
     /// Validates every header key and value against RFC 9110 and formats them
