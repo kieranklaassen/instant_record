@@ -180,7 +180,7 @@ extension URL {
         scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r"
     }
 
-    static func trimASCIIEdgeWhitespace(_ raw: String) -> Substring {
+    static func trimASCIIEdgeWhitespace(_ raw: String, strippingTrailingSlashes: Bool = false) -> Substring {
         let scalars = raw.unicodeScalars
         var start = scalars.startIndex
         var end = scalars.endIndex
@@ -189,7 +189,8 @@ extension URL {
         }
         while end > start {
             let prev = scalars.index(before: end)
-            guard isASCIIEdgeWhitespace(scalars[prev]) else { break }
+            let scalar = scalars[prev]
+            guard isASCIIEdgeWhitespace(scalar) || (strippingTrailingSlashes && scalar == "/") else { break }
             end = prev
         }
         return Substring(scalars[start..<end])

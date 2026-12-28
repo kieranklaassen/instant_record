@@ -27,19 +27,14 @@ struct InboxApp: App {
         views.register(InboxSummaryProps.self) { props, _ in InboxSummary(props: props) }
 
         let defaults = UserDefaults.standard
-        // A launch argument is read like a setting but is gone at the next
-        // launch. Keep these four as settings of the app's own.
-        let given = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
-        for name in ["server", "member", "inbox", "token"] {
-            if let value = given[name] as? String { defaults.set(value, forKey: name) }
-        }
-        let server = defaults.string(forKey: "server") ?? "http://localhost:3000"
-        let member = defaults.string(forKey: "member") ?? "maya"
+        let launch = InboxLaunchConfiguration.resolve(defaults: defaults, normalize: ServerAddress.normalized)
+        let server = launch.server
+        let member = launch.member
         let first = defaults.string(forKey: "screen") == "mailbox"
-            ? Route("mailbox", ["member": member, "inbox": defaults.string(forKey: "inbox") ?? "support"])
+            ? Route("mailbox", ["member": member, "inbox": launch.inbox])
             : Route("demos")
         let reset = defaults.bool(forKey: "reset")
-        let session = DemoSession(server: server, token: defaults.string(forKey: "token") ?? "", member: member, fresh: reset)
+        let session = DemoSession(server: server, token: launch.token, member: member, fresh: reset)
         let folder = URL.applicationSupportDirectory.appending(path: "mail")
         if reset { try? FileManager.default.removeItem(at: folder) }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
