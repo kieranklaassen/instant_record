@@ -500,4 +500,566 @@ final class HybridTabURLValidationTests: XCTestCase {
             XCTAssertNil(localValidator.shareableURL(candidate, webURL: remoteWebURL), "shareableURL must reject \(candidate.debugDescription)")
         }
     }
+
+    func testMatchesCurrentWebURLAcceptsExactAndWHATWGAbsoluteURLsAndRejectsRelativeMismatchedOrMalformedInputs() {
+        let remoteValidator = makeValidator(allowsLocal: false)
+        let localValidator = makeValidator(allowsLocal: true)
+
+        let railsWebURL = URL(string: "http://localhost:3999/orders?filter%5Bstatus%5D=open")!
+        let whatwgWebURL = URL(string: "http://localhost:3999/orders/a%7Cb?pipe=1%7C2&braces=%7Bx%7D&caret=1%5E2&tick=%60x%60&keep=%26#sec%7C1%7Ba%7D%5Eb")!
+        let utf8WebURL = URL(string: "http://localhost:3999/orders/caf%C3%A9?filter%5Bstatus%5D=open&q=caf%C3%A9%26tea#sec%5B1%5D")!
+        let localRailsWebURL = URL(string: "instant-record://app/orders?filter%5Bstatus%5D=open&pipe=1%7C2#sec%7C1%7Ba%7D%5Eb")!
+
+        // Exact matches (fast path)
+        XCTAssertTrue(remoteValidator.matchesCurrentWebURL("http://localhost:3999/orders/1", webURL: remoteWebURL))
+        XCTAssertTrue(remoteValidator.matchesCurrentWebURL(railsWebURL.absoluteString, webURL: railsWebURL))
+        XCTAssertTrue(localValidator.matchesCurrentWebURL(localWebURL.absoluteString, webURL: localWebURL))
+
+        // WHATWG-serialized absolute URLs (brackets, |, {}, ^, `, UTF-8 without double-encoding %HH)
+        XCTAssertTrue(remoteValidator.matchesCurrentWebURL("http://localhost:3999/orders?filter[status]=open", webURL: railsWebURL))
+        XCTAssertTrue(
+            remoteValidator.matchesCurrentWebURL(
+                "http://localhost:3999/orders/a|b?pipe=1|2&braces={x}&caret=1^2&tick=`x`&keep=%26#sec|1{a}^b",
+                webURL: whatwgWebURL
+            )
+        )
+        XCTAssertTrue(
+            remoteValidator.matchesCurrentWebURL(
+                "http://localhost:3999/orders/caf%C3%A9?filter[status]=open&q=caf%C3%A9%26tea#sec[1]",
+                webURL: utf8WebURL
+            )
+        )
+        XCTAssertTrue(
+            remoteValidator.matchesCurrentWebURL(
+                "http://localhost:3999/orders/café?filter[status]=open&q=café%26tea#sec[1]",
+                webURL: utf8WebURL
+            )
+        )
+        XCTAssertTrue(
+            localValidator.matchesCurrentWebURL(
+                "instant-record://app/orders?filter[status]=open&pipe=1|2#sec|1{a}^b",
+                webURL: localRailsWebURL
+            )
+        )
+
+        // Local URLs are rejected when allowsLocal is false (both exact and WHATWG).
+        XCTAssertFalse(remoteValidator.matchesCurrentWebURL(localWebURL.absoluteString, webURL: localWebURL))
+        XCTAssertFalse(remoteValidator.matchesCurrentWebURL("instant-record://app/orders?filter[status]=open&pipe=1|2#sec|1{a}^b", webURL: localRailsWebURL))
+        XCTAssertFalse(localValidator.matchesCurrentWebURL("instant-record://app/orders?filter[status]=open", webURL: railsWebURL))
+
+        // Bracketed query + percent-encoded Unicode whitespace (%C2%A0, %E3%80%80, %E2%80%AF) and non-UTF-8 %FF
+        let percentEncodedCases: [(raw: String, web: String)] = [
+            (
+                "http://localhost:3999/orders?filter[status]=open&q=a%C2%A0b",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open&q=a%C2%A0b"
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open&q=a%E3%80%80b",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open&q=a%E3%80%80b"
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open&q=a%E2%80%AFb",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open&q=a%E2%80%AFb"
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open&raw=%FF",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open&raw=%FF"
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open&nbsp=a%c2%a0b&wide=c%E3%80%80d&narrow=e%E2%80%AFf&raw=%ff",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open&nbsp=a%c2%a0b&wide=c%E3%80%80d&narrow=e%E2%80%AFf&raw=%ff"
+            ),
+        ]
+        for item in percentEncodedCases {
+            let web = URL(string: item.web)!
+            XCTAssertTrue(
+                remoteValidator.matchesCurrentWebURL(item.raw, webURL: web),
+                "matchesCurrentWebURL must accept \(item.raw)"
+            )
+            XCTAssertNil(remoteValidator.resolve(item.raw, webURL: remoteWebURL), "resolve must still reject \(item.raw)")
+            XCTAssertNil(remoteValidator.shareableURL(item.raw, webURL: remoteWebURL), "shareableURL must still reject \(item.raw)")
+        }
+
+        // WHATWG query/fragment raw backslashes, double '#' in fragment, and instant-record://app path backslash
+        let backslashAndDoubleHashCases: [(raw: String, web: String, local: Bool)] = [
+            (
+                "http://localhost:3999/orders?q=C:\\Users\\docs",
+                "http://localhost:3999/orders?q=C:%5CUsers%5Cdocs",
+                false
+            ),
+            (
+                "http://localhost:3999/orders#a\\b",
+                "http://localhost:3999/orders#a%5Cb",
+                false
+            ),
+            (
+                "http://localhost:3999/orders#section#2",
+                "http://localhost:3999/orders#section%232",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open&q=C:\\Users\\docs#a\\b#2#3",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open&q=C:%5CUsers%5Cdocs#a%5Cb%232%233",
+                false
+            ),
+            (
+                "instant-record://app/orders/a\\b",
+                "instant-record://app/orders/a%5Cb",
+                true
+            ),
+            (
+                "instant-record://app/orders/a\\b?q=C:\\Users\\docs#a\\b#section#2",
+                "instant-record://app/orders/a%5Cb?q=C:%5CUsers%5Cdocs#a%5Cb%23section%232",
+                true
+            ),
+        ]
+        for item in backslashAndDoubleHashCases {
+            let web = URL(string: item.web)!
+            let validator = item.local ? localValidator : remoteValidator
+            XCTAssertTrue(
+                validator.matchesCurrentWebURL(item.raw, webURL: web),
+                "matchesCurrentWebURL must accept \(item.raw)"
+            )
+            if item.local {
+                XCTAssertFalse(
+                    remoteValidator.matchesCurrentWebURL(item.raw, webURL: web),
+                    "remote validator must reject local \(item.raw)"
+                )
+            }
+            XCTAssertNil(validator.resolve(item.raw, webURL: item.local ? localWebURL : remoteWebURL), "resolve must still reject \(item.raw)")
+            XCTAssertNil(validator.shareableURL(item.raw, webURL: item.local ? localWebURL : remoteWebURL), "shareableURL must still reject \(item.raw)")
+        }
+
+        // Bare '%' in WHATWG location.href (path, query, fragment) matches %25-encoded WKWebView.url
+        // while valid %HH triplets (e.g. %20 in %%20) are preserved and resolve/shareableURL/sharedURL stay strict.
+        let barePercentCases: [(raw: String, web: String, local: Bool)] = [
+            (
+                "http://localhost:3999/orders?q=50%off",
+                "http://localhost:3999/orders?q=50%25off",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open&q=100%",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open&q=100%25",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?a=%%20",
+                "http://localhost:3999/orders?a=%25%20",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?a=%[1]&b=%2&c=%ZZ",
+                "http://localhost:3999/orders?a=%25%5B1%5D&b=%252&c=%25ZZ",
+                false
+            ),
+            (
+                "http://localhost:3999/orders/100%",
+                "http://localhost:3999/orders/100%25",
+                false
+            ),
+            (
+                "http://localhost:3999/orders#50%off",
+                "http://localhost:3999/orders#50%25off",
+                false
+            ),
+            (
+                "instant-record://app/orders?q=50%off",
+                "instant-record://app/orders?q=50%25off",
+                true
+            ),
+            (
+                "instant-record://app/orders?filter[status]=open&q=100%",
+                "instant-record://app/orders?filter%5Bstatus%5D=open&q=100%25",
+                true
+            ),
+            (
+                "instant-record://app/orders?a=%%20",
+                "instant-record://app/orders?a=%25%20",
+                true
+            ),
+            (
+                "instant-record://app/orders?a=%[1]&b=%2&c=%ZZ",
+                "instant-record://app/orders?a=%25%5B1%5D&b=%252&c=%25ZZ",
+                true
+            ),
+            (
+                "instant-record://app/orders/100%",
+                "instant-record://app/orders/100%25",
+                true
+            ),
+            (
+                "instant-record://app/orders#50%off",
+                "instant-record://app/orders#50%25off",
+                true
+            ),
+        ]
+        for item in barePercentCases {
+            let web = URL(string: item.web)!
+            let validator = item.local ? localValidator : remoteValidator
+            let baseWebURL = item.local ? localWebURL : remoteWebURL
+            let expectedFallbackShared = item.local ? "http://localhost:3999/orders" : remoteWebURL.absoluteString
+            XCTAssertTrue(
+                validator.matchesCurrentWebURL(item.raw, webURL: web),
+                "matchesCurrentWebURL must accept bare '%' URL \(item.raw)"
+            )
+            if item.local {
+                XCTAssertFalse(
+                    remoteValidator.matchesCurrentWebURL(item.raw, webURL: web),
+                    "remote validator must reject local \(item.raw)"
+                )
+            }
+            XCTAssertNil(validator.resolve(item.raw, webURL: baseWebURL), "resolve must still reject bare '%' in \(item.raw)")
+            XCTAssertNil(validator.shareableURL(item.raw, webURL: baseWebURL), "shareableURL must still reject bare '%' in \(item.raw)")
+            XCTAssertEqual(
+                validator.sharedURL(item.raw, webURL: baseWebURL).absoluteString,
+                expectedFallbackShared,
+                "sharedURL must still reject bare '%' in \(item.raw)"
+            )
+        }
+
+        // Raw backslash in http/https path remains rejected even if webURL has %5C in path (including after bare '%').
+        let encodedBackslashPathWebURL = URL(string: "http://localhost:3999/orders%5C1")!
+        XCTAssertFalse(
+            remoteValidator.matchesCurrentWebURL("http://localhost:3999/orders\\1", webURL: encodedBackslashPathWebURL)
+        )
+        let encodedPercentBackslashPathWebURL = URL(string: "http://localhost:3999/orders/50%25%5C1")!
+        XCTAssertFalse(
+            remoteValidator.matchesCurrentWebURL("http://localhost:3999/orders/50%\\1", webURL: encodedPercentBackslashPathWebURL)
+        )
+
+        // Control bytes remain rejected in authority, path, query, and fragment (including after bare '%'),
+        // paired with matching percent-encoded webURLs where representable so rejection proves the guard fired.
+        let controlWithMatchingWebURLCases: [(raw: String, web: String, local: Bool)] = [
+            (
+                "http://localhost:3999/orders?filter[status]=open\u{0000}",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open%00",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open\u{0009}",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open%09",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open\u{000A}",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open%0A",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open\u{000D}",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open%0D",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open\u{001F}",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open%1F",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open\u{007F}",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open%7F",
+                false
+            ),
+            (
+                "http://localhost:3999/orders/a\u{0000}b?filter[status]=open",
+                "http://localhost:3999/orders/a%00b?filter%5Bstatus%5D=open",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open#a\u{0000}b",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open#a%00b",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open%\u{0000}",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open%25%00",
+                false
+            ),
+            (
+                "instant-record://app/orders/a\u{0000}b?filter[status]=open",
+                "instant-record://app/orders/a%00b?filter%5Bstatus%5D=open",
+                true
+            ),
+            (
+                "instant-record://app/orders?filter[status]=open%\u{001F}",
+                "instant-record://app/orders?filter%5Bstatus%5D=open%25%1F",
+                true
+            ),
+        ]
+        for item in controlWithMatchingWebURLCases {
+            let web = URL(string: item.web)!
+            let validator = item.local ? localValidator : remoteValidator
+            XCTAssertFalse(
+                validator.matchesCurrentWebURL(item.raw, webURL: web),
+                "matchesCurrentWebURL must reject control byte \(item.raw.debugDescription) against matching \(item.web)"
+            )
+            XCTAssertFalse(
+                validator.matchesCurrentWebURL(item.raw, webURL: item.local ? localRailsWebURL : railsWebURL),
+                "matchesCurrentWebURL must reject control byte \(item.raw.debugDescription)"
+            )
+        }
+
+        // Disallowed WHATWG characters, edge whitespace, and http/https path backslashes remain rejected
+        // even when paired with matching percent-encoded webURLs.
+        let disallowedWithMatchingWebURLCases: [(raw: String, web: String, local: Bool)] = [
+            (
+                "http://localhost:3999/orders/{id}",
+                "http://localhost:3999/orders/%7Bid%7D",
+                false
+            ),
+            (
+                "http://localhost:3999/orders/a^b",
+                "http://localhost:3999/orders/a%5Eb",
+                false
+            ),
+            (
+                "http://localhost:3999/orders/a`b",
+                "http://localhost:3999/orders/a%60b",
+                false
+            ),
+            (
+                "http://localhost:3999/orders/<x>",
+                "http://localhost:3999/orders/%3Cx%3E",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?q=<script>",
+                "http://localhost:3999/orders?q=%3Cscript%3E",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?q=\"quoted\"",
+                "http://localhost:3999/orders?q=%22quoted%22",
+                false
+            ),
+            (
+                "http://localhost:3999/orders#a`b",
+                "http://localhost:3999/orders#a%60b",
+                false
+            ),
+            (
+                "http://localhost:3999/orders#a<b",
+                "http://localhost:3999/orders#a%3Cb",
+                false
+            ),
+            (
+                "http://localhost:3999/orders\\1?filter[status]=open",
+                "http://localhost:3999/orders%5C1?filter%5Bstatus%5D=open",
+                false
+            ),
+            (
+                "http://localhost:3999/orders?filter[status]=open ",
+                "http://localhost:3999/orders?filter%5Bstatus%5D=open%20",
+                false
+            ),
+            (
+                "instant-record://app/orders/{id}",
+                "instant-record://app/orders/%7Bid%7D",
+                true
+            ),
+            (
+                "instant-record://app/orders?q=<script>",
+                "instant-record://app/orders?q=%3Cscript%3E",
+                true
+            ),
+            (
+                "instant-record://app/orders#a`b",
+                "instant-record://app/orders#a%60b",
+                true
+            ),
+            (
+                "instant-record://app/orders?filter[status]=open ",
+                "instant-record://app/orders?filter%5Bstatus%5D=open%20",
+                true
+            ),
+        ]
+        for item in disallowedWithMatchingWebURLCases {
+            let web = URL(string: item.web)!
+            let validator = item.local ? localValidator : remoteValidator
+            XCTAssertFalse(
+                validator.matchesCurrentWebURL(item.raw, webURL: web),
+                "matchesCurrentWebURL must reject disallowed \(item.raw.debugDescription) against matching \(item.web)"
+            )
+            XCTAssertFalse(
+                validator.matchesCurrentWebURL(item.raw, webURL: item.local ? localRailsWebURL : railsWebURL),
+                "matchesCurrentWebURL must reject disallowed \(item.raw.debugDescription)"
+            )
+        }
+
+        // Unrepresentable authority control/backslash/percent candidates and malformed-percent mismatches against railsWebURL.
+        let authorityAndMismatchCandidates = [
+            "http://localhost\u{0000}:3999/orders?filter[status]=open",
+            "http://localhost\\evil:3999/orders?filter[status]=open",
+            "http://%6cocalhost:3999/orders?filter[status]=open",
+            "http://localhost%:3999/orders?filter[status]=open",
+            "http://localhost:3999/orders?filter[status]=open%2",
+            "http://localhost:3999/orders?filter[status]=open%",
+            "http://localhost:3999/orders?filter[status]=open%ZZ",
+        ]
+        for candidate in authorityAndMismatchCandidates {
+            XCTAssertFalse(
+                remoteValidator.matchesCurrentWebURL(candidate, webURL: railsWebURL),
+                "matchesCurrentWebURL must reject \(candidate.debugDescription)"
+            )
+        }
+
+        // Nil webURL and unowned/foreign/userinfo/password-only/non-app-local webURLs are rejected
+        // (both exact-match and WHATWG inputs, covering all ownership branches in isOwnedPageURL).
+        XCTAssertFalse(remoteValidator.matchesCurrentWebURL("http://localhost:3999/orders/1", webURL: nil))
+        let unownedHTTPWebURLCases: [(raw: String, web: String)] = [
+            (
+                "https://evil.test/orders?filter[status]=open",
+                "https://evil.test/orders?filter%5Bstatus%5D=open"
+            ),
+            (
+                "http://user@localhost:3999/orders?filter[status]=open",
+                "http://user@localhost:3999/orders?filter%5Bstatus%5D=open"
+            ),
+            (
+                "http://user:pass@localhost:3999/orders?filter[status]=open",
+                "http://user:pass@localhost:3999/orders?filter%5Bstatus%5D=open"
+            ),
+            (
+                "http://:secret@localhost:3999/orders",
+                "http://:secret@localhost:3999/orders"
+            ),
+            (
+                "http://:secret@localhost:3999/orders?filter[status]=open",
+                "http://:secret@localhost:3999/orders?filter%5Bstatus%5D=open"
+            ),
+            (
+                "http://:@localhost:3999/orders",
+                "http://:@localhost:3999/orders"
+            ),
+            (
+                "http://:@localhost:3999/orders?filter[status]=open",
+                "http://:@localhost:3999/orders?filter%5Bstatus%5D=open"
+            ),
+            (
+                "http://@localhost:3999/orders?filter[status]=open",
+                "http://@localhost:3999/orders?filter%5Bstatus%5D=open"
+            ),
+        ]
+        for item in unownedHTTPWebURLCases {
+            let web = URL(string: item.web)!
+            XCTAssertFalse(
+                remoteValidator.matchesCurrentWebURL(web.absoluteString, webURL: web),
+                "remote matchesCurrentWebURL must reject exact unowned webURL \(item.web)"
+            )
+            XCTAssertFalse(
+                remoteValidator.matchesCurrentWebURL(item.raw, webURL: web),
+                "remote matchesCurrentWebURL must reject WHATWG unowned webURL \(item.raw)"
+            )
+            XCTAssertFalse(
+                localValidator.matchesCurrentWebURL(web.absoluteString, webURL: web),
+                "local matchesCurrentWebURL must reject exact unowned HTTP webURL \(item.web)"
+            )
+            XCTAssertFalse(
+                localValidator.matchesCurrentWebURL(item.raw, webURL: web),
+                "local matchesCurrentWebURL must reject WHATWG unowned HTTP webURL \(item.raw)"
+            )
+        }
+
+        // Local webURLs where LocalPages.isAppURL(url) == false must be rejected even when allowsLocal == true.
+        let unownedLocalWebURLCases: [(raw: String, web: String)] = [
+            (
+                "instant-record://evil.test/orders",
+                "instant-record://evil.test/orders"
+            ),
+            (
+                "instant-record://evil.test/orders?filter[status]=open",
+                "instant-record://evil.test/orders?filter%5Bstatus%5D=open"
+            ),
+            (
+                "instant-record://user@app/orders",
+                "instant-record://user@app/orders"
+            ),
+            (
+                "instant-record://user@app/orders?filter[status]=open",
+                "instant-record://user@app/orders?filter%5Bstatus%5D=open"
+            ),
+            (
+                "instant-record://:secret@app/orders?filter[status]=open",
+                "instant-record://:secret@app/orders?filter%5Bstatus%5D=open"
+            ),
+            (
+                "instant-record://APP/orders?filter[status]=open",
+                "instant-record://APP/orders?filter%5Bstatus%5D=open"
+            ),
+            (
+                "instant-record://app:80/orders?filter[status]=open",
+                "instant-record://app:80/orders?filter%5Bstatus%5D=open"
+            ),
+        ]
+        for item in unownedLocalWebURLCases {
+            let web = URL(string: item.web)!
+            XCTAssertFalse(
+                localValidator.matchesCurrentWebURL(web.absoluteString, webURL: web),
+                "local matchesCurrentWebURL must reject exact non-app local webURL \(item.web)"
+            )
+            XCTAssertFalse(
+                localValidator.matchesCurrentWebURL(item.raw, webURL: web),
+                "local matchesCurrentWebURL must reject WHATWG non-app local webURL \(item.raw)"
+            )
+        }
+
+        // Negative cases: empty, relative, scheme-relative, mismatched, foreign, edge whitespace, and external.
+        let rejectedForRails = [
+            "",
+            " ",
+            ".",
+            "/",
+            "/orders?filter[status]=open",
+            "/orders?filter%5Bstatus%5D=open",
+            "?filter[status]=open",
+            "#frag",
+            "//localhost:3999/orders?filter[status]=open",
+            "//localhost:3999/orders?filter%5Bstatus%5D=open",
+            " http://localhost:3999/orders?filter[status]=open",
+            "http://localhost:3999/orders?filter[status]=open ",
+            "\thttp://localhost:3999/orders?filter[status]=open",
+            "http://localhost:3999/orders?filter[status]=open\n",
+            " http://localhost:3999/orders?filter%5Bstatus%5D=open",
+            "http://localhost:3999/orders?filter%5Bstatus%5D=open ",
+            "\u{00A0}http://localhost:3999/orders?filter[status]=open",
+            "http://localhost:3999/orders?filter[status]=closed",
+            "http://localhost:3999/orders/2?filter[status]=open",
+            "http://localhost:3999/orders?filter[status]=open#extra",
+            "http://localhost:3999/orders",
+            "HTTP://localhost:3999/orders?filter[status]=open",
+            "http://LOCALHOST:3999/orders?filter[status]=open",
+            "https://evil.test/orders?filter[status]=open",
+            "mailto:a@b.c",
+            "javascript:alert(1)",
+            "file:///orders?filter[status]=open",
+        ]
+        for candidate in rejectedForRails {
+            XCTAssertFalse(
+                remoteValidator.matchesCurrentWebURL(candidate, webURL: railsWebURL),
+                "matchesCurrentWebURL must reject \(candidate.debugDescription)"
+            )
+        }
+
+        // Relative and scheme-relative inputs also fail against local pages.
+        let rejectedForLocal = [
+            "",
+            ".",
+            "/",
+            "/orders?filter[status]=open&pipe=1|2#sec|1{a}^b",
+            "?filter[status]=open&pipe=1|2#sec|1{a}^b",
+            "#sec|1{a}^b",
+            "//app/orders?filter[status]=open&pipe=1|2#sec|1{a}^b",
+            " instant-record://app/orders?filter[status]=open&pipe=1|2#sec|1{a}^b",
+            "instant-record://app/orders?filter[status]=open&pipe=1|2#sec|1{a}^b ",
+            "INSTANT-RECORD://app/orders?filter[status]=open&pipe=1|2#sec|1{a}^b",
+            "instant-record://evil.test/orders?filter[status]=open&pipe=1|2#sec|1{a}^b",
+        ]
+        for candidate in rejectedForLocal {
+            XCTAssertFalse(
+                localValidator.matchesCurrentWebURL(candidate, webURL: localRailsWebURL),
+                "local matchesCurrentWebURL must reject \(candidate.debugDescription)"
+            )
+        }
+    }
 }

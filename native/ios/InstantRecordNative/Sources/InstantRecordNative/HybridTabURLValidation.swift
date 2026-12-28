@@ -21,6 +21,14 @@ struct HybridTabURLValidator: Sendable {
         resolveValidated(href, base: { validatedOwnedWebURL(webURL)?.url ?? server })?.url
     }
 
+    func matchesCurrentWebURL(_ rawURL: String, webURL: URL?) -> Bool {
+        guard let webURL, !rawURL.isEmpty, isOwnedPageURL(webURL) else { return false }
+        let currentURL = webURL.absoluteString
+        if rawURL == currentURL { return true }
+        guard let normalized = normalizedCurrentPageURL(rawURL) else { return false }
+        return normalized.absoluteString == currentURL
+    }
+
     func shareableURL(_ address: String, webURL: URL? = nil) -> URL? {
         guard let resolved = resolveValidated(address, base: { validatedOwnedWebURL(webURL)?.url ?? server }) else {
             return nil
@@ -108,9 +116,30 @@ struct HybridTabURLValidator: Sendable {
         case fragment
     }
 
-    private static func needsNonAuthorityEncoding(_ byte: UInt8, in part: NonAuthorityPart) -> Bool {
+    private enum NonAuthorityEncodingMode {
+        case strict
+        case currentPage(encodeBackslashInPath: Bool)
+
+        func encodesBackslash(in part: NonAuthorityPart) -> Bool {
+            switch self {
+            case .strict:
+                return false
+            case .currentPage(let encodeBackslashInPath):
+                return part != .path || encodeBackslashInPath
+            }
+        }
+    }
+
+    private static func needsNonAuthorityEncoding(
+        _ byte: UInt8,
+        in part: NonAuthorityPart,
+        mode: NonAuthorityEncodingMode
+    ) -> Bool {
         if byte >= 0x80 || byte == 0x20 || byte == 0x5B || byte == 0x5D || byte == 0x7C {
             return true
+        }
+        if byte == 0x5C {
+            return mode.encodesBackslash(in: part)
         }
         switch part {
         case .path:
@@ -118,33 +147,70 @@ struct HybridTabURLValidator: Sendable {
         case .query:
             return byte == 0x5E || byte == 0x60 || byte == 0x7B || byte == 0x7D
         case .fragment:
-            return byte == 0x5E || byte == 0x7B || byte == 0x7D
+            if byte == 0x5E || byte == 0x7B || byte == 0x7D {
+                return true
+            }
+            if case .currentPage = mode {
+                return byte == 0x23
+            }
+            return false
         }
     }
 
-    private static func encodeNonAuthorityComponent(_ text: Substring) -> String {
+    private static func encodeNonAuthorityComponent(
+        _ text: Substring,
+        mode: NonAuthorityEncodingMode
+    ) -> String? {
         let utf8 = text.utf8
         var part: NonAuthorityPart = .path
         var bytes: [UInt8]?
         var index = utf8.startIndex
+
+        func appendPercentEncoded(_ byte: UInt8, at prefixEnd: Substring.UTF8View.Index) {
+            if bytes == nil {
+                var buffer: [UInt8] = []
+                buffer.reserveCapacity(utf8.count + 6)
+                buffer.append(contentsOf: utf8[..<prefixEnd])
+                bytes = buffer
+            }
+            bytes?.append(0x25)
+            bytes?.append(hexDigits[Int(byte >> 4)])
+            bytes?.append(hexDigits[Int(byte & 0x0F)])
+        }
+
         while index < utf8.endIndex {
             let byte = utf8[index]
+            if byte < 0x20 || byte == 0x7F {
+                return nil
+            }
+            if case .currentPage = mode, byte == 0x25 {
+                let hi = utf8.index(after: index)
+                if hi < utf8.endIndex {
+                    let lo = utf8.index(after: hi)
+                    if lo < utf8.endIndex,
+                       Origin.asciiHexValue(utf8[hi]) != nil,
+                       Origin.asciiHexValue(utf8[lo]) != nil {
+                        bytes?.append(0x25)
+                        bytes?.append(utf8[hi])
+                        bytes?.append(utf8[lo])
+                        index = utf8.index(after: lo)
+                        continue
+                    }
+                }
+                appendPercentEncoded(0x25, at: index)
+                index = hi
+                continue
+            }
             if part == .path && byte == 0x3F {
                 part = .query
                 bytes?.append(byte)
             } else if part != .fragment && byte == 0x23 {
                 part = .fragment
                 bytes?.append(byte)
-            } else if needsNonAuthorityEncoding(byte, in: part) {
-                if bytes == nil {
-                    var buffer: [UInt8] = []
-                    buffer.reserveCapacity(utf8.count + 6)
-                    buffer.append(contentsOf: utf8[..<index])
-                    bytes = buffer
-                }
-                bytes?.append(0x25)
-                bytes?.append(hexDigits[Int(byte >> 4)])
-                bytes?.append(hexDigits[Int(byte & 0x0F)])
+            } else if byte == 0x5C && !mode.encodesBackslash(in: part) {
+                return nil
+            } else if needsNonAuthorityEncoding(byte, in: part, mode: mode) {
+                appendPercentEncoded(byte, at: index)
             } else {
                 bytes?.append(byte)
             }
@@ -284,32 +350,57 @@ struct HybridTabURLValidator: Sendable {
             if let afterSlashes = afterDoubleSlash(trimmed) {
                 let (rawAuthority, suffix) = splitAuthority(afterSlashes)
                 let allowIDN = resolvedBase.scheme?.lowercased() != LocalPages.scheme
-                guard let authority = prepareAuthority(rawAuthority, allowIDN: allowIDN) else { return nil }
-                return ("//\(authority)\(encodeNonAuthorityComponent(suffix))", resolvedBase)
+                guard let authority = prepareAuthority(rawAuthority, allowIDN: allowIDN),
+                      let encodedSuffix = encodeNonAuthorityComponent(suffix, mode: .strict)
+                else { return nil }
+                return ("//\(authority)\(encodedSuffix)", resolvedBase)
             }
-            return (encodeNonAuthorityComponent(trimmed), resolvedBase)
+            guard let encoded = encodeNonAuthorityComponent(trimmed, mode: .strict) else { return nil }
+            return (encoded, resolvedBase)
         }
 
         if explicit.scheme == "http" || explicit.scheme == "https" || explicit.scheme == LocalPages.scheme {
             guard let afterSlashes = afterDoubleSlash(explicit.remainder) else { return nil }
             let (rawAuthority, suffix) = splitAuthority(afterSlashes)
             let allowIDN = explicit.scheme != LocalPages.scheme
-            guard let authority = prepareAuthority(rawAuthority, allowIDN: allowIDN) else { return nil }
-            return ("\(explicit.rawScheme)://\(authority)\(encodeNonAuthorityComponent(suffix))", nil)
+            guard let authority = prepareAuthority(rawAuthority, allowIDN: allowIDN),
+                  let encodedSuffix = encodeNonAuthorityComponent(suffix, mode: .strict)
+            else { return nil }
+            return ("\(explicit.rawScheme)://\(authority)\(encodedSuffix)", nil)
         }
         if explicit.scheme == "facetime" {
             if let authority = afterDoubleSlash(explicit.remainder) {
                 guard isValidFaceTimeAuthority(authority) else { return nil }
                 return (String(trimmed), nil)
             }
-            guard !explicit.remainder.isEmpty else { return nil }
-            return ("\(explicit.rawScheme):\(encodeNonAuthorityComponent(explicit.remainder))", nil)
+            guard !explicit.remainder.isEmpty,
+                  let encodedRemainder = encodeNonAuthorityComponent(explicit.remainder, mode: .strict)
+            else { return nil }
+            return ("\(explicit.rawScheme):\(encodedRemainder)", nil)
         }
         if HybridNavigation.externalSchemes.contains(explicit.scheme) {
-            guard !explicit.remainder.isEmpty, afterDoubleSlash(explicit.remainder) == nil else { return nil }
-            return ("\(explicit.rawScheme):\(encodeNonAuthorityComponent(explicit.remainder))", nil)
+            guard !explicit.remainder.isEmpty,
+                  afterDoubleSlash(explicit.remainder) == nil,
+                  let encodedRemainder = encodeNonAuthorityComponent(explicit.remainder, mode: .strict)
+            else { return nil }
+            return ("\(explicit.rawScheme):\(encodedRemainder)", nil)
         }
         return nil
+    }
+
+    private func isOwnedPageURL(_ url: URL) -> Bool {
+        if url.scheme == LocalPages.scheme {
+            return allowsLocal && LocalPages.isAppURL(url)
+        }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              components.percentEncodedUser == nil,
+              components.rangeOfUser == nil,
+              components.percentEncodedPassword == nil,
+              components.rangeOfPassword == nil,
+              let origin = Origin(url, components: components) else {
+            return false
+        }
+        return Origin.matches(origin, serverOrigin)
     }
 
     private func validatedOwnedWebURL(_ webURL: URL?) -> (url: URL, kind: ResolvedURL)? {
@@ -365,6 +456,31 @@ struct HybridTabURLValidator: Sendable {
             return (hasPath || hasQuery) ? .external : nil
         }
         return nil
+    }
+
+    private func normalizedCurrentPageURL(_ rawURL: String) -> URL? {
+        let candidate = rawURL[...]
+        guard !rawURL.isEmpty,
+              URL.trimASCIIEdgeWhitespace(rawURL).utf8.count == rawURL.utf8.count,
+              let explicit = Self.explicitSchemePrefix(in: candidate),
+              explicit.scheme == "http" || explicit.scheme == "https" || (allowsLocal && explicit.scheme == LocalPages.scheme),
+              let afterSlashes = Self.afterDoubleSlash(explicit.remainder)
+        else { return nil }
+        let (rawAuthority, suffix) = Self.splitAuthority(afterSlashes)
+        let isLocal = explicit.scheme == LocalPages.scheme
+        guard rawAuthority.utf8.allSatisfy({ $0 >= 0x20 && $0 != 0x7F && $0 != 0x5C }),
+              let authority = Self.prepareAuthority(rawAuthority, allowIDN: !isLocal),
+              let encodedSuffix = Self.encodeNonAuthorityComponent(
+                  suffix,
+                  mode: .currentPage(encodeBackslashInPath: isLocal)
+              )
+        else { return nil }
+        let prepared = "\(explicit.rawScheme)://\(authority)\(encodedSuffix)"
+        guard URL(string: prepared, encodingInvalidCharacters: false) != nil,
+              let components = URLComponents(string: prepared, encodingInvalidCharacters: false),
+              !(components.encodedHost?.contains("%") ?? false)
+        else { return nil }
+        return components.url?.absoluteURL
     }
 
     private func resolveValidated(_ href: String, base: () -> URL) -> (url: URL, kind: ResolvedURL)? {

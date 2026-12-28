@@ -2505,6 +2505,278 @@ final class HybridTabTests: XCTestCase {
         XCTAssertEqual(sharedObserved.suffix(1).map(\.absoluteString), [sentinelURL])
         XCTAssertEqual(tab.shared(try makeShareItem("/orders/{id}")).absoluteString, expectedURL)
     }
+
+    func testPageSignalsUpdateOnRailsBracketedAndWHATWGURLsWhileRejectingStaleOrRelativeSnapshots() async throws {
+        let loopback = try LoopbackHTTPServer { path, _ in
+            switch path {
+            case "/":
+                return #"""
+                <title>Home</title>
+                <div data-native='{"navbar":{"title":"Home","pullToRefresh":true,"buttons":[],"segments":[]}}' hidden></div>
+                <body><a id="rails-filter" href="/orders?filter[status]=open">Open orders</a></body>
+                """#
+            case "/orders":
+                return #"""
+                <title>Open Orders</title>
+                <div data-native='{"tabs":true,"form":true,"navbar":{"title":"Open Orders","pullToRefresh":true,"buttons":[{"title":"Share","share":true,"shareURL":"/orders?filter[status]=open"}],"segments":[]},"fab":{"title":"New","icon":"plus","href":"/orders/new"}}' hidden></div>
+                <div data-native='{"toast":{"message":"Filtered"}}' hidden></div>
+                <body><p>Filtered</p></body>
+                """#
+            default:
+                return #"<title>Other</title><body><p>Other</p></body>"#
+            }
+        }
+        defer { loopback.stop() }
+
+        let loopbackSite = HybridSite(server: loopback.url, data: .nonPersistent()) { [weak self] in self?.opened.append($0) }
+        let tab = HybridTab(site: loopbackSite, path: "/")
+        tab.load()
+        try await wait("initial home signals") { tab.signals?.navbar?.title == "Home" }
+
+        // 1. Direct full-document navigation to a Rails bracketed query URL (/orders?filter[status]=open).
+        _ = try await js(tab, "document.querySelector('#rails-filter').click()")
+        try await wait("rails bracketed navigation signals") {
+            tab.signals?.navbar?.title == "Open Orders"
+                && tab.toast?.message == "Filtered"
+                && tab.canGoBack
+        }
+
+        let railsLocationHref = try await js(tab, "return location.href") as? String
+        XCTAssertEqual(railsLocationHref, "\(loopback.url.absoluteString)/orders?filter[status]=open")
+        XCTAssertEqual(tab.web.url?.absoluteString, "\(loopback.url.absoluteString)/orders?filter%5Bstatus%5D=open")
+        XCTAssertEqual(tab.signals?.tabs, true)
+        XCTAssertEqual(tab.signals?.form, true)
+        XCTAssertEqual(tab.signals?.fab?.href, "/orders/new")
+        let shareButton = try XCTUnwrap(tab.signals?.navbar?.buttons.first)
+        XCTAssertEqual(tab.shared(shareButton).absoluteString, "\(loopback.url.absoluteString)/orders?filter%5Bstatus%5D=open")
+
+        // 2. history.pushState to a WHATWG URL with | in path, |{}^` in query, %26 preserved, and |{}^ in fragment.
+        let whatwgRelative = "/orders/a|b?pipe=1|2&braces={x}&caret=1^2&tick=`x`&keep=%26#sec|1{a}^b"
+        let expectedEncoded = "\(loopback.url.absoluteString)/orders/a%7Cb?pipe=1%7C2&braces=%7Bx%7D&caret=1%5E2&tick=%60x%60&keep=%26#sec%7C1%7Ba%7D%5Eb"
+        tab.dismissToast()
+        let pushedHref = try await js(tab, #"""
+            history.pushState({}, "", "/orders/a|b?pipe=1|2&braces={x}&caret=1^2&tick=`x`&keep=%26#sec|1{a}^b");
+            document.querySelector('[data-native]').setAttribute(
+                'data-native',
+                JSON.stringify({
+                    tabs: true,
+                    form: false,
+                    navbar: { title: "WHATWG Pushed", pullToRefresh: true, buttons: [{ title: "Export", click: "#export" }], segments: [] }
+                })
+            );
+            const toastEl = document.createElement('div');
+            toastEl.setAttribute('data-native', JSON.stringify({ toast: { message: "Pushed" } }));
+            toastEl.hidden = true;
+            document.body.appendChild(toastEl);
+            window.instantRecordHybrid.gather();
+            return location.href;
+        """#) as? String
+        XCTAssertEqual(pushedHref, "\(loopback.url.absoluteString)\(whatwgRelative)")
+        try await wait("WHATWG pushState signals") {
+            tab.signals?.navbar?.title == "WHATWG Pushed"
+                && tab.toast?.message == "Pushed"
+                && tab.signals?.form == false
+        }
+        XCTAssertEqual(tab.web.url?.absoluteString, expectedEncoded)
+        XCTAssertEqual(tab.signals?.navbar?.buttons.map(\.title), ["Export"])
+
+        // 2b. history.pushState with bracketed query + percent-encoded Unicode whitespace (%C2%A0, %E3%80%80, %E2%80%AF) and non-UTF-8 %FF.
+        let unicodeSpaceRelative = "/orders?filter[status]=open&nbsp=a%C2%A0b&wide=c%E3%80%80d&narrow=e%E2%80%AFf&raw=%FF"
+        let expectedUnicodeSpace = "\(loopback.url.absoluteString)/orders?filter%5Bstatus%5D=open&nbsp=a%C2%A0b&wide=c%E3%80%80d&narrow=e%E2%80%AFf&raw=%FF"
+        let unicodeSpaceHref = try await js(tab, #"""
+            history.pushState({}, "", "/orders?filter[status]=open&nbsp=a%C2%A0b&wide=c%E3%80%80d&narrow=e%E2%80%AFf&raw=%FF");
+            document.querySelector('[data-native]').setAttribute(
+                'data-native',
+                JSON.stringify({
+                    navbar: { title: "Unicode Space Filtered", pullToRefresh: true, buttons: [], segments: [] }
+                })
+            );
+            window.instantRecordHybrid.gather();
+            return location.href;
+        """#) as? String
+        XCTAssertEqual(unicodeSpaceHref, "\(loopback.url.absoluteString)\(unicodeSpaceRelative)")
+        try await wait("unicode space and non-UTF-8 percent-encoded pushState signals") {
+            tab.signals?.navbar?.title == "Unicode Space Filtered"
+        }
+        XCTAssertEqual(tab.web.url?.absoluteString, expectedUnicodeSpace)
+
+        // 2c. history.pushState with raw backslashes in query/fragment and double '#' in fragment.
+        let backslashRelative = #"/orders?q=C:\Users\docs#a\b#section#2"#
+        let expectedBackslash = "\(loopback.url.absoluteString)/orders?q=C:%5CUsers%5Cdocs#a%5Cb%23section%232"
+        let backslashHref = try await js(tab, #"""
+            history.pushState({}, "", "/orders?q=C:\\Users\\docs#a\\b#section#2");
+            document.querySelector('[data-native]').setAttribute(
+                'data-native',
+                JSON.stringify({
+                    navbar: { title: "Backslash And Double Hash", pullToRefresh: true, buttons: [], segments: [] }
+                })
+            );
+            window.instantRecordHybrid.gather();
+            return location.href;
+        """#) as? String
+        XCTAssertEqual(backslashHref, "\(loopback.url.absoluteString)\(backslashRelative)")
+        try await wait("backslash and double-hash pushState signals") {
+            tab.signals?.navbar?.title == "Backslash And Double Hash"
+        }
+        XCTAssertEqual(tab.web.url?.absoluteString, expectedBackslash)
+
+        // 2d. history.pushState with bare '%' in path, query, and fragment on http.
+        let barePercentCases: [(relative: String, encoded: String, title: String)] = [
+            ("/orders?q=50%off", "/orders?q=50%25off", "Bare Percent Query"),
+            ("/orders?filter[status]=open&q=100%", "/orders?filter%5Bstatus%5D=open&q=100%25", "Bare Percent Trailing"),
+            ("/orders?a=%%20", "/orders?a=%25%20", "Bare Percent Before Valid Escape"),
+            ("/orders/100%", "/orders/100%25", "Bare Percent Path"),
+            ("/orders#50%off", "/orders#50%25off", "Bare Percent Fragment"),
+        ]
+        for item in barePercentCases {
+            let bareHref = try await tab.web.callAsyncJavaScript(
+                #"""
+                history.pushState({}, "", nextPath);
+                document.querySelector('[data-native]').setAttribute(
+                    'data-native',
+                    JSON.stringify({
+                        navbar: { title: nextTitle, pullToRefresh: true, buttons: [], segments: [] }
+                    })
+                );
+                window.instantRecordHybrid.gather();
+                return location.href;
+                """#,
+                arguments: ["nextPath": item.relative, "nextTitle": item.title],
+                contentWorld: .page
+            ) as? String
+            XCTAssertEqual(bareHref, "\(loopback.url.absoluteString)\(item.relative)")
+            try await wait("bare percent pushState signals for \(item.relative)") {
+                tab.signals?.navbar?.title == item.title
+            }
+            XCTAssertEqual(tab.web.url?.absoluteString, "\(loopback.url.absoluteString)\(item.encoded)")
+        }
+
+        // 3. Stale, empty, relative, scheme-relative, edge-whitespace, foreign, and malformed signals.url values remain rejected.
+        var observedTitles: [String] = []
+        let sub = tab.$signals.compactMap { $0?.navbar?.title }.sink { observedTitles.append($0) }
+        defer { sub.cancel() }
+
+        _ = try await js(tab, #"""
+            const postSignals = (url, title) => {
+                const payload = {
+                    url,
+                    drawn: false,
+                    tabs: false,
+                    form: false,
+                    navbar: { title, pullToRefresh: true, buttons: [], segments: [] },
+                    fab: null,
+                    badges: {},
+                    toast: null
+                };
+                window.webkit.messageHandlers.instantRecordHybrid.postMessage({
+                    type: "signals",
+                    signals: JSON.stringify(payload)
+                });
+            };
+            const invalidURLs = [
+                "",
+                ".",
+                "/",
+                location.pathname + location.search + location.hash,
+                location.search + location.hash,
+                location.hash,
+                "//" + location.host + location.pathname + location.search + location.hash,
+                " " + location.href,
+                location.href + " ",
+                location.origin + "/orders?filter[status]=open",
+                location.origin + "/orders/a|b?pipe=1|2#other",
+                "https://evil.test/orders?filter[status]=open",
+                location.origin + "/orders/{id}",
+                location.origin + "/orders\\1?q=C:\\Users\\docs",
+                location.href + "%",
+                location.href + "%2",
+                location.href + "%ZZ",
+                location.href + "\u0000",
+                "mailto:a@b.c"
+            ];
+            invalidURLs.forEach((url, index) => postSignals(url, "Poisoned " + index));
+            postSignals(location.href, "Sentinel");
+        """#)
+        try await wait("sentinel signals accepted") { tab.signals?.navbar?.title == "Sentinel" }
+        XCTAssertFalse(
+            observedTitles.contains(where: { $0.hasPrefix("Poisoned ") }),
+            "invalid signals.url messages must be ignored before the sentinel, saw: \(observedTitles)"
+        )
+        XCTAssertEqual(observedTitles.last, "Sentinel")
+
+        // 4. Local instant-record://app page with WHATWG URL still updates signals and reports drawn=true.
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        try await waitForLocalRoutes(harness.site)
+
+        let localTab = HybridTab(site: harness.site, path: "/orders")
+        localTab.load()
+        try await wait("local orders initial signals") { localTab.signals?.navbar?.title == "Orders" }
+        let localPushedHref = try await js(localTab, #"""
+            history.pushState({}, "", "/orders?filter[status]=open&pipe=1|2#sec|1{a}^b");
+            window.__spinel = { marks: { firstResponse: 1, firstStatus: 200 } };
+            document.querySelector('[data-native]').setAttribute(
+                'data-native',
+                JSON.stringify({
+                    navbar: { title: "Local Filtered", pullToRefresh: true, buttons: [], segments: [] }
+                })
+            );
+            window.instantRecordHybrid.gather();
+            return location.href;
+        """#) as? String
+        XCTAssertEqual(localPushedHref, "instant-record://app/orders?filter[status]=open&pipe=1|2#sec|1{a}^b")
+        try await wait("local WHATWG signals and drawn flag") {
+            localTab.signals?.navbar?.title == "Local Filtered" && localTab.signals?.drawn == true
+        }
+        XCTAssertEqual(localTab.web.url?.absoluteString, "instant-record://app/orders?filter%5Bstatus%5D=open&pipe=1%7C2#sec%7C1%7Ba%7D%5Eb")
+
+        // 4b. Local instant-record://app page with raw backslash in path/query/fragment and double '#' in fragment.
+        let localBackslashHref = try await js(localTab, #"""
+            history.pushState({}, "", "/orders/a\\b?q=C:\\Users\\docs#a\\b#section#2");
+            document.querySelector('[data-native]').setAttribute(
+                'data-native',
+                JSON.stringify({
+                    navbar: { title: "Local Backslash Path", pullToRefresh: true, buttons: [], segments: [] }
+                })
+            );
+            window.instantRecordHybrid.gather();
+            return location.href;
+        """#) as? String
+        XCTAssertEqual(localBackslashHref, #"instant-record://app/orders/a\b?q=C:\Users\docs#a\b#section#2"#)
+        try await wait("local backslash path signals and drawn flag") {
+            localTab.signals?.navbar?.title == "Local Backslash Path" && localTab.signals?.drawn == true
+        }
+        XCTAssertEqual(
+            localTab.web.url?.absoluteString,
+            "instant-record://app/orders/a%5Cb?q=C:%5CUsers%5Cdocs#a%5Cb%23section%232"
+        )
+
+        // 4c. Local instant-record://app page with bare '%' in path, query, and fragment.
+        for item in barePercentCases {
+            let localBareTitle = "Local \(item.title)"
+            let localBareHref = try await localTab.web.callAsyncJavaScript(
+                #"""
+                history.pushState({}, "", nextPath);
+                document.querySelector('[data-native]').setAttribute(
+                    'data-native',
+                    JSON.stringify({
+                        navbar: { title: nextTitle, pullToRefresh: true, buttons: [], segments: [] }
+                    })
+                );
+                window.instantRecordHybrid.gather();
+                return location.href;
+                """#,
+                arguments: ["nextPath": item.relative, "nextTitle": localBareTitle],
+                contentWorld: .page
+            ) as? String
+            XCTAssertEqual(localBareHref, "instant-record://app\(item.relative)")
+            try await wait("local bare percent pushState signals for \(item.relative)") {
+                localTab.signals?.navbar?.title == localBareTitle && localTab.signals?.drawn == true
+            }
+            XCTAssertEqual(localTab.web.url?.absoluteString, "instant-record://app\(item.encoded)")
+        }
+    }
 }
 
 private final class SendableFlag: @unchecked Sendable {
