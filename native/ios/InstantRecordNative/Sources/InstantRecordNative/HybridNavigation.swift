@@ -7,16 +7,20 @@ struct Origin: Equatable, Sendable {
     let port: Int
 
     init?(_ url: URL) {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return nil }
+        self.init(url, components: components)
+    }
+
+    init?(_ url: URL, components: URLComponents) {
         guard let rawScheme = url.scheme else { return nil }
         let scheme = rawScheme.lowercased()
-        guard ["http", "https"].contains(scheme),
+        guard scheme == "http" || scheme == "https",
               let rawHost = url.host, !rawHost.isEmpty
         else { return nil }
         let rawPort = url.port
         guard rawPort != 0 else { return nil }
         let port = rawPort ?? 0
         guard (0...65535).contains(port),
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
               let encodedHost = components.encodedHost,
               let normalizedHost = Self.normalizedHost(encodedHost, allowUnbracketedIPv6: false)
         else { return nil }
@@ -96,7 +100,7 @@ struct Origin: Equatable, Sendable {
               !encodedHost.isEmpty,
               !encodedHost.contains("%"),
               let url = URL(string: address, encodingInvalidCharacters: false),
-              let origin = Origin(url)
+              let origin = Origin(url, components: components)
         else { return nil }
         return (url, components, origin, encodedHost)
     }
@@ -167,7 +171,7 @@ struct Origin: Equatable, Sendable {
         return decoded
     }
 
-    private static func asciiHexValue(_ byte: UInt8) -> UInt8? {
+    static func asciiHexValue(_ byte: UInt8) -> UInt8? {
         switch byte {
         case 0x30...0x39: byte - 0x30
         case 0x41...0x46: byte - 0x41 + 10
@@ -187,6 +191,8 @@ struct Origin: Equatable, Sendable {
 }
 
 enum HybridNavigation: Equatable {
+    static let externalSchemes: Set<String> = ["mailto", "tel", "sms", "facetime"]
+
     case stay
     /// Another app's: a browser, mail, the phone.
     case outside
@@ -200,7 +206,7 @@ enum HybridNavigation: Equatable {
             if Origin.matches(origin, Origin(server)) { return .stay }
             return method.uppercased() == "GET" ? .outside : .refuse
         }
-        return ["mailto", "tel", "sms", "facetime"].contains(url.scheme?.lowercased() ?? "") ? .outside : .refuse
+        return Self.externalSchemes.contains(url.scheme?.lowercased() ?? "") ? .outside : .refuse
     }
 
     /// How far back to go: to the nearest earlier page that is not a form.

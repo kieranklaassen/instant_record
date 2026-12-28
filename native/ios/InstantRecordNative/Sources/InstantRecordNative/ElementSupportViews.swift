@@ -180,7 +180,7 @@ extension URL {
         scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r"
     }
 
-    private static func trimASCIIEdgeWhitespace(_ raw: String) -> Substring {
+    static func trimASCIIEdgeWhitespace(_ raw: String) -> Substring {
         let scalars = raw.unicodeScalars
         var start = scalars.startIndex
         var end = scalars.endIndex
