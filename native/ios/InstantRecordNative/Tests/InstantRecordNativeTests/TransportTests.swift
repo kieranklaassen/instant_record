@@ -170,6 +170,113 @@ final class TransportTests: XCTestCase {
         }
     }
 
+    func testRejectsMalformedAndUnsafeURLsWithoutInvokingPrepare() {
+        var prepared = 0
+        let transport = Transport(
+            timeout: 1,
+            sessionFactory: { configuration in
+                configuration.protocolClasses = [FailImmediatelyURLProtocol.self]
+                return URLSession(configuration: configuration)
+            },
+            prepare: {
+                prepared += 1
+                $0.setValue("Bearer secret", forHTTPHeaderField: "Authorization")
+            }
+        )
+
+        let rejectedURLs = [
+            "https://example.com\\path",
+            "https://example.com/a\\b",
+            "https://example.com/a\\\u{0301}b",
+            "https://example.com/path?q=a\\b",
+            "https://example.com/a%ZZb",
+            "https://example.com/a%",
+            "https://example.com/a%2",
+            "https://example.com/a%2Gb",
+            "https://example.com/path?q=%ZZ",
+            "https://example.com/a%00b",
+            "https://example.com/a%09b",
+            "https://example.com/a%0Ab",
+            "https://example.com/a%0Db",
+            "https://example.com/a%1Fb",
+            "https://example.com/a%7Fb",
+            "https://example.com/a%C2%80b",
+            "https://example.com/a%C2%85b",
+            "https://example.com/a%C2%9Fb",
+            "https://example.com/a%FFb",
+            "https://example.com/path?q=%FF",
+            "https://example.com/a\u{0080}b",
+            "https://example.com/a\u{0085}b",
+            "https://example.com/a\u{009F}b",
+            "\u{0085}https://example.com/a",
+            "\u{00A0}https://example.com/a",
+            "https://example.com/a\u{00A0}b",
+            "https://example.com/a\u{2028}b",
+            "https://example.com/a\u{2029}b",
+            "https://example.com/a\u{3000}b",
+            "https://example.com:/path",
+            "https://example.com:",
+            "https://[::1]:/path",
+            "https://example.com:0/path",
+            "https://example.com:65536/path",
+            "https://example.com:bad/path",
+            "https://user@example.com/path",
+            "https://user:pass@example.com/path",
+            "https://@example.com/path",
+            "https://:@example.com/path",
+            "/relative/path",
+            "relative/path",
+            "//cdn.example.com/path",
+            "?page=2",
+            "http:relative/path",
+            "https:relative/path",
+            "https://café.example.com/path",
+            " https://example.com/events",
+            "https://example.com/events ",
+            "\thttps://example.com/events",
+            "https://example.com/events\t",
+            "https://example.com/a\u{0600} ",
+            "https://example.com/a\u{0600}\t",
+        ]
+
+        for url in rejectedURLs {
+            XCTAssertNil(transport.request("GET \(url)\n"), "GET request should reject: \(url.debugDescription)")
+            XCTAssertNil(transport.request("POST \(url)\n{}"), "POST request should reject: \(url.debugDescription)")
+            XCTAssertNil(transport.download(url), "download should reject: \(url.debugDescription)")
+        }
+        XCTAssertEqual(0, prepared, "prepare must never run for rejected requests or downloads")
+        XCTAssertFalse(transport.hasSession, "rejected downloads must not allocate a URLSession")
+    }
+
+    func testAcceptsValidWebURLsIncludingPunycodeIDNAndUTF8PathsAndQueries() {
+        var prepared = 0
+        let transport = Transport(prepare: {
+            prepared += 1
+            $0.setValue("Bearer ok", forHTTPHeaderField: "Authorization")
+        })
+
+        let validCases: [(raw: String, expected: String)] = [
+            ("http://example.test/events?after=3", "http://example.test/events?after=3"),
+            ("https://example.com:8443/path?q=1#top", "https://example.com:8443/path?q=1#top"),
+            ("http://[::1]:3000/api/items", "http://[::1]:3000/api/items"),
+            ("https://xn--caf-dma.example.com/path", "https://xn--caf-dma.example.com/path"),
+            ("https://xn--bcher-kva.example:8443/café?q=naïve", "https://xn--bcher-kva.example:8443/caf%C3%A9?q=na%C3%AFve"),
+            ("https://example.com/café/naïve?q=日本語", "https://example.com/caf%C3%A9/na%C3%AFve?q=%E6%97%A5%E6%9C%AC%E8%AA%9E"),
+            ("https://example.com/café?q=a%20b&p=50%25", "https://example.com/caf%C3%A9?q=a%20b&p=50%25"),
+        ]
+
+        for (raw, expected) in validCases {
+            let get = transport.request("GET \(raw)\n")
+            XCTAssertEqual(expected, get?.url?.absoluteString, "GET should accept: \(raw)")
+            XCTAssertEqual("Bearer ok", get?.value(forHTTPHeaderField: "Authorization"), raw)
+
+            let post = transport.request("POST \(raw)\n{}")
+            XCTAssertEqual(expected, post?.url?.absoluteString, "POST should accept: \(raw)")
+            XCTAssertEqual("Bearer ok", post?.value(forHTTPHeaderField: "Authorization"), raw)
+        }
+        XCTAssertEqual(validCases.count * 2, prepared)
+    }
+
     func testRejectsControlCharactersInHeaderValuesWhileAllowingHTABAndUTF8() {
         var prepareCalls = 0
         let transport = Transport(prepare: {
@@ -904,5 +1011,14 @@ private final class TransportStubURLProtocol: URLProtocol {
         }
     }
 
+    override func stopLoading() {}
+}
+
+private final class FailImmediatelyURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+    }
     override func stopLoading() {}
 }
