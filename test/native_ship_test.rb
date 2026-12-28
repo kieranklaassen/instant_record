@@ -1137,4 +1137,31 @@ class NativeShipTest < ActiveSupport::TestCase
       end
     end
   end
+
+  test "SwiftScanner exposes scanning helpers and preserves Ship constants" do
+    assert_same Ship::SwiftScanner::RELEASES, Ship::RELEASES
+    assert_same Ship::SwiftScanner::BUILT, Ship::BUILT
+    assert_same Ship::SwiftScanner::NAMED, Ship::NAMED
+
+    source = <<~SWIFT
+      // Releases(built: 1)
+      let label = "Releases(built: 2)"
+      let active = Releases(source: s, built: 42)
+      let missing = Releases(source: s, built: current)
+    SWIFT
+
+    assert Ship::SwiftScanner.named?(source)
+    refute Ship::SwiftScanner.named?("let r: Releases? = nil\n// Releases(built: 1)\n")
+    blank = Ship::SwiftScanner.uncommented(source)
+    assert_equal source.length, blank.length
+    refute_includes blank, "built: 1"
+    refute_includes blank, "built: 2"
+    assert_includes blank, "built: 42"
+
+    ranges = Ship::SwiftScanner.numbers(source)
+    assert_equal 2, ranges.length
+    assert_equal "42", source[ranges[0]]
+    assert_nil ranges[1]
+    assert_equal source.sub("built: 42", "built: 99"), Ship::SwiftScanner.fill(source, 99)
+  end
 end
