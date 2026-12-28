@@ -289,7 +289,7 @@ public final class HybridTab: NSObject, ObservableObject {
     private func receive(_ json: String) {
         guard committedURL != nil, let said = try? JSONDecoder().decode(PageSignals.self, from: Data(json.utf8)) else { return }
         // A snapshot that arrives late is another page's.
-        guard said.url == web.url?.absoluteString else { return }
+        guard urlValidator.matchesCurrentWebURL(said.url, webURL: web.url) else { return }
         if said.drawn == true, web.url?.scheme == LocalPages.scheme { site.saw() }
         if said != signals { signals = said }
         if let new = said.toast { toast = new }
