@@ -127,6 +127,176 @@ final class ElementsTests: XCTestCase {
         XCTAssertNil(URL.web("http:///no-host", relativeTo: base))
     }
 
+    func testURLWebAcceptsValidHTTPHTTPSIPv6PortsRelativeAndUTF8() {
+        let base = URL(string: "https://example.com/app/")!
+
+        for valid in [
+            "http://example.com",
+            "https://example.com/path?q=1#top",
+            "HTTPS://example.com/upper",
+            "HTTP://example.com/upper",
+            "HtTpS://example.com/mixed",
+            "http://[::1]:3000/path",
+            "https://[2001:db8::1]/path",
+            "https://[::1]/",
+            "http://127.0.0.1:8080/api",
+            "https://example.com:1/min-port",
+            "https://example.com:80/explicit-http",
+            "https://example.com:443/explicit-https",
+            "https://example.com:8443/custom",
+            "https://example.com:65535/max-port",
+            "https://example.com/@team/profile",
+            "https://example.com/a:b?c:d#e:f",
+            "https://example.com/a%20b?x=1%262&p=50%25#sec%231",
+            "https://example.com/caf%C3%A9",
+        ] {
+            XCTAssertEqual(URL(string: valid)?.web?.absoluteString, valid, "Expected valid URL.web for \(valid)")
+            XCTAssertEqual(URL.web(valid)?.absoluteString, valid, "Expected valid URL.web(_:) for \(valid)")
+        }
+
+        XCTAssertEqual(
+            URL.web(" \t\r\nhttps://cdn.example.com/a.png\r\n\t ")?.absoluteString,
+            "https://cdn.example.com/a.png"
+        )
+        XCTAssertEqual(
+            URL.web(" \t/images/logo.png\r\n ", relativeTo: base)?.absoluteString,
+            "https://example.com/images/logo.png"
+        )
+        XCTAssertEqual(
+            URL.web("sub/page?q=1#frag", relativeTo: base)?.absoluteString,
+            "https://example.com/app/sub/page?q=1#frag"
+        )
+        XCTAssertEqual(
+            URL.web("?page=2", relativeTo: base)?.absoluteString,
+            "https://example.com/app/?page=2"
+        )
+        XCTAssertEqual(
+            URL.web("//cdn.example.com/a.png", relativeTo: base)?.absoluteString,
+            "https://cdn.example.com/a.png"
+        )
+        XCTAssertEqual(
+            URL.web("https://example.com/café?q=naïve#top")?.absoluteString,
+            "https://example.com/caf%C3%A9?q=na%C3%AFve#top"
+        )
+        XCTAssertEqual(
+            URL.web("/café/naïve?q=日本語", relativeTo: base)?.absoluteString,
+            "https://example.com/caf%C3%A9/na%C3%AFve?q=%E6%97%A5%E6%9C%AC%E8%AA%9E"
+        )
+        XCTAssertEqual(
+            URL.web("https://example.com/café?q=a%20b")?.absoluteString,
+            "https://example.com/caf%C3%A9?q=a%20b"
+        )
+    }
+
+    func testURLWebRejectsInvalidPortsHostsUserinfoAndBadBases() {
+        let base = URL(string: "https://example.com/app/")!
+
+        let rejected = [
+            "http://localhost:0",
+            "https://example.com:0/path",
+            "https://example.com:65536/path",
+            "https://example.com:99999/path",
+            "https://example.com:9223372036854775808/",
+            "https://example.com:/path",
+            "https://example.com:",
+            "https://[::1]:/path",
+            "https://app.test%2F/path",
+            "https://app.test%40evil.test/path",
+            "https://%61pp.test/path",
+            "https://caf%C3%A9.test/path",
+            "http://[bad]/path",
+            "http://[127.0.0.1]/path",
+            "https://user@example.com/path",
+            "https://user:pass@example.com/path",
+            "https://@example.com/path",
+            "https://:@example.com/path",
+        ]
+        for bad in rejected {
+            XCTAssertNil(URL(string: bad)?.web, "Expected URL.web nil for \(bad)")
+            XCTAssertNil(URL.web(bad), "Expected URL.web(_:) nil for \(bad)")
+            XCTAssertNil(URL.web(bad, relativeTo: base), "Expected URL.web(_:relativeTo:) nil for \(bad)")
+        }
+
+        XCTAssertNil(URL.web("https://example.com:bad/path"))
+        let malformedPortURL = URL(dataRepresentation: Data("https://example.com:bad/path".utf8), relativeTo: nil)!
+        XCTAssertNil(malformedPortURL.web)
+        XCTAssertNil(URL.web("https://café.example.com/path"))
+        XCTAssertNil(URL.web("//user:pass@cdn.example.com/a.png", relativeTo: base))
+        XCTAssertNil(URL.web("//cdn.example.com:0/a.png", relativeTo: base))
+        XCTAssertNil(URL.web("//cdn.example.com:/a.png", relativeTo: base))
+        XCTAssertNil(URL.web("http:relative/path", relativeTo: base))
+        XCTAssertNil(URL.web("https:relative/path", relativeTo: base))
+        XCTAssertNil(URL.web("//cdn.example.com/a.png", relativeTo: nil))
+
+        for badBase in [
+            URL(string: "file:///tmp/")!,
+            URL(string: "https://user:pass@example.com/app/")!,
+            URL(string: "https://example.com:0/app/")!,
+            URL(string: "https://example.com:/app/")!,
+        ] {
+            XCTAssertNil(URL.web("/images/logo.png", relativeTo: badBase), "Expected nil for relative path with bad base \(badBase)")
+            XCTAssertNil(URL.web("//cdn.example.com/a.png", relativeTo: badBase), "Expected nil for scheme-relative URL with bad base \(badBase)")
+        }
+    }
+
+    func testURLWebRejectsNonASCIIWhitespaceControlsBackslashesAndInvalidPercentEscapes() {
+        let base = URL(string: "https://example.com/app/")!
+
+        let rejectedRaw = [
+            "",
+            " \t\r\n ",
+            "\u{00A0}https://example.com/a",
+            "https://example.com/a\u{00A0}",
+            "https://example.com/a\u{00A0}b",
+            "\u{2028}https://example.com/a",
+            "https://example.com/a\u{2028}",
+            "https://example.com/a\u{2029}b",
+            "https://example.com/a\u{3000}b",
+            "\u{0085}https://example.com/a",
+            "https://example.com/a\u{0080}b",
+            "https://example.com/a\u{009F}b",
+            "\u{000B}https://example.com/a",
+            "\u{000C}https://example.com/a",
+            "https://example.com/a\0b",
+            "https://example.com/a\u{0007}b",
+            "https://example.com/a\tb",
+            "https://example.com/a\nb",
+            "https://example.com/a\rb",
+            "https://example.com/a\u{001F}b",
+            "https://example.com/a\u{007F}b",
+            "https://example.com/a b",
+            "https://example.com/a \u{0301}",
+            "https://example.com\\path",
+            "https://example.com/a\\b",
+            "https://example.com/a\\\u{0301}b",
+            "/a\\b",
+            "https://example.com/a%ZZb",
+            "https://example.com/a%",
+            "https://example.com/a%2",
+            "https://example.com/a%2Gb",
+        ]
+        for bad in rejectedRaw {
+            XCTAssertNil(URL.web(bad), "Expected nil for \(bad.debugDescription)")
+            XCTAssertNil(URL.web(bad, relativeTo: base), "Expected nil with base for \(bad.debugDescription)")
+        }
+
+        let rejectedPercentEscapes = [
+            "https://example.com/a%00b",
+            "https://example.com/a%09b",
+            "https://example.com/a%0Ab",
+            "https://example.com/a%0Db",
+            "https://example.com/a%1Fb",
+            "https://example.com/a%7Fb",
+            "https://example.com/a%C2%85b",
+            "https://example.com/a%FFb",
+        ]
+        for bad in rejectedPercentEscapes {
+            XCTAssertNil(URL(string: bad)?.web, "Expected URL.web nil for \(bad)")
+            XCTAssertNil(URL.web(bad), "Expected URL.web(_:) nil for \(bad)")
+            XCTAssertNil(URL.web(bad, relativeTo: base), "Expected URL.web(_:relativeTo:) nil for \(bad)")
+        }
+    }
+
     // MARK: - ElementView.written
 
     func testElementViewWrittenFormatsIntegersFloatsAndLargeNumbers() {

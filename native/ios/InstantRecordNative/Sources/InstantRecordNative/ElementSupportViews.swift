@@ -145,16 +145,80 @@ struct Model: View {
 extension URL {
     /// Itself when it is the web's. A screen names no file of the phone's.
     var web: URL? {
-        guard ["http", "https"].contains(scheme?.lowercased() ?? ""),
-              let host, !host.isEmpty else { return nil }
+        let resolved = absoluteURL
+        guard Origin(resolved) != nil,
+              let components = URLComponents(url: resolved, resolvingAgainstBaseURL: true),
+              components.percentEncodedUser == nil,
+              components.percentEncodedPassword == nil,
+              components.rangeOfUser == nil,
+              components.rangeOfPassword == nil,
+              let serialized = components.string,
+              !Self.hasEmptyExplicitPort(components, in: resolved, serialized: serialized),
+              let scan = Self.scanWebScalars(serialized[...]),
+              !scan.hasPercent || Origin.decodeValidatedPercentEncoding(serialized[...]) != nil
+        else { return nil }
         return self
     }
 
-    /// Resolves a trimmed string (optionally against `base`) and accepts only http/https URLs.
     static func web(_ raw: String, relativeTo base: URL? = nil) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return URL(string: trimmed, relativeTo: base)?.absoluteURL.web
+        let trimmed = trimASCIIEdgeWhitespace(raw)
+        guard let scan = scanWebScalars(trimmed),
+              !scan.hasPercent || Origin.decodeValidatedPercentEncoding(trimmed) != nil
+        else { return nil }
+        let candidate = trimmed.startIndex == raw.startIndex && trimmed.endIndex == raw.endIndex ? raw : String(trimmed)
+        guard let encoded = scan.hasNonASCII ? HybridConfig.encodeNonASCIIForURI(candidate) : candidate,
+              URL(string: encoded, encodingInvalidCharacters: false) != nil,
+              let components = URLComponents(string: encoded, encodingInvalidCharacters: false)
+        else { return nil }
+        if components.scheme == nil {
+            guard base?.web != nil else { return nil }
+        }
+        return components.url(relativeTo: base)?.absoluteURL.web
+    }
+
+    private static func isASCIIEdgeWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+        scalar == " " || scalar == "\t" || scalar == "\n" || scalar == "\r"
+    }
+
+    private static func trimASCIIEdgeWhitespace(_ raw: String) -> Substring {
+        let scalars = raw.unicodeScalars
+        var start = scalars.startIndex
+        var end = scalars.endIndex
+        while start < end, isASCIIEdgeWhitespace(scalars[start]) {
+            start = scalars.index(after: start)
+        }
+        while end > start {
+            let prev = scalars.index(before: end)
+            guard isASCIIEdgeWhitespace(scalars[prev]) else { break }
+            end = prev
+        }
+        return Substring(scalars[start..<end])
+    }
+
+    private static func scanWebScalars(_ text: Substring) -> (hasPercent: Bool, hasNonASCII: Bool)? {
+        guard !text.unicodeScalars.isEmpty else { return nil }
+        var hasPercent = false
+        var hasNonASCII = false
+        for scalar in text.unicodeScalars {
+            let value = scalar.value
+            if value < 0x80 {
+                if value <= 0x20 || value == 0x7F || value == 0x5C { return nil }
+                if value == 0x25 { hasPercent = true }
+            } else {
+                if value <= 0x9F || scalar.properties.isWhitespace { return nil }
+                hasNonASCII = true
+            }
+        }
+        return (hasPercent, hasNonASCII)
+    }
+
+    private static func hasEmptyExplicitPort(_ components: URLComponents, in url: URL, serialized: String) -> Bool {
+        guard url.port == nil else { return false }
+        if components.rangeOfPort != nil { return true }
+        guard let hostRange = components.rangeOfHost,
+              hostRange.upperBound < serialized.endIndex
+        else { return false }
+        return serialized.utf8[hostRange.upperBound] == 0x3A
     }
 }
 
