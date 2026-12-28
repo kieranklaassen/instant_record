@@ -1850,15 +1850,19 @@ final class HybridTabTests: XCTestCase {
         try await wait("createWebViewWith updated asked for web GET") {
             webTab.asked?.path == "/orders/2"
         }
-        XCTAssertTrue(blockingNav.mainFrameRequestedURLs.contains(where: { $0.path == "/orders/2" }))
+        try await wait("createWebViewWith requested main-frame load for web GET") {
+            blockingNav.mainFrameRequestedURLs.contains(where: { $0.path == "/orders/2" })
+        }
         XCTAssertEqual(webTab.path, [])
 
         _ = try await js(webTab, "document.querySelector('#submit-post').click()")
-        try await wait("createWebViewWith loaded POST matching native-place path") {
+        try await wait("createWebViewWith updated asked for POST matching native-place path") {
             webTab.asked?.path == "/inbox/42"
         }
+        try await wait("createWebViewWith requested main-frame load for POST matching native-place path") {
+            blockingNav.mainFrameRequestedURLs.contains(where: { $0.path == "/inbox/42" })
+        }
         XCTAssertEqual(webTab.path, [], "POST request in createWebViewWith must not route as a GET native place")
-        XCTAssertTrue(blockingNav.mainFrameRequestedURLs.contains(where: { $0.path == "/inbox/42" }))
 
         // Part 4: LocalPages.scheme non-GET requests in createWebViewWith are blocked from
         // remote origins and from local subframes, and allowed from the local main frame.
