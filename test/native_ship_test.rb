@@ -295,6 +295,55 @@ class NativeShipTest < ActiveSupport::TestCase
     end
   end
 
+  test "fill_built updates only the file constructing Releases when another Swift file only references it" do
+    constructor = "let releases = Releases(source: s, built: 1)\n"
+    helper = "func configure(releases: Releases) -> Releases { releases }\n"
+    files = FILES.merge(
+      "native/ios/Shop/ShopApp.swift" => constructor,
+      "native/ios/Shop/ReleaseHelper.swift" => helper
+    )
+
+    in_app(files) do |root|
+      app_file = File.join(root, "native/ios/Shop/ShopApp.swift")
+      helper_file = File.join(root, "native/ios/Shop/ReleaseHelper.swift")
+
+      assert_equal [helper_file, app_file], ship(root).swift
+      assert_equal 1, ship(root).built
+
+      undo = ship(root).fill_built(2)
+      assert_equal "let releases = Releases(source: s, built: 2)\n", File.read(app_file)
+      assert_equal helper, File.read(helper_file)
+
+      undo.call
+      assert_equal constructor, File.read(app_file)
+      assert_equal helper, File.read(helper_file)
+    end
+  end
+
+  test "fill_built refuses when Swift files reference Releases without constructing one" do
+    reference = "let r: Releases = makeReleases()\n"
+    helper = "func configure(releases: Releases) -> Releases { releases }\n"
+    files = FILES.merge("native/ios/Shop/ShopApp.swift" => reference)
+
+    in_app(files) do |root|
+      app_file = File.join(root, "native/ios/Shop/ShopApp.swift")
+
+      assert_equal [app_file], ship(root).swift
+      assert_nil ship(root).built
+
+      error = assert_raises(Ship::Refused) { ship(root).fill_built(2) }
+      assert_includes error.message, "native/ios/Shop/ShopApp.swift"
+      assert_match(/built: 0/, error.message)
+      assert_equal reference, File.read(app_file)
+
+      put(root, "native/ios/Shop/ReleaseHelper.swift" => helper)
+      error = assert_raises(Ship::Refused) { ship(root).fill_built(2) }
+      assert_includes error.message, "native/ios/Shop/ReleaseHelper.swift"
+      assert_includes error.message, "native/ios/Shop/ShopApp.swift"
+      assert_match(/built: 0/, error.message)
+    end
+  end
+
   test "swift and projects return deterministic deduplicated sorted paths" do
     extra = {
       "ios/Alpha/AlphaApp.swift" => "let a = Releases(source: s, built: 1)\n",
