@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import XCTest
 @testable import InstantRecordNative
@@ -247,7 +248,7 @@ final class WriteStatusTests: XCTestCase {
     @MainActor
     func testAmendSheetControllerSuccessErrorAndEmptyFallback() {
         let controller = AmendSheetController()
-        var completions: [(String?) -> Void] = []
+        var completions: [@Sendable (String?) -> Void] = []
         var sentPayloads: [[String: String]] = []
         var dismissCount = 0
 
@@ -304,7 +305,7 @@ final class WriteStatusTests: XCTestCase {
     @MainActor
     func testAmendSheetControllerIgnoresDuplicateAndStaleCallbacks() {
         let controller = AmendSheetController()
-        var completions: [(String?) -> Void] = []
+        var completions: [@Sendable (String?) -> Void] = []
         var dismissCount = 0
 
         XCTAssertTrue(controller.submit(["title": "First"], send: { _, done in
@@ -338,8 +339,8 @@ final class WriteStatusTests: XCTestCase {
     @MainActor
     func testAmendSheetControllerIgnoresLateCallbacksAfterInvalidateAndReactivate() {
         let controller = AmendSheetController()
-        var firstCompletion: ((String?) -> Void)?
-        var secondCompletion: ((String?) -> Void)?
+        var firstCompletion: (@Sendable (String?) -> Void)?
+        var secondCompletion: (@Sendable (String?) -> Void)?
         var dismissCount = 0
 
         XCTAssertTrue(controller.submit(["title": "Draft"], send: { _, done in
@@ -378,7 +379,7 @@ final class WriteStatusTests: XCTestCase {
 
     @MainActor
     func testAmendSheetControllerIgnoresLateCallbacksAfterDeinitAndSynchronousInvalidate() {
-        var capturedCompletion: ((String?) -> Void)?
+        var capturedCompletion: (@Sendable (String?) -> Void)?
         var dismissCount = 0
         weak var weakController: AmendSheetController?
 
@@ -427,6 +428,100 @@ final class WriteStatusTests: XCTestCase {
         XCTAssertFalse(controller.sending)
         XCTAssertEqual("", controller.problem)
         XCTAssertEqual(1, dismissCount)
+    }
+
+    @MainActor
+    func testAmendSheetControllerHandlesOffMainErrorAndEmptyCompletions() async throws {
+        let controller = AmendSheetController()
+        var dismissCount = 0
+        var observedProblems: [String] = []
+        var allUpdatesOnMain = true
+        let changeCancellable = controller.objectWillChange.sink {
+            if !Thread.isMainThread { allUpdatesOnMain = false }
+        }
+        let problemCancellable = controller.$problem.dropFirst().sink { value in
+            if !Thread.isMainThread { allUpdatesOnMain = false }
+            observedProblems.append(value)
+        }
+        defer {
+            changeCancellable.cancel()
+            problemCancellable.cancel()
+        }
+
+        // 1. Off-main error string updates UI state on MainActor and ignores duplicate completions.
+        var errorDone: (@Sendable (String?) -> Void)?
+        XCTAssertTrue(controller.submit(["title": "Bad"], send: { _, done in
+            errorDone = done
+        }, dismiss: {
+            dismissCount += 1
+        }))
+        let sendError = try XCTUnwrap(errorDone)
+        await withCheckedContinuation { (sent: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                sendError("Title is not allowed")
+                sendError(nil)
+                sendError("Duplicate error from background")
+                sent.resume()
+            }
+        }
+        await withCheckedContinuation { (drained: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { drained.resume() }
+        }
+        XCTAssertFalse(controller.sending)
+        XCTAssertEqual("Title is not allowed", controller.problem)
+        XCTAssertEqual(["Title is not allowed"], observedProblems)
+        XCTAssertTrue(allUpdatesOnMain)
+        XCTAssertEqual(0, dismissCount)
+
+        // 2. Off-main empty-string completion uses the fallback message and ignores duplicate completions.
+        var emptyDone: (@Sendable (String?) -> Void)?
+        XCTAssertTrue(controller.submit(["title": "Retry"], send: { _, done in
+            emptyDone = done
+        }, dismiss: {
+            dismissCount += 1
+        }))
+        let sendEmpty = try XCTUnwrap(emptyDone)
+        await withCheckedContinuation { (sent: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                sendEmpty("")
+                sendEmpty("Late duplicate after empty")
+                sendEmpty(nil)
+                sent.resume()
+            }
+        }
+        await withCheckedContinuation { (drained: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { drained.resume() }
+        }
+        XCTAssertFalse(controller.sending)
+        XCTAssertEqual("The write could not be changed.", controller.problem)
+        XCTAssertEqual(["Title is not allowed", "", "The write could not be changed."], observedProblems)
+        XCTAssertTrue(allUpdatesOnMain)
+        XCTAssertEqual(0, dismissCount)
+
+        // 3. Off-main completion after invalidate() is ignored via Gate.
+        var canceledDone: (@Sendable (String?) -> Void)?
+        XCTAssertTrue(controller.submit(["title": "Canceled"], send: { _, done in
+            canceledDone = done
+        }, dismiss: {
+            dismissCount += 1
+        }))
+        controller.invalidate()
+        let sendAfterInvalidate = try XCTUnwrap(canceledDone)
+        await withCheckedContinuation { (sent: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                sendAfterInvalidate("Late error after invalidate")
+                sendAfterInvalidate(nil)
+                sent.resume()
+            }
+        }
+        await withCheckedContinuation { (drained: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { drained.resume() }
+        }
+        XCTAssertFalse(controller.sending)
+        XCTAssertEqual("", controller.problem)
+        XCTAssertEqual(["Title is not allowed", "", "The write could not be changed.", ""], observedProblems)
+        XCTAssertTrue(allUpdatesOnMain)
+        XCTAssertEqual(0, dismissCount)
     }
 
     private final class Counter: @unchecked Sendable {
