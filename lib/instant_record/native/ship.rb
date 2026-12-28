@@ -4,6 +4,7 @@ require "shellwords"
 require_relative "release_stages"
 require_relative "ship/classifier"
 require_relative "ship/marker"
+require_relative "ship/swift_scanner"
 
 module InstantRecord
   module Native
@@ -36,11 +37,9 @@ module InstantRecord
       end
 
       NAMES = { none: "Nothing to ship", deploy: "A deploy", release: "A signed release", build: "An App Store build" }.freeze
-      # Where Swift makes a Releases, and the number it gives as built.
-      RELEASES = /\bReleases\b(?:\.init|[?!]?\s*=\s*\.init)?\s*\(/
-      BUILT = /(?:\A|,)\s*built:\s*(\d[\d_]*)\s*[,)]/
-      # A Releases got some other way is still one.
-      NAMED = /\bReleases\b(?![?!]?\s*=\s*nil\b)/
+      RELEASES = SwiftScanner::RELEASES
+      BUILT = SwiftScanner::BUILT
+      NAMED = SwiftScanner::NAMED
 
       attr_reader :root, :marker
 
@@ -112,23 +111,23 @@ module InstantRecord
         Dir[File.join(@root, "{native/ios,ios,native}/**/*.swift")].uniq.sort
           .reject { |path| path.include?("/.build/") }
           .reject { |path| path.include?("/InstantRecordNative/") || path.match?(/Tests?\//) }
-          .select { |path| NAMED.match?(uncommented(File.read(path))) }
+          .select { |path| SwiftScanner.named?(File.read(path)) }
       end
 
-      def built = swift.flat_map { |path| numbers(text = File.read(path)).compact.map { |range| text[range].delete("_").to_i } }.max
+      def built = swift.flat_map { |path| SwiftScanner.numbers(text = File.read(path)).compact.map { |range| text[range].delete("_").to_i } }.max
 
       # The number the app's library matches, in its Swift, so that no older
       # release replaces what it was built with. Gives what undoes it.
       def fill_built(number)
         files = swift
-        missing = files.select { |path| (found = numbers(File.read(path))).empty? ? made_here?(files, path) : found.any?(&:nil?) }
+        missing = files.select { |path| (found = SwiftScanner.numbers(File.read(path))).empty? ? made_here?(files, path) : found.any?(&:nil?) }
         raise Refused, "Give Releases in #{missing.map { |path| inside_root(path) }.join(", ")} `built: 0`, and it is filled in: without it an older release would replace the library" if missing.any?
         raise Refused, "The app has built #{built}, and a number only rises" if files.any? && built.to_i >= number
 
         before = files.to_h { |path| [path, File.read(path)] }
         undo = -> { before.each { |path, text| File.write(path, text) } }
         begin
-          before.each { |path, text| File.write(path, fill(text, number)) }
+          before.each { |path, text| File.write(path, SwiftScanner.fill(text, number)) }
         rescue StandardError
           undo.call
           raise
@@ -207,208 +206,11 @@ module InstantRecord
 
         before = git("show", "#{commit}:#{full}")
         now = File.read(File.join(top, full))
-        fill(before, 0) == fill(now, 0)
-      end
-
-      def fill(text, number)
-        # A comment is kept as it is, and its length too.
-        numbers(text).compact.sort_by(&:begin).reverse_each.with_object(text.dup) { |range, out| out[range] = number.to_s }
-      end
-
-      # For each Releases that is made: where its built number is, or nil when
-      # it has none that is written out.
-      def numbers(text)
-        blank = uncommented(text)
-        chars = blank.chars
-        found = []
-        at = 0
-        while (match = RELEASES.match(blank, at))
-          at = match.end(0)
-          built = BUILT.match(top_level_arguments(chars, at))
-          found << (built && ((at + built.begin(1))...(at + built.end(1))))
-        end
-        found
-      end
-
-      # Mask nested `(...)`, `[...]`, and `{...}` in place so `BUILT` only
-      # matches top-level labels at their original character indices.
-      def top_level_arguments(chars, start)
-        paren = 1
-        bracket = 0
-        brace = 0
-        to = start
-        len = chars.length
-        out = +""
-        while paren.positive? && to < len
-          ch = chars[to]
-          case ch
-          when "("
-            paren += 1
-            out << "!"
-          when ")"
-            paren -= 1
-            out << (paren.zero? && bracket.zero? && brace.zero? ? ")" : "!")
-          when "["
-            bracket += 1
-            out << "!"
-          when "]"
-            bracket -= 1 if bracket.positive?
-            out << "!"
-          when "{"
-            brace += 1
-            out << "!"
-          when "}"
-            brace -= 1 if brace.positive?
-            out << "!"
-          else
-            out << (paren == 1 && bracket.zero? && brace.zero? ? ch : "!")
-          end
-          to += 1
-        end
-        out
+        SwiftScanner.fill(before, 0) == SwiftScanner.fill(now, 0)
       end
 
       # A file that only names Releases may be given one by another.
-      def made_here?(files, path) = files.none? { |other| other != path && numbers(File.read(other)).any? }
-
-      # With each comment and string blanked, so that places in it are places
-      # in the text. A URL in a string has slashes too.
-      def uncommented(text)
-        chars = text.chars
-        out = chars.dup
-        len = chars.length
-        i = 0
-        interpolations = []
-        string = nil
-
-        while i < len
-          if string
-            i, string = scan_string_char(chars, out, i, string, interpolations)
-          else
-            ch = chars[i]
-            if ch == "/" && chars[i + 1] == "/"
-              while i < len && chars[i] != "\n"
-                out[i] = " "
-                i += 1
-              end
-            elsif ch == "/" && chars[i + 1] == "*"
-              i = scan_block_comment(chars, out, i)
-            elsif ch == "#" || ch == '"'
-              hashes, multiline, open_len = opening_string(chars, i)
-              if open_len
-                blank_range(out, i, i + open_len)
-                string = [hashes, multiline]
-                i += open_len
-              else
-                i += hashes.positive? ? hashes : 1
-              end
-            elsif !interpolations.empty? && ch == "("
-              interpolations[-1][2] += 1
-              i += 1
-            elsif !interpolations.empty? && ch == ")"
-              interpolations[-1][2] -= 1
-              if interpolations[-1][2].zero?
-                hashes, multiline, = interpolations.pop
-                string = [hashes, multiline]
-              end
-              i += 1
-            else
-              i += 1
-            end
-          end
-        end
-
-        out.join
-      end
-
-      def scan_string_char(chars, out, i, string, interpolations)
-        hashes, multiline = string
-        ch = chars[i]
-        return [i + 1, nil] if !multiline && ch == "\n"
-
-        if ch == "\\" && hashes_at?(chars, i + 1, hashes)
-          esc_end = i + 1 + hashes
-          if chars[esc_end] == "("
-            blank_range(out, i, esc_end)
-            interpolations << [hashes, multiline, 1]
-            return [esc_end + 1, nil]
-          elsif !multiline && chars[esc_end] == "\n"
-            blank_range(out, i, esc_end)
-            return [esc_end + 1, nil]
-          else
-            stop = [esc_end + 1, chars.length].min
-            blank_range(out, i, stop)
-            return [stop, string]
-          end
-        end
-
-        if closing_quote_at?(chars, i, hashes, multiline)
-          close_len = (multiline ? 3 : 1) + hashes
-          blank_range(out, i, i + close_len)
-          return [i + close_len, nil]
-        end
-
-        out[i] = " " if ch != "\n"
-        [i + 1, string]
-      end
-
-      def scan_block_comment(chars, out, i)
-        len = chars.length
-        depth = 1
-        blank_range(out, i, i + 2)
-        i += 2
-        while i < len && depth.positive?
-          if chars[i] == "/" && chars[i + 1] == "*"
-            depth += 1
-            blank_range(out, i, i + 2)
-            i += 2
-          elsif chars[i] == "*" && chars[i + 1] == "/"
-            depth -= 1
-            blank_range(out, i, i + 2)
-            i += 2
-          else
-            out[i] = " " if chars[i] != "\n"
-            i += 1
-          end
-        end
-        i
-      end
-
-      def opening_string(chars, i)
-        hashes = 0
-        hashes += 1 while chars[i + hashes] == "#"
-        return [hashes, false, nil] unless chars[i + hashes] == '"'
-
-        quote = i + hashes
-        multiline = chars[quote + 1] == '"' && chars[quote + 2] == '"' && (chars[quote + 3] == "\n" || chars[quote + 3] == "\r")
-        [hashes, multiline, hashes + (multiline ? 3 : 1)]
-      end
-
-      def blank_range(out, from, to)
-        k = from
-        while k < to
-          out[k] = " " if out[k] != "\n"
-          k += 1
-        end
-      end
-
-      def hashes_at?(chars, index, count)
-        k = 0
-        while k < count
-          return false unless chars[index + k] == "#"
-
-          k += 1
-        end
-        true
-      end
-
-      def closing_quote_at?(chars, index, hashes, multiline)
-        if multiline
-          chars[index] == '"' && chars[index + 1] == '"' && chars[index + 2] == '"' && hashes_at?(chars, index + 3, hashes)
-        else
-          chars[index] == '"' && hashes_at?(chars, index + 1, hashes)
-        end
-      end
+      def made_here?(files, path) = files.none? { |other| other != path && SwiftScanner.numbers(File.read(other)).any? }
 
       def top = @top ||= File.realpath(git("rev-parse", "--show-toplevel").strip)
 
