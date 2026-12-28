@@ -26,6 +26,8 @@ public actor FileStore {
     public nonisolated let chunkSize: Int
     public nonisolated let budget: Int64?
 
+    private nonisolated let validatedEndpoint: (origin: Origin, percentEncodedPath: String)?
+
     let client: FileHTTPClient
     let autoSync: Bool
     let touchInterval: TimeInterval
@@ -124,7 +126,11 @@ public actor FileStore {
             base = base.appendingPathComponent("name-\(safeName)", isDirectory: true)
         }
         self.root = base
-        self.endpoint = endpoint.hasSuffix("/") ? String(endpoint.dropLast()) : endpoint
+        let normalizedEndpoint = endpoint.hasSuffix("/") ? String(endpoint.dropLast()) : endpoint
+        self.endpoint = normalizedEndpoint
+        self.validatedEndpoint = Origin.validatedEndpoint(normalizedEndpoint).map {
+            (origin: $0.origin, percentEncodedPath: $0.components.percentEncodedPath)
+        }
         self.scope = scope?.isEmpty == true ? nil : scope
         self.chunkSize = chunkSize
         self.budget = budget.map { max(0, $0) }
@@ -171,9 +177,25 @@ public actor FileStore {
     }
 
     public func serverURL(type: String, id: String, query: [(String, String)] = [], suffix: String = "") -> URL? {
-        guard Self.hasValidKey(type: type, id: id) else { return nil }
-        let base = "\(endpoint)/files/\(Self.urlSegment(type))/\(Self.urlSegment(id))\(suffix)"
-        guard var components = URLComponents(string: base) else { return nil }
+        guard Self.hasValidKey(type: type, id: id),
+              let validatedEndpoint,
+              suffix.isEmpty || Origin.hasSafePathSegments(suffix[...], allowAtSign: false)
+        else { return nil }
+
+        let encodedType = Self.urlSegment(type)
+        let encodedID = Self.urlSegment(id)
+        let expectedPath = "\(validatedEndpoint.percentEncodedPath)/files/\(encodedType)/\(encodedID)\(suffix)"
+        let base = "\(endpoint)/files/\(encodedType)/\(encodedID)\(suffix)"
+        guard let parsedBase = Origin.validatedComponents(for: base),
+              parsedBase.components.percentEncodedPath == expectedPath,
+              parsedBase.origin == validatedEndpoint.origin
+        else { return nil }
+
+        if scope == nil && query.isEmpty {
+            return parsedBase.url
+        }
+
+        var components = parsedBase.components
         var items: [URLQueryItem] = []
         if let scope {
             items.append(URLQueryItem(name: "scope", value: scope))
@@ -181,10 +203,11 @@ public actor FileStore {
         for (name, value) in query {
             items.append(URLQueryItem(name: name, value: value))
         }
-        if !items.isEmpty {
-            components.queryItems = items
-        }
-        return components.url
+        components.queryItems = items
+        guard let finalURL = components.url,
+              Origin(finalURL) == validatedEndpoint.origin
+        else { return nil }
+        return finalURL
     }
 
     // MARK: - Per-Record Serialization

@@ -82,12 +82,15 @@ struct Origin: Equatable, Sendable {
         return String(decoding: buffer.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
-    static func validatedComponents(for address: String) -> (url: URL, components: URLComponents, origin: Origin, encodedHost: String)? {
+    static func validatedComponents(
+        for address: String,
+        allowQuery: Bool = false
+    ) -> (url: URL, components: URLComponents, origin: Origin, encodedHost: String)? {
         guard HTTPHeader.isAddress(address),
               let components = URLComponents(string: address, encodingInvalidCharacters: false),
               components.percentEncodedUser == nil,
               components.percentEncodedPassword == nil,
-              components.percentEncodedQuery == nil,
+              allowQuery || components.percentEncodedQuery == nil,
               components.percentEncodedFragment == nil,
               let encodedHost = components.encodedHost,
               !encodedHost.isEmpty,
@@ -96,6 +99,81 @@ struct Origin: Equatable, Sendable {
               let origin = Origin(url)
         else { return nil }
         return (url, components, origin, encodedHost)
+    }
+
+    static func validatedEndpoint(_ endpoint: String) -> (url: URL, components: URLComponents, origin: Origin, encodedHost: String)? {
+        guard !endpoint.hasSuffix("/"),
+              let parsed = validatedComponents(for: endpoint)
+        else { return nil }
+        let path = parsed.components.percentEncodedPath
+        guard path.isEmpty || hasSafePathSegments(path[...]) else { return nil }
+        return parsed
+    }
+
+    static func hasSafePathSegments(_ path: Substring, allowAtSign: Bool = true) -> Bool {
+        let scalars = path.unicodeScalars
+        guard scalars.first == "/",
+              scalars.last != "/",
+              HTTPHeader.isAddress(path),
+              !scalars.contains(where: { $0 == "\\" || $0 == "?" || $0 == "#" || (!allowAtSign && $0 == "@") })
+        else { return false }
+
+        let segments = scalars.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+        guard !segments.isEmpty else { return false }
+        for segmentScalars in segments {
+            guard !segmentScalars.isEmpty else { return false }
+            let segment = Substring(segmentScalars)
+            guard segment != ".",
+                  segment != "..",
+                  let decoded = decodeValidatedPercentEncoding(segment),
+                  decoded != ".",
+                  decoded != "..",
+                  !decoded.unicodeScalars.contains(where: { $0 == "/" || $0 == "\\" || $0 == "?" || $0 == "#" || (!allowAtSign && $0 == "@") })
+            else { return false }
+        }
+        return true
+    }
+
+    static func decodeValidatedPercentEncoding(_ raw: Substring) -> String? {
+        let utf8 = raw.utf8
+        var index = utf8.startIndex
+        var sawPercent = false
+        while index < utf8.endIndex {
+            if utf8[index] == 0x25 {
+                let hiIndex = utf8.index(after: index)
+                guard hiIndex < utf8.endIndex else { return nil }
+                let loIndex = utf8.index(after: hiIndex)
+                guard loIndex < utf8.endIndex,
+                      let hi = asciiHexValue(utf8[hiIndex]),
+                      let lo = asciiHexValue(utf8[loIndex])
+                else { return nil }
+                let decodedByte = (hi << 4) | lo
+                guard decodedByte >= 0x20 && decodedByte != 0x7F else { return nil }
+                sawPercent = true
+                index = utf8.index(after: loIndex)
+            } else {
+                index = utf8.index(after: index)
+            }
+        }
+        guard let decoded = sawPercent ? String(raw).removingPercentEncoding : String(raw) else {
+            return nil
+        }
+        guard decoded.unicodeScalars.allSatisfy({ scalar in
+            let value = scalar.value
+            return value >= 0x20 && value != 0x7F && !(0x80...0x9F).contains(value)
+        }) else {
+            return nil
+        }
+        return decoded
+    }
+
+    private static func asciiHexValue(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: byte - 0x30
+        case 0x41...0x46: byte - 0x41 + 10
+        case 0x61...0x66: byte - 0x61 + 10
+        default: nil
+        }
     }
 
     static func matches(_ a: Origin?, _ b: Origin?) -> Bool {

@@ -967,9 +967,16 @@ final class FileStoreTests: XCTestCase {
             ("Attachment", ""),
             ("", "one"),
             ("", ""),
+            (".", "one"),
+            ("..", "one"),
+            ("Attachment", "."),
+            ("Attachment", ".."),
+            (".", ".."),
+            ("..", "."),
         ]
 
         for (type, id) in invalidPairs {
+            XCTAssertFalse(FileStore.hasValidKey(type: type, id: id))
             XCTAssertNil(FileStore.recordKey(type, id))
 
             let fileURL = await store.fileURL(forType: type, id: id)
@@ -997,6 +1004,7 @@ final class FileStoreTests: XCTestCase {
                 XCTFail("Expected invalidRecord for attach(data:) with (\(type), \(id))")
             } catch let error as FileStoreError {
                 XCTAssertEqual(error, .invalidRecord(type: type, id: id))
+                XCTAssertEqual(error.errorDescription, "Record type and id must not be empty or dot segments ('.' or '..')")
             }
 
             do {
@@ -1030,6 +1038,11 @@ final class FileStoreTests: XCTestCase {
         XCTAssertEqual(otherBytes, Data("other".utf8))
         XCTAssertTrue(recorder.events.isEmpty)
         XCTAssertTrue(server.requests.isEmpty)
+
+        // Rejected empty and dot-segment attaches must not leave waiting records or deadlock sync().
+        server.records = ["Attachment/one", "Attachment/two", "Other/one"]
+        let synced = await store.sync()
+        XCTAssertEqual(synced, FileSyncResult(sent: 3, waiting: 0))
 
         // Empty store name must not append a trailing empty name- component.
         let emptyNameStore = try makeStore(server: server, name: "")
@@ -5021,6 +5034,186 @@ final class FileStoreTests: XCTestCase {
         XCTAssertEqual(attachedAfterCancel.byteSize, 12)
         let storedAfterCancel = try await cancelStore.get(type: "Clip", id: "aborted")
         XCTAssertEqual(storedAfterCancel, Data("after-cancel".utf8))
+    }
+
+    func testServerURLHardensEndpointsKeysAndSuffixes() async throws {
+        let server = FakeFilesServer()
+
+        let rejectedEndpoints = [
+            "",
+            "/",
+            "https://example.com//",
+            "https://example.com/instant_record//",
+            "example.com",
+            "//example.com",
+            "ftp://example.com/instant_record",
+            "file:///tmp",
+            "http://user@example.com",
+            "http://user:pass@example.com/instant_record",
+            "http://@example.com",
+            "https://example.com/instant_record?x=1",
+            "https://example.com/instant_record?",
+            "https://example.com/instant_record#frag",
+            "https://example.com/instant_record#",
+            "https://example.com/instant record",
+            "https://example.com/instant\nrecord",
+            "https://example.com/instant\0record",
+            "https://example.com:0/instant_record",
+            "https://example.com:70000/instant_record",
+            "https://example.com:bad/instant_record",
+            "https://example.com%2F/instant_record",
+            "https://example.com/a%ZZ",
+            "https://example.com/a%2",
+            "https://example.com/a%",
+            "https://example.com/a%FF",
+            "https://example.com/a%00",
+            "https://example.com/a%0A",
+            "https://example.com/a%7F",
+            "https://example.com/a%C2%85",
+            "https://example.com/a/../b",
+            "https://example.com/a/.",
+            "https://example.com/a/%2e%2e/b",
+            "https://example.com/a//b",
+            "https://example.com/a\\b",
+            "https://example.com/a%5Cb",
+            "https://example.com/a%2Fb",
+            "https://example.com/a%2F%CC%81b",
+            "https://example.com/a%2F%CD%8Fb",
+            "https://example.com/a%2F%E2%80%8Db",
+            "https://example.com/a%5C%CC%81b",
+            "https://example.com/a%23%CC%81b",
+            "https://example.com/a%3F%CC%81b",
+        ]
+
+        for (index, endpoint) in rejectedEndpoints.enumerated() {
+            let badStore = try FileStore(
+                directory: root.appendingPathComponent("bad-endpoint-\(index)"),
+                endpoint: endpoint,
+                client: server
+            )
+            let url = await badStore.serverURL(type: "Clip", id: "one")
+            XCTAssertNil(url, "malformed endpoint \(endpoint.debugDescription) must return nil")
+        }
+
+        let doubleSlashStore = try FileStore(
+            directory: root.appendingPathComponent("double-slash-download"),
+            endpoint: "https://example.com//",
+            client: server
+        )
+        do {
+            _ = try await doubleSlashStore.download(type: "Clip", id: "one")
+            XCTFail("Expected invalidURL for double trailing slash endpoint")
+        } catch let error as FileStoreError {
+            XCTAssertEqual(error, .invalidURL)
+        }
+        XCTAssertTrue(server.requests.isEmpty)
+
+        let store = try FileStore(
+            directory: root.appendingPathComponent("valid-hardening"),
+            endpoint: "https://example.com/instant_record",
+            scope: "acct-1",
+            client: server
+        )
+
+        for (type, id) in [(".", "one"), ("..", "one"), ("Clip", "."), ("Clip", ".."), (".", ".."), ("..", ".")] {
+            let url = await store.serverURL(type: type, id: id)
+            XCTAssertNil(url, "dot-segment key (\(type), \(id)) must be rejected")
+        }
+
+        let rejectedSuffixes = [
+            "upload",
+            "/",
+            "/upload/",
+            "/upload//part",
+            "//evil.test/upload",
+            "/upload?extra=1",
+            "/upload#frag",
+            "/upload@evil.test",
+            "/@evil.test",
+            "/upload%40evil",
+            "/upload\\x",
+            "/upload%5Cx",
+            "/upload%5cx",
+            "/upload%2Fx",
+            "/upload%2fx",
+            "/upload%2F%CC%81x",
+            "/upload%2F%CD%8Fx",
+            "/upload%2F%E2%80%8Dx",
+            "/upload%5C%CC%81x",
+            "/upload%23%CC%81x",
+            "/upload%3F%CC%81x",
+            "/upload%40%CC%81x",
+            "/upload%40%CD%8Fx",
+            "/upload/.",
+            "/upload/..",
+            "/.",
+            "/..",
+            "/upload/%2e",
+            "/upload/%2E",
+            "/upload/%2e%2e",
+            "/upload/.%2e",
+            "/upload/%2e.",
+            "/upload/%ZZ",
+            "/upload/%2",
+            "/upload/%",
+            "/upload/%FF",
+            "/upload/%00",
+            "/upload/%0A",
+            "/upload/%0D",
+            "/upload/%1F",
+            "/upload/%7F",
+            "/upload/%C2%85",
+            "/upload/%23frag",
+            "/upload/%3Fquery",
+            "/upload space",
+            "/upload\nline",
+            "/upload\0nul",
+            "/upload/café",
+        ]
+
+        for suffix in rejectedSuffixes {
+            let url = await store.serverURL(type: "Clip", id: "one", suffix: suffix)
+            XCTAssertNil(url, "unsafe suffix \(suffix.debugDescription) must be rejected")
+        }
+
+        let uploadURL = await store.serverURL(
+            type: "Clip",
+            id: "one",
+            query: [("upload", "u1"), ("offset", "0")],
+            suffix: "/upload"
+        )
+        XCTAssertEqual(
+            uploadURL?.absoluteString,
+            "https://example.com/instant_record/files/Clip/one/upload?scope=acct-1&upload=u1&offset=0"
+        )
+
+        let percentSuffixURL = await store.serverURL(type: "Clip.V2", id: ".hidden", suffix: "/part%20one")
+        XCTAssertEqual(
+            percentSuffixURL?.absoluteString,
+            "https://example.com/instant_record/files/Clip.V2/.hidden/part%20one?scope=acct-1"
+        )
+
+        let validEndpointCases: [(endpoint: String, suffix: String, query: [(String, String)], expected: String)] = [
+            ("https://example.com/instant_record/", "", [], "https://example.com/instant_record/files/Clip/one"),
+            ("https://example.com", "", [], "https://example.com/files/Clip/one"),
+            ("https://example.com/", "", [], "https://example.com/files/Clip/one"),
+            ("https://example.com:8443/instant_record", "", [], "https://example.com:8443/instant_record/files/Clip/one"),
+            ("http://[::1]:3000/instant_record", "/upload", [("upload", "tok")], "http://[::1]:3000/instant_record/files/Clip/one/upload?upload=tok"),
+            ("https://[2001:db8::1]", "", [], "https://[2001:db8::1]/files/Clip/one"),
+            ("https://example.com/my%20app/instant_record", "", [], "https://example.com/my%20app/instant_record/files/Clip/one"),
+            ("https://example.com/@team/instant_record", "", [], "https://example.com/@team/instant_record/files/Clip/one"),
+            ("https://example.com/user%40org/instant_record", "", [], "https://example.com/user%40org/instant_record/files/Clip/one"),
+        ]
+
+        for (index, testCase) in validEndpointCases.enumerated() {
+            let validStore = try FileStore(
+                directory: root.appendingPathComponent("valid-endpoint-\(index)"),
+                endpoint: testCase.endpoint,
+                client: server
+            )
+            let url = await validStore.serverURL(type: "Clip", id: "one", query: testCase.query, suffix: testCase.suffix)
+            XCTAssertEqual(url?.absoluteString, testCase.expected, "endpoint \(testCase.endpoint) must produce expected URL")
+        }
     }
 
     private func hasPendingDownloadState(in store: FileStore) async -> Bool {
