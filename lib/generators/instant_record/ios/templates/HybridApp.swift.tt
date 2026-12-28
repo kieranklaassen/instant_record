@@ -21,8 +21,11 @@ struct <%= app_name %>App: App {
         register(&views)
 
         let defaults = UserDefaults.standard
-        let address = normalizedServer(defaults.string(forKey: "server") ?? "<%= server_url %>")
-        guard let server = validatedServer(address) else { fatalError("Not a server's address: \(address)") }
+        let rawServer = defaults.string(forKey: "server") ?? "<%= server_url %>"
+        guard let address = ServerAddress.normalized(rawServer),
+              let server = URL(string: address, encodingInvalidCharacters: false) else {
+            fatalError("Not a server's address: \(rawServer)")
+        }
         // What Ruby, pages and views may ask of the device. Those that ask the
         // person are added by group: capabilities.allow(.location). Say why in
         // Info.plist.
@@ -62,67 +65,6 @@ struct <%= app_name %>App: App {
     var body: some Scene {
         WindowGroup { HybridView(host: host) }
     }
-}
-
-private func normalizedServer(_ raw: String) -> String {
-    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    while trimmed.hasSuffix("/") { trimmed.removeLast() }
-    return trimmed
-}
-
-private func validatedServer(_ address: String) -> URL? {
-    guard let components = URLComponents(string: address, encodingInvalidCharacters: false),
-          let server = URL(string: address, encodingInvalidCharacters: false),
-          let scheme = components.scheme?.lowercased(),
-          scheme == "http" || scheme == "https",
-          components.percentEncodedUser == nil,
-          components.percentEncodedPassword == nil,
-          components.percentEncodedQuery == nil,
-          components.percentEncodedFragment == nil,
-          let host = components.encodedHost,
-          let hostRange = components.rangeOfHost,
-          isValidServerHost(host),
-          let urlHost = server.host, !urlHost.isEmpty
-    else { return nil }
-    let raw = components.string ?? address
-    let hasExplicitPort = components.rangeOfPort != nil ||
-        (hostRange.upperBound < raw.endIndex && raw[hostRange.upperBound] == ":")
-    if hasExplicitPort {
-        guard let port = components.port, (1...65535).contains(port) else { return nil }
-    }
-    return server
-}
-
-private func isValidServerHost(_ host: String) -> Bool {
-    guard !host.isEmpty else { return false }
-    var hasBracketOrColon = false
-    for scalar in host.unicodeScalars {
-        let value = scalar.value
-        if value <= 0x20 || value == 0x7F || (value >= 0x80 && (value <= 0x9F || scalar.properties.isWhitespace)) {
-            return false
-        }
-        switch scalar {
-        case "/", "\\", "?", "#", "@", "%":
-            return false
-        case ":", "[", "]":
-            hasBracketOrColon = true
-        default:
-            break
-        }
-    }
-    guard hasBracketOrColon else { return true }
-    guard host.hasPrefix("["), host.hasSuffix("]") else { return false }
-    let inner = String(host.dropFirst().dropLast())
-    guard !inner.isEmpty,
-          inner.utf8.allSatisfy({
-              ($0 >= 0x30 && $0 <= 0x39) ||
-              ($0 >= 0x41 && $0 <= 0x46) ||
-              ($0 >= 0x61 && $0 <= 0x66) ||
-              $0 == 0x3A || $0 == 0x2E
-          })
-    else { return false }
-    var address = in6_addr()
-    return inner.withCString { inet_pton(AF_INET6, $0, &address) == 1 }
 }
 
 private func register(_ views: inout Screens) {

@@ -18,7 +18,10 @@ struct <%= app_name %>App: App {
         register(&views)
 
         let defaults = UserDefaults.standard
-        let server = normalizedServer(defaults.string(forKey: "server") ?? "<%= server_url %>")
+        let rawServer = defaults.string(forKey: "server") ?? "<%= server_url %>"
+        guard let server = ServerAddress.normalized(rawServer) else {
+            fatalError("Not a server's address: \(rawServer)")
+        }
         let folder = URL.applicationSupportDirectory
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         // While bin/rails instant_record:dev runs, the screens are drawn by
@@ -41,12 +44,6 @@ struct <%= app_name %>App: App {
     var body: some Scene {
         WindowGroup { AppView(host: host) }
     }
-}
-
-private func normalizedServer(_ raw: String) -> String {
-    var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    while trimmed.hasSuffix("/") { trimmed.removeLast() }
-    return trimmed
 }
 
 private func register(_ views: inout Screens) {

@@ -1,4 +1,5 @@
 require "open3"
+require "pathname"
 require "rbconfig"
 require "test_helper"
 require "rails"
@@ -17,9 +18,14 @@ class IosGeneratorTest < Rails::Generators::TestCase
 
     assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
       assert_includes content, "struct ShopApp: App"
-      assert_includes content, 'let server = normalizedServer(defaults.string(forKey: "server") ?? "http://localhost:3000")'
+      assert_includes content, 'let rawServer = defaults.string(forKey: "server") ?? "http://localhost:3000"'
+      assert_includes content, "guard let server = ServerAddress.normalized(rawServer) else {"
+      assert_includes content, 'fatalError("Not a server\'s address: \\(rawServer)")'
       assert_includes content, 'root: Route("catalog")'
       assert_includes content, 'server + "/instant_record"'
+      refute_includes content, "normalizedServer"
+      refute_includes content, "validatedServer"
+      refute_includes content, "isValidServerHost"
       refute_includes content, "syncs: false"
       refute_includes content, "host.widgets = appWidgets"
     end
@@ -276,7 +282,8 @@ class IosGeneratorTest < Rails::Generators::TestCase
     end
 
     assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
-      assert_includes content, 'let server = normalizedServer(defaults.string(forKey: "server") ?? "https://shop.example.com:8443")'
+      assert_includes content, 'let rawServer = defaults.string(forKey: "server") ?? "https://shop.example.com:8443"'
+      assert_includes content, "guard let server = ServerAddress.normalized(rawServer) else {"
       assert_includes content, 'server + "/instant_record"'
     end
     assert_file "native/ios/Shop/Shop.xcodeproj/project.pbxproj" do |content|
@@ -456,61 +463,33 @@ class IosGeneratorTest < Rails::Generators::TestCase
     run_generator %w[Shop --screen catalog --server https://shop.example.com/]
     assert_file "native/ios/Shop/Shop/ShopApp.swift" do |content|
       assert_includes content, '///   -server https://shop.example.com'
-      assert_includes content, 'let server = normalizedServer(defaults.string(forKey: "server") ?? "https://shop.example.com")'
+      assert_includes content, 'let rawServer = defaults.string(forKey: "server") ?? "https://shop.example.com"'
+      assert_includes content, "guard let server = ServerAddress.normalized(rawServer) else {"
       refute_includes content, "https://shop.example.com/"
     end
 
     run_generator %w[HybridShop --hybrid --server https://shop.example.com///]
     assert_file "native/ios/HybridShop/HybridShop/HybridShopApp.swift" do |content|
       assert_includes content, '///   -server https://shop.example.com'
-      assert_includes content, 'let address = normalizedServer(defaults.string(forKey: "server") ?? "https://shop.example.com")'
+      assert_includes content, 'let rawServer = defaults.string(forKey: "server") ?? "https://shop.example.com"'
+      assert_includes content, "guard let address = ServerAddress.normalized(rawServer),"
       refute_includes content, "https://shop.example.com/"
     end
   end
 
-  test "enforces HybridApp validatedServer parity for malformed and valid --server URLs" do
-    [
-      "https://@app.test",
-      "https://:@app.test",
-      "https://user@app.test",
-      "https://:pass@app.test",
-      "https://app.test:",
-      "https://app.test:/path",
-      "https://app.test:0",
-      "https://app.test:00",
-      "https://app.test:65536",
-      "https://app.test:9223372036854775808",
-      "http://[::1]:",
-      "http://[::1]:/path",
-      "http://[::1]:0",
-      "http://[::1]:65536",
-      "http://[bad]",
-      "http://[127.0.0.1]",
-      "https://app.test%2F",
-      "https://app.test%3A8080",
-      "https://%61pp.test",
-      "https://xn--caf-dma.test%2F",
-      "https://caf%C3%A9.test",
-      "https://app.test\u00a0",
-      "https://app.test\u0080"
-    ].each do |bad_server|
+  test "enforces ServerAddress.normalized parity for malformed and valid --server URLs" do
+    PARITY_REJECTED_SERVERS.each do |bad_server|
       error = assert_raises(Thor::Error, "expected #{bad_server.inspect} to fail") do
         run_generator ["Shop", "--hybrid", "--server", bad_server]
       end
       assert_match(/server/i, error.message)
     end
 
-    [
-      ["Ipv4Shop", "http://127.0.0.1:3000"],
-      ["PortMinShop", "https://app.test:1"],
-      ["PortMaxShop", "https://app.test:65535"],
-      ["PunycodeShop", "https://xn--caf-dma.test"],
-      ["Ipv6PortShop", "http://[::1]:3000"],
-      ["Ipv6BareShop", "https://[2001:db8::1]"]
-    ].each do |app_name, valid_server|
-      run_generator [app_name, "--hybrid", "--server", valid_server]
+    PARITY_ACCEPTED_SERVERS.each do |app_name, raw_server, expected_server|
+      run_generator [app_name, "--hybrid", "--server", raw_server]
       assert_file "native/ios/#{app_name}/#{app_name}/#{app_name}App.swift" do |content|
-        assert_includes content, %(defaults.string(forKey: "server") ?? "#{valid_server}")
+        assert_includes content, "///   -server #{expected_server}"
+        assert_includes content, %(let rawServer = defaults.string(forKey: "server") ?? "#{expected_server}")
       end
     end
   end
@@ -604,113 +583,251 @@ class IosGeneratorTest < Rails::Generators::TestCase
     end
   end
 
-  test "generated App and HybridApp normalize runtime -server URLs and HybridApp enforces http or https schemes" do
+  test "generated App and HybridApp delegate server validation to ServerAddress.normalized and match InstantRecordNative at runtime" do
     run_generator %w[CompiledShop --screen catalog]
+    run_generator %w[StandaloneShop --screen catalog --standalone]
+    run_generator %w[HybridOnlyShop --hybrid]
     run_generator %w[HybridShop --hybrid --screen catalog]
 
-    compiled_swift = File.read(File.join(destination_root, "native/ios/CompiledShop/CompiledShop/CompiledShopApp.swift"))
-    hybrid_swift = File.read(File.join(destination_root, "native/ios/HybridShop/HybridShop/HybridShopApp.swift"))
+    compiled_path = File.join(destination_root, "native/ios/CompiledShop/CompiledShop/CompiledShopApp.swift")
+    standalone_path = File.join(destination_root, "native/ios/StandaloneShop/StandaloneShop/StandaloneShopApp.swift")
+    hybrid_only_path = File.join(destination_root, "native/ios/HybridOnlyShop/HybridOnlyShop/HybridOnlyShopApp.swift")
+    hybrid_path = File.join(destination_root, "native/ios/HybridShop/HybridShop/HybridShopApp.swift")
 
-    [compiled_swift, hybrid_swift].each do |swift|
-      assert_includes swift, "private func normalizedServer(_ raw: String) -> String"
-      assert_includes swift, ".trimmingCharacters(in: .whitespacesAndNewlines)"
-      assert_includes swift, 'while trimmed.hasSuffix("/") { trimmed.removeLast() }'
+    compiled_swift = File.read(compiled_path)
+    standalone_swift = File.read(standalone_path)
+    hybrid_only_swift = File.read(hybrid_only_path)
+    hybrid_swift = File.read(hybrid_path)
+
+    [compiled_swift, standalone_swift, hybrid_only_swift, hybrid_swift].each do |swift|
+      assert_includes swift, 'let rawServer = defaults.string(forKey: "server") ?? "http://localhost:3000"'
+      assert_includes swift, "ServerAddress.normalized(rawServer)"
+      assert_includes swift, 'fatalError("Not a server\'s address: \\(rawServer)")'
+      refute_includes swift, "normalizedServer"
+      refute_includes swift, "validatedServer"
+      refute_includes swift, "isValidServerHost"
     end
 
-    assert_includes hybrid_swift, 'guard let server = validatedServer(address) else { fatalError("Not a server\'s address: \\(address)") }'
-    assert_includes hybrid_swift, "private func validatedServer(_ address: String) -> URL?"
-    assert_includes hybrid_swift, "URLComponents(string: address, encodingInvalidCharacters: false)"
-    assert_includes hybrid_swift, "URL(string: address, encodingInvalidCharacters: false)"
+    [compiled_swift, standalone_swift].each do |swift|
+      assert_includes swift, "guard let server = ServerAddress.normalized(rawServer) else {"
+    end
+
+    [hybrid_only_swift, hybrid_swift].each do |swift|
+      assert_includes swift, "guard let address = ServerAddress.normalized(rawServer),"
+      assert_includes swift, "let server = URL(string: address, encodingInvalidCharacters: false) else {"
+    end
 
     swiftc = system("command -v swiftc >/dev/null 2>&1")
     if swiftc
-      [
-        File.join(destination_root, "native/ios/CompiledShop/CompiledShop/CompiledShopApp.swift"),
-        File.join(destination_root, "native/ios/HybridShop/HybridShop/HybridShopApp.swift")
-      ].each do |path|
+      [compiled_path, standalone_path, hybrid_only_path, hybrid_path].each do |path|
         out, status = Open3.capture2e("swiftc", "-parse", path)
         assert status.success?, "swiftc -parse failed for #{path}:\n#{out}"
       end
     end
 
-    if system("command -v swift >/dev/null 2>&1")
-      helper_def = compiled_swift[/private func normalizedServer\(_ raw: String\) -> String \{.*?\n\}/m]
-      hybrid_helper_def = hybrid_swift[/private func normalizedServer\(_ raw: String\) -> String \{.*?\n\}/m]
-      refute_nil helper_def
-      assert_equal helper_def, hybrid_helper_def
-      validation_helpers = hybrid_swift[/private func validatedServer\(_ address: String\) -> URL\? \{.*?(?=\nprivate func register\()/m]
-      refute_nil validation_helpers
+    if RUBY_PLATFORM.include?("darwin") && swiftc && system("command -v swift >/dev/null 2>&1")
+      native = built_instant_record_native
+      accepted_swift = PARITY_ACCEPTED_SERVERS.map do |_name, raw, expected|
+        "(#{swift_string_literal(raw)}, #{swift_string_literal(expected)})"
+      end.join(",\n        ")
+      rejected_swift = (PARITY_REJECTED_SERVERS + [
+        "file://host",
+        "ftp://example.com",
+        "javascript://alert(1)",
+        "http://:3000",
+        "http:///",
+        "   ",
+        "https://app.test?a=1",
+        "https://app.test?",
+        "https://app.test#top",
+        "https://app.test#",
+        "https://app.test/has space",
+        "https://app.test/a[1]",
+        "https://app.test\\evil.test",
+        "https://app.test:bad"
+      ]).uniq.map { |s| swift_string_literal(s) }.join(",\n        ")
 
-      probe = <<~SWIFT
-        import Foundation
+      Dir.mktmpdir("ios-generator-swift-probe") do |dir|
+        dir = Pathname(dir)
+        main_swift = dir.join("main.swift")
+        main_swift.write(<<~SWIFT)
+          import Foundation
+          import InstantRecordNative
 
-        #{helper_def}
+          func checkCompiled(_ raw: String) -> String? {
+              guard let server = ServerAddress.normalized(raw) else { return nil }
+              return server + "/instant_record"
+          }
 
-        #{validation_helpers}
+          func checkHybrid(_ raw: String) -> String? {
+              guard let address = ServerAddress.normalized(raw),
+                    let server = URL(string: address, encodingInvalidCharacters: false) else {
+                  return nil
+              }
+              _ = server
+              return address + "/instant_record"
+          }
 
-        func checkHybrid(_ raw: String) -> String? {
-            let address = normalizedServer(raw)
-            guard let server = validatedServer(address) else { return nil }
-            _ = server
-            return address + "/instant_record"
-        }
+          let accepted: [(String, String)] = [
+              #{accepted_swift}
+          ]
+          for (raw, expected) in accepted {
+              assert(ServerAddress.normalized(raw) == expected, "expected \\(expected) for \\(raw), got \\(String(describing: ServerAddress.normalized(raw)))")
+              assert(checkCompiled(raw) == expected + "/instant_record", "compiled check failed for \\(raw)")
+              assert(checkHybrid(raw) == expected + "/instant_record", "hybrid check failed for \\(raw)")
+          }
 
-        assert(normalizedServer("http://localhost:3000/") == "http://localhost:3000")
-        assert(normalizedServer("  https://shop.example.com/// \\n") == "https://shop.example.com")
-        assert(normalizedServer("http://localhost:3000/app/") == "http://localhost:3000/app")
-        assert(checkHybrid("http://localhost:3000/") == "http://localhost:3000/instant_record")
-        assert(checkHybrid("  HTTPS://Shop.Example.com///  ") == "HTTPS://Shop.Example.com/instant_record")
-        assert(checkHybrid("https://shop.example.com:8443/app/") == "https://shop.example.com:8443/app/instant_record")
-        assert(checkHybrid("https://xn--caf-dma.test/") == "https://xn--caf-dma.test/instant_record")
-        assert(checkHybrid("http://127.0.0.1:3000") == "http://127.0.0.1:3000/instant_record")
-        assert(checkHybrid("http://[::1]:3000/") == "http://[::1]:3000/instant_record")
-        assert(checkHybrid("https://[2001:db8::1]") == "https://[2001:db8::1]/instant_record")
+          assert(checkCompiled("  https://shop.example.com/// \\n") == "https://shop.example.com/instant_record")
+          assert(checkHybrid("  HTTPS://Shop.Example.com///  ") == "https://shop.example.com/instant_record")
+          assert(checkHybrid("https://shop.example.com:8443/app/") == "https://shop.example.com:8443/app/instant_record")
 
-        for rejected in [
-            "file://host",
-            "ftp://example.com",
-            "javascript://alert(1)",
-            "http://:3000",
-            "http:///",
-            "   ",
-            "https://user:pass@app.test",
-            "https://user@app.test",
-            "https://@app.test",
-            "https://:pass@app.test",
-            "https://app.test?a=1",
-            "https://app.test?",
-            "https://app.test#top",
-            "https://app.test#",
-            "https://app.test/has space",
-            "https://app.test/a[1]",
-            "https://app.test\\\\evil.test",
-            "https://app.test%2F",
-            "https://app.test%3A8080",
-            "https://%61pp.test",
-            "https://xn--caf-dma.test%2F",
-            "https://caf%C3%A9.test",
-            "http://[bad]",
-            "http://[127.0.0.1]",
-            "https://app.test:0",
-            "https://app.test:",
-            "https://app.test:/sub",
-            "http://[::1]:",
-            "http://[::1]:0",
-            "https://app.test:65536",
-            "https://app.test:9223372036854775808",
-            "https://app.test:bad",
-        ] {
-            assert(checkHybrid(rejected) == nil, "expected rejection for \\(rejected)")
-        }
-        print("OK")
-      SWIFT
-      out, status = Open3.capture2e("swift", "-", stdin_data: probe)
-      assert status.success?, "Swift runtime probe failed:\n#{out}"
-      assert_equal "OK", out.strip
+          for rejected in [
+              #{rejected_swift}
+          ] {
+              assert(checkCompiled(rejected) == nil, "expected compiled rejection for \\(rejected)")
+              assert(checkHybrid(rejected) == nil, "expected hybrid rejection for \\(rejected)")
+          }
+          print("OK")
+        SWIFT
+
+        bin = dir.join("server_address_parity_probe")
+        out, status = Open3.capture2e(
+          "swiftc", "-strict-concurrency=complete",
+          "-I", native[:modules_dir].to_s,
+          "-I", native[:bin_path].to_s,
+          main_swift.to_s,
+          *native[:link_args],
+          "-o", bin.to_s
+        )
+        assert status.success?, "Swift runtime probe compile failed:\n#{out}"
+
+        out, status = Open3.capture2e(bin.to_s)
+        assert status.success?, "Swift runtime probe failed:\n#{out}"
+        assert_equal "OK", out.strip
+      end
     end
   end
 
   private
+
+  ROOT = Pathname(__dir__).join("..")
+
+  PARITY_REJECTED_SERVERS = [
+    "https://@app.test",
+    "https://:@app.test",
+    "https://user@app.test",
+    "https://:pass@app.test",
+    "https://app.test:",
+    "https://app.test:/path",
+    "https://app.test:0",
+    "https://app.test:00",
+    "https://app.test:65536",
+    "https://app.test:9223372036854775808",
+    "http://[::1]:",
+    "http://[::1]:/path",
+    "http://[::1]:0",
+    "http://[::1]:65536",
+    "http://[bad]",
+    "http://[127.0.0.1]",
+    "https://app.test%2F",
+    "https://app.test%3A8080",
+    "https://%61pp.test",
+    "https://xn--caf-dma.test%2F",
+    "https://caf%C3%A9.test",
+    "https://caf\u00e9.example.com",
+    "https://app.test\u00a0",
+    "https://app.test\u0080",
+    "https://shop.example.com/.",
+    "https://shop.example.com/./",
+    "https://shop.example.com/..",
+    "https://shop.example.com/../",
+    "https://shop.example.com/a/./b",
+    "https://shop.example.com/a/../b",
+    "https://shop.example.com/a/..///",
+    "https://shop.example.com//a",
+    "https://shop.example.com/a//b",
+    "https://shop.example.com/%2e",
+    "https://shop.example.com/%2E/",
+    "https://shop.example.com/%2e%2e",
+    "https://shop.example.com/a/.%2e/b",
+    "https://shop.example.com/a/%2e./b",
+    "https://shop.example.com/a%2Fb",
+    "https://shop.example.com/%2F",
+    "https://shop.example.com/a%5Cb",
+    "https://shop.example.com/a%3Fb",
+    "https://shop.example.com/a%23b",
+    "https://shop.example.com/a%",
+    "https://shop.example.com/a%2",
+    "https://shop.example.com/a%ZZ",
+    "https://shop.example.com/a%2G",
+    "https://shop.example.com/a%00b",
+    "https://shop.example.com/a%09b",
+    "https://shop.example.com/a%1Fb",
+    "https://shop.example.com/a%7Fb",
+    "https://shop.example.com/a%C2%80b",
+    "https://shop.example.com/a%C2%85b",
+    "https://shop.example.com/a%C2%9Fb",
+    "https://shop.example.com/a%FFb",
+    "https://shop.example.com/%80",
+    "https://shop.example.com/%C0%AF",
+    "https://shop.example.com/a\\b"
+  ].freeze
+
+  PARITY_ACCEPTED_SERVERS = [
+    ["Ipv4Shop", "http://127.0.0.1:3000", "http://127.0.0.1:3000"],
+    ["PortMinShop", "https://app.test:1", "https://app.test:1"],
+    ["PortMaxShop", "https://app.test:65535", "https://app.test:65535"],
+    ["PunycodeShop", "https://xn--caf-dma.test", "https://xn--caf-dma.test"],
+    ["Ipv6PortShop", "http://[::1]:3000", "http://[::1]:3000"],
+    ["Ipv6BareShop", "https://[2001:db8::1]", "https://[2001:db8::1]"],
+    ["SubpathShop", "https://shop.example.com/app", "https://shop.example.com/app"],
+    ["SubpathTrailingShop", "https://shop.example.com/app///", "https://shop.example.com/app"],
+    ["EncodedPathShop", "https://shop.example.com/a%20b/caf%C3%A9", "https://shop.example.com/a%20b/caf%C3%A9"],
+    ["AtPathShop", "https://shop.example.com/@team/inbox", "https://shop.example.com/@team/inbox"],
+    ["CaseCanonicalShop", "HTTPS://Shop.Example.COM:8443/App/", "https://shop.example.com:8443/App"],
+    ["Ipv6CaseShop", "HTTPS://[2001:DB8::1]:8443/App/", "https://[2001:db8::1]:8443/App"]
+  ].freeze
+
+  def swift_string_literal(value)
+    escaped = value.each_codepoint.map do |cp|
+      case cp
+      when 0x5C then "\\\\"
+      when 0x22 then '\\"'
+      when 0x0A then "\\n"
+      when 0x0D then "\\r"
+      when 0x09 then "\\t"
+      when 0x20..0x7E then cp.chr(Encoding::UTF_8)
+      else format("\\u{%04X}", cp)
+      end
+    end.join
+    %("#{escaped}")
+  end
+
+  def built_instant_record_native
+    package_dir = ROOT.join("native/ios/InstantRecordNative")
+    build_log, status = Open3.capture2e("swift", "build", "--package-path", package_dir.to_s)
+    assert status.success?, "swift build InstantRecordNative failed:\n#{build_log}"
+
+    bin_path_out, err, status = Open3.capture3("swift", "build", "--package-path", package_dir.to_s, "--show-bin-path")
+    assert status.success?, "swift build --show-bin-path failed: #{err}"
+
+    bin_path = Pathname(bin_path_out.strip)
+    modules_dir = bin_path.join("Modules")
+    modules_dir = bin_path unless modules_dir.directory?
+
+    link_args =
+      if bin_path.join("libInstantRecordNative.a").file?
+        [bin_path.join("libInstantRecordNative.a").to_s]
+      elsif bin_path.join("InstantRecordNative.o").file?
+        [bin_path.join("InstantRecordNative.o").to_s]
+      else
+        objects = Dir[bin_path.join("InstantRecordNative.build/*.o").to_s].sort
+        refute_empty objects, "No compiled InstantRecordNative library or object files found in #{bin_path}"
+        objects
+      end
+
+    { bin_path: bin_path, modules_dir: modules_dir, link_args: link_args }
+  end
 
   def run_generator(args = default_arguments, config = {})
     super(args, config.reverse_merge(debug: true))
