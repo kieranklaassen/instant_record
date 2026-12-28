@@ -382,6 +382,499 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
     end
   end
 
+  test "InboxLaunchConfiguration validates server arguments, heals bad stored servers, and guards token switching" do
+    skip "requires macOS with swiftc and cc" unless darwin_toolchain?
+
+    config_src = ROOT.join("native/ios/Inbox/Inbox/InboxLaunchConfiguration.swift")
+
+    Dir.mktmpdir do |dir|
+      dir = Pathname(dir)
+      main_swift = dir.join("main.swift")
+      main_swift.write(<<~SWIFT)
+        import Foundation
+
+        var failures: [String] = []
+        @MainActor func check(_ cond: Bool, _ msg: String) {
+            if !cond { failures.append(msg) }
+        }
+
+        func testNormalize(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            let scalars = raw.unicodeScalars
+            var start = scalars.startIndex
+            var end = scalars.endIndex
+            func isASCIIWS(_ s: Unicode.Scalar) -> Bool {
+                s == " " || s == "\\t" || s == "\\n" || s == "\\r"
+            }
+            while start < end, isASCIIWS(scalars[start]) { start = scalars.index(after: start) }
+            while end > start {
+                let prev = scalars.index(before: end)
+                guard isASCIIWS(scalars[prev]) || scalars[prev] == "/" else { break }
+                end = prev
+            }
+            let trimmed = String(scalars[start..<end])
+            guard !trimmed.isEmpty,
+                  let comps = URLComponents(string: trimmed),
+                  let scheme = comps.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = comps.host, !host.isEmpty,
+                  comps.user == nil, comps.password == nil,
+                  comps.query == nil, comps.fragment == nil,
+                  !trimmed.hasSuffix(":")
+            else { return nil }
+            return trimmed
+        }
+
+        func withSuite(_ body: (UserDefaults, String) -> Void) {
+            let suite = "InboxLaunchConfigurationTests.\\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            body(defaults, suite)
+        }
+
+        func withArgumentDomain(_ args: [String: Any], on defaults: UserDefaults, body: () -> Void) {
+            let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+            defaults.setVolatileDomain(args, forName: UserDefaults.argumentDomain)
+            defer {
+                defaults.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+                defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain)
+            }
+            body()
+        }
+
+        // 1. Valid -server normalizes and persists server and credentials.
+        withSuite { defaults, suite in
+            withArgumentDomain(
+                [
+                    "server": "  https://example.com/app///  ",
+                    "member": "alice",
+                    "inbox": "billing",
+                    "token": "tok-123",
+                ],
+                on: defaults
+            ) {
+                let config = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(
+                    config == InboxLaunchConfiguration(
+                        server: "https://example.com/app",
+                        member: "alice",
+                        inbox: "billing",
+                        token: "tok-123"
+                    ),
+                    "valid -server normalizes and returns all credentials"
+                )
+            }
+            let persisted = defaults.persistentDomain(forName: suite)
+            check(persisted?["server"] as? String == "https://example.com/app", "valid -server persisted normalized")
+            check(persisted?["member"] as? String == "alice", "member persisted")
+            check(persisted?["inbox"] as? String == "billing", "inbox persisted")
+            check(persisted?["token"] as? String == "tok-123", "token persisted")
+        }
+
+        // 2. Invalid or non-String -server does not mutate stored defaults and returns fallback + empty token.
+        let invalidServers: [Any] = ["javascript:alert(1)", "", "http://localhost:", 123, true, ["http://localhost:3000"]]
+        for badServer in invalidServers {
+            withSuite { defaults, suite in
+                defaults.set("https://saved.example.com", forKey: "server")
+                defaults.set("alice", forKey: "member")
+                defaults.set("billing", forKey: "inbox")
+                defaults.set("saved-token", forKey: "token")
+
+                withArgumentDomain(
+                    [
+                        "server": badServer,
+                        "member": "mallory",
+                        "inbox": "ops",
+                        "token": "leaked-token",
+                    ],
+                    on: defaults
+                ) {
+                    let config = InboxLaunchConfiguration.resolve(
+                        defaults: defaults,
+                        persistentDomainName: suite,
+                        normalize: testNormalize
+                    )
+                    check(
+                        config == InboxLaunchConfiguration(
+                            server: "http://localhost:3000",
+                            member: "alice",
+                            inbox: "billing",
+                            token: ""
+                        ),
+                        "invalid -server \\(badServer) falls back with empty token and preserves stored member/inbox"
+                    )
+                }
+                let persisted = defaults.persistentDomain(forName: suite)
+                check(persisted?["server"] as? String == "https://saved.example.com", "invalid -server leaves stored server untouched")
+                check(persisted?["member"] as? String == "alice", "invalid -server leaves stored member untouched")
+                check(persisted?["inbox"] as? String == "billing", "invalid -server leaves stored inbox untouched")
+                check(persisted?["token"] as? String == "saved-token", "invalid -server leaves stored token untouched")
+            }
+        }
+
+        // Fresh defaults with invalid -server use default member/inbox and remain empty.
+        withSuite { defaults, suite in
+            withArgumentDomain(
+                ["server": "ftp://example.com", "member": "mallory", "inbox": "ops", "token": "secret"],
+                on: defaults
+            ) {
+                let config = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(
+                    config == InboxLaunchConfiguration(
+                        server: "http://localhost:3000",
+                        member: "maya",
+                        inbox: "support",
+                        token: ""
+                    ),
+                    "fresh invalid -server returns defaults and empty token"
+                )
+            }
+            let persisted = defaults.persistentDomain(forName: suite) ?? [:]
+            check(persisted["server"] == nil && persisted["member"] == nil && persisted["inbox"] == nil && persisted["token"] == nil, "fresh invalid -server writes nothing")
+        }
+
+        // 3. Invalid or non-String stored server heals to fallback, clears orphaned token, and skips credential persistence.
+        let invalidStoredServers: [Any] = ["ftp://bad.example.com", "", 42, ["https://example.com"]]
+        for badStored in invalidStoredServers {
+            withSuite { defaults, suite in
+                defaults.set(badStored, forKey: "server")
+                defaults.set("alice", forKey: "member")
+                defaults.set("billing", forKey: "inbox")
+                defaults.set("orphan-token", forKey: "token")
+
+                withArgumentDomain(
+                    ["member": "mallory", "inbox": "ops", "token": "new-token"],
+                    on: defaults
+                ) {
+                    let config = InboxLaunchConfiguration.resolve(
+                        defaults: defaults,
+                        persistentDomainName: suite,
+                        normalize: testNormalize
+                    )
+                    check(
+                        config == InboxLaunchConfiguration(
+                            server: "http://localhost:3000",
+                            member: "alice",
+                            inbox: "billing",
+                            token: ""
+                        ),
+                        "corrupt stored server \\(badStored) heals to fallback with empty token"
+                    )
+                }
+                let persisted = defaults.persistentDomain(forName: suite)
+                check(persisted?["server"] as? String == "http://localhost:3000", "corrupt stored server healed to fallback")
+                check(persisted?["member"] as? String == "alice", "healing skips persisting member launch arg")
+                check(persisted?["inbox"] as? String == "billing", "healing skips persisting inbox launch arg")
+                check(persisted?["token"] == nil, "healing removes orphaned stored token")
+            }
+        }
+
+        // Valid unnormalized stored server is normalized in place while keeping stored token; already-canonical stays intact.
+        withSuite { defaults, suite in
+            defaults.set("  https://saved.example.com///  ", forKey: "server")
+            defaults.set("saved-token", forKey: "token")
+
+            withArgumentDomain([:], on: defaults) {
+                let first = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(first.server == "https://saved.example.com" && first.token == "saved-token", "unnormalized stored server normalized and token preserved")
+                let second = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(second == first, "already-canonical stored server relaunch keeps server and token")
+            }
+            check(defaults.persistentDomain(forName: suite)?["server"] as? String == "https://saved.example.com", "normalized server rewritten in defaults")
+        }
+
+        // Fresh launch without -server returns defaults without writing server, and persists supplied member/inbox/token.
+        withSuite { defaults, suite in
+            withArgumentDomain([:], on: defaults) {
+                let emptyConfig = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(
+                    emptyConfig == InboxLaunchConfiguration(
+                        server: "http://localhost:3000",
+                        member: "maya",
+                        inbox: "support",
+                        token: ""
+                    ),
+                    "fresh empty launch returns defaults and empty token"
+                )
+            }
+            check((defaults.persistentDomain(forName: suite) ?? [:]).isEmpty, "fresh empty launch writes no defaults")
+
+            withArgumentDomain(["member": "alice", "inbox": "billing", "token": "local-token"], on: defaults) {
+                let seeded = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(
+                    seeded == InboxLaunchConfiguration(
+                        server: "http://localhost:3000",
+                        member: "alice",
+                        inbox: "billing",
+                        token: "local-token"
+                    ),
+                    "fresh launch with credentials persists them against defaultServer"
+                )
+            }
+            check(defaults.persistentDomain(forName: suite)?["server"] == nil, "fresh launch without -server does not write server")
+
+            // Passing -server matching the implicit fallback preserves the stored token.
+            withArgumentDomain(["server": "http://localhost:3000/"], on: defaults) {
+                let sameAsFallback = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(sameAsFallback.server == "http://localhost:3000" && sameAsFallback.token == "local-token", "explicit fallback -server over implicit default preserves token")
+            }
+        }
+
+        // Switching away from implicit default server (no stored server, stored token) clears stored token.
+        withSuite { defaults, suite in
+            defaults.set("local-token", forKey: "token")
+
+            withArgumentDomain(["server": "https://other.example.com/"], on: defaults) {
+                let config = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(config.server == "https://other.example.com" && config.token == "", "switching away from implicit default clears stored token")
+            }
+            check(defaults.persistentDomain(forName: suite)?["token"] == nil, "implicit default token removed after switch")
+        }
+
+        // Replacing a corrupt stored server with a valid -server (including http://localhost:3000) clears orphaned token.
+        for (badStored, newServer, expectedServer): (Any, String, String) in [
+            ("ftp://bad.example.com", "https://good.example.com/", "https://good.example.com"),
+            (42, "http://localhost:3000/", "http://localhost:3000"),
+        ] {
+            withSuite { defaults, suite in
+                defaults.set(badStored, forKey: "server")
+                defaults.set("orphan-token", forKey: "token")
+
+                withArgumentDomain(["server": newServer], on: defaults) {
+                    let config = InboxLaunchConfiguration.resolve(
+                        defaults: defaults,
+                        persistentDomainName: suite,
+                        normalize: testNormalize
+                    )
+                    check(config.server == expectedServer && config.token == "", "valid -server \\(newServer) over corrupt stored server \\(badStored) clears orphaned token")
+                }
+                let persisted = defaults.persistentDomain(forName: suite)
+                check(persisted?["server"] as? String == expectedServer, "valid -server replaces corrupt stored server")
+                check(persisted?["token"] == nil, "orphaned token removed when replacing corrupt stored server")
+            }
+        }
+
+        // 4. Same-server -server relaunch preserves saved token when persistentDomainName is known (even with argumentDomain shadowing),
+        // including when either the stored server or -server argument is unnormalized.
+        for (storedServer, launchServer) in [
+            ("https://same.example.com", "  https://same.example.com///  "),
+            ("  https://same.example.com///  ", "https://same.example.com"),
+        ] {
+            withSuite { defaults, suite in
+                defaults.set(storedServer, forKey: "server")
+                defaults.set("alice", forKey: "member")
+                defaults.set("billing", forKey: "inbox")
+                defaults.set("same-token", forKey: "token")
+
+                withArgumentDomain(["server": launchServer], on: defaults) {
+                    let config = InboxLaunchConfiguration.resolve(
+                        defaults: defaults,
+                        persistentDomainName: suite,
+                        normalize: testNormalize
+                    )
+                    check(
+                        config == InboxLaunchConfiguration(
+                            server: "https://same.example.com",
+                            member: "alice",
+                            inbox: "billing",
+                            token: "same-token"
+                        ),
+                        "same-server -server relaunch (stored: \\(storedServer), arg: \\(launchServer)) via argumentDomain preserves token when persistent domain is known"
+                    )
+                }
+                let persisted = defaults.persistentDomain(forName: suite)
+                check(persisted?["server"] as? String == "https://same.example.com", "same-server persists normalized server for stored \\(storedServer) and arg \\(launchServer)")
+                check(persisted?["token"] as? String == "same-token", "same-server keeps stored token for stored \\(storedServer) and arg \\(launchServer)")
+            }
+        }
+
+        // 5. Switching to a different -server clears old token (including via argumentDomain).
+        withSuite { defaults, suite in
+            defaults.set("https://old.example.com", forKey: "server")
+            defaults.set("alice", forKey: "member")
+            defaults.set("billing", forKey: "inbox")
+            defaults.set("old-token", forKey: "token")
+
+            withArgumentDomain(["server": "https://new.example.com/"], on: defaults) {
+                let config = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(
+                    config == InboxLaunchConfiguration(
+                        server: "https://new.example.com",
+                        member: "alice",
+                        inbox: "billing",
+                        token: ""
+                    ),
+                    "switching to different -server clears old token"
+                )
+            }
+            let persisted = defaults.persistentDomain(forName: suite)
+            check(persisted?["server"] as? String == "https://new.example.com", "new server stored")
+            check(persisted?["token"] == nil, "old token removed on server switch")
+        }
+
+        // 6. Switching to a different -server with a new -token stores and returns the new token.
+        withSuite { defaults, suite in
+            defaults.set("https://old.example.com", forKey: "server")
+            defaults.set("old-token", forKey: "token")
+
+            withArgumentDomain(["server": "https://new.example.com/", "token": "new-token"], on: defaults) {
+                let config = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(config.server == "https://new.example.com" && config.token == "new-token", "server switch with new -token stores new token")
+            }
+            let persisted = defaults.persistentDomain(forName: suite)
+            check(persisted?["server"] as? String == "https://new.example.com", "switched server stored")
+            check(persisted?["token"] as? String == "new-token", "new token stored")
+        }
+
+        // 7. Shadowed argumentDomain without a persistent domain fails closed and clears stored token,
+        // including when -server matches the fallback URL (isolating the serverShadowed guard).
+        for (domainArg, givenServer, expectedServer): (String?, String, String) in [
+            (nil, "http://localhost:3000/", "http://localhost:3000"),
+            ("", "http://localhost:3000/", "http://localhost:3000"),
+            (nil, "https://same.example.com/", "https://same.example.com"),
+        ] {
+            withSuite { defaults, suite in
+                defaults.set("https://saved.example.com", forKey: "server")
+                defaults.set("alice", forKey: "member")
+                defaults.set("billing", forKey: "inbox")
+                defaults.set("saved-token", forKey: "token")
+
+                withArgumentDomain(["server": givenServer], on: defaults) {
+                    let config = InboxLaunchConfiguration.resolve(
+                        defaults: defaults,
+                        persistentDomainName: domainArg,
+                        normalize: testNormalize
+                    )
+                    check(
+                        config == InboxLaunchConfiguration(
+                            server: expectedServer,
+                            member: "alice",
+                            inbox: "billing",
+                            token: ""
+                        ),
+                        "shadowed argumentDomain with domain \\(String(describing: domainArg)) and -server \\(givenServer) fails closed and clears token"
+                    )
+                }
+                let persisted = defaults.persistentDomain(forName: suite)
+                check(persisted?["server"] as? String == expectedServer, "shadowed switch stores normalized server \\(expectedServer)")
+                check(persisted?["token"] == nil, "shadowed switch without persistent domain removes stored token")
+            }
+        }
+
+        // Shadowed argumentDomain with invalid -server and no persistent domain ignores shadowed member/inbox args.
+        withSuite { defaults, suite in
+            defaults.set("https://saved.example.com", forKey: "server")
+            defaults.set("alice", forKey: "member")
+            defaults.set("billing", forKey: "inbox")
+            defaults.set("saved-token", forKey: "token")
+
+            withArgumentDomain(["server": "javascript:alert(1)", "member": "mallory", "inbox": "ops", "token": "bad"], on: defaults) {
+                let config = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: nil,
+                    normalize: testNormalize
+                )
+                check(
+                    config == InboxLaunchConfiguration(
+                        server: "http://localhost:3000",
+                        member: "maya",
+                        inbox: "support",
+                        token: ""
+                    ),
+                    "shadowed invalid -server without persistentDomainName does not leak volatile member/inbox/token"
+                )
+            }
+            let persisted = defaults.persistentDomain(forName: suite)
+            check(persisted?["server"] as? String == "https://saved.example.com", "stored server preserved")
+            check(persisted?["member"] as? String == "alice", "stored member preserved")
+            check(persisted?["inbox"] as? String == "billing", "stored inbox preserved")
+            check(persisted?["token"] as? String == "saved-token", "stored token preserved")
+        }
+
+        // Non-String member/inbox/token launch arguments are ignored while stored strings remain intact.
+        withSuite { defaults, suite in
+            defaults.set("https://saved.example.com", forKey: "server")
+            defaults.set("alice", forKey: "member")
+            defaults.set("billing", forKey: "inbox")
+            defaults.set("saved-token", forKey: "token")
+
+            withArgumentDomain(["member": 1, "inbox": true, "token": ["x"]], on: defaults) {
+                let config = InboxLaunchConfiguration.resolve(
+                    defaults: defaults,
+                    persistentDomainName: suite,
+                    normalize: testNormalize
+                )
+                check(
+                    config == InboxLaunchConfiguration(
+                        server: "https://saved.example.com",
+                        member: "alice",
+                        inbox: "billing",
+                        token: "saved-token"
+                    ),
+                    "non-String credential launch arguments are ignored"
+                )
+            }
+        }
+
+        if !failures.isEmpty {
+            fputs("FAIL:\\n" + failures.joined(separator: "\\n") + "\\n", stderr)
+            exit(1)
+        }
+      SWIFT
+
+      bin = dir.join("inbox_launch_configuration_test")
+      _, err, status = Open3.capture3(
+        "swiftc", "-strict-concurrency=complete",
+        config_src.to_s, main_swift.to_s,
+        "-o", bin.to_s
+      )
+      assert status.success?, "InboxLaunchConfiguration compile failed: #{err}"
+
+      out, err, status = Open3.capture3(bin.to_s)
+      assert status.success?, "InboxLaunchConfiguration runtime checks failed: #{out}#{err}"
+    end
+  end
+
   private
 
   def darwin_toolchain?

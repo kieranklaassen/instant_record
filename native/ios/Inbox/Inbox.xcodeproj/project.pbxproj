@@ -10,10 +10,11 @@
 		1D1C00000000000000000000 /* ConversationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000000 /* ConversationView.swift */; };
 		1D1C00000000000000000001 /* DemoSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000001 /* DemoSession.swift */; };
 		1D1C00000000000000000002 /* InboxApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000002 /* InboxApp.swift */; };
-		1D1C00000000000000000003 /* InboxStoreFilename.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000003 /* InboxStoreFilename.swift */; };
-		1D1C00000000000000000004 /* InboxSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000004 /* InboxSummary.swift */; };
-		1D1C00000000000000000005 /* InstantRecordContracts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000005 /* InstantRecordContracts.swift */; };
-		1D1C00000000000000000006 /* LibraryEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000006 /* LibraryEngine.swift */; };
+		1D1C00000000000000000003 /* InboxLaunchConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000003 /* InboxLaunchConfiguration.swift */; };
+		1D1C00000000000000000004 /* InboxStoreFilename.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000004 /* InboxStoreFilename.swift */; };
+		1D1C00000000000000000005 /* InboxSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000005 /* InboxSummary.swift */; };
+		1D1C00000000000000000006 /* InstantRecordContracts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000006 /* InstantRecordContracts.swift */; };
+		1D1C00000000000000000007 /* LibraryEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1A00000000000000000007 /* LibraryEngine.swift */; };
 		1D1E00000000000000000000 /* DemosUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1D00000000000000000000 /* DemosUITests.swift */; };
 		1D1E00000000000000000001 /* InboxUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1D00000000000000000001 /* InboxUITests.swift */; };
 		1D1E00000000000000000002 /* SimulatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D1D00000000000000000002 /* SimulatorTests.swift */; };
@@ -34,10 +35,11 @@
 		1D1A00000000000000000000 /* ConversationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationView.swift; sourceTree = "<group>"; };
 		1D1A00000000000000000001 /* DemoSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemoSession.swift; sourceTree = "<group>"; };
 		1D1A00000000000000000002 /* InboxApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxApp.swift; sourceTree = "<group>"; };
-		1D1A00000000000000000003 /* InboxStoreFilename.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxStoreFilename.swift; sourceTree = "<group>"; };
-		1D1A00000000000000000004 /* InboxSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxSummary.swift; sourceTree = "<group>"; };
-		1D1A00000000000000000005 /* InstantRecordContracts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstantRecordContracts.swift; sourceTree = "<group>"; };
-		1D1A00000000000000000006 /* LibraryEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryEngine.swift; sourceTree = "<group>"; };
+		1D1A00000000000000000003 /* InboxLaunchConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxLaunchConfiguration.swift; sourceTree = "<group>"; };
+		1D1A00000000000000000004 /* InboxStoreFilename.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxStoreFilename.swift; sourceTree = "<group>"; };
+		1D1A00000000000000000005 /* InboxSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxSummary.swift; sourceTree = "<group>"; };
+		1D1A00000000000000000006 /* InstantRecordContracts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstantRecordContracts.swift; sourceTree = "<group>"; };
+		1D1A00000000000000000007 /* LibraryEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryEngine.swift; sourceTree = "<group>"; };
 		1D1B00000000000000000000 /* Inbox-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Inbox-Bridging-Header.h"; sourceTree = "<group>"; };
 		1D1B00000000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		1D1D00000000000000000000 /* DemosUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DemosUITests.swift; sourceTree = "<group>"; };
@@ -74,10 +76,11 @@
 				1D1A00000000000000000000 /* ConversationView.swift */,
 				1D1A00000000000000000001 /* DemoSession.swift */,
 				1D1A00000000000000000002 /* InboxApp.swift */,
-				1D1A00000000000000000003 /* InboxStoreFilename.swift */,
-				1D1A00000000000000000004 /* InboxSummary.swift */,
-				1D1A00000000000000000005 /* InstantRecordContracts.swift */,
-				1D1A00000000000000000006 /* LibraryEngine.swift */,
+				1D1A00000000000000000003 /* InboxLaunchConfiguration.swift */,
+				1D1A00000000000000000004 /* InboxStoreFilename.swift */,
+				1D1A00000000000000000005 /* InboxSummary.swift */,
+				1D1A00000000000000000006 /* InstantRecordContracts.swift */,
+				1D1A00000000000000000007 /* LibraryEngine.swift */,
 				1D1B00000000000000000000 /* Inbox-Bridging-Header.h */,
 				1D1B00000000000000000001 /* Info.plist */,
 			);
@@ -180,10 +183,11 @@
 				1D1C00000000000000000000 /* ConversationView.swift in Sources */,
 				1D1C00000000000000000001 /* DemoSession.swift in Sources */,
 				1D1C00000000000000000002 /* InboxApp.swift in Sources */,
-				1D1C00000000000000000003 /* InboxStoreFilename.swift in Sources */,
-				1D1C00000000000000000004 /* InboxSummary.swift in Sources */,
-				1D1C00000000000000000005 /* InstantRecordContracts.swift in Sources */,
-				1D1C00000000000000000006 /* LibraryEngine.swift in Sources */,
+				1D1C00000000000000000003 /* InboxLaunchConfiguration.swift in Sources */,
+				1D1C00000000000000000004 /* InboxStoreFilename.swift in Sources */,
+				1D1C00000000000000000005 /* InboxSummary.swift in Sources */,
+				1D1C00000000000000000006 /* InstantRecordContracts.swift in Sources */,
+				1D1C00000000000000000007 /* LibraryEngine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
