@@ -27,6 +27,10 @@ public final class HybridTab: NSObject, ObservableObject {
     let site: HybridSite
     let start: String
     private var server: URL { site.server }
+    private let serverOrigin: Origin?
+    private var urlValidator: HybridTabURLValidator {
+        HybridTabURLValidator(server: server, serverOrigin: serverOrigin, allowsLocal: site.local != nil)
+    }
     private(set) var started = false
     var asked: URL?
     var committedURL: URL?
@@ -50,6 +54,7 @@ public final class HybridTab: NSObject, ObservableObject {
 
     init(site: HybridSite, path: String) {
         self.site = site
+        serverOrigin = Origin(site.server)
         start = path
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = site.data
@@ -131,17 +136,7 @@ public final class HybridTab: NSObject, ObservableObject {
     }
 
     private func resolve(_ href: String) -> URL? {
-        let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let base = web.url ?? server
-        if let encoded = HybridConfig.encodeNonASCIIForURI(trimmed),
-           URL(string: encoded, encodingInvalidCharacters: false) != nil,
-           let components = URLComponents(string: encoded, encodingInvalidCharacters: false),
-           !(components.encodedHost?.contains("%") ?? false),
-           let resolved = components.url(relativeTo: base)?.absoluteURL {
-            return resolved
-        }
-        return URL(string: trimmed, relativeTo: base)?.absoluteURL
+        urlValidator.resolve(href, webURL: web.url)
     }
 
     /// Go to an address, written as a page would write it: a native place
@@ -167,11 +162,15 @@ public final class HybridTab: NSObject, ObservableObject {
             }
             return
         }
-        go(href, replace: replace)
+        go(to: url, replace: replace)
     }
 
     func go(_ href: String, replace: Bool = false) {
         guard let url = resolve(href) else { return }
+        go(to: url, replace: replace)
+    }
+
+    private func go(to url: URL, replace: Bool) {
         switch decide(url) {
         case .outside: site.outside(url)
         case .refuse: break
@@ -232,7 +231,7 @@ public final class HybridTab: NSObject, ObservableObject {
 
     /// The address a share element shares: its own, or the page's.
     public func shared(_ item: PageSignals.Item) -> URL {
-        (item.shareURL.flatMap { URL(string: $0, relativeTo: web.url ?? server)?.absoluteURL } ?? web.url ?? server).atServer(server)
+        urlValidator.sharedURL(item.shareURL, webURL: web.url)
     }
 
     func dismissToast() { toast = nil }
@@ -263,7 +262,7 @@ public final class HybridTab: NSObject, ObservableObject {
     private func trusts(_ message: WKScriptMessage) -> Bool {
         let from = message.frameInfo.securityOrigin
         if from.protocol == LocalPages.scheme { return message.frameInfo.isMainFrame && site.local != nil && from.host == "app" }
-        return message.frameInfo.isMainFrame && Origin.matches(Origin(scheme: from.protocol, host: from.host, port: from.port), Origin(server))
+        return message.frameInfo.isMainFrame && Origin.matches(Origin(scheme: from.protocol, host: from.host, port: from.port), serverOrigin)
     }
 
     fileprivate func answer(_ message: WKScriptMessage) async -> (Any?, String?) {
@@ -301,9 +300,8 @@ public final class HybridTab: NSObject, ObservableObject {
     }
 
     private func share(_ address: String) {
-        guard let url = URL(string: address, relativeTo: web.url ?? server)?.absoluteURL, site.owns(url) || Origin(url) != nil else { return }
-        // What is shared is the server's address: the device's opens nowhere else.
-        sharing = url.scheme == LocalPages.scheme ? LocalPages.remote(url, server: server) : url
+        guard let url = urlValidator.shareableURL(address, webURL: web.url) else { return }
+        sharing = url
     }
 
     private func feel(_ feedback: String) {
@@ -328,10 +326,6 @@ private final class Answers: NSObject, WKScriptMessageHandlerWithReply {
         guard let tab else { return (nil, "Closed") }
         return await tab.answer(message)
     }
-}
-
-private extension URL {
-    func atServer(_ server: URL) -> URL { scheme == LocalPages.scheme ? LocalPages.remote(self, server: server) : self }
 }
 
 final class HybridTabTaskSlot: @unchecked Sendable {

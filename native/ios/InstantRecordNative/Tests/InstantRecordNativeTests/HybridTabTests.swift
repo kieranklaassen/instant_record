@@ -1,4 +1,5 @@
 @testable import InstantRecordNative
+import Combine
 import SwiftUI
 import WebKit
 import XCTest
@@ -2072,7 +2073,7 @@ final class HybridTabTests: XCTestCase {
             }
         }
 
-        // Invalid ASCII characters still fall back to Foundation auto-encoding, and IDN hosts still punycode-encode.
+        // Spaces and square brackets in non-authority components are pre-encoded before strict parsing, and IDN hosts still punycode-encode.
         let fallbackTab = HybridTab(site: site, path: "/orders/1?q=café 2")
         let fallbackSpy = CancellingNavigationSpy(forwardingTo: fallbackTab)
         fallbackTab.web.navigationDelegate = fallbackSpy
@@ -2090,6 +2091,419 @@ final class HybridTabTests: XCTestCase {
         site.use([HybridConfig.Place(path: "/orders/:id", screen: "order", view: nil, sheet: false)])
         committedTab.visit("/orders/1?q=café%26tea")
         XCTAssertEqual(committedTab.path, [Route("order", ["id": "1", "q": "café&tea"])])
+    }
+
+    private func makeShareItem(_ shareURL: String?) throws -> PageSignals.Item {
+        let payload: [String: Any] = shareURL.map { ["title": "Share", "share": true, "shareURL": $0] }
+            ?? ["title": "Share", "share": true]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return try JSONDecoder().decode(PageSignals.Item.self, from: data)
+    }
+
+    func testResolveRejectsUnsafeSchemesMalformedAddressesControlsAndNonASCIIWhitespace() async throws {
+        let tab = HybridTab(site: site, path: "/")
+        let spy = CancellingNavigationSpy(forwardingTo: tab)
+        tab.web.navigationDelegate = spy
+        opened = []
+
+        // Representative integration set verifying HybridTab.visit/go wiring; full parser matrix lives in HybridTabURLValidationTests.
+        let rejected = [
+            "javascript:alert(1)",
+            "file:///etc/hosts",
+            "instant-record://app/orders",
+            "http://user:pass@localhost:3999/orders",
+            "http://%6cocalhost:3999/orders",
+            "/orders/1\n2",
+            "/orders\u{00A0}",
+            "/orders/%ZZ",
+            "//\u{0301}evil.test",
+            "mailto:?",
+            "facetime://user:pass@example.test",
+        ]
+
+        for candidate in rejected {
+            tab.visit(candidate)
+            tab.go(candidate)
+            XCTAssertNil(tab.asked, "visit/go must reject \(candidate.debugDescription)")
+            XCTAssertEqual(tab.navigationGeneration, 0, "visit/go must not start navigation for \(candidate.debugDescription)")
+            XCTAssertEqual(opened, [], "visit/go must not open outside for \(candidate.debugDescription)")
+        }
+
+        // Valid same-origin, foreign-origin, scheme-relative IDN, and external navigation URLs wire to ask/outside cleanly.
+        tab.visit(" \t\n\r/orders/2?tab=open#top\r\n ")
+        XCTAssertEqual(tab.asked?.absoluteString, "http://localhost:3999/orders/2?tab=open#top")
+
+        tab.visit("/orders?filter[status]=open&q=café 2%26tea")
+        XCTAssertEqual(tab.asked?.absoluteString, "http://localhost:3999/orders?filter%5Bstatus%5D=open&q=caf%C3%A9%202%26tea")
+
+        tab.visit("https://elsewhere.test/docs")
+        tab.visit("//café.test/orders/1?q=café%26tea")
+        tab.visit("mailto:a@b.c?subject=hello world&body=a%26b")
+        tab.visit("tel:+1 555 123 4567")
+        tab.visit("facetime://test@example.test")
+        XCTAssertEqual(opened.map(\.absoluteString), [
+            "https://elsewhere.test/docs",
+            "http://xn--caf-dma.test/orders/1?q=caf%C3%A9%26tea",
+            "mailto:a@b.c?subject=hello%20world&body=a%26b",
+            "tel:+1%20555%20123%204567",
+            "facetime://test@example.test",
+        ])
+
+        // Relative query strings and fragments resolve cleanly against the committed page URL.
+        let committedTab = page("<body><p>ready</p></body>")
+        try await wait("committed tab signals") { committedTab.signals != nil }
+        _ = try await js(committedTab, "window.recordedVisit = null; window.instantRecordHybrid.visit = (u, r) => { window.recordedVisit = u }")
+
+        committedTab.visit("?page=4")
+        try await wait("relative query visit") {
+            try await self.js(committedTab, "return window.recordedVisit") as? String == "http://localhost:3999/orders/1?page=4"
+        }
+
+        _ = try await js(committedTab, "window.recordedVisit = null")
+        committedTab.visit("#details")
+        try await wait("relative fragment visit") {
+            try await self.js(committedTab, "return window.recordedVisit") as? String == "http://localhost:3999/orders/1#details"
+        }
+    }
+
+    func testSharedGuardsAgainstUnsafeSchemesForeignOriginsMalformedURLsAndLocalSchemeRelative() async throws {
+        // 1. Committed remote page at http://localhost:3999/orders/1
+        let remoteTab = page("<body><p>orders</p></body>")
+        try await wait("remote page signals") { remoteTab.signals != nil }
+
+        XCTAssertEqual(remoteTab.shared(try makeShareItem("/orders/2")).absoluteString, "http://localhost:3999/orders/2")
+        XCTAssertEqual(
+            remoteTab.shared(try makeShareItem("  /orders/2?q=café%26tea#top  ")).absoluteString,
+            "http://localhost:3999/orders/2?q=caf%C3%A9%26tea#top"
+        )
+        XCTAssertEqual(remoteTab.shared(try makeShareItem("http://localhost:3999/orders/3")).absoluteString, "http://localhost:3999/orders/3")
+        let uppercaseHostShared = remoteTab.shared(try makeShareItem("http://LOCALHOST:3999/orders/4"))
+        XCTAssertEqual(uppercaseHostShared.scheme?.lowercased(), "http")
+        XCTAssertEqual(uppercaseHostShared.host?.lowercased(), "localhost")
+        XCTAssertEqual(uppercaseHostShared.port, 3999)
+        XCTAssertEqual(uppercaseHostShared.path, "/orders/4")
+        XCTAssertEqual(remoteTab.shared(try makeShareItem("//localhost:3999/orders/5")).absoluteString, "http://localhost:3999/orders/5")
+        XCTAssertEqual(remoteTab.shared(try makeShareItem(nil)).absoluteString, "http://localhost:3999/orders/1")
+        XCTAssertEqual(remoteTab.shared(try makeShareItem("")).absoluteString, "http://localhost:3999/orders/1")
+        XCTAssertEqual(remoteTab.shared(try makeShareItem("   \t\n ")).absoluteString, "http://localhost:3999/orders/1")
+
+        let rejectedRemoteShareURLs = [
+            "file:///etc/hosts",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "mailto:a@b.c",
+            "tel:123",
+            "facetime://test@example.test",
+            "https://evil.test/phish",
+            "http://evil.test/phish",
+            "http://localhost:4000/orders",
+            "https://localhost:3999/orders",
+            "//evil.test/phish",
+            "instant-record://app/orders",
+            "instant-record://evil.test/orders",
+            "http://user:pass@localhost:3999/orders",
+            "http://%6cocalhost:3999/orders",
+            "http://localhost:0/orders",
+            "/orders\u{0085}",
+            "/orders\u{00A0}",
+            "/orders\u{2028}",
+            "/orders/a%C2%A0b",
+            "/orders/%ZZ",
+            "/orders/%FF",
+            "/\\evil.test",
+            "/orders/1\n2",
+            "/orders#a#b",
+        ]
+        for candidate in rejectedRemoteShareURLs {
+            XCTAssertEqual(
+                remoteTab.shared(try makeShareItem(candidate)).absoluteString,
+                "http://localhost:3999/orders/1",
+                "shared() must fall back to page URL for \(candidate.debugDescription)"
+            )
+        }
+
+        // 2. Uncommitted tab and tabs on untrusted foreign/file pages fall back to server.
+        let uncommittedTab = HybridTab(site: site, path: "/")
+        for candidate in ["file:///etc/hosts", "javascript:alert(1)", "https://evil.test/phish", "//evil.test/phish"] {
+            XCTAssertEqual(
+                uncommittedTab.shared(try makeShareItem(candidate)).absoluteString,
+                server.absoluteString,
+                "uncommitted shared() must fall back to server for \(candidate.debugDescription)"
+            )
+        }
+
+        let foreignTab = page("<body></body>", at: "http://evil.test/", guarded: false)
+        try await wait("foreign page loaded") { foreignTab.web.url?.host == "evil.test" }
+        XCTAssertEqual(foreignTab.shared(try makeShareItem("/orders/2")).absoluteString, "http://localhost:3999/orders/2")
+        XCTAssertEqual(foreignTab.shared(try makeShareItem(nil)).absoluteString, server.absoluteString)
+        XCTAssertEqual(foreignTab.shared(try makeShareItem("file:///etc/hosts")).absoluteString, server.absoluteString)
+        let foreignSpy = CancellingNavigationSpy(forwardingTo: foreignTab)
+        foreignTab.web.navigationDelegate = foreignSpy
+        opened = []
+        foreignTab.visit("/orders/2")
+        XCTAssertEqual(foreignTab.asked?.absoluteString, "http://localhost:3999/orders/2")
+        XCTAssertEqual(opened, [], "relative visit on foreign web.url must resolve against server, not foreign origin")
+
+        let fileTab = page("<body></body>", at: "file:///tmp/page.html", guarded: false)
+        try await wait("file page loaded") { fileTab.web.url?.scheme == "file" }
+        XCTAssertEqual(fileTab.shared(try makeShareItem("/orders/2")).absoluteString, "http://localhost:3999/orders/2")
+        XCTAssertEqual(fileTab.shared(try makeShareItem(nil)).absoluteString, server.absoluteString)
+        XCTAssertEqual(fileTab.shared(try makeShareItem("javascript:alert(1)")).absoluteString, server.absoluteString)
+
+        let blankTab = page("<body></body>", at: "about:blank", guarded: false)
+        try await wait("about:blank loaded") { blankTab.web.url?.absoluteString == "about:blank" }
+        XCTAssertEqual(blankTab.shared(try makeShareItem("/orders/2")).absoluteString, "http://localhost:3999/orders/2")
+        XCTAssertEqual(blankTab.shared(try makeShareItem(nil)).absoluteString, server.absoluteString)
+        let blankSpy = CancellingNavigationSpy(forwardingTo: blankTab)
+        blankTab.web.navigationDelegate = blankSpy
+        blankTab.visit("/orders/2")
+        XCTAssertEqual(blankTab.asked?.absoluteString, "http://localhost:3999/orders/2")
+
+        let credentialedTab = page("<body></body>", at: "http://user:pass@localhost:3999/orders/1", guarded: false)
+        try await wait("credentialed page loaded") { credentialedTab.web.url?.user == "user" }
+        XCTAssertEqual(credentialedTab.shared(try makeShareItem(nil)).absoluteString, server.absoluteString)
+        XCTAssertEqual(credentialedTab.shared(try makeShareItem("file:///etc/hosts")).absoluteString, server.absoluteString)
+        XCTAssertEqual(credentialedTab.shared(try makeShareItem("/orders/2")).absoluteString, "http://localhost:3999/orders/2")
+        let credentialedSpy = CancellingNavigationSpy(forwardingTo: credentialedTab)
+        credentialedTab.web.navigationDelegate = credentialedSpy
+        opened = []
+        credentialedTab.visit("/orders/2")
+        XCTAssertEqual(credentialedTab.asked?.absoluteString, "http://localhost:3999/orders/2")
+        XCTAssertEqual(opened, [], "relative visit on credentialed web.url must resolve against server without credentials")
+
+        let usernameOnlyTab = page("<body></body>", at: "http://user@localhost:3999/orders/1", guarded: false)
+        try await wait("username-only credentialed page loaded") {
+            usernameOnlyTab.web.url?.user == "user" && usernameOnlyTab.web.url?.password == nil
+        }
+        XCTAssertEqual(usernameOnlyTab.shared(try makeShareItem(nil)).absoluteString, server.absoluteString)
+        XCTAssertEqual(usernameOnlyTab.shared(try makeShareItem("/orders/2")).absoluteString, "http://localhost:3999/orders/2")
+        let usernameOnlySpy = CancellingNavigationSpy(forwardingTo: usernameOnlyTab)
+        usernameOnlyTab.web.navigationDelegate = usernameOnlySpy
+        opened = []
+        usernameOnlyTab.visit("/orders/2")
+        XCTAssertEqual(usernameOnlyTab.asked?.absoluteString, "http://localhost:3999/orders/2")
+        XCTAssertEqual(opened, [], "relative visit on username-only credentialed web.url must resolve against server without credentials")
+
+        for tainted in [
+            "http://localhost:3999/orders/%00",
+            "http://localhost:3999/orders/a%C2%A0b",
+            "http://localhost:3999/orders/%FF",
+        ] {
+            let taintedTab = page("<body></body>", at: tainted, guarded: false)
+            try await wait("tainted page loaded: \(tainted)") { taintedTab.web.url?.absoluteString == tainted }
+            XCTAssertEqual(taintedTab.shared(try makeShareItem(nil)).absoluteString, server.absoluteString, tainted)
+            XCTAssertEqual(taintedTab.shared(try makeShareItem("?page=2")).absoluteString, "http://localhost:3999?page=2", tainted)
+            let taintedSpy = CancellingNavigationSpy(forwardingTo: taintedTab)
+            taintedTab.web.navigationDelegate = taintedSpy
+            opened = []
+            taintedTab.visit("?page=2")
+            XCTAssertEqual(taintedTab.asked?.absoluteString, "http://localhost:3999?page=2", tainted)
+            XCTAssertEqual(opened, [], "relative visit on tainted web.url must resolve against server: \(tainted)")
+        }
+
+        // 3. Local page at instant-record://app/orders rewrites owned URLs to server and rejects foreign/local-scheme-relative URLs.
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        try await waitForLocalRoutes(harness.site)
+
+        let localTab = HybridTab(site: harness.site, path: "/orders")
+        localTab.load()
+        try await wait("local orders committed") {
+            localTab.web.url?.path == "/orders" && localTab.signals?.navbar?.title == "Orders"
+        }
+
+        XCTAssertEqual(localTab.shared(try makeShareItem(nil)).absoluteString, "http://localhost:3999/orders")
+        XCTAssertEqual(localTab.shared(try makeShareItem("/orders/2")).absoluteString, "http://localhost:3999/orders/2")
+        XCTAssertEqual(localTab.shared(try makeShareItem("//app/orders/3")).absoluteString, "http://localhost:3999/orders/3")
+        XCTAssertEqual(localTab.shared(try makeShareItem("instant-record://app/orders/4")).absoluteString, "http://localhost:3999/orders/4")
+        XCTAssertEqual(localTab.shared(try makeShareItem("http://localhost:3999/orders/5")).absoluteString, "http://localhost:3999/orders/5")
+
+        let rejectedLocalShareURLs = [
+            "//evil.test/phish",
+            "instant-record://evil.test/phish",
+            "INSTANT-RECORD://app/orders/9",
+            "instant-record://app:80/orders/9",
+            "instant-record://app:/orders/9",
+            "instant-record://user@app/orders/9",
+            "https://evil.test/phish",
+            "file:///etc/hosts",
+            "javascript:alert(1)",
+            "/orders/9\u{00A0}",
+            "/orders/9\u{0085}",
+        ]
+        for candidate in rejectedLocalShareURLs {
+            XCTAssertEqual(
+                localTab.shared(try makeShareItem(candidate)).absoluteString,
+                "http://localhost:3999/orders",
+                "local shared() must fall back to server page URL for \(candidate.debugDescription)"
+            )
+        }
+    }
+
+    func testShareBridgeActionEnforcesSameValidationAsSharedAndResolve() async throws {
+        // 1. Remote page bridge share messages
+        let remoteTab = page("<body><p>orders</p></body>")
+        try await wait("remote page signals") { remoteTab.signals != nil }
+
+        var remoteObserved: [URL] = []
+        let remoteSub = remoteTab.$sharing.compactMap { $0 }.sink { remoteObserved.append($0) }
+        defer { remoteSub.cancel() }
+
+        _ = try await js(remoteTab, #"""
+        const bad = [
+          "",
+          "   ",
+          "file:///etc/hosts",
+          "javascript:alert(1)",
+          "mailto:a@b.c",
+          "https://evil.test/phish",
+          "//evil.test/phish",
+          "http://user@localhost:3999/orders",
+          "http://%6cocalhost:3999/orders",
+          "/orders\u0085",
+          "/orders\u00A0",
+          "/orders\u2028",
+          "/orders/%ZZ",
+          "/orders/%FF",
+          "/\\evil.test",
+          "instant-record://app/orders"
+        ]
+        for (const url of bad) {
+          window.webkit.messageHandlers.instantRecordHybrid.postMessage({ type: "share", url })
+        }
+        window.InstantRecord.share('/orders/2?q=café%26tea')
+        """#)
+        try await wait("remote share set") { remoteTab.sharing != nil }
+        XCTAssertEqual(
+            remoteObserved.map(\.absoluteString),
+            ["http://localhost:3999/orders/2?q=caf%C3%A9%26tea"],
+            "share() must ignore unsafe, foreign, malformed, and non-ASCII-whitespace URLs before accepting the valid sentinel"
+        )
+
+        // 2. Local page bridge share messages
+        let engine = LocalTestEngine()
+        let harness = makeLocalHarness(engine: engine)
+        defer { try? FileManager.default.removeItem(at: harness.folder) }
+        try await waitForLocalRoutes(harness.site)
+
+        let localTab = HybridTab(site: harness.site, path: "/orders")
+        localTab.load()
+        try await wait("local orders committed") {
+            localTab.web.url?.path == "/orders" && localTab.signals?.navbar?.title == "Orders"
+        }
+
+        var localObserved: [URL] = []
+        let localSub = localTab.$sharing.compactMap { $0 }.sink { localObserved.append($0) }
+        defer { localSub.cancel() }
+
+        _ = try await js(localTab, #"""
+        const bad = [
+          "//evil.test/phish",
+          "//\uFF21pp/orders",
+          "//\u200Bapp/orders",
+          "instant-record://evil.test/phish",
+          "https://evil.test/phish",
+          "file:///etc/hosts",
+          "javascript:alert(1)",
+          "/orders\u00A0"
+        ]
+        for (const url of bad) {
+          window.webkit.messageHandlers.instantRecordHybrid.postMessage({ type: "share", url })
+        }
+        window.InstantRecord.share('/orders/7')
+        """#)
+        try await wait("local share set") { localTab.sharing != nil }
+        XCTAssertEqual(
+            localObserved.map(\.absoluteString),
+            ["http://localhost:3999/orders/7"],
+            "local share() must ignore unsafe, foreign, and local scheme-relative URLs before accepting the valid sentinel"
+        )
+    }
+
+    func testWHATWGURLsPassThroughWebKitBridgeResolveShareAndSharedWithoutDoubleEncoding() async throws {
+        let rawRelative = "/orders/a|b?pipe=1|2&braces={x}&caret=1^2&tick=`x`&keep=%26#sec|1{a}^b"
+        let expectedURL = "http://localhost:3999/orders/a%7Cb?pipe=1%7C2&braces=%7Bx%7D&caret=1%5E2&tick=%60x%60&keep=%26#sec%7C1%7Ba%7D%5Eb"
+        let html = #"""
+        <title>Orders</title>
+        <div data-native='{"navbar":{"title":"Orders","pullToRefresh":true,"buttons":[{"title":"Share","share":true,"shareURL":"/orders/a|b?pipe=1|2&braces={x}&caret=1^2&tick=`x`&keep=%26#sec|1{a}^b"}],"segments":[]}}' hidden></div>
+        <body><a id="whatwg-link" href="/orders/a|b?pipe=1|2&braces={x}&caret=1^2&tick=`x`&keep=%26#sec|1{a}^b">open</a></body>
+        """#
+        let tab = page(html)
+        try await wait("initial signals") { tab.signals?.navbar?.buttons.count == 1 }
+
+        // Confirm WebKit's live WHATWG serialization keeps | in path, |{}^` in query, and |{}^ in fragment unencoded.
+        let rawWhatwgHref = try await js(tab, "return new URL(\"/orders/a|b?pipe=1|2&braces={x}&caret=1^2&tick=`x`&keep=%26#sec|1{a}^b\", location.href).href") as? String
+        let whatwgHref = try XCTUnwrap(rawWhatwgHref)
+        XCTAssertEqual(whatwgHref, "http://localhost:3999\(rawRelative)")
+
+        // 1. data-native shareURL and direct shared() accept WHATWG URLs without double-encoding.
+        let shareButton = try XCTUnwrap(tab.signals?.navbar?.buttons.first)
+        XCTAssertEqual(tab.shared(shareButton).absoluteString, expectedURL)
+        XCTAssertEqual(tab.shared(try makeShareItem(whatwgHref)).absoluteString, expectedURL)
+
+        // 2. HybridBridge InstantRecord.visit(new URL(...).href) resolves and visits without double-encoding.
+        _ = try await js(tab, "window.recordedVisit = null; window.instantRecordHybrid.visit = (u, r) => { window.recordedVisit = u }")
+        _ = try await js(tab, "window.InstantRecord.visit(new URL(\"/orders/a|b?pipe=1|2&braces={x}&caret=1^2&tick=`x`&keep=%26#sec|1{a}^b\", location.href).href)")
+        try await wait("bridge visit recorded") {
+            try await self.js(tab, "return window.recordedVisit") as? String == expectedURL
+        }
+
+        // 3. HybridBridge InstantRecord.share(new URL(...).href) publishes sharing URL without double-encoding.
+        var sharedObserved: [URL] = []
+        let sub = tab.$sharing.compactMap { $0 }.sink { sharedObserved.append($0) }
+        defer { sub.cancel() }
+
+        _ = try await js(tab, "window.InstantRecord.share(new URL(\"/orders/a|b?pipe=1|2&braces={x}&caret=1^2&tick=`x`&keep=%26#sec|1{a}^b\", location.href).href)")
+        try await wait("bridge explicit share") { sharedObserved.count == 1 }
+        XCTAssertEqual(sharedObserved.last?.absoluteString, expectedURL)
+
+        // 4. Live location.href after history.pushState passes through InstantRecord.share() and shared(nil) cleanly.
+        let rawPushedHref = try await js(tab, """
+                history.pushState({}, "", "/orders/a|b?pipe=1|2&braces={x}&caret=1^2&tick=`x`&keep=%26#sec|1{a}^b");
+                window.InstantRecord.share();
+                return location.href;
+            """) as? String
+        let pushedHref = try XCTUnwrap(rawPushedHref)
+        XCTAssertEqual(pushedHref, "http://localhost:3999\(rawRelative)")
+        try await wait("bridge location.href share") { sharedObserved.count == 2 }
+        XCTAssertEqual(sharedObserved.last?.absoluteString, expectedURL)
+        XCTAssertEqual(tab.shared(try makeShareItem(nil)).absoluteString, expectedURL)
+
+        // 5. Clicking a real <a href> matching a native place routes through HybridBridge url.href and decodes params cleanly.
+        site.use([HybridConfig.Place(path: "/orders/:slug", screen: "order", view: nil, sheet: false)])
+        try await Task.sleep(nanoseconds: 100_000_000)
+        _ = try await js(tab, "document.querySelector('#whatwg-link').click()")
+        try await wait("native place opened from WHATWG link") { !tab.path.isEmpty }
+        XCTAssertEqual(
+            tab.path,
+            [Route("order", ["slug": "a|b", "pipe": "1|2", "braces": "{x}", "caret": "1^2", "tick": "`x`", "keep": "&"])]
+        )
+
+        // 6. Genuinely malformed URLs (raw {}/^/` in path, raw ` in fragment, raw <> in query) remain rejected.
+        let pathBeforeBad = tab.path
+        let countBeforeBad = sharedObserved.count
+        let sentinelURL = "http://localhost:3999/sentinel"
+        _ = try await js(tab, """
+            window.recordedVisits = [];
+            window.instantRecordHybrid.visit = (u, r) => { window.recordedVisits.push(u) };
+            for (const bad of ["/orders/{id}", "/orders/a`b", "/orders/a^b", "/orders#a`b", "/orders?q=<script>"]) {
+                window.InstantRecord.visit(bad);
+                window.InstantRecord.share(bad);
+            }
+            window.InstantRecord.visit("/sentinel");
+            window.InstantRecord.share("/sentinel");
+        """)
+        try await wait("sentinel bridge visit and share") {
+            let visits = try await self.js(tab, "return window.recordedVisits") as? [String] ?? []
+            return visits.contains(sentinelURL) && sharedObserved.contains { $0.absoluteString == sentinelURL }
+        }
+        let visitsAfterBad = try await js(tab, "return window.recordedVisits") as? [String] ?? []
+        XCTAssertEqual(visitsAfterBad, [sentinelURL], "malformed bridge visits must be rejected before the sentinel")
+        XCTAssertEqual(tab.path, pathBeforeBad, "malformed bridge visits must not route to a registered native place")
+        XCTAssertEqual(sharedObserved.count, countBeforeBad + 1, "malformed bridge shares must be rejected before the sentinel")
+        XCTAssertEqual(sharedObserved.suffix(1).map(\.absoluteString), [sentinelURL])
+        XCTAssertEqual(tab.shared(try makeShareItem("/orders/{id}")).absoluteString, expectedURL)
     }
 }
 
