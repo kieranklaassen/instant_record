@@ -348,7 +348,7 @@ final class AmendSheetController: ObservableObject {
     @discardableResult
     func submit(
         _ payload: [String: String],
-        send: ([String: String], @escaping (String?) -> Void) -> Void,
+        send: ([String: String], @escaping @Sendable (String?) -> Void) -> Void,
         dismiss: @escaping @MainActor () -> Void
     ) -> Bool {
         guard !payload.isEmpty, let token = gate.begin() else { return false }
@@ -391,7 +391,7 @@ struct AmendSheet: View {
     let fields: [String]
     let theme: Theme
     /// Told what was wrong, or nil.
-    let send: ([String: String], @escaping (String?) -> Void) -> Void
+    let send: ([String: String], @escaping @Sendable (String?) -> Void) -> Void
     @State private var values: [String: String] = [:]
     @StateObject private var controller = AmendSheetController()
     @Environment(\.dismiss) private var dismiss
