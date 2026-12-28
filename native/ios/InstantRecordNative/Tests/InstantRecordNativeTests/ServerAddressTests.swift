@@ -12,10 +12,13 @@ final class ServerAddressTests: XCTestCase {
             ("http://[::1]:3000", "http://[::1]:3000"),
             ("https://[2001:db8::1]", "https://[2001:db8::1]"),
             ("https://[2001:db8::1]:8443/app", "https://[2001:db8::1]:8443/app"),
+            ("https://[2001:DB8::1]:8443/App", "https://[2001:db8::1]:8443/App"),
             ("https://example.com:1", "https://example.com:1"),
+            ("https://example.com:443", "https://example.com:443"),
             ("https://example.com:65535", "https://example.com:65535"),
-            ("HTTP://LOCALHOST:3000", "HTTP://LOCALHOST:3000"),
-            ("HTTPS://example.com/App", "HTTPS://example.com/App"),
+            ("HTTP://LOCALHOST:3000", "http://localhost:3000"),
+            ("HTTPS://Example.COM/App", "https://example.com/App"),
+            ("HTTPS://XN--CAF-DMA.TEST/SubPath", "https://xn--caf-dma.test/SubPath"),
             ("https://xn--caf-dma.test/subpath", "https://xn--caf-dma.test/subpath"),
             ("https://example.com/a%20b/caf%C3%A9", "https://example.com/a%20b/caf%C3%A9"),
             ("https://example.com/café", "https://example.com/caf%C3%A9"),
@@ -31,15 +34,13 @@ final class ServerAddressTests: XCTestCase {
         }
     }
 
-    func testNormalizedIterativelyTrimsASCIIEdgeWhitespaceAndTrailingSlashes() {
+    func testNormalizedTrimsOuterASCIIWhitespaceThenTrailingSlashes() {
         let cases: [(input: String, expected: String)] = [
             ("http://localhost:3000/", "http://localhost:3000"),
             ("http://localhost:3000///", "http://localhost:3000"),
             ("  http://localhost:3000/  ", "http://localhost:3000"),
             ("\t\r\nhttp://localhost:3000/\r\n\t ", "http://localhost:3000"),
-            ("http://localhost:3000 / ", "http://localhost:3000"),
-            ("http://localhost:3000/ /", "http://localhost:3000"),
-            ("  https://example.com/subpath/ / \t\n", "https://example.com/subpath"),
+            ("  HTTP://Example.COM:8080/App///  ", "http://example.com:8080/App"),
             ("http://[::1]:3000// ", "http://[::1]:3000"),
             ("https://example.com/café/ ", "https://example.com/caf%C3%A9"),
         ]
@@ -50,6 +51,23 @@ final class ServerAddressTests: XCTestCase {
                 expected,
                 "Expected \(expected) for \(input.debugDescription)"
             )
+        }
+    }
+
+    func testNormalizedRejectsInteriorWhitespaceBeforeOrBetweenTrailingSlashes() {
+        let rejected = [
+            "http://localhost:3000 / ",
+            "http://localhost:3000/ /",
+            "  https://example.com/subpath/ / \t\n",
+            "http://localhost:3000 /",
+            "http://localhost:3000\t/",
+            "http://localhost:3000\n/",
+            "http://localhost:3000\r/",
+            "https://example.com/subpath /",
+        ]
+
+        for bad in rejected {
+            XCTAssertNil(ServerAddress.normalized(bad), "Expected nil for \(bad.debugDescription)")
         }
     }
 

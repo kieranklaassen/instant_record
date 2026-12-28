@@ -189,9 +189,15 @@ extension URL {
         }
         while end > start {
             let prev = scalars.index(before: end)
-            let scalar = scalars[prev]
-            guard isASCIIEdgeWhitespace(scalar) || (strippingTrailingSlashes && scalar == "/") else { break }
+            guard isASCIIEdgeWhitespace(scalars[prev]) else { break }
             end = prev
+        }
+        if strippingTrailingSlashes {
+            while end > start {
+                let prev = scalars.index(before: end)
+                guard scalars[prev] == "/" else { break }
+                end = prev
+            }
         }
         return Substring(scalars[start..<end])
     }

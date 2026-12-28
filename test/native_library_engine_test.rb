@@ -383,46 +383,21 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
   end
 
   test "InboxLaunchConfiguration validates server arguments, heals bad stored servers, and guards token switching" do
-    skip "requires macOS with swiftc and cc" unless darwin_toolchain?
+    skip "requires macOS with swift, swiftc, and cc" unless darwin_toolchain? && system("command -v swift >/dev/null 2>&1")
 
     config_src = ROOT.join("native/ios/Inbox/Inbox/InboxLaunchConfiguration.swift")
+    native = built_instant_record_native
 
     Dir.mktmpdir do |dir|
       dir = Pathname(dir)
       main_swift = dir.join("main.swift")
       main_swift.write(<<~SWIFT)
         import Foundation
+        import InstantRecordNative
 
         var failures: [String] = []
         @MainActor func check(_ cond: Bool, _ msg: String) {
             if !cond { failures.append(msg) }
-        }
-
-        func testNormalize(_ raw: String?) -> String? {
-            guard let raw else { return nil }
-            let scalars = raw.unicodeScalars
-            var start = scalars.startIndex
-            var end = scalars.endIndex
-            func isASCIIWS(_ s: Unicode.Scalar) -> Bool {
-                s == " " || s == "\\t" || s == "\\n" || s == "\\r"
-            }
-            while start < end, isASCIIWS(scalars[start]) { start = scalars.index(after: start) }
-            while end > start {
-                let prev = scalars.index(before: end)
-                guard isASCIIWS(scalars[prev]) || scalars[prev] == "/" else { break }
-                end = prev
-            }
-            let trimmed = String(scalars[start..<end])
-            guard !trimmed.isEmpty,
-                  let comps = URLComponents(string: trimmed),
-                  let scheme = comps.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  let host = comps.host, !host.isEmpty,
-                  comps.user == nil, comps.password == nil,
-                  comps.query == nil, comps.fragment == nil,
-                  !trimmed.hasSuffix(":")
-            else { return nil }
-            return trimmed
         }
 
         func withSuite(_ body: (UserDefaults, String) -> Void) {
@@ -456,7 +431,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                 let config = InboxLaunchConfiguration.resolve(
                     defaults: defaults,
                     persistentDomainName: suite,
-                    normalize: testNormalize
+                    normalize: ServerAddress.normalized
                 )
                 check(
                     config == InboxLaunchConfiguration(
@@ -476,7 +451,16 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
         }
 
         // 2. Invalid or non-String -server does not mutate stored defaults and returns fallback + empty token.
-        let invalidServers: [Any] = ["javascript:alert(1)", "", "http://localhost:", 123, true, ["http://localhost:3000"]]
+        let invalidServers: [Any] = [
+            "javascript:alert(1)",
+            "",
+            "http://localhost:",
+            "http://localhost:3000 / ",
+            "http://localhost:3000/ /",
+            123,
+            true,
+            ["http://localhost:3000"],
+        ]
         for badServer in invalidServers {
             withSuite { defaults, suite in
                 defaults.set("https://saved.example.com", forKey: "server")
@@ -496,7 +480,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                     let config = InboxLaunchConfiguration.resolve(
                         defaults: defaults,
                         persistentDomainName: suite,
-                        normalize: testNormalize
+                        normalize: ServerAddress.normalized
                     )
                     check(
                         config == InboxLaunchConfiguration(
@@ -525,7 +509,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                 let config = InboxLaunchConfiguration.resolve(
                     defaults: defaults,
                     persistentDomainName: suite,
-                    normalize: testNormalize
+                    normalize: ServerAddress.normalized
                 )
                 check(
                     config == InboxLaunchConfiguration(
@@ -557,7 +541,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                     let config = InboxLaunchConfiguration.resolve(
                         defaults: defaults,
                         persistentDomainName: suite,
-                        normalize: testNormalize
+                        normalize: ServerAddress.normalized
                     )
                     check(
                         config == InboxLaunchConfiguration(
@@ -578,25 +562,32 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
         }
 
         // Valid unnormalized stored server is normalized in place while keeping stored token; already-canonical stays intact.
-        withSuite { defaults, suite in
-            defaults.set("  https://saved.example.com///  ", forKey: "server")
-            defaults.set("saved-token", forKey: "token")
+        for (rawStored, canonicalStored) in [
+            ("  https://saved.example.com///  ", "https://saved.example.com"),
+            ("HTTP://LOCALHOST:3000", "http://localhost:3000"),
+            ("HTTPS://Saved.Example.COM/App/", "https://saved.example.com/App"),
+        ] {
+            withSuite { defaults, suite in
+                defaults.set(rawStored, forKey: "server")
+                defaults.set("saved-token", forKey: "token")
 
-            withArgumentDomain([:], on: defaults) {
-                let first = InboxLaunchConfiguration.resolve(
-                    defaults: defaults,
-                    persistentDomainName: suite,
-                    normalize: testNormalize
-                )
-                check(first.server == "https://saved.example.com" && first.token == "saved-token", "unnormalized stored server normalized and token preserved")
-                let second = InboxLaunchConfiguration.resolve(
-                    defaults: defaults,
-                    persistentDomainName: suite,
-                    normalize: testNormalize
-                )
-                check(second == first, "already-canonical stored server relaunch keeps server and token")
+                withArgumentDomain([:], on: defaults) {
+                    let first = InboxLaunchConfiguration.resolve(
+                        defaults: defaults,
+                        persistentDomainName: suite,
+                        normalize: ServerAddress.normalized
+                    )
+                    check(first.server == canonicalStored && first.token == "saved-token", "unnormalized stored server \\(rawStored) normalized to \\(canonicalStored) and token preserved")
+                    let second = InboxLaunchConfiguration.resolve(
+                        defaults: defaults,
+                        persistentDomainName: suite,
+                        normalize: ServerAddress.normalized
+                    )
+                    check(second == first, "already-canonical stored server relaunch keeps server and token for \\(canonicalStored)")
+                }
+                check(defaults.persistentDomain(forName: suite)?["server"] as? String == canonicalStored, "normalized server \\(canonicalStored) rewritten in defaults")
+                check(defaults.persistentDomain(forName: suite)?["token"] as? String == "saved-token", "stored token preserved when healing \\(rawStored)")
             }
-            check(defaults.persistentDomain(forName: suite)?["server"] as? String == "https://saved.example.com", "normalized server rewritten in defaults")
         }
 
         // Fresh launch without -server returns defaults without writing server, and persists supplied member/inbox/token.
@@ -605,7 +596,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                 let emptyConfig = InboxLaunchConfiguration.resolve(
                     defaults: defaults,
                     persistentDomainName: suite,
-                    normalize: testNormalize
+                    normalize: ServerAddress.normalized
                 )
                 check(
                     emptyConfig == InboxLaunchConfiguration(
@@ -623,7 +614,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                 let seeded = InboxLaunchConfiguration.resolve(
                     defaults: defaults,
                     persistentDomainName: suite,
-                    normalize: testNormalize
+                    normalize: ServerAddress.normalized
                 )
                 check(
                     seeded == InboxLaunchConfiguration(
@@ -642,7 +633,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                 let sameAsFallback = InboxLaunchConfiguration.resolve(
                     defaults: defaults,
                     persistentDomainName: suite,
-                    normalize: testNormalize
+                    normalize: ServerAddress.normalized
                 )
                 check(sameAsFallback.server == "http://localhost:3000" && sameAsFallback.token == "local-token", "explicit fallback -server over implicit default preserves token")
             }
@@ -656,7 +647,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                 let config = InboxLaunchConfiguration.resolve(
                     defaults: defaults,
                     persistentDomainName: suite,
-                    normalize: testNormalize
+                    normalize: ServerAddress.normalized
                 )
                 check(config.server == "https://other.example.com" && config.token == "", "switching away from implicit default clears stored token")
             }
@@ -676,7 +667,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                     let config = InboxLaunchConfiguration.resolve(
                         defaults: defaults,
                         persistentDomainName: suite,
-                        normalize: testNormalize
+                        normalize: ServerAddress.normalized
                     )
                     check(config.server == expectedServer && config.token == "", "valid -server \\(newServer) over corrupt stored server \\(badStored) clears orphaned token")
                 }
@@ -687,10 +678,13 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
         }
 
         // 4. Same-server -server relaunch preserves saved token when persistentDomainName is known (even with argumentDomain shadowing),
-        // including when either the stored server or -server argument is unnormalized.
-        for (storedServer, launchServer) in [
-            ("https://same.example.com", "  https://same.example.com///  "),
-            ("  https://same.example.com///  ", "https://same.example.com"),
+        // including when either the stored server or -server argument differs in outer whitespace, trailing slashes, or scheme/host case.
+        for (storedServer, launchServer, expectedServer) in [
+            ("https://same.example.com", "  https://same.example.com///  ", "https://same.example.com"),
+            ("  https://same.example.com///  ", "https://same.example.com", "https://same.example.com"),
+            ("http://localhost:3000", "HTTP://LOCALHOST:3000", "http://localhost:3000"),
+            ("https://example.com/App", "  HTTPS://Example.COM/App///  ", "https://example.com/App"),
+            ("https://[2001:db8::1]:8443/App", "HTTPS://[2001:DB8::1]:8443/App/", "https://[2001:db8::1]:8443/App"),
         ] {
             withSuite { defaults, suite in
                 defaults.set(storedServer, forKey: "server")
@@ -702,11 +696,11 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                     let config = InboxLaunchConfiguration.resolve(
                         defaults: defaults,
                         persistentDomainName: suite,
-                        normalize: testNormalize
+                        normalize: ServerAddress.normalized
                     )
                     check(
                         config == InboxLaunchConfiguration(
-                            server: "https://same.example.com",
+                            server: expectedServer,
                             member: "alice",
                             inbox: "billing",
                             token: "same-token"
@@ -715,7 +709,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                     )
                 }
                 let persisted = defaults.persistentDomain(forName: suite)
-                check(persisted?["server"] as? String == "https://same.example.com", "same-server persists normalized server for stored \\(storedServer) and arg \\(launchServer)")
+                check(persisted?["server"] as? String == expectedServer, "same-server persists normalized server \\(expectedServer) for stored \\(storedServer) and arg \\(launchServer)")
                 check(persisted?["token"] as? String == "same-token", "same-server keeps stored token for stored \\(storedServer) and arg \\(launchServer)")
             }
         }
@@ -731,7 +725,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                 let config = InboxLaunchConfiguration.resolve(
                     defaults: defaults,
                     persistentDomainName: suite,
-                    normalize: testNormalize
+                    normalize: ServerAddress.normalized
                 )
                 check(
                     config == InboxLaunchConfiguration(
@@ -757,7 +751,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                 let config = InboxLaunchConfiguration.resolve(
                     defaults: defaults,
                     persistentDomainName: suite,
-                    normalize: testNormalize
+                    normalize: ServerAddress.normalized
                 )
                 check(config.server == "https://new.example.com" && config.token == "new-token", "server switch with new -token stores new token")
             }
@@ -783,7 +777,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                     let config = InboxLaunchConfiguration.resolve(
                         defaults: defaults,
                         persistentDomainName: domainArg,
-                        normalize: testNormalize
+                        normalize: ServerAddress.normalized
                     )
                     check(
                         config == InboxLaunchConfiguration(
@@ -812,7 +806,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                 let config = InboxLaunchConfiguration.resolve(
                     defaults: defaults,
                     persistentDomainName: nil,
-                    normalize: testNormalize
+                    normalize: ServerAddress.normalized
                 )
                 check(
                     config == InboxLaunchConfiguration(
@@ -842,7 +836,7 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
                 let config = InboxLaunchConfiguration.resolve(
                     defaults: defaults,
                     persistentDomainName: suite,
-                    normalize: testNormalize
+                    normalize: ServerAddress.normalized
                 )
                 check(
                     config == InboxLaunchConfiguration(
@@ -865,7 +859,10 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
       bin = dir.join("inbox_launch_configuration_test")
       _, err, status = Open3.capture3(
         "swiftc", "-strict-concurrency=complete",
+        "-I", native[:modules_dir].to_s,
+        "-I", native[:bin_path].to_s,
         config_src.to_s, main_swift.to_s,
+        *native[:link_args],
         "-o", bin.to_s
       )
       assert status.success?, "InboxLaunchConfiguration compile failed: #{err}"
@@ -876,6 +873,32 @@ class NativeLibraryEngineTest < ActiveSupport::TestCase
   end
 
   private
+
+  def built_instant_record_native
+    package_dir = ROOT.join("native/ios/InstantRecordNative")
+    build_log, status = Open3.capture2e("swift", "build", "--package-path", package_dir.to_s)
+    assert status.success?, "swift build InstantRecordNative failed:\n#{build_log}"
+
+    bin_path_out, err, status = Open3.capture3("swift", "build", "--package-path", package_dir.to_s, "--show-bin-path")
+    assert status.success?, "swift build --show-bin-path failed: #{err}"
+
+    bin_path = Pathname(bin_path_out.strip)
+    modules_dir = bin_path.join("Modules")
+    modules_dir = bin_path unless modules_dir.directory?
+
+    link_args =
+      if bin_path.join("libInstantRecordNative.a").file?
+        [bin_path.join("libInstantRecordNative.a").to_s]
+      elsif bin_path.join("InstantRecordNative.o").file?
+        [bin_path.join("InstantRecordNative.o").to_s]
+      else
+        objects = Dir[bin_path.join("InstantRecordNative.build/*.o").to_s].sort
+        refute_empty objects, "No compiled InstantRecordNative library or object files found in #{bin_path}"
+        objects
+      end
+
+    { bin_path: bin_path, modules_dir: modules_dir, link_args: link_args }
+  end
 
   def darwin_toolchain?
     RUBY_PLATFORM.include?("darwin") &&
