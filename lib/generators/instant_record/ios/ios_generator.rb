@@ -173,7 +173,7 @@ module InstantRecord
         server = options[:server].to_s
         return if valid_server_url?(server)
 
-        raise Thor::Error, "Give --server as an http or https URL without credentials, query, or fragment: #{server.inspect}"
+        raise Thor::Error, "Give --server as an http or https URL without credentials, query, fragment, or unsafe path: #{server.inspect}"
       end
 
       def valid_server_url?(server)
@@ -185,14 +185,8 @@ module InstantRecord
         authority = match[1]
         return false if authority.include?("@")
 
-        if authority.start_with?("[")
-          return false unless (parts = authority.match(/\A(\[[^\]]+\])(?::(.*))?\z/))
-
-          raw_host = parts[1]
-          explicit_port = parts[2]
-        else
-          raw_host, explicit_port = authority.split(":", 2)
-        end
+        raw_host, explicit_port = split_server_authority(authority)
+        return false unless raw_host
 
         return false unless valid_server_host?(raw_host)
         if !explicit_port.nil?
@@ -204,12 +198,25 @@ module InstantRecord
         rescue URI::InvalidURIError
           nil
         end
-        uri.is_a?(URI::HTTP) && uri.host.present? && uri.userinfo.nil? && uri.query.nil? && uri.fragment.nil? &&
+        return false unless uri.is_a?(URI::HTTP) && uri.host.present? && uri.userinfo.nil? && uri.query.nil? && uri.fragment.nil? &&
           (1..65_535).cover?(uri.port)
+
+        valid_server_path?(uri.path)
+      end
+
+      def split_server_authority(authority)
+        if authority.start_with?("[")
+          parts = authority.match(/\A(\[[^\]]+\])(?::(.*))?\z/)
+          return nil unless parts
+
+          parts.captures
+        else
+          authority.split(":", 2)
+        end
       end
 
       def valid_server_host?(host)
-        return false if host.nil? || host.empty?
+        return false if host.nil? || host.empty? || !host.ascii_only?
         return false if host.match?(/[[:space:]]/) || host.match?(%r{[/\\?#@%\x00-\x1f\x7f\u0080-\u009f]})
         return true unless host.match?(/[:\[\]]/)
         return false unless host.start_with?("[") && host.end_with?("]")
@@ -222,8 +229,42 @@ module InstantRecord
         false
       end
 
+      def valid_server_path?(path)
+        stripped = path.to_s.sub(%r{/+\z}, "")
+        return true if stripped.empty?
+        return false unless stripped.start_with?("/")
+        return false if stripped.match?(%r{[\\?#]})
+
+        stripped.delete_prefix("/").split("/", -1).all? do |segment|
+          next false if segment.empty? || segment == "." || segment == ".."
+
+          decoded = decode_validated_percent_encoding(segment)
+          next false if decoded.nil? || decoded == "." || decoded == ".."
+
+          !decoded.match?(%r{[/\\?#]})
+        end
+      end
+
+      def decode_validated_percent_encoding(segment)
+        decoded = URI.decode_uri_component(segment)
+        return nil unless decoded.valid_encoding?
+        return nil if decoded.each_codepoint.any? { |cp| cp < 0x20 || cp == 0x7F || (0x80..0x9F).cover?(cp) }
+
+        decoded
+      rescue ArgumentError
+        nil
+      end
+
       def server_url
-        options[:server].to_s.sub(%r{/+\z}, "")
+        raw = options[:server].to_s.sub(%r{/+\z}, "")
+        raw.sub(%r{\A(https?)://([^/?#]+)}i) do
+          scheme = Regexp.last_match(1).downcase
+          authority = Regexp.last_match(2)
+          host, port = split_server_authority(authority)
+          next "#{scheme}://#{authority}" unless host && (port.nil? || port.match?(/\A\d+\z/))
+
+          "#{scheme}://#{host.downcase}#{":#{port.to_i}" if port}"
+        end
       end
 
       def check_mount_path
