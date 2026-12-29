@@ -494,6 +494,32 @@ class IosGeneratorTest < Rails::Generators::TestCase
     end
   end
 
+  test "enforces ServerAddress/Origin parity for accepted and rejected configured mount_path values" do
+    PARITY_ACCEPTED_MOUNT_PATHS.each do |app_name, configured, expected|
+      ir = Struct.new(:mount_path).new(configured)
+      fake_app = Struct.new(:config).new(Struct.new(:instant_record).new(ir))
+      with_rails_application(fake_app) do
+        run_generator [app_name, "--hybrid", "--screen", "catalog"]
+      end
+
+      assert_file "native/ios/#{app_name}/#{app_name}/#{app_name}App.swift" do |content|
+        assert_includes content, %(address + "#{expected}")
+        assert_includes content, %(mount: "#{expected}")
+      end
+    end
+
+    (PARITY_REJECTED_MOUNT_PATHS + ["\xFF".dup.force_encoding(Encoding::UTF_8), "/sync\xFF".dup.force_encoding(Encoding::UTF_8)]).each do |bad_mount|
+      ir = Struct.new(:mount_path).new(bad_mount)
+      fake_app = Struct.new(:config).new(Struct.new(:instant_record).new(ir))
+      error = assert_raises(Thor::Error, "expected mount_path #{bad_mount.inspect} to fail") do
+        with_rails_application(fake_app) do
+          run_generator %w[MountParityShop --screen catalog]
+        end
+      end
+      assert_match(/mount_path/i, error.message)
+    end
+  end
+
   test "normalizes and validates configured mount_path including on --force re-runs" do
     [
       ["", "/instant_record", "BlankMount"],
@@ -647,6 +673,14 @@ class IosGeneratorTest < Rails::Generators::TestCase
         "https://app.test:bad"
       ]).uniq.map { |s| swift_string_literal(s) }.join(",\n        ")
 
+      accepted_mounts_swift = PARITY_ACCEPTED_MOUNT_PATHS.map do |_name, _raw, expected|
+        swift_string_literal(expected)
+      end.uniq.join(",\n        ")
+      rejected_mounts_swift = PARITY_REJECTED_MOUNT_PATHS.map do |raw|
+        candidate = raw.start_with?("/") ? raw : "/#{raw}"
+        swift_string_literal(candidate)
+      end.uniq.join(",\n        ")
+
       Dir.mktmpdir("ios-generator-swift-probe") do |dir|
         dir = Pathname(dir)
         main_swift = dir.join("main.swift")
@@ -668,6 +702,16 @@ class IosGeneratorTest < Rails::Generators::TestCase
               return address + "/instant_record"
           }
 
+          func checkMountEndpoint(_ mount: String, base: String = "http://localhost:3000") -> Bool {
+              let endpoint = base + mount
+              guard let normalized = ServerAddress.normalized(endpoint),
+                    normalized == endpoint,
+                    URL(string: endpoint, encodingInvalidCharacters: false) != nil else {
+                  return false
+              }
+              return true
+          }
+
           let accepted: [(String, String)] = [
               #{accepted_swift}
           ]
@@ -686,6 +730,19 @@ class IosGeneratorTest < Rails::Generators::TestCase
           ] {
               assert(checkCompiled(rejected) == nil, "expected compiled rejection for \\(rejected)")
               assert(checkHybrid(rejected) == nil, "expected hybrid rejection for \\(rejected)")
+          }
+
+          for acceptedMount in [
+              #{accepted_mounts_swift}
+          ] {
+              assert(checkMountEndpoint(acceptedMount), "expected mount_path acceptance for \\(acceptedMount)")
+              assert(checkMountEndpoint(acceptedMount, base: "https://shop.example.com/app"), "expected subpath mount_path acceptance for \\(acceptedMount)")
+          }
+
+          for rejectedMount in [
+              #{rejected_mounts_swift}
+          ] {
+              assert(!checkMountEndpoint(rejectedMount), "expected mount_path rejection for \\(rejectedMount)")
           }
           print("OK")
         SWIFT
@@ -786,6 +843,98 @@ class IosGeneratorTest < Rails::Generators::TestCase
     ["AtPathShop", "https://shop.example.com/@team/inbox", "https://shop.example.com/@team/inbox"],
     ["CaseCanonicalShop", "HTTPS://Shop.Example.COM:8443/App/", "https://shop.example.com:8443/App"],
     ["Ipv6CaseShop", "HTTPS://[2001:DB8::1]:8443/App/", "https://[2001:db8::1]:8443/App"]
+  ].freeze
+
+  PARITY_ACCEPTED_MOUNT_PATHS = [
+    ["DefaultMount", "/instant_record", "/instant_record"],
+    ["RelativeMount", "sync", "/sync"],
+    ["RelativeTrailingMount", "sync///", "/sync"],
+    ["NestedMount", "/api/v1/sync", "/api/v1/sync"],
+    ["RelativeNestedMount", "api/v1/sync/", "/api/v1/sync"],
+    ["EncodedMount", "/a%20b/caf%C3%A9", "/a%20b/caf%C3%A9"],
+    ["AtMount", "/@team/sync", "/@team/sync"],
+    ["SubdelimMount", "/sync-v1_0.a~b:1;x=2", "/sync-v1_0.a~b:1;x=2"],
+    ["DoubleEncodedDotMount", "/%252e", "/%252e"]
+  ].freeze
+
+  PARITY_REJECTED_MOUNT_PATHS = [
+    "/",
+    "///",
+    "//sync",
+    "/a//b",
+    "a//b",
+    ".",
+    "..",
+    "/.",
+    "/./",
+    "/..",
+    "/../",
+    "/../admin",
+    "../admin",
+    "/./sync",
+    "./sync",
+    "/a/./b",
+    "/a/../b",
+    "/a/..///",
+    "/%2e",
+    "%2e",
+    "/%2E/",
+    "/%2e%2e",
+    "%2e%2e",
+    "/a/.%2e/b",
+    "/a/%2e./b",
+    "/a%2Fb",
+    "/%2F",
+    "/a%5Cb",
+    "/a%3Fb",
+    "/a%23b",
+    "/a%",
+    "/a%2",
+    "/a%ZZ",
+    "/a%2G",
+    "/a%00b",
+    "/a%09b",
+    "/a%1Fb",
+    "/a%7Fb",
+    "/a%C2%80b",
+    "/a%C2%85b",
+    "/a%C2%9Fb",
+    "/a%FFb",
+    "/%80",
+    "/%C0%AF",
+    "/sync/caf\u00e9",
+    "sync/caf\u00e9",
+    "/sync\u0080",
+    "/sync\u0085",
+    "/sync\u009f",
+    "/bad\u00a0space",
+    "/bad space",
+    "/sync ",
+    " /sync",
+    "/bad\ttab",
+    "/bad\rcr",
+    "/bad\nlf",
+    "/bad\vvt",
+    "/bad\fff",
+    "\x00",
+    "/bad\x00null",
+    "/bad\x01soh",
+    "/bad\x1fus",
+    "/bad\x7fdel",
+    '/bad"quote',
+    '/bad\\(x)',
+    "/a\\b",
+    "/sync?a=1",
+    "/sync?",
+    "/sync#frag",
+    "/sync#",
+    "/a[1]",
+    "/a]b",
+    "/a<b>c",
+    "/a{b}",
+    "/a|b",
+    "/a^b",
+    "/a`b"
   ].freeze
 
   def swift_string_literal(value)
