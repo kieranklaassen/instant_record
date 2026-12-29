@@ -102,18 +102,7 @@ module InstantRecord
       private_class_method :config_mapping
 
       def self.extract_local_routes(mapping)
-        raw_routes =
-          if mapping.key?("routes") && !mapping["routes"].nil?
-            mapping["routes"]
-          elsif mapping.key?(:routes) && !mapping[:routes].nil?
-            mapping[:routes]
-          elsif mapping.key?("local_routes") && !mapping["local_routes"].nil?
-            mapping["local_routes"]
-          elsif mapping.key?(:local_routes)
-            mapping[:local_routes]
-          end
-        return [] if raw_routes.nil?
-
+        raw_routes = mapping.fetch_values("routes", :routes, "local_routes", :local_routes) { nil }.compact.first
         Array(raw_routes).map { |spec| format_local_route_dsl(spec) }
       end
       private_class_method :extract_local_routes

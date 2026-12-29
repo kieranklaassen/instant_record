@@ -265,4 +265,107 @@ class CompilerRunnerManifestTest < Minitest::Test
       assert_includes err.message, "include overrides must be a mapping", "bad=#{bad.inspect}"
     end
   end
+
+  # --- Compiler::Manifest.load_routes_config ---
+
+  def test_load_routes_config_key_precedence_nil_fallthrough_and_false_rejection
+    Dir.mktmpdir do |dir|
+      assert_equal({ routes: [], declared_islands: [] }, Manifest.load_routes_config(dir))
+
+      config_path = File.join(dir, Manifest::CONFIG_FILE)
+      FileUtils.mkdir_p(File.dirname(config_path))
+
+      # Precedence order: "routes" > :routes > "local_routes" > :local_routes.
+      File.write(config_path, <<~YAML)
+        routes:
+          - GET /from-str-routes => a#index
+        :routes:
+          - GET /from-sym-routes => b#index
+        local_routes:
+          - GET /from-str-local => c#index
+        :local_routes:
+          - GET /from-sym-local => d#index
+      YAML
+      assert_equal(
+        { routes: ['get "/from-str-routes", to: "a#index"'], declared_islands: [] },
+        Manifest.load_routes_config(dir)
+      )
+
+      # Explicit nil falls through in precedence order until a non-nil key is found.
+      [
+        ["routes:\n:routes:\n  - GET /sym => a#index\nlocal_routes:\n  - GET /local => b#index\n", ['get "/sym", to: "a#index"']],
+        ["routes:\n:routes:\nlocal_routes:\n  - GET /local => b#index\n:local_routes:\n  - GET /sym-local => c#index\n", ['get "/local", to: "b#index"']],
+        ["routes:\n:routes:\nlocal_routes:\n:local_routes:\n  - GET /sym-local => c#index\n", ['get "/sym-local", to: "c#index"']],
+        ["routes:\n:routes:\nlocal_routes:\n:local_routes:\n", []]
+      ].each do |yaml, expected_routes|
+        File.write(config_path, yaml)
+        assert_equal({ routes: expected_routes, declared_islands: [] }, Manifest.load_routes_config(dir), "yaml=#{yaml.inspect}")
+      end
+
+      # Explicit empty array does not fall through to lower-precedence keys.
+      File.write(config_path, <<~YAML)
+        routes: []
+        local_routes:
+          - GET /fallback => a#index
+      YAML
+      assert_equal({ routes: [], declared_islands: [] }, Manifest.load_routes_config(dir))
+
+      # Explicit false does NOT fall through and raises BuildError for every key form.
+      [
+        "routes: false\n:routes:\n  - GET /fallback => a#index\n",
+        ":routes: false\nlocal_routes:\n  - GET /fallback => a#index\n",
+        "local_routes: false\n:local_routes:\n  - GET /fallback => a#index\n",
+        ":local_routes: false\n"
+      ].each do |yaml|
+        File.write(config_path, yaml)
+        err = assert_raises(BuildError, "yaml=#{yaml.inspect}") { Manifest.load_routes_config(dir) }
+        assert_equal "Unsupported #{Manifest::CONFIG_FILE} routes entry: false", err.message
+      end
+    end
+  end
+
+  def test_load_routes_config_islands_and_hash_defaults
+    Dir.mktmpdir do |dir|
+      config_path = File.join(dir, Manifest::CONFIG_FILE)
+      FileUtils.mkdir_p(File.dirname(config_path))
+
+      File.write(config_path, <<~YAML)
+        local_routes:
+          - GET /shared => shared#index
+        islands:
+          tasks:
+            routes:
+              - path: /tasks
+                to: tasks#index
+          mail:
+            :local_routes:
+              - GET /mail => mail#index
+          empty:
+      YAML
+
+      all = Manifest.load_routes_config(dir)
+      assert_equal(
+        ['get "/shared", to: "shared#index"', 'get "/tasks", to: "tasks#index"', 'get "/mail", to: "mail#index"'],
+        all[:routes]
+      )
+      assert_equal %w[mail tasks], all[:declared_islands]
+
+      tasks_only = Manifest.load_routes_config(dir, island: :tasks)
+      assert_equal(
+        ['get "/shared", to: "shared#index"', 'get "/tasks", to: "tasks#index"'],
+        tasks_only[:routes]
+      )
+      assert_equal %w[mail tasks], tasks_only[:declared_islands]
+    end
+
+    # Hash default value and default_proc must not supply missing route keys.
+    with_default = Hash.new(["GET /default => d#index"])
+    assert_equal [], Manifest.send(:extract_local_routes, with_default)
+
+    with_default_proc = Hash.new { raise "default_proc must not be called" }
+    assert_equal [], Manifest.send(:extract_local_routes, with_default_proc)
+
+    with_default_proc["local_routes"] = ["GET /explicit => e#index"]
+    assert_equal ['get "/explicit", to: "e#index"'], Manifest.send(:extract_local_routes, with_default_proc)
+  end
 end
