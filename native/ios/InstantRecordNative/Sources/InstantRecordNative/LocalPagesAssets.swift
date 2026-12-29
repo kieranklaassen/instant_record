@@ -74,6 +74,11 @@ extension LocalPages {
     func asset(_ url: URL, head: Bool = false) async -> Answer {
         let missing = Answer(url: url, status: 404, headers: [:], body: Data())
         guard !Task.isCancelled else { return missing }
+        guard let encodedPath = URLComponents(url: url.absoluteURL, resolvingAgainstBaseURL: true)?.percentEncodedPath,
+              Origin.hasSafePathSegments(encodedPath[...]),
+              !Self.targetsMount(encodedPath, mount: mount) else {
+            return missing
+        }
         let localEpoch = cacheEpoch
         let diskEpoch = assetCache.currentEpoch
         let remote = Self.remote(url, server: server)
@@ -88,7 +93,7 @@ extension LocalPages {
         var request = URLRequest(url: remote)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         prepare(&request)
-        let redirect = SameOriginRedirect(server: server)
+        let redirect = SameOriginRedirect(server: server, mount: mount)
         let fetched = try? await session.data(for: request, delegate: redirect)
         guard !Task.isCancelled, localEpoch == cacheEpoch, diskEpoch == assetCache.currentEpoch else { return missing }
         if let (data, response) = fetched, let http = response as? HTTPURLResponse {
