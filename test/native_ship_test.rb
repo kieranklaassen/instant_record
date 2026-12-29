@@ -344,6 +344,54 @@ class NativeShipTest < ActiveSupport::TestCase
     end
   end
 
+  test "fill_built refuses only the constructing file when it lacks a literal built and another file only references Releases" do
+    helper = "func configure(releases: Releases) -> Releases { releases }\n"
+
+    [
+      "let releases = Releases(source: s)\n",
+      "let releases = Releases(source: s, built: number)\n"
+    ].each do |constructor|
+      files = FILES.merge(
+        "native/ios/Shop/ShopApp.swift" => constructor,
+        "native/ios/Shop/ReleaseHelper.swift" => helper
+      )
+
+      in_app(files) do |root|
+        app_file = File.join(root, "native/ios/Shop/ShopApp.swift")
+        helper_file = File.join(root, "native/ios/Shop/ReleaseHelper.swift")
+
+        error = assert_raises(Ship::Refused) { ship(root).fill_built(2) }
+        assert_includes error.message, "native/ios/Shop/ShopApp.swift"
+        refute_includes error.message, "native/ios/Shop/ReleaseHelper.swift"
+        assert_match(/built: 0/, error.message)
+        assert_equal constructor, File.read(app_file)
+        assert_equal helper, File.read(helper_file)
+      end
+    end
+  end
+
+  test "fill_built refuses only the file missing a literal built when another constructs with literal built and a third only references Releases" do
+    literal = "let primary = Releases(source: s, built: 1)\n"
+    missing = "let secondary = Releases(source: s)\n"
+    helper = "func configure(releases: Releases) -> Releases { releases }\n"
+    files = FILES.merge(
+      "native/ios/Shop/LiteralApp.swift" => literal,
+      "native/ios/Shop/ShopApp.swift" => missing,
+      "native/ios/Shop/ReleaseHelper.swift" => helper
+    )
+
+    in_app(files) do |root|
+      literal_file = File.join(root, "native/ios/Shop/LiteralApp.swift")
+
+      error = assert_raises(Ship::Refused) { ship(root).fill_built(2) }
+      assert_includes error.message, "native/ios/Shop/ShopApp.swift"
+      refute_includes error.message, "native/ios/Shop/LiteralApp.swift"
+      refute_includes error.message, "native/ios/Shop/ReleaseHelper.swift"
+      assert_match(/built: 0/, error.message)
+      assert_equal literal, File.read(literal_file)
+    end
+  end
+
   test "swift and projects return deterministic deduplicated sorted paths" do
     extra = {
       "ios/Alpha/AlphaApp.swift" => "let a = Releases(source: s, built: 1)\n",
