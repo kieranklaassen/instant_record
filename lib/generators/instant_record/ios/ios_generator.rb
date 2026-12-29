@@ -339,7 +339,10 @@ module InstantRecord
         ir = config.instant_record if config.respond_to?(:instant_record)
         configured = ir.mount_path if ir.respond_to?(:mount_path)
         return InstantRecord::DEFAULT_MOUNT_PATH unless configured.is_a?(String)
-        return InstantRecord::DEFAULT_MOUNT_PATH if configured.strip.empty?
+        if !configured.valid_encoding? || !configured.ascii_only?
+          raise Thor::Error, "Invalid config.instant_record.mount_path: #{configured.inspect}"
+        end
+        return InstantRecord::DEFAULT_MOUNT_PATH if configured.match?(/\A[[:space:]]*\z/)
 
         if configured.match?(/[[:space:]]/) || configured.match?(/["\\?#\x00-\x1f\x7f]/)
           raise Thor::Error, "Invalid config.instant_record.mount_path: #{configured.inspect}"
@@ -350,10 +353,26 @@ module InstantRecord
           raise Thor::Error, "Invalid config.instant_record.mount_path (must not be root '/'): #{configured.inspect}"
         end
         normalized = "/#{normalized}" unless normalized.start_with?("/")
-        if normalized.include?("//") || normalized.split("/").any? { |segment| segment == "." || segment == ".." }
+
+        unless valid_mount_path?(normalized)
           raise Thor::Error, "Invalid config.instant_record.mount_path: #{configured.inspect}"
         end
+
         normalized
+      end
+
+      def valid_mount_path?(path)
+        return false unless path.start_with?("/") && !path.end_with?("/") && path.ascii_only?
+
+        uri = begin
+          URI.parse("http://localhost#{path}")
+        rescue URI::InvalidURIError
+          nil
+        end
+        return false unless uri.is_a?(URI::HTTP) && uri.host == "localhost" && uri.userinfo.nil? &&
+          uri.query.nil? && uri.fragment.nil? && uri.path == path
+
+        valid_server_path?(path)
       end
 
       def project
