@@ -1,14 +1,25 @@
 import Foundation
 
-/// Follows only redirects that stay on the app's own server origin, so
-/// credentials added by `prepare` are never forwarded to another host.
+/// Follows only redirects that stay on the app's own server origin, with safe
+/// path segments outside the sync mount, so credentials added by `prepare` are
+/// never forwarded to another host or redirected into mount or unsafe paths.
 final class SameOriginRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let server: URL
+    private let mount: String
 
-    init(server: URL) { self.server = server }
+    init(server: URL, mount: String = "") {
+        self.server = server
+        self.mount = LocalPages.normalizeMount(mount)
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let url = request.url, Origin.matches(url, server) else { return completionHandler(nil) }
+        guard let url = request.url,
+              Origin.matches(url, server),
+              let encodedPath = URLComponents(url: url.absoluteURL, resolvingAgainstBaseURL: true)?.percentEncodedPath,
+              Origin.hasSafePathSegments(encodedPath[...]),
+              !LocalPages.targetsMount(encodedPath, mount: mount) else {
+            return completionHandler(nil)
+        }
         completionHandler(request)
     }
 }

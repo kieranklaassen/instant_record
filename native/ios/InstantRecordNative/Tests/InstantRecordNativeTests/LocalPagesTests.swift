@@ -3321,20 +3321,68 @@ final class LocalPagesTests: XCTestCase {
             "/instant_record/%5cadmin",
             "/instant_record/%5Cadmin",
             "/instant_record//sync",
+            "/instant_record/",
+            "/instant_record/sync/",
             "/instant_record/%00sync",
             "/instant_record/%0async",
             "/instant_record/%7fsync",
+            "/instant_record/%3Fadmin=1",
+            "/instant_record/%3fadmin=1",
+            "/instant_record/%23frag",
+            "/instant_record/%C2%80sync",
+            "/instant_record/%C2%85sync",
+            "/instant_record/%C2%9Fsync",
+            "/instant_record/%FFsync",
+            "/instant_record/%80sync",
+            "/instant_record/%C0%AFadmin",
+            "/instant_record/%2e%2e/admin/users.js",
+            "/instant_record/%3Fadmin=1.js",
+            "/instant_record/files/Photo/evil.svg/",
         ]
 
         for rawPath in [
             "",
             "instant_record/sync",
+            "/instant_record/",
+            "/instant_record/sync/",
             "/instant_record/\\admin",
+            "/instant_record/sync?x=1",
+            "/instant_record/sync#frag",
             "/instant_record/%2",
             "/instant_record/%ZZ",
+            "/instant_record/\u{0080}sync",
+            "/instant_record/\u{0085}sync",
+            "/instant_record/\u{009F}sync",
+            "/instant_record/sync now",
+            "/instant_record/\u{00A0}sync",
+            "/instant_record/\tsync",
         ] {
-            XCTAssertFalse(LocalPages.isValidProxyPath(rawPath, mount: "/instant_record"), "isValidProxyPath must reject \(rawPath)")
+            XCTAssertFalse(LocalPages.isValidProxyPath(rawPath, mount: "/instant_record"), "isValidProxyPath must reject \(rawPath.debugDescription)")
         }
+
+        for unsafeMount in [
+            "",
+            "/",
+            "instant_record",
+            "/instant_record/",
+            "/instant_record/%2e%2e",
+            "/instant_record/%2f",
+            "/instant_record//sub",
+            "/instant_record/%3F",
+            "/instant_record/%23",
+            "/instant_record/\u{0080}",
+            "/instant_record/ ",
+            "/instant_record/%FF",
+        ] {
+            XCTAssertFalse(LocalPages.isValidProxyPath(unsafeMount, mount: unsafeMount), "isValidProxyPath must reject unsafe mount \(unsafeMount.debugDescription)")
+            XCTAssertFalse(LocalPages.isValidProxyPath(unsafeMount + "/sync", mount: unsafeMount), "isValidProxyPath must reject sub-path under unsafe mount \(unsafeMount.debugDescription)")
+        }
+
+        let blockedAssetPaths: Set<String> = [
+            "/instant_record/%2e%2e/admin/users.js",
+            "/instant_record/%3Fadmin=1.js",
+            "/instant_record/files/Photo/evil.svg/",
+        ]
 
         for path in blockedPaths {
             let url = try XCTUnwrap(URL(string: "instant-record://app" + path), "expected URL for \(path)")
@@ -3345,6 +3393,12 @@ final class LocalPagesTests: XCTestCase {
             proxyPages.webView(web, start: task)
             await fulfillment(of: [done], timeout: 5)
             XCTAssertTrue(proxyPages.proxies.isEmpty)
+            if blockedAssetPaths.contains(path) {
+                let response = task.responses.first as? HTTPURLResponse
+                XCTAssertEqual(response?.statusCode, 404, "rejected asset path must return 404: \(path)")
+                XCTAssertTrue(task.body.isEmpty, "rejected asset path must return empty body: \(path)")
+                XCTAssertNil(response?.value(forHTTPHeaderField: LocalPages.elsewhere), "rejected asset path must not emit \(LocalPages.elsewhere): \(path)")
+            }
         }
         XCTAssertTrue(seenPaths.withLock { $0 }.isEmpty, "traversal paths must never hit proxy: \(seenPaths.withLock { $0 })")
 
@@ -3352,7 +3406,7 @@ final class LocalPagesTests: XCTestCase {
         XCTAssertFalse(emptyMountPages.matchesProxyPath(URL(string: "instant-record://app/instant_record")!))
         XCTAssertFalse(emptyMountPages.matchesProxyPath(URL(string: "instant-record://app/instant_record/sync")!))
 
-        for path in ["/instant_record", "/instant_record/sync"] {
+        for path in ["/instant_record", "/instant_record/sync", "/instant_record/files/caf%C3%A9"] {
             let url = try XCTUnwrap(URL(string: "instant-record://app" + path))
             XCTAssertTrue(proxyPages.matchesProxyPath(url), "matchesProxyPath must accept \(path)")
 
@@ -3363,7 +3417,351 @@ final class LocalPagesTests: XCTestCase {
             XCTAssertEqual((task.responses.first as? HTTPURLResponse)?.statusCode, 200)
             XCTAssertEqual(String(decoding: task.body, as: UTF8.self), "proxied")
         }
-        XCTAssertEqual(seenPaths.withLock { $0 }, ["/instant_record", "/instant_record/sync"])
+        XCTAssertEqual(seenPaths.withLock { $0 }, ["/instant_record", "/instant_record/sync", "/instant_record/files/café"])
+    }
+
+    func testAssetExcludesMountAndPercentEncodedMountPrefixes() async throws {
+        // Unit assertions on targetsMount helper.
+        XCTAssertFalse(LocalPages.targetsMount("/instant_record/files/Photo/evil.svg", mount: ""))
+        XCTAssertFalse(LocalPages.targetsMount("/assets/app.js", mount: "/instant_record"))
+        XCTAssertFalse(LocalPages.targetsMount("/instant_record_other/app.js", mount: "/instant_record"))
+        XCTAssertFalse(LocalPages.targetsMount("/caf%c3%a9_other/app.js", mount: "/caf%C3%A9"))
+
+        XCTAssertTrue(LocalPages.targetsMount("/instant_record", mount: "/instant_record"))
+        XCTAssertTrue(LocalPages.targetsMount("/instant_record/files/Photo/evil.svg", mount: "/instant_record"))
+        XCTAssertTrue(LocalPages.targetsMount("/instant_record/\u{0301}evil.svg", mount: "/instant_record"))
+        XCTAssertTrue(LocalPages.targetsMount("/instant_record/%CC%81evil.svg", mount: "/instant_record"))
+        XCTAssertTrue(LocalPages.targetsMount("/%69nstant_record/%CC%81evil.svg", mount: "/instant_record"))
+        XCTAssertTrue(LocalPages.targetsMount("/%69nstant_record/files/Photo/evil.svg", mount: "/instant_record"))
+        XCTAssertTrue(LocalPages.targetsMount("/instant%5Frecord/files/Photo/evil.js", mount: "/instant_record"))
+        XCTAssertTrue(LocalPages.targetsMount("/caf%c3%a9/evil.js", mount: "/caf%C3%A9"))
+        XCTAssertTrue(LocalPages.targetsMount("/%ZZ/app.js", mount: "/instant_record"))
+        XCTAssertTrue(LocalPages.targetsMount("/assets/app.js", mount: "/bad%ZZ"))
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let seenPaths = OSAllocatedUnfairLock(initialState: [String]())
+        StubURLProtocol.use { request in
+            seenPaths.withLock { $0.append(request.url?.path ?? "") }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "image/svg+xml"])!, Data("<svg>secret</svg>".utf8))
+        }
+
+        let releaseFolder = folder.appending(path: "asset-mount-exclusion-release")
+        try FileManager.default.createDirectory(at: releaseFolder, withIntermediateDirectories: true)
+        try Data("<h1>release shell</h1>".utf8).write(to: releaseFolder.appending(path: "index.html"))
+        let release = (folder: releaseFolder, list: Releases.List(number: 1, requires: 1, routes: ["GET /orders"], files: [:]))
+        let web = WKWebView()
+
+        func assertNoCacheFile(for url: URL, in pages: LocalPages, copiesDir: URL, context: String) {
+            let remote = LocalPages.remote(url, server: server)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: pages.assetCache.fileURL(for: remote).path), "cache file must not exist for \(context)")
+            let contents = (try? FileManager.default.contentsOfDirectory(atPath: copiesDir.path)) ?? []
+            XCTAssertTrue(contents.isEmpty, "asset cache directory must remain empty for \(context)")
+        }
+
+        func assertRejected404(_ answer: LocalPages.Answer, context: String) {
+            XCTAssertEqual(answer.status, 404, "expected 404 for \(context)")
+            XCTAssertTrue(answer.body.isEmpty, "expected empty body for \(context)")
+            XCTAssertNil(answer.headers[LocalPages.elsewhere], "must not emit \(LocalPages.elsewhere) for \(context)")
+        }
+
+        // Valid mount-prefixed asset URL must be rejected by asset(_:head:) and answer(_:of:)
+        // both with an active release and with release == nil (and via webView(_:start:) when release == nil).
+        let mountAssetURL = try XCTUnwrap(URL(string: "instant-record://app/instant_record/files/Photo/evil.svg"))
+
+        let withReleaseCopies = folder.appending(path: "asset-mount-with-release-copies")
+        let withReleasePages = LocalPages(app: nil, server: server, mount: "/instant_record", bundled: nil, copies: withReleaseCopies, session: session)
+        withReleasePages.turn(to: release)
+
+        let directWithRelease = await withReleasePages.asset(mountAssetURL)
+        assertRejected404(directWithRelease, context: "asset() with release")
+        let answerWithRelease = await withReleasePages.answer(URLRequest(url: mountAssetURL))
+        assertRejected404(answerWithRelease, context: "answer() with release")
+        XCTAssertTrue(seenPaths.withLock { $0 }.isEmpty, "mount asset with release must not hit server")
+        assertNoCacheFile(for: mountAssetURL, in: withReleasePages, copiesDir: withReleaseCopies, context: "mount asset with release")
+
+        let withoutReleaseCopies = folder.appending(path: "asset-mount-without-release-copies")
+        let withoutReleasePages = LocalPages(app: nil, server: server, mount: "/instant_record", bundled: nil, copies: withoutReleaseCopies, session: session)
+
+        let directWithoutRelease = await withoutReleasePages.asset(mountAssetURL)
+        assertRejected404(directWithoutRelease, context: "asset() without release")
+        let answerWithoutRelease = await withoutReleasePages.answer(URLRequest(url: mountAssetURL))
+        assertRejected404(answerWithoutRelease, context: "answer() without release")
+
+        let startDone = expectation(description: "webView start mount asset without release")
+        let startTask = SchemeTaskStub(URLRequest(url: mountAssetURL)) { startDone.fulfill() }
+        withoutReleasePages.webView(web, start: startTask)
+        await fulfillment(of: [startDone], timeout: 5)
+        let startResponse = startTask.responses.first as? HTTPURLResponse
+        XCTAssertEqual(startResponse?.statusCode, 404, "webView start without release must return 404")
+        XCTAssertTrue(startTask.body.isEmpty, "webView start without release must return empty body")
+        XCTAssertNil(startResponse?.value(forHTTPHeaderField: LocalPages.elsewhere), "webView start without release must not emit \(LocalPages.elsewhere)")
+        XCTAssertTrue(seenPaths.withLock { $0 }.isEmpty, "mount asset without release must not hit server")
+        assertNoCacheFile(for: mountAssetURL, in: withoutReleasePages, copiesDir: withoutReleaseCopies, context: "mount asset without release")
+
+        // Percent-encoded mount prefix bypasses (and hex-case differences on percent-encoded mounts)
+        // must be rejected across asset(_:head:), answer(_:of:), and webView(_:start:) with and without a release.
+        let encodedBypassCases: [(mount: String, path: String)] = [
+            ("/instant_record", "/%69nstant_record/files/Photo/evil.svg"),
+            ("/instant_record", "/instant%5Frecord/files/Photo/evil.js"),
+            ("/caf%C3%A9", "/caf%c3%a9/evil.js"),
+        ]
+
+        for (index, testCase) in encodedBypassCases.enumerated() {
+            let url = try XCTUnwrap(URL(string: "instant-record://app" + testCase.path))
+            for withRelease in [false, true] {
+                let copiesDir = folder.appending(path: "asset-encoded-bypass-\(index)-\(withRelease)-copies")
+                let pages = LocalPages(app: nil, server: server, mount: testCase.mount, bundled: nil, copies: copiesDir, session: session)
+                if withRelease {
+                    pages.turn(to: release)
+                }
+                let label = "mount=\(testCase.mount) path=\(testCase.path) release=\(withRelease)"
+
+                assertRejected404(await pages.asset(url), context: "asset() \(label)")
+                assertRejected404(await pages.answer(URLRequest(url: url)), context: "answer() \(label)")
+
+                let done = expectation(description: "webView start \(label)")
+                let task = SchemeTaskStub(URLRequest(url: url)) { done.fulfill() }
+                pages.webView(web, start: task)
+                await fulfillment(of: [done], timeout: 5)
+                let response = task.responses.first as? HTTPURLResponse
+                XCTAssertEqual(response?.statusCode, 404, "webView start must return 404 for \(label)")
+                XCTAssertTrue(task.body.isEmpty, "webView start must return empty body for \(label)")
+                XCTAssertNil(response?.value(forHTTPHeaderField: LocalPages.elsewhere), "webView start must not emit \(LocalPages.elsewhere) for \(label)")
+                XCTAssertTrue(pages.proxies.isEmpty)
+                assertNoCacheFile(for: url, in: pages, copiesDir: copiesDir, context: label)
+            }
+        }
+        XCTAssertTrue(seenPaths.withLock { $0 }.isEmpty, "encoded mount bypasses must never hit server: \(seenPaths.withLock { $0 })")
+
+        // Pre-populated fingerprinted AssetDiskCache entries must not bypass the mount-targeted
+        // or percent-encoded mount-prefix guard in asset(_:head:).
+        let cachedMountCopies = folder.appending(path: "asset-prepopulated-mount-copies")
+        let cachedMountPages = LocalPages(app: nil, server: server, mount: "/instant_record", bundled: nil, copies: cachedMountCopies, session: session)
+        for blockedPath in [
+            "/instant_record/files/Photo/evil-01234567.svg",
+            "/%69nstant_record/files/Photo/evil-01234567.svg",
+        ] {
+            let url = try XCTUnwrap(URL(string: "instant-record://app" + blockedPath))
+            let remote = LocalPages.remote(url, server: server)
+            await cachedMountPages.assetCache.write(Data("cached-secret".utf8), for: remote, epoch: cachedMountPages.assetCache.currentEpoch)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: cachedMountPages.assetCache.fileURL(for: remote).path), "precondition: cache file must exist before calling asset() for \(blockedPath)")
+
+            assertRejected404(await cachedMountPages.asset(url), context: "pre-populated asset() \(blockedPath)")
+        }
+        XCTAssertTrue(seenPaths.withLock { $0 }.isEmpty, "pre-populated blocked mount assets must never hit server: \(seenPaths.withLock { $0 })")
+
+        // Legitimate non-mount and sibling-prefix assets still fetch normally.
+        let allowedCopies = folder.appending(path: "asset-allowed-copies")
+        let allowedPages = LocalPages(app: nil, server: server, mount: "/instant_record", bundled: nil, copies: allowedCopies, session: session)
+        let siblingURL = try XCTUnwrap(URL(string: "instant-record://app/instant_record_other/app.js"))
+        let siblingAnswer = await allowedPages.asset(siblingURL)
+        XCTAssertEqual(siblingAnswer.status, 200)
+        XCTAssertEqual(seenPaths.withLock { $0 }, ["/instant_record_other/app.js"])
+    }
+
+    func testAssetSameOriginRedirectBlocksMountAndUnsafeTargets() async throws {
+        // Direct delegate checks including mount normalization for direct callers.
+        let dummySession = URLSession(configuration: .ephemeral)
+        defer { dummySession.invalidateAndCancel() }
+        let redirectHTTP = HTTPURLResponse(url: server, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: nil)!
+        let guardDelegate = SameOriginRedirect(server: server, mount: "instant_record/")
+
+        for allowedPath in ["/assets/next.js", "/instant_record_other/app.js"] {
+            let target = URLRequest(url: try XCTUnwrap(URL(string: server.absoluteString + allowedPath)))
+            let dummyTask = dummySession.dataTask(with: target)
+            var result: URLRequest?
+            guardDelegate.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: redirectHTTP, newRequest: target) { result = $0 }
+            XCTAssertEqual(result?.url, target.url, "SameOriginRedirect must allow \(allowedPath)")
+        }
+
+        for blockedURLString in [
+            server.absoluteString + "/instant_record/files/Photo/42",
+            server.absoluteString + "/%69nstant_record/files/Photo/evil.svg",
+            server.absoluteString + "/assets/%2e%2e/secret.js",
+            server.absoluteString + "/assets/next.js/",
+            "https://evil.test/assets/next.js",
+        ] {
+            let target = URLRequest(url: try XCTUnwrap(URL(string: blockedURLString)))
+            let dummyTask = dummySession.dataTask(with: target)
+            var result: URLRequest? = target
+            guardDelegate.urlSession(dummySession, task: dummyTask, willPerformHTTPRedirection: redirectHTTP, newRequest: target) { result = $0 }
+            XCTAssertNil(result, "SameOriginRedirect must reject \(blockedURLString)")
+        }
+
+        // End-to-end asset() redirect checks over a real loopback HTTP server.
+        let blockedRedirects: [(source: String, target: String)] = [
+            ("/assets/to-mount.js", "/instant_record/files/Photo/42"),
+            ("/assets/to-encoded-mount.js", "/%69nstant_record/files/Photo/evil.svg"),
+            ("/assets/to-dotdot.js", "/assets/%2e%2e/secret.js"),
+            ("/assets/to-trailing-slash.js", "/assets/next.js/"),
+        ]
+        let blockedBySource = Dictionary(uniqueKeysWithValues: blockedRedirects.map { ($0.source, $0.target) })
+
+        let loopback = try LoopbackHTTPServer(raw: true) { path, hit in
+            if path == "/assets/valid-redirect.js" {
+                return "HTTP/1.1 302 Found\r\nLocation: /assets/next.js\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            if path == "/assets/next.js" {
+                let body = "console.log('ok')"
+                return "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            }
+            if let target = blockedBySource[path] {
+                return "HTTP/1.1 302 Found\r\nLocation: \(target)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            if path == "/assets/cached-then-mount.js" {
+                if hit == 1 {
+                    let body = "console.log('cached')"
+                    return "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                }
+                return "HTTP/1.1 302 Found\r\nLocation: /instant_record/files/Photo/42\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            if path == "/assets/cached-then-unsafe.js" {
+                if hit == 1 {
+                    let body = "console.log('cached-unsafe')"
+                    return "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                }
+                return "HTTP/1.1 302 Found\r\nLocation: /assets/%2e%2e/secret.js\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            }
+            let body = "secret"
+            return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        }
+        defer { loopback.stop() }
+
+        let validCopies = folder.appending(path: "asset-valid-redirect-copies")
+        let validPages = LocalPages(app: nil, server: loopback.url, mount: "/instant_record", bundled: nil, copies: validCopies)
+        let validURL = try XCTUnwrap(URL(string: "instant-record://app/assets/valid-redirect.js"))
+        let validAnswer = await validPages.asset(validURL)
+        XCTAssertEqual(validAnswer.status, 200)
+        XCTAssertEqual(String(decoding: validAnswer.body, as: UTF8.self), "console.log('ok')")
+        XCTAssertEqual(loopback.requestedPaths, ["/assets/valid-redirect.js", "/assets/next.js"])
+
+        let blockedCopies = folder.appending(path: "asset-blocked-redirect-copies")
+        let blockedPages = LocalPages(app: nil, server: loopback.url, mount: "/instant_record", bundled: nil, copies: blockedCopies)
+        for entry in blockedRedirects {
+            let sourceURL = try XCTUnwrap(URL(string: "instant-record://app" + entry.source))
+            let answer = await blockedPages.asset(sourceURL)
+            XCTAssertEqual(answer.status, 403, "redirect \(entry.source) -> \(entry.target) must return 403")
+            XCTAssertTrue(answer.body.isEmpty, "redirect \(entry.source) -> \(entry.target) must return empty body")
+            XCTAssertFalse(loopback.requestedPaths.contains(entry.target), "blocked redirect target must never be requested: \(entry.target)")
+            let remote = LocalPages.remote(sourceURL, server: loopback.url)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: blockedPages.assetCache.fileURL(for: remote).path), "blocked redirect must not write cache file for \(entry.source)")
+        }
+        let blockedContents = (try? FileManager.default.contentsOfDirectory(atPath: blockedCopies.path)) ?? []
+        XCTAssertTrue(blockedContents.isEmpty, "blocked redirects must leave assetCache empty")
+
+        // Pre-existing cache entries for the initial URL must be evicted when a subsequent redirect is refused.
+        for cachedPath in ["/assets/cached-then-mount.js", "/assets/cached-then-unsafe.js"] {
+            let evictionCopies = folder.appending(path: "asset-evict-\(UUID().uuidString)")
+            let evictionPages = LocalPages(app: nil, server: loopback.url, mount: "/instant_record", bundled: nil, copies: evictionCopies)
+            let url = try XCTUnwrap(URL(string: "instant-record://app" + cachedPath))
+            let remote = LocalPages.remote(url, server: loopback.url)
+
+            let seeded = await evictionPages.asset(url)
+            XCTAssertEqual(seeded.status, 200)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: evictionPages.assetCache.fileURL(for: remote).path), "initial fetch must populate assetCache for \(cachedPath)")
+
+            let refused = await evictionPages.asset(url)
+            XCTAssertEqual(refused.status, 403, "refused redirect must return 403 for \(cachedPath)")
+            XCTAssertTrue(refused.body.isEmpty, "refused redirect must return empty body for \(cachedPath)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: evictionPages.assetCache.fileURL(for: remote).path), "refused redirect must evict pre-existing cache entry for \(cachedPath)")
+            let remaining = (try? FileManager.default.contentsOfDirectory(atPath: evictionCopies.path)) ?? []
+            XCTAssertTrue(remaining.isEmpty, "evicted cache directory must be empty for \(cachedPath)")
+        }
+
+        XCTAssertFalse(loopback.requestedPaths.contains("/instant_record/files/Photo/42"))
+        XCTAssertFalse(loopback.requestedPaths.contains("/%69nstant_record/files/Photo/evil.svg"))
+        XCTAssertFalse(loopback.requestedPaths.contains("/assets/%2e%2e/secret.js"))
+        XCTAssertFalse(loopback.requestedPaths.contains("/assets/next.js/"))
+    }
+
+    func testAssetRejectsUnsafeNonMountPathsAndUnsafeMountPathsWithRootMount() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let seenPaths = OSAllocatedUnfairLock(initialState: [String]())
+        StubURLProtocol.use { request in
+            seenPaths.withLock { $0.append(request.url?.path ?? "") }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/javascript"])!, Data("console.log('bad')".utf8))
+        }
+
+        func assertRejected404(_ answer: LocalPages.Answer, context: String) {
+            XCTAssertEqual(answer.status, 404, "expected 404 for \(context)")
+            XCTAssertTrue(answer.body.isEmpty, "expected empty body for \(context)")
+            XCTAssertNil(answer.headers[LocalPages.elsewhere], "must not emit \(LocalPages.elsewhere) for \(context)")
+        }
+
+        func assertNoCacheFile(for url: URL, in pages: LocalPages, copiesDir: URL, context: String) {
+            let remote = LocalPages.remote(url, server: server)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: pages.assetCache.fileURL(for: remote).path), "cache file must not exist for \(context)")
+            let contents = (try? FileManager.default.contentsOfDirectory(atPath: copiesDir.path)) ?? []
+            XCTAssertTrue(contents.isEmpty, "asset cache directory must remain empty for \(context)")
+        }
+
+        // Non-mount unsafe asset URLs: for valid percent-encoding, targetsMount is false so only
+        // Origin.hasSafePathSegments rejects them; %C2%80 is also verified under empty mount below.
+        let unsafeNonMountPaths: [(path: String, decodableForTargetsMount: Bool)] = [
+            ("/assets/%2e%2e/admin/users.js", true),
+            ("/assets/%3Fadmin=1.js", true),
+            ("/assets/%23frag.js", true),
+            ("/assets/app.js/", true),
+            ("/assets/%C2%80.js", false),
+        ]
+        let nonMountCopies = folder.appending(path: "asset-unsafe-non-mount-copies")
+        let nonMountPages = LocalPages(app: nil, server: server, mount: "/instant_record", bundled: nil, copies: nonMountCopies, session: session)
+
+        for entry in unsafeNonMountPaths {
+            let url = try XCTUnwrap(URL(string: "instant-record://app" + entry.path))
+            let encodedPath = try XCTUnwrap(URLComponents(url: url.absoluteURL, resolvingAgainstBaseURL: true)?.percentEncodedPath)
+            if entry.decodableForTargetsMount {
+                XCTAssertFalse(LocalPages.targetsMount(encodedPath, mount: nonMountPages.mount), "precondition: \(entry.path) must not match targetsMount")
+            }
+
+            assertRejected404(await nonMountPages.asset(url), context: "asset() \(entry.path)")
+            assertRejected404(await nonMountPages.answer(URLRequest(url: url)), context: "answer() \(entry.path)")
+            assertNoCacheFile(for: url, in: nonMountPages, copiesDir: nonMountCopies, context: entry.path)
+        }
+
+        // Unsafe mount-prefixed (and C1-control) asset URLs when mount is "/" (normalizes to "", disabling targetsMount).
+        let rootMountCopies = folder.appending(path: "asset-unsafe-root-mount-copies")
+        let rootMountPages = LocalPages(app: nil, server: server, mount: "/", bundled: nil, copies: rootMountCopies, session: session)
+        XCTAssertEqual(rootMountPages.mount, "")
+
+        let unsafeRootMountPaths = [
+            "/assets/%C2%80.js",
+            "/instant_record/%2e%2e/admin/users.js",
+            "/instant_record/%3Fadmin=1.js",
+            "/instant_record/files/Photo/evil.svg/",
+        ]
+        for path in unsafeRootMountPaths {
+            let url = try XCTUnwrap(URL(string: "instant-record://app" + path))
+            let encodedPath = try XCTUnwrap(URLComponents(url: url.absoluteURL, resolvingAgainstBaseURL: true)?.percentEncodedPath)
+            XCTAssertFalse(LocalPages.targetsMount(encodedPath, mount: rootMountPages.mount), "precondition: empty mount must disable targetsMount for \(path)")
+
+            assertRejected404(await rootMountPages.asset(url), context: "asset() root mount \(path)")
+            assertRejected404(await rootMountPages.answer(URLRequest(url: url)), context: "answer() root mount \(path)")
+            assertNoCacheFile(for: url, in: rootMountPages, copiesDir: rootMountCopies, context: "root mount \(path)")
+        }
+
+        // Pre-populated fingerprinted AssetDiskCache entry must not bypass the unsafe non-mount
+        // path guard in asset(_:head:).
+        let cachedUnsafeCopies = folder.appending(path: "asset-prepopulated-unsafe-copies")
+        let cachedUnsafePages = LocalPages(app: nil, server: server, mount: "/instant_record", bundled: nil, copies: cachedUnsafeCopies, session: session)
+        let cachedUnsafeURL = try XCTUnwrap(URL(string: "instant-record://app/assets/%2e%2e/secret-01234567.js"))
+        let cachedUnsafeEncodedPath = try XCTUnwrap(URLComponents(url: cachedUnsafeURL.absoluteURL, resolvingAgainstBaseURL: true)?.percentEncodedPath)
+        XCTAssertFalse(LocalPages.targetsMount(cachedUnsafeEncodedPath, mount: cachedUnsafePages.mount), "precondition: unsafe non-mount URL must not match targetsMount")
+        let cachedUnsafeRemote = LocalPages.remote(cachedUnsafeURL, server: server)
+        await cachedUnsafePages.assetCache.write(Data("cached-secret".utf8), for: cachedUnsafeRemote, epoch: cachedUnsafePages.assetCache.currentEpoch)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cachedUnsafePages.assetCache.fileURL(for: cachedUnsafeRemote).path), "precondition: cache file must exist before calling asset() for unsafe non-mount path")
+
+        assertRejected404(await cachedUnsafePages.asset(cachedUnsafeURL), context: "pre-populated asset() /assets/%2e%2e/secret-01234567.js")
+
+        XCTAssertTrue(seenPaths.withLock { $0 }.isEmpty, "unsafe asset paths must trigger zero remote requests: \(seenPaths.withLock { $0 })")
     }
 
     func testAnswerRedirectsRejectMalformedAppURLsAndSyntheticOrigins() async throws {

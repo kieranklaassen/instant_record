@@ -131,54 +131,31 @@ final class LocalPages: NSObject, WKURLSchemeHandler {
         hasAppAuthority(url, schemes: ["http", "https"], caseSensitive: false)
     }
 
-    private nonisolated static func hexNibble(_ byte: UInt8) -> UInt8? {
-        switch byte {
-        case 0x30...0x39: byte - 0x30
-        case 0x41...0x46: byte - 0x41 + 10
-        case 0x61...0x66: byte - 0x61 + 10
-        default: nil
+    private nonisolated static func hasMountPrefix(_ path: String, mount: String) -> Bool {
+        var pathIterator = path.unicodeScalars.makeIterator()
+        for expected in mount.unicodeScalars {
+            guard pathIterator.next() == expected else { return false }
         }
+        guard let next = pathIterator.next() else { return true }
+        return next == "/"
+    }
+
+    nonisolated static func targetsMount(_ encodedPath: String, mount: String) -> Bool {
+        guard !mount.isEmpty else { return false }
+        if hasMountPrefix(encodedPath, mount: mount) { return true }
+        guard let decodedPath = Origin.decodeValidatedPercentEncoding(encodedPath[...]),
+              let decodedMount = Origin.decodeValidatedPercentEncoding(mount[...]) else {
+            return true
+        }
+        return hasMountPrefix(decodedPath, mount: decodedMount)
     }
 
     nonisolated static func isValidProxyPath(_ path: String, mount: String) -> Bool {
         guard !mount.isEmpty,
-              !path.isEmpty,
-              path.hasPrefix("/"),
-              !path.contains("//"),
-              !path.contains("\\"),
               path == mount || path.hasPrefix(mount + "/") else {
             return false
         }
-        for segment in path.dropFirst().split(separator: "/", omittingEmptySubsequences: false) {
-            let bytes = Array(segment.utf8)
-            var decoded: [UInt8] = []
-            decoded.reserveCapacity(bytes.count)
-            var index = 0
-            while index < bytes.count {
-                let byte = bytes[index]
-                if byte < 0x20 || byte == 0x7F || byte == 0x5C { return false }
-                if byte == 0x25 {
-                    guard index + 2 < bytes.count,
-                          let hi = Self.hexNibble(bytes[index + 1]),
-                          let lo = Self.hexNibble(bytes[index + 2]) else {
-                        return false
-                    }
-                    let value = (hi << 4) | lo
-                    if value < 0x20 || value == 0x7F || value == 0x2F || value == 0x5C {
-                        return false
-                    }
-                    decoded.append(value)
-                    index += 3
-                } else {
-                    decoded.append(byte)
-                    index += 1
-                }
-            }
-            if decoded == [0x2E] || decoded == [0x2E, 0x2E] {
-                return false
-            }
-        }
-        return true
+        return Origin.hasSafePathSegments(path[...])
     }
 
     func matchesProxyPath(_ url: URL) -> Bool {
