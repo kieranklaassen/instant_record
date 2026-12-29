@@ -107,27 +107,25 @@ module InstantRecord
       def head = git("rev-parse", "HEAD").strip
 
       # The app's Swift files that make a Releases.
-      def swift
-        Dir[File.join(@root, "{native/ios,ios,native}/**/*.swift")].uniq.sort
-          .reject { |path| path.include?("/.build/") }
-          .reject { |path| path.include?("/InstantRecordNative/") || path.match?(/Tests?\//) }
-          .select { |path| SwiftScanner.named?(File.read(path)) }
-      end
+      def swift = swift_sources.keys
 
-      def built = swift.flat_map { |path| SwiftScanner.numbers(text = File.read(path)).compact.map { |range| text[range].delete("_").to_i } }.max
+      def built = swift_sources.flat_map { |_, text| built_numbers(text, SwiftScanner.numbers(text)) }.max
 
       # The number the app's library matches, in its Swift, so that no older
       # release replaces what it was built with. Gives what undoes it.
       def fill_built(number)
-        files = swift
-        missing = files.select { |path| (found = SwiftScanner.numbers(File.read(path))).empty? ? made_here?(files, path) : found.any?(&:nil?) }
+        before = swift_sources
+        numbers = before.transform_values { |text| SwiftScanner.numbers(text) }
+        missing = before.keys.select { |path| (found = numbers[path]).empty? ? made_here?(numbers, path) : found.any?(&:nil?) }
         raise Refused, "Give Releases in #{missing.map { |path| inside_root(path) }.join(", ")} `built: 0`, and it is filled in: without it an older release would replace the library" if missing.any?
-        raise Refused, "The app has built #{built}, and a number only rises" if files.any? && built.to_i >= number
 
-        before = files.to_h { |path| [path, File.read(path)] }
-        undo = -> { before.each { |path, text| File.write(path, text) } }
+        current = numbers.flat_map { |path, found| built_numbers(before[path], found) }.max
+        raise Refused, "The app has built #{current}, and a number only rises" if before.any? && current.to_i >= number
+
+        targets = before.reject { |path, _| numbers[path].empty? }
+        undo = -> { targets.each { |path, text| File.write(path, text) } }
         begin
-          before.each { |path, text| File.write(path, SwiftScanner.fill(text, number)) }
+          targets.each { |path, text| File.write(path, SwiftScanner.fill(text, number)) }
         rescue StandardError
           undo.call
           raise
@@ -209,8 +207,20 @@ module InstantRecord
         SwiftScanner.fill(before, 0) == SwiftScanner.fill(now, 0)
       end
 
+      def swift_sources
+        Dir[File.join(@root, "{native/ios,ios,native}/**/*.swift")].uniq.sort
+          .reject { |path| path.include?("/.build/") }
+          .reject { |path| path.include?("/InstantRecordNative/") || path.match?(/Tests?\//) }
+          .each_with_object({}) do |path, sources|
+            text = File.read(path)
+            sources[path] = text if SwiftScanner.named?(text)
+          end
+      end
+
+      def built_numbers(text, found) = found.compact.map { |range| text[range].delete("_").to_i }
+
       # A file that only names Releases may be given one by another.
-      def made_here?(files, path) = files.none? { |other| other != path && SwiftScanner.numbers(File.read(other)).any? }
+      def made_here?(numbers, path) = numbers.none? { |other, found| other != path && !found.empty? }
 
       def top = @top ||= File.realpath(git("rev-parse", "--show-toplevel").strip)
 
