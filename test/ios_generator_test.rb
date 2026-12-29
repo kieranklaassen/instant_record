@@ -578,8 +578,8 @@ class IosGeneratorTest < Rails::Generators::TestCase
 
     _stdout, stderr, status = Open3.capture3(*args)
     assert status.success?, "expected ios_generator.rb to load cleanly under ruby -w, stderr:\n#{stderr}"
-    generator_warnings = stderr.lines.select { |line| line.include?("ios_generator.rb") }
-    assert_empty generator_warnings, "expected no warnings from ios_generator.rb under ruby -w, got:\n#{generator_warnings.join}"
+    generator_warnings = stderr.lines.select { |line| line.include?("generators/instant_record/ios/") }
+    assert_empty generator_warnings, "expected no warnings from generators/instant_record/ios/ under ruby -w, got:\n#{generator_warnings.join}"
 
     [
       "/bad space",
