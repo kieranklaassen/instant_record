@@ -240,7 +240,7 @@ GEM
       protocol-http (~> 0.58)
       rack (>= 1.0)
     protocol-url (0.4.0)
-    puma (8.2.0)
+    puma (8.2.1)
       nio4r (~> 2.0)
     racc (1.8.1)
     rack (3.2.9)
