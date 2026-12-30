@@ -58,16 +58,89 @@ module InstantRecord
 
     # First-sync bootstrap page: newest `limit` root rows plus any related rows.
     def bootstrap_records(base, asker:)
-      pk = @model.primary_key
-      roots = root_scope(base).order(created_at: :desc, pk => :desc).limit(@limit).to_a
+      roots = bootstrap_relation(base).to_a
       expand(base, roots, asker)
+    end
+
+    # Wire payloads for bootstrap: keeps plain unexpanded shapes on an unloaded
+    # relation so `InstantRecord.record_payloads` can use `PayloadBatch.direct_payloads`.
+    def bootstrap_payloads(base, asker:)
+      if direct_unexpanded?(:bootstrap_records, DEFAULT_BOOTSTRAP_RECORDS)
+        return InstantRecord.record_payloads(bootstrap_relation(base))
+      end
+
+      InstantRecord.record_payloads(bootstrap_records(base, asker: asker))
     end
 
     # Keyset page below (before_at, before_id) — or from newest when omitted —
     # optionally narrowed by `search`. Returns { records:, has_more:, next_before: }.
     def page(base, before_at: nil, before_id: nil, limit: nil, search: nil, asker:)
+      size = clamp_limit(limit)
+      fetched = page_relation(base, before_at: before_at, before_id: before_id, search: search).limit(size + 1).to_a
+      roots = fetched.first(size)
+      last = roots.last
+      next_before =
+        if last&.created_at
+          {
+            created_at: last.created_at.getutc.iso8601(InstantRecord::TIME_PRECISION),
+            id: last.id
+          }
+        end
+      has_more = fetched.size > size && !next_before.nil?
+      { records: expand(base, roots, asker), has_more: has_more, next_before: next_before }
+    end
+
+    # Wire payloads for a keyset page: routes plain unexpanded shapes through
+    # `PayloadBatch.page_payloads` before materializing rows.
+    def page_payloads(base, before_at: nil, before_id: nil, limit: nil, search: nil, asker:)
+      if direct_unexpanded?(:page, DEFAULT_PAGE)
+        relation = page_relation(base, before_at: before_at, before_id: before_id, search: search)
+        return PayloadBatch.page_payloads(relation, limit: clamp_limit(limit), allow_nil_cursor: true)
+      end
+
+      result = page(base, before_at: before_at, before_id: before_id, limit: limit, search: search, asker: asker)
+      result.merge(records: InstantRecord.record_payloads(result[:records]))
+    end
+
+    # Single-root lookup (e.g. deep link to a record outside the bootstrap window),
+    # expanded with its related rows.
+    def lookup(base, id, asker:)
+      expand(base, lookup_relation(base, id).to_a, asker)
+    end
+
+    # Wire payloads for a lookup: keeps plain unexpanded shapes on an unloaded
+    # relation so `InstantRecord.record_payloads` can use `PayloadBatch.direct_payloads`.
+    def lookup_payloads(base, id, asker:)
+      if direct_unexpanded?(:lookup, DEFAULT_LOOKUP)
+        return InstantRecord.record_payloads(lookup_relation(base, id))
+      end
+
+      InstantRecord.record_payloads(lookup(base, id, asker: asker))
+    end
+
+    # Descriptor sent in bootstrap JSON so the browser/native worker knows how
+    # to background-fill this model without hardcoding model names or columns.
+    def fill_descriptor(partition: nil)
+      return nil unless background_fill?
+
+      descriptor = { type: @model.name, page_size: @fill_page_size }
+      descriptor[:partition] = partition if partition
+      descriptor[:budget_bytes] = @fill_budget_bytes if @fill_budget_bytes
+      descriptor
+    end
+
+    private
+
+    def clamp_limit(limit)
+      (limit ? limit.to_i : @limit).clamp(@min_limit, @max_limit)
+    end
+
+    def bootstrap_relation(base)
+      root_scope(base).order(created_at: :desc, @model.primary_key => :desc).limit(@limit)
+    end
+
+    def page_relation(base, before_at: nil, before_id: nil, search: nil)
       pk = @model.primary_key
-      size = (limit ? limit.to_i : @limit).clamp(@min_limit, @max_limit)
       relation = root_scope(base)
       if search.present?
         raise ArgumentError, "#{@model.name} sync_shape does not support search" unless @search
@@ -87,39 +160,12 @@ module InstantRecord
         relation = relation.where("#{created_col} < :at OR (#{created_col} = :at AND #{pk_col} < :id)", at: before_at, id: before_id)
       end
 
-      fetched = relation.order(created_at: :desc, pk => :desc).limit(size + 1).to_a
-      roots = fetched.first(size)
-      last = roots.last
-      next_before =
-        if last&.created_at
-          {
-            created_at: last.created_at.utc.iso8601(InstantRecord::TIME_PRECISION),
-            id: last.id
-          }
-        end
-      has_more = fetched.size > size && !next_before.nil?
-      { records: expand(base, roots, asker), has_more: has_more, next_before: next_before }
+      relation.order(created_at: :desc, pk => :desc)
     end
 
-    # Single-root lookup (e.g. deep link to a record outside the bootstrap window),
-    # expanded with its related rows.
-    def lookup(base, id, asker:)
-      relation = @lookup ? base.instance_exec(id, &@lookup) : base.where(@model.primary_key => id)
-      expand(base, relation.to_a, asker)
+    def lookup_relation(base, id)
+      @lookup ? base.instance_exec(id, &@lookup) : base.where(@model.primary_key => id)
     end
-
-    # Descriptor sent in bootstrap JSON so the browser/native worker knows how
-    # to background-fill this model without hardcoding model names or columns.
-    def fill_descriptor(partition: nil)
-      return nil unless background_fill?
-
-      descriptor = { type: @model.name, page_size: @fill_page_size }
-      descriptor[:partition] = partition if partition
-      descriptor[:budget_bytes] = @fill_budget_bytes if @fill_budget_bytes
-      descriptor
-    end
-
-    private
 
     # `asker` says which rows of a model may be sent (SyncScope::Asker). Code of
     # the server's own says nil, and is given what the block answers.
@@ -129,5 +175,18 @@ module InstantRecord
       related = base.instance_exec(roots, &@include)
       roots + (asker ? asker.permitted(related) : related.to_a)
     end
+
+    def direct_unexpanded?(method_name, default_method)
+      @include.nil? &&
+        PayloadBatch.default_record_payloads? &&
+        method(method_name).unbind == default_method &&
+        method(:expand).unbind == DEFAULT_EXPAND
+    end
+
+    DEFAULT_BOOTSTRAP_RECORDS = instance_method(:bootstrap_records)
+    DEFAULT_PAGE = instance_method(:page)
+    DEFAULT_LOOKUP = instance_method(:lookup)
+    DEFAULT_EXPAND = instance_method(:expand)
+    private_constant :DEFAULT_BOOTSTRAP_RECORDS, :DEFAULT_PAGE, :DEFAULT_LOOKUP, :DEFAULT_EXPAND
   end
 end

@@ -42,22 +42,9 @@ module InstantRecord
       limit = (params[:limit].presence || window.limit).to_i.clamp(1, HARD_LIMIT)
       below = window.keyset_below(at: before_at, id: params[:before_id], partition: params[:partition], scope: base)
       below = below.where("#{model.quoted_table_name}.created_at <= ?", before_at) if SyncShape.needs_range?(model)
-      rows = below.limit(limit + 1).to_a
 
-      page = rows.first(limit)
-      last = page.last
-      payload = {
-        records: InstantRecord.record_payloads(page),
-        has_more: rows.size > limit,
-        server_time: InstantRecord::HLC.iso_now
-      }
-      if last
-        payload[:next_before] = {
-          created_at: last.created_at.utc.iso8601(InstantRecord::TIME_PRECISION),
-          id: last.id
-        }
-      end
-      render json: payload
+      result = PayloadBatch.page_payloads(below, limit: limit, allow_nil_cursor: false)
+      render_page(records: result[:records], has_more: result[:has_more], next_before: result[:next_before])
     end
 
     private
@@ -73,12 +60,13 @@ module InstantRecord
     def render_shape(shape, base, asker)
       lookup_id = params[:id].presence || params[:lookup].presence || params[:thread].presence
       if lookup_id
-        rows = shape.lookup(base, lookup_id, asker: asker)
-        return render json: {
-          records: InstantRecord.record_payloads(rows),
-          has_more: false,
-          server_time: InstantRecord::HLC.iso_now
-        }
+        records =
+          if shape.respond_to?(:lookup_payloads)
+            shape.lookup_payloads(base, lookup_id, asker: asker)
+          else
+            InstantRecord.record_payloads(shape.lookup(base, lookup_id, asker: asker))
+          end
+        return render_page(records: records, has_more: false)
       end
 
       searching = params[:search].present?
@@ -91,20 +79,30 @@ module InstantRecord
         return head :bad_request if before_at.nil?
       end
 
-      result = shape.page(
-        base,
+      page_options = {
         before_at: before_at,
         before_id: params[:before_id].presence,
         limit: params[:limit].presence,
         search: params[:search].presence,
         asker: asker
-      )
+      }
+      if shape.respond_to?(:page_payloads)
+        result = shape.page_payloads(base, **page_options)
+        records = result[:records]
+      else
+        result = shape.page(base, **page_options)
+        records = InstantRecord.record_payloads(result[:records])
+      end
+      render_page(records: records, has_more: result[:has_more], next_before: result[:next_before])
+    end
+
+    def render_page(records:, has_more:, next_before: nil)
       payload = {
-        records: InstantRecord.record_payloads(result[:records]),
-        has_more: result[:has_more],
+        records: records,
+        has_more: has_more,
         server_time: InstantRecord::HLC.iso_now
       }
-      payload[:next_before] = result[:next_before] if result[:next_before]
+      payload[:next_before] = next_before if next_before
       render json: payload
     end
 

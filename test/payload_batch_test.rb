@@ -37,11 +37,19 @@ class PayloadBatchTest < Minitest::Test
     statements
   end
 
-  # How many rows of @open were asked for their `attributes`.
-  def columns_asked(&block)
+  # How many rows of `model` were asked for their `attributes`.
+  def columns_asked(model = @open, &block)
     calls = 0
     method = ActiveRecord::AttributeMethods.instance_method(:attributes)
-    TracePoint.new(:call) { |trace| calls += 1 if trace.self.instance_of?(@open) }.enable(target: method, &block)
+    TracePoint.new(:call) { |trace| calls += 1 if trace.self.instance_of?(model) }.enable(target: method, &block)
+    calls
+  end
+
+  # How many ActiveRecord objects of `model` were instantiated from DB rows.
+  def rows_instantiated(model = @open, &block)
+    calls = 0
+    method = ActiveRecord::Core.instance_method(:init_with_attributes)
+    TracePoint.new(:call) { |trace| calls += 1 if trace.self.instance_of?(model) }.enable(target: method, &block)
     calls
   end
 
@@ -737,7 +745,471 @@ class PayloadBatchTest < Minitest::Test
     end
   end
 
+  def test_sync_window_and_plain_sync_shape_endpoints_use_direct_payload_fast_path
+    windowed = syncable_model("FastWindow") { sync_window limit: 4 }
+    shaped = syncable_model("FastShape") do
+      sync_shape(
+        limit: 4,
+        roots: -> { where(state: "open") },
+        search: ->(term) { where("title LIKE ?", "%#{term}%") },
+        lookup: ->(owner) { where(owner: owner).order(:id) }
+      )
+    end
+
+    InstantRecord.sync(windowed)
+    on_server do
+      5.times { |i| windowed.create!(id: "w-#{i}", title: "t#{i}", state: "open", owner: "ada", created_at: Time.utc(2026, 11, 20, 12, 0, i), updated_at: Time.utc(2026, 11, 20, 12, 0, i)) }
+    end
+    HLC.delete_record_hlc("FastWindow", "w-2")
+    InstantRecord::SyncMetadata.set("#{HLC::RECORD_PREFIX}FastWindow:w-3", "custom-stamp")
+
+    cursor = { type: "FastWindow", before_created_at: 1.hour.from_now.utc.iso8601(6), before_id: "zzz", limit: 4 }
+    win_response = nil
+    assert_equal 1, columns_asked(windowed) { assert_equal 1, rows_instantiated(windowed) { win_response = get_body(InstantRecord::RecordsController, :index, **cursor) } }
+    assert_equal true, win_response["has_more"]
+    assert_equal %w[w-4 w-3 w-2 w-1], win_response["records"].map { |r| r["id"] }
+    assert_equal({ "created_at" => windowed.find("w-1").created_at.utc.iso8601(6), "id" => "w-1" }, win_response["next_before"])
+    assert_equal "custom-stamp", win_response["records"][1]["hlc"]
+    refute win_response["records"][2].key?("hlc")
+    expected_win = %w[w-4 w-3 w-2 w-1].map { |id| InstantRecord.record_payload(windowed.find(id)) }
+    assert_equal JSON.generate(JSON.parse(expected_win.to_json)), JSON.generate(win_response["records"])
+
+    reset_instant_record_tables!
+    InstantRecord.sync(shaped)
+    on_server do
+      5.times { |i| shaped.create!(id: "s-#{i}", title: "t#{i}", state: "open", owner: "thread-1", created_at: Time.utc(2026, 11, 20, 12, 0, i), updated_at: Time.utc(2026, 11, 20, 12, 0, i)) }
+    end
+
+    boot_body = nil
+    assert_equal 1, columns_asked(shaped) { assert_equal 1, rows_instantiated(shaped) { boot_body = get_body(InstantRecord::BootstrapsController, :show) } }
+    assert_sends_single_payloads(shaped, boot_body["records"], 4)
+
+    shape_cursor = { type: "FastShape", before_created_at: 1.hour.from_now.utc.iso8601(6), before_id: "zzz", limit: 4 }
+    page_body = nil
+    assert_equal 1, columns_asked(shaped) { assert_equal 1, rows_instantiated(shaped) { page_body = get_body(InstantRecord::RecordsController, :index, **shape_cursor) } }
+    assert_equal true, page_body["has_more"]
+    assert_equal({ "created_at" => shaped.find("s-1").created_at.utc.iso8601(6), "id" => "s-1" }, page_body["next_before"])
+    assert_sends_single_payloads(shaped, page_body["records"], 4)
+
+    search_body = nil
+    assert_equal 1, columns_asked(shaped) { assert_equal 1, rows_instantiated(shaped) { search_body = get_body(InstantRecord::RecordsController, :index, type: "FastShape", search: "t", limit: 4) } }
+    assert_equal true, search_body["has_more"]
+    assert_sends_single_payloads(shaped, search_body["records"], 4)
+
+    lookup_body = nil
+    assert_equal 1, columns_asked(shaped) { assert_equal 1, rows_instantiated(shaped) { lookup_body = get_body(InstantRecord::RecordsController, :index, type: "FastShape", lookup: "thread-1") } }
+    assert_equal false, lookup_body["has_more"]
+    assert_sends_single_payloads(shaped, lookup_body["records"], 5)
+
+    # Direct Ruby SyncShape methods still return ActiveRecord instances.
+    shape = shaped.instant_record_sync_shape
+    assert shape.bootstrap_records(shaped.all, asker: nil).all? { |r| r.is_a?(shaped) }
+    assert shape.page(shaped.all, limit: 2, asker: nil)[:records].all? { |r| r.is_a?(shaped) }
+    assert shape.lookup(shaped.all, "thread-1", asker: nil).all? { |r| r.is_a?(shaped) }
+  end
+
+  def test_direct_page_boundaries_empty_single_row_exact_limit_and_timezones
+    windowed = syncable_model("BoundWindow") { sync_window limit: 2 }
+    shaped = syncable_model("BoundShape") { sync_shape limit: 2 }
+
+    [windowed, shaped].each do |model|
+      reset_instant_record_tables!
+      InstantRecord.sync(model)
+      future = 1.hour.from_now.utc.iso8601(6)
+
+      # Empty page
+      empty = get_body(InstantRecord::RecordsController, :index, type: model.name, before_created_at: future, before_id: "zzz", limit: 2)
+      assert_equal [], empty["records"]
+      assert_equal false, empty["has_more"]
+      refute empty.key?("next_before")
+
+      # Single-row page (has_more: false)
+      t1 = Time.utc(2026, 11, 20, 12, 0, 1, 123456)
+      on_server { model.create!(id: "row-1", title: "one", created_at: t1, updated_at: t1) }
+      single = get_body(InstantRecord::RecordsController, :index, type: model.name, before_created_at: future, before_id: "zzz", limit: 2)
+      assert_equal %w[row-1], single["records"].map { |r| r["id"] }
+      assert_equal false, single["has_more"]
+      assert_equal({ "created_at" => t1.utc.iso8601(6), "id" => "row-1" }, single["next_before"])
+
+      # Exact limit boundary (2 rows, limit 2 -> has_more: false; limit 1 -> has_more: true)
+      t2 = Time.utc(2026, 11, 20, 12, 0, 2, 654321)
+      on_server { model.create!(id: "row-2", title: "two", created_at: t2, updated_at: t2) }
+      exact = get_body(InstantRecord::RecordsController, :index, type: model.name, before_created_at: future, before_id: "zzz", limit: 2)
+      assert_equal %w[row-2 row-1], exact["records"].map { |r| r["id"] }
+      assert_equal false, exact["has_more"]
+      assert_equal({ "created_at" => t1.utc.iso8601(6), "id" => "row-1" }, exact["next_before"])
+
+      overflow = get_body(InstantRecord::RecordsController, :index, type: model.name, before_created_at: future, before_id: "zzz", limit: 1)
+      assert_equal %w[row-2], overflow["records"].map { |r| r["id"] }
+      assert_equal true, overflow["has_more"]
+      assert_equal({ "created_at" => t2.utc.iso8601(6), "id" => "row-2" }, overflow["next_before"])
+
+      # Non-UTC Time.zone: next_before stays UTC while attributes keep local zone formatting.
+      previous_tz_aware = model.time_zone_aware_attributes
+      begin
+        model.time_zone_aware_attributes = true
+        model.reset_column_information
+        Time.use_zone("America/New_York") do
+          tz_body = get_body(InstantRecord::RecordsController, :index, type: model.name, before_created_at: future, before_id: "zzz", limit: 2)
+          assert_equal t1.utc.iso8601(6), tz_body.dig("next_before", "created_at")
+          expected = [model.find("row-2"), model.find("row-1")].map { |r| InstantRecord.record_payload(r) }
+          assert_equal JSON.generate(JSON.parse(expected.to_json)), JSON.generate(tz_body["records"])
+        end
+      ensure
+        model.time_zone_aware_attributes = previous_tz_aware
+        model.reset_column_information
+      end
+    end
+  end
+
+  def test_sync_shape_direct_page_handles_nil_created_at_on_next_before
+    ActiveRecord::Migration.suppress_messages do
+      ActiveRecord::Schema.define do
+        create_table :direct_nullable_items, id: :string, force: true do |t|
+          t.string :title
+          t.integer :server_version, null: false, default: 0
+          t.string :sync_state, null: false, default: "synced"
+          t.timestamps null: true
+        end
+      end
+    end
+
+    model = Class.new(ActiveRecord::Base) do
+      self.table_name = "direct_nullable_items"
+      define_singleton_method(:name) { "DirectNullableShape" }
+      include InstantRecord::Syncable
+      sync_shape limit: 2, search: ->(_q) { all }
+    end
+    InstantRecord.sync(model)
+
+    conn = ActiveRecord::Base.connection
+    stamped = Time.utc(2026, 11, 20, 12, 0, 0).iso8601(6)
+    conn.execute("INSERT INTO direct_nullable_items (id, title, server_version, sync_state, created_at, updated_at) VALUES ('s-1', 'stamped', 1, 'synced', '#{stamped}', '#{stamped}')")
+    conn.execute("INSERT INTO direct_nullable_items (id, title, server_version, sync_state, created_at, updated_at) VALUES ('n-1', 'null-1', 1, 'synced', NULL, NULL)")
+    conn.execute("INSERT INTO direct_nullable_items (id, title, server_version, sync_state, created_at, updated_at) VALUES ('n-2', 'null-2', 1, 'synced', NULL, NULL)")
+
+    body = nil
+    assert_equal 1, columns_asked(model) { assert_equal 1, rows_instantiated(model) { body = get_body(InstantRecord::RecordsController, :index, type: "DirectNullableShape", search: "x", limit: 2) } }
+    assert_equal %w[s-1 n-2], body["records"].map { |r| r["id"] }
+    assert_equal false, body["has_more"]
+    refute body.key?("next_before")
+  ensure
+    ActiveRecord::Base.connection.drop_table(:direct_nullable_items, if_exists: true)
+  end
+
+  def test_page_payloads_rejects_non_positive_limit
+    [0, -1, "2", nil].each do |bad|
+      err = assert_raises(ArgumentError) do
+        InstantRecord::PayloadBatch.page_payloads(@open.order(:id), limit: bad)
+      end
+      assert_match(/limit must be a positive integer/, err.message)
+    end
+  end
+
+  def test_direct_read_paths_fall_back_with_exact_parity_for_overrides_callbacks_sti_virtual_and_extensions
+    extension = Module.new { def attributes = super.slice("id", "title", "created_at", "server_version").merge("extra" => 1) }
+    rel_ext = Module.new do
+      define_method(:records) { super().each { |r| r.extend(extension) if r.id.end_with?("-1") } }
+    end
+
+    custom_models = {
+      "custom attributes" => syncable_model("CustomAttrsShape") do
+        sync_shape limit: 3
+        def attributes = super.except("owner").merge("extra" => 1)
+      end,
+      "custom _read_attribute" => syncable_model("CustomReadShape") do
+        sync_shape limit: 3
+        def _read_attribute(name, &block) = name == "title" ? "overridden" : super
+      end,
+      "custom created_at reader" => syncable_model("CustomCreatedAtShape") do
+        sync_shape limit: 3
+        def created_at = Time.utc(2025, 1, 2, 3, 4, 5)
+      end,
+      "aliased created_at" => syncable_model("AliasedCreatedAtShape") do
+        sync_shape limit: 3
+        alias_attribute :created_at, :updated_at
+      end,
+      "after_find callback" => syncable_model("AfterFindShape") do
+        sync_shape limit: 3
+        after_find { extend(extension) if id.end_with?("-1") }
+      end,
+      "after_initialize callback" => syncable_model("AfterInitShape") do
+        sync_shape limit: 3
+        after_initialize { self.title = "init:#{title}" if title }
+      end,
+      "virtual attribute" => syncable_model("VirtualAttrShape") do
+        sync_shape limit: 3
+        attribute :virtual_score, :integer, default: 9
+      end,
+      "extended roots relation" => syncable_model("ExtendedRelShape") do
+        sync_shape limit: 3, roots: -> { extending(rel_ext) }, lookup: ->(_id) { extending(rel_ext).order(:id) }
+      end
+    }
+
+    future = 1.hour.from_now.utc.iso8601(6)
+    custom_models.each do |label, model|
+      reset_instant_record_tables!
+      InstantRecord.sync(model)
+      on_server do
+        4.times do |i|
+          ts = Time.utc(2026, 11, 20, 12, 0, i)
+          @open.create!(id: "m-#{i}", title: "t#{i}", state: "open", owner: "ada", created_at: ts, updated_at: ts + 10)
+        end
+      end
+
+      shape = model.instant_record_sync_shape
+      expected_boot = shape.bootstrap_records(model.all, asker: nil).map { |r| InstantRecord.record_payload(r) }
+      boot = get_body(InstantRecord::BootstrapsController, :show)
+      assert_equal JSON.generate(JSON.parse(expected_boot.to_json)), JSON.generate(boot["records"]), "#{label} bootstrap"
+
+      expected_page = shape.page(model.all, before_at: Time.zone.parse(future), before_id: "zzz", limit: 3, asker: nil)
+      page = get_body(InstantRecord::RecordsController, :index, type: model.name, before_created_at: future, before_id: "zzz", limit: 3)
+      assert_equal JSON.generate(JSON.parse(expected_page[:records].map { |r| InstantRecord.record_payload(r) }.to_json)), JSON.generate(page["records"]), "#{label} page"
+      assert_equal expected_page[:has_more], page["has_more"], "#{label} page has_more"
+      assert_equal JSON.parse(expected_page[:next_before].to_json), page["next_before"], "#{label} page next_before"
+
+      expected_lookup = shape.lookup(model.all, "m-1", asker: nil).map { |r| InstantRecord.record_payload(r) }
+      lookup = get_body(InstantRecord::RecordsController, :index, type: model.name, id: "m-1")
+      assert_equal JSON.generate(JSON.parse(expected_lookup.to_json)), JSON.generate(lookup["records"]), "#{label} lookup"
+    end
+
+    # STI model fallback parity
+    reset_instant_record_tables!
+    sti_base = syncable_model("StiShapeBase") do
+      self.inheritance_column = "state"
+      sync_shape limit: 3
+    end
+    sti_sub = Class.new(sti_base) { attribute :extra_tag, :string, default: "sub" }
+    sti_base.define_singleton_method(:find_sti_class) { |name| name == "sub" ? sti_sub : sti_base }
+    InstantRecord.sync(sti_base)
+    on_server do
+      3.times { |i| @open.create!(id: "sti-#{i}", title: "t#{i}", state: i.odd? ? "sub" : "base", created_at: Time.utc(2026, 11, 20, 12, 0, i), updated_at: Time.utc(2026, 11, 20, 12, 0, i)) }
+    end
+    expected_sti = sti_base.instant_record_sync_shape.page(sti_base.all, before_at: Time.zone.parse(future), before_id: "zzz", limit: 2, asker: nil)
+    actual_sti = get_body(InstantRecord::RecordsController, :index, type: "StiShapeBase", before_created_at: future, before_id: "zzz", limit: 2)
+    assert_equal JSON.generate(JSON.parse(expected_sti[:records].map { |r| InstantRecord.record_payload(r) }.to_json)), JSON.generate(actual_sti["records"])
+    assert_equal expected_sti[:has_more], actual_sti["has_more"]
+  end
+
+  def test_custom_record_payloads_and_custom_sync_shape_subclasses_bypass_fast_path
+    windowed = syncable_model("OverrideWindow") { sync_window limit: 2 }
+    shaped = syncable_model("OverrideShape") { sync_shape limit: 2 }
+    InstantRecord.sync(windowed, shaped)
+    on_server do
+      3.times { |i| windowed.create!(id: "ov-#{i}", title: "t#{i}", created_at: Time.utc(2026, 11, 20, 12, 0, i), updated_at: Time.utc(2026, 11, 20, 12, 0, i)) }
+    end
+
+    # Custom InstantRecord.record_payloads override is honored on all 4 read paths.
+    seen_calls = []
+    InstantRecord.singleton_class.class_eval do
+      alias_method :_test_orig_record_payloads, :record_payloads
+      define_method(:record_payloads) do |records|
+        seen_calls << records.class
+        _test_orig_record_payloads(records).map { |p| p.merge(custom_tag: "hooked") }
+      end
+    end
+    begin
+      future = 1.hour.from_now.utc.iso8601(6)
+      win_body = get_body(InstantRecord::RecordsController, :index, type: "OverrideWindow", before_created_at: future, before_id: "zzz", limit: 2)
+      shape_page = get_body(InstantRecord::RecordsController, :index, type: "OverrideShape", before_created_at: future, before_id: "zzz", limit: 2)
+      shape_lookup = get_body(InstantRecord::RecordsController, :index, type: "OverrideShape", id: "ov-1")
+      InstantRecord.sync(shaped)
+      shape_boot = get_body(InstantRecord::BootstrapsController, :show)
+
+      [win_body, shape_page, shape_lookup, shape_boot].each do |body|
+        refute_empty body["records"]
+        assert body["records"].all? { |r| r["custom_tag"] == "hooked" }
+      end
+      assert_equal [Array, Array, Array, Array], seen_calls
+    ensure
+      InstantRecord.singleton_class.class_eval do
+        remove_method :record_payloads
+        alias_method :record_payloads, :_test_orig_record_payloads
+        remove_method :_test_orig_record_payloads
+      end
+    end
+
+    # Custom SyncShape subclass overriding bootstrap_records / page / lookup / expand.
+    custom_shape_class = Class.new(InstantRecord::SyncShape) do
+      def bootstrap_records(base, asker:) = super.reverse
+      def page(base, **opts)
+        res = super
+        res.merge(records: res[:records].reverse)
+      end
+      def lookup(base, _id, asker:) = base.order(:id).to_a
+    end
+    subclassed = syncable_model("SubclassedShape")
+    subclassed.instance_variable_set(:@instant_record_sync_shape, custom_shape_class.new(subclassed, limit: 2))
+    InstantRecord.sync(subclassed)
+
+    future = 1.hour.from_now.utc.iso8601(6)
+    assert_equal %w[ov-1 ov-2], get_body(InstantRecord::BootstrapsController, :show)["records"].map { |r| r["id"] }
+    assert_equal %w[ov-1 ov-2], get_body(InstantRecord::RecordsController, :index, type: "SubclassedShape", before_created_at: future, before_id: "zzz", limit: 2)["records"].map { |r| r["id"] }
+    assert_equal %w[ov-0 ov-1 ov-2], get_body(InstantRecord::RecordsController, :index, type: "SubclassedShape", id: "ov-1")["records"].map { |r| r["id"] }
+
+    # Custom expand override on a SyncShape instance.
+    expand_shape_class = Class.new(InstantRecord::SyncShape) do
+      private
+
+      def expand(_base, roots, _asker) = roots.reverse
+    end
+    subclassed.instance_variable_set(:@instant_record_sync_shape, expand_shape_class.new(subclassed, limit: 2))
+    assert_equal %w[ov-1 ov-2], get_body(InstantRecord::BootstrapsController, :show)["records"].map { |r| r["id"] }
+    assert_equal %w[ov-1 ov-2], get_body(InstantRecord::RecordsController, :index, type: "SubclassedShape", before_created_at: future, before_id: "zzz", limit: 2)["records"].map { |r| r["id"] }
+
+    # Duck-typed custom shape implementing only bootstrap_records/page/lookup (no *_payloads).
+    duck_shape = Object.new
+    duck_shape.define_singleton_method(:searchable?) { false }
+    duck_shape.define_singleton_method(:fill_descriptor) { |**| nil }
+    duck_shape.define_singleton_method(:bootstrap_records) { |base, asker:| base.order(:id).limit(2).to_a }
+    duck_shape.define_singleton_method(:lookup) { |base, id, asker:| base.where(id: id).to_a }
+    duck_shape.define_singleton_method(:page) do |base, limit:, **|
+      rows = base.order(:id).limit((limit || 2).to_i).to_a
+      { records: rows, has_more: false, next_before: nil }
+    end
+    subclassed.instance_variable_set(:@instant_record_sync_shape, duck_shape)
+    assert_equal %w[ov-0 ov-1], get_body(InstantRecord::BootstrapsController, :show)["records"].map { |r| r["id"] }
+    assert_equal %w[ov-1], get_body(InstantRecord::RecordsController, :index, type: "SubclassedShape", id: "ov-1")["records"].map { |r| r["id"] }
+    assert_equal %w[ov-0 ov-1], get_body(InstantRecord::RecordsController, :index, type: "SubclassedShape", before_created_at: future, before_id: "zzz", limit: 2)["records"].map { |r| r["id"] }
+  end
+
+  def test_page_payloads_fallbacks_preserve_local_timestamps_and_execute_single_query
+    future = 1.hour.from_now.utc.iso8601(6)
+    item_selects = ->(statements) { statements.select { |s| s.match?(/\ASELECT .*FROM "items"/i) } }
+
+    # 1. sync_window post-query fallback (virtual attribute + STI) on overflow and non-overflow pages: single SELECT.
+    virt_window = syncable_model("VirtWindow") do
+      sync_window limit: 2
+      attribute :virtual_tag, :string, default: "vt"
+    end
+    sti_window = syncable_model("StiWindowBase") do
+      self.inheritance_column = "state"
+      sync_window limit: 2
+    end
+    sti_sub = Class.new(sti_window) { attribute :sub_flag, :integer, default: 7 }
+    sti_window.define_singleton_method(:find_sti_class) { |name| name == "sub" ? sti_sub : sti_window }
+
+    [virt_window, sti_window].each do |model|
+      reset_instant_record_tables!
+      InstantRecord.sync(model)
+      on_server do
+        3.times do |i|
+          ts = Time.utc(2026, 11, 20, 12, 0, i, 123456)
+          @open.create!(id: "pw-#{i}", title: "t#{i}", state: i.odd? ? "sub" : "base", created_at: ts, updated_at: ts)
+        end
+      end
+
+      { overflow: [2, true, %w[pw-2 pw-1]], exact: [3, false, %w[pw-2 pw-1 pw-0]] }.each do |kind, (lim, expected_more, expected_ids)|
+        body = nil
+        queries = sql { body = get_body(InstantRecord::RecordsController, :index, type: model.name, before_created_at: future, before_id: "zzz", limit: lim) }
+        assert_equal 1, item_selects.call(queries).size, "#{model.name} #{kind} must execute only one SELECT"
+        assert_equal expected_ids, body["records"].map { |r| r["id"] }, "#{model.name} #{kind} ids"
+        assert_equal expected_more, body["has_more"], "#{model.name} #{kind} has_more"
+        last_rec = model.find(expected_ids.last)
+        assert_equal({ "created_at" => last_rec.created_at.getutc.iso8601(6), "id" => last_rec.id }, body["next_before"], "#{model.name} #{kind} next_before")
+        expected_records = expected_ids.map { |id| InstantRecord.record_payload(model.find(id)) }
+        assert_equal JSON.generate(JSON.parse(expected_records.to_json)), JSON.generate(body["records"]), "#{model.name} #{kind} parity"
+      end
+    end
+
+    # 2. Fallback paths must not mutate last.created_at in place under ActiveRecord.default_timezone = :local.
+    reset_instant_record_tables!
+    local_window = syncable_model("LocalFallbackWindow") do
+      sync_window limit: 2
+      attribute :virtual_tag, :string, default: "local"
+    end
+    local_pre_window = syncable_model("LocalPreFallbackWindow") do
+      sync_window limit: 2
+      after_find { @seen = true }
+    end
+    local_shape = syncable_model("LocalIncludeShape") do
+      sync_shape limit: 2, include: ->(_roots) { [] }
+    end
+    on_server do
+      3.times do |i|
+        ts = Time.utc(2026, 11, 20, 12, 0, i, 250000)
+        @open.create!(id: "loc-#{i}", title: "t#{i}", state: "open", created_at: ts, updated_at: ts)
+      end
+    end
+
+    previous_default_tz = ActiveRecord.default_timezone
+    begin
+      ActiveRecord.default_timezone = :local
+      [local_window, local_pre_window, local_shape].each do |model|
+        InstantRecord.sync(model)
+        body = nil
+        queries = sql { body = get_body(InstantRecord::RecordsController, :index, type: model.name, before_created_at: future, before_id: "zzz", limit: 2) }
+        assert_equal 1, item_selects.call(queries).size, "#{model.name} single SELECT under local tz"
+        expected_last = InstantRecord.record_payload(model.find("loc-1"))
+        assert_equal expected_last[:attributes]["created_at"], body["records"].last.dig("attributes", "created_at"), "#{model.name} must not mutate last.created_at to UTC before serializing"
+        assert_equal model.find("loc-1").created_at.getutc.iso8601(6), body.dig("next_before", "created_at"), "#{model.name} next_before must stay UTC"
+      end
+    ensure
+      ActiveRecord.default_timezone = previous_default_tz
+    end
+
+    # 3. sync_window pre-query fallback with custom created_at reader: single SELECT and exact cursor parity.
+    custom_ts_window = syncable_model("CustomTsWindow") do
+      sync_window limit: 2
+      def created_at = Time.utc(2025, 2, 3, 4, 5, 6, 789000)
+    end
+    InstantRecord.sync(custom_ts_window)
+    custom_body = nil
+    custom_queries = sql { custom_body = get_body(InstantRecord::RecordsController, :index, type: "CustomTsWindow", before_created_at: future, before_id: "zzz", limit: 2) }
+    assert_equal 1, item_selects.call(custom_queries).size
+    assert_equal "2025-02-03T04:05:06.789000Z", custom_body.dig("next_before", "created_at")
+
+    # 4. sync_shape post-query fallback (virtual attribute) ending on NULL created_at: single SELECT, has_more false, no next_before.
+    ActiveRecord::Migration.suppress_messages do
+      ActiveRecord::Schema.define do
+        create_table :fallback_nullable_items, id: :string, force: true do |t|
+          t.string :title
+          t.integer :server_version, null: false, default: 0
+          t.string :sync_state, null: false, default: "synced"
+          t.timestamps null: true
+        end
+      end
+    end
+
+    virt_nullable = Class.new(ActiveRecord::Base) do
+      self.table_name = "fallback_nullable_items"
+      define_singleton_method(:name) { "VirtNullableShape" }
+      include InstantRecord::Syncable
+      attribute :virtual_tag, :string, default: "vn"
+      sync_shape limit: 2, search: ->(_q) { all }
+    end
+    InstantRecord.sync(virt_nullable)
+    conn = ActiveRecord::Base.connection
+    stamped = Time.utc(2026, 11, 20, 12, 0, 0).iso8601(6)
+    conn.execute("INSERT INTO fallback_nullable_items (id, title, server_version, sync_state, created_at, updated_at) VALUES ('s-1', 'stamped', 1, 'synced', '#{stamped}', '#{stamped}')")
+    conn.execute("INSERT INTO fallback_nullable_items (id, title, server_version, sync_state, created_at, updated_at) VALUES ('n-1', 'null-1', 1, 'synced', NULL, NULL)")
+    conn.execute("INSERT INTO fallback_nullable_items (id, title, server_version, sync_state, created_at, updated_at) VALUES ('n-2', 'null-2', 1, 'synced', NULL, NULL)")
+
+    vn_body = nil
+    vn_queries = sql { vn_body = get_body(InstantRecord::RecordsController, :index, type: "VirtNullableShape", search: "x", limit: 2) }
+    assert_equal 1, vn_queries.count { |s| s.match?(/\ASELECT .*FROM "fallback_nullable_items"/i) }
+    assert_equal %w[s-1 n-2], vn_body["records"].map { |r| r["id"] }
+    assert_equal %w[vn vn], vn_body["records"].map { |r| r.dig("attributes", "virtual_tag") }
+    assert_equal false, vn_body["has_more"]
+    refute vn_body.key?("next_before")
+  ensure
+    ActiveRecord::Base.connection.drop_table(:fallback_nullable_items, if_exists: true)
+  end
+
   private
+
+  def get_body(controller, action, **params)
+    app = Struct.new(:config).new(Struct.new(:eager_load).new(true))
+    with_rails_application(app) do
+      status, _headers, body = controller.action(action).call(Rack::MockRequest.env_for("/?#{Rack::Utils.build_query(params)}"))
+      assert_equal 200, status
+
+      json = +""
+      body.each { |part| json << part }
+      body.close if body.respond_to?(:close)
+      JSON.parse(json)
+    end
+  end
 
   def assert_exact_payload_parity(records, label = nil)
     materialized = records.is_a?(ActiveRecord::Relation) ? records.spawn.to_a : records
@@ -764,16 +1236,7 @@ class PayloadBatchTest < Minitest::Test
   end
 
   def get(controller, action, **params)
-    app = Struct.new(:config).new(Struct.new(:eager_load).new(true))
-    with_rails_application(app) do
-      status, _headers, body = controller.action(action).call(Rack::MockRequest.env_for("/?#{Rack::Utils.build_query(params)}"))
-      assert_equal 200, status
-
-      json = +""
-      body.each { |part| json << part }
-      body.close if body.respond_to?(:close)
-      JSON.parse(json).fetch("records")
-    end
+    get_body(controller, action, **params).fetch("records")
   end
 
   def assert_sends_single_payloads(model, sent, count)
