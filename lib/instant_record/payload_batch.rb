@@ -33,9 +33,11 @@ module InstantRecord
 
     SYNC_STATE = "sync_state"
     SERVER_VERSION = "server_version"
+    CREATED_AT = "created_at"
     UTC_DATETIME_RE = /\A\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|02-(?:0[1-9]|1\d|2[0-8])) (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{6}\z/
     SYNCABLE_FILE = InstantRecord::Syncable.instance_method(:assign_instant_record_uuid).source_location&.first
-    private_constant :SYNCABLE_FILE, :SYNC_STATE, :SERVER_VERSION, :UTC_DATETIME_RE
+    DEFAULT_RECORD_PAYLOADS = InstantRecord.singleton_class.instance_method(:record_payloads)
+    private_constant :SYNCABLE_FILE, :SYNC_STATE, :SERVER_VERSION, :CREATED_AT, :UTC_DATETIME_RE, :DEFAULT_RECORD_PAYLOADS
 
     # `record.attributes` for rows of one query. That call makes an object per
     # column to learn which columns a row has. Rows of one query and class have
@@ -158,6 +160,10 @@ module InstantRecord
           only_syncable_find_callbacks?(model)
       end
 
+      def default_record_payloads?
+        InstantRecord.singleton_class.instance_method(:record_payloads) == DEFAULT_RECORD_PAYLOADS
+      end
+
       def direct_relation?(records)
         alike?(records) &&
           records.preload_values.empty? && records.includes_values.empty? &&
@@ -166,10 +172,63 @@ module InstantRecord
           direct_plain_model?(records.model)
       end
 
+      # Execute a `limit + 1` keyset page on `relation`, bypassing Active Record
+      # instantiation for rows 1..N when `direct_payloads` succeeds. Always
+      # returns `{ records:, has_more:, next_before: }`, falling back cleanly
+      # before or after `exec_main_query` without re-querying.
+      def page_payloads(relation, limit:, allow_nil_cursor: false)
+        unless limit.is_a?(Integer) && limit.positive?
+          raise ArgumentError, "limit must be a positive integer (got #{limit.inspect})"
+        end
+
+        query = relation.limit(limit + 1)
+        if default_record_payloads? && direct_relation?(query) && plain_created_at_reader?(query.model)
+          result = query.send(:exec_main_query)
+          return { records: [], has_more: false, next_before: nil } if result.empty?
+
+          model = query.model
+          overflow = result.rows.size > limit
+          page_size = overflow ? limit : result.rows.size
+          created_at_index = result.columns.index(CREATED_AT)
+          created_at_type = model.attribute_types[CREATED_AT] || result.column_types[CREATED_AT]
+
+          if created_at_index && created_at_type && (payloads = direct_payloads(query, result, limit: page_size))
+            last_raw = result.rows[page_size - 1][created_at_index]
+            cursor_at =
+              if fast_kind(created_at_type) == :utc_datetime && last_raw.is_a?(String) && UTC_DATETIME_RE.match?(last_raw)
+                value = "#{last_raw}Z"
+                value.setbyte(10, 84) # "T"
+                value
+              else
+                deserialized = created_at_type.deserialize(last_raw)
+                deserialized&.getutc&.iso8601(InstantRecord::TIME_PRECISION)
+              end
+
+            if cursor_at
+              return {
+                records: payloads,
+                has_more: overflow,
+                next_before: { created_at: cursor_at, id: payloads.last[:id] }
+              }
+            elsif allow_nil_cursor
+              return { records: payloads, has_more: false, next_before: nil }
+            end
+          end
+
+          page_result = overflow ? ActiveRecord::Result.new(result.columns, result.rows.first(page_size), result.column_types) : result
+          rows = query.send(:instantiate_records, page_result)
+          return page_from_rows(rows, record_payloads_from_rows(rows, RowReader.new), overflow: overflow, allow_nil_cursor: allow_nil_cursor)
+        end
+
+        fetched = query.to_a
+        rows = fetched.first(limit)
+        page_from_rows(rows, InstantRecord.record_payloads(rows), overflow: fetched.size > limit, allow_nil_cursor: allow_nil_cursor)
+      end
+
       # The payloads of a direct_relation?'s rows, made from the raw values of
       # `result`, which has one row or more. Nil when its columns are not each
       # an attribute of their own.
-      def direct_payloads(relation, result)
+      def direct_payloads(relation, result, limit: nil)
         model = relation.model
         sti_col = model.inheritance_column
         return if sti_col && !sti_col.empty? && result.includes_column?(sti_col)
@@ -186,6 +245,9 @@ module InstantRecord
         # Row 0 is made by Active Record, for the attributes' names and order
         # and for what no column holds.
         rows = result.rows
+        count = limit && limit < rows.size ? limit : rows.size
+        return [] if count <= 0
+
         first_record = model.send(:instantiate_instance_of, model, columns.zip(rows[0]).to_h, column_types)
         first_attrs = first_record.attributes
         return unless first_attrs.keys.all? { |name| col_index.key?(name) }
@@ -216,7 +278,7 @@ module InstantRecord
         payloads = [{ type: type_name, id: first_id, version: first_version, attributes: wire_hash(first_attrs) }]
         width = names.size
         r = 1
-        while r < rows.size
+        while r < count
           raw = rows[r]
           attrs = {}
           i = 0
@@ -337,6 +399,29 @@ module InstantRecord
           model.primary_key.is_a?(String) &&
           !model.attribute_aliases.key?(SERVER_VERSION) &&
           !model.attribute_aliases.key?(model.primary_key)
+      end
+
+      def page_from_rows(rows, payloads, overflow:, allow_nil_cursor:)
+        last = rows.last
+        next_before =
+          if last && (!allow_nil_cursor || last.created_at)
+            {
+              created_at: last.created_at.getutc.iso8601(InstantRecord::TIME_PRECISION),
+              id: last.id
+            }
+          end
+        {
+          records: payloads,
+          has_more: allow_nil_cursor ? (overflow && !next_before.nil?) : overflow,
+          next_before: next_before
+        }
+      end
+
+      def plain_created_at_reader?(model)
+        model.define_attribute_methods unless model.attribute_methods_generated?
+        model.method_defined?(CREATED_AT) &&
+          !model.attribute_aliases.key?(CREATED_AT) &&
+          model.instance_method(CREATED_AT).owner.instance_of?(ActiveRecord::AttributeMethods::GeneratedAttributeMethods)
       end
 
       def wire_value(value)
