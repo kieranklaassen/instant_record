@@ -11,10 +11,10 @@ Date: 2026-11-28. From the development engine (`lib/instant_record/native/dev`, 
 
 ## What holds now
 
-- `EntryBuilder.bridge` runs under CRuby as it is. Four slots and `InstantRecord::Host.read_channel` and `write_channel` are all it asks for. A change to the bridge is in the compiled app and in the development engine.
-- The class bodies decide the runtime (`server_only`, `client_only`), so `browser?` must be set between `config/application` and `initialize!`.
-- A library given a file with no `schema_version` in its sync metadata runs every migration after its baseline on it. Whatever makes such a file writes that key and `compiled_models`.
-- A request header a web page cannot leave out (`Origin`, `Sec-Fetch-*`) is a better test than one it cannot send, and the raw `Host` is what stops DNS rebinding: `request.host` believes `X-Forwarded-Host`.
+- `EntryBuilder.bridge` runs under CRuby as it is (`lib/instant_record/native/dev/bridge.rb`). Six named slots (`in`, `out`, `notify`, `reads`, `request`, `response`) and `InstantRecord::Host.read_channel` and `write_channel` are all the shared bridge asks for (the dev bridge overrides only `handle_request` and `routes` to delegate to `Dev::Pages`). A change to the shared bridge is in the compiled app and in the development engine.
+- The class bodies decide the runtime (`server_only`, `client_only`), so `browser?` must be set between loading the app's `config/application.rb` and calling `initialize!` (`lib/instant_record/native/dev/boot.rb`).
+- A library given a file with no `schema_version` in its sync metadata runs every migration after its baseline on it. Whatever makes such a file writes that key (`Dev::Replica#build`) and `compiled_models` (`Dev::Runtime#settle_models`).
+- A request header a web page cannot leave out (`Origin`, `Sec-Fetch-*`) is a better test than one it cannot send, and the raw `Host` is what stops DNS rebinding (`lib/instant_record/native/dev/doors.rb`): `request.host` believes `X-Forwarded-Host`.
 - With a Puma of three threads, two app launches within the stream's 25 seconds leave none for a sync.
 
 ## When this applies

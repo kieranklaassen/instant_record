@@ -4,15 +4,15 @@ Date: 2026-11-21. From `sync_file` (a record that carries a file). Seen in a com
 
 ## What was believed and was wrong
 
-- **A default in `configuration.rb` is server business.** `lib/instant_record/configuration.rb` is on `vendor_gem.py`'s list: it is compiled into the browser's app. Its `initialize` set `@max_file_size = 2 * 1024 * 1024 * 1024`. Spinel's integer on wasm32 is 32 bits and raises on overflow (`SP_INT_OVERFLOW_MODE_RAISE`), so the first read of `InstantRecord.config` in the browser raised `RangeError: integer overflow in *`.
+- **A default in `configuration.rb` is server business.** `lib/instant_record/configuration.rb` is on `InstantRecord::Compiler::GemVendor::COPY` (`lib/instant_record/compiler/gem_vendor.rb`): it is compiled into the browser's app. Its `initialize` set `@max_file_size = 2 * 1024 * 1024 * 1024`. Spinel's integer on wasm32 is 32 bits and raises on overflow (`SP_INT_OVERFLOW_MODE_RAISE`), so the first read of `InstantRecord.config` in the browser raised `RangeError: integer overflow in *`.
 - **A build that compiles is a build that syncs.** The build passed and the page drew. A write made in that browser still reached the server. What failed was the bootstrap: the sync pass answered `pending=-1`, the worker asked for the bootstrap again every few seconds, and a fresh browser was never sent a row. Nothing reached the page's console.
 - **The gem's tests would say so.** They run on CRuby, where the number is fine.
 
 ## What holds now
 
-- The two gigabyte default is `InstantRecord::Files::MAX_SIZE`, in `lib/instant_record/files.rb`, which the browser never compiles. `Configuration#max_file_size` starts as `nil`.
-- `test/files_test.rb` reads `configuration.rb` and `syncable.rb` and fails when either multiplies numbers or writes one of ten digits.
-- A model's file is compiled too. `sync_file max_size:` there must stay under two gigabytes; a larger limit goes in `config.max_file_size` (the initializer is carved out of the browser's app by `carve.py`). The README says so.
+- The two gigabyte default is `InstantRecord::Files::MAX_SIZE`, in `lib/instant_record/files.rb`, which the browser never compiles. `Configuration#max_file_size` and `Configuration#file_chunk_size` start as `nil`.
+- `test/files_test.rb` reads `configuration.rb`, `syncable.rb`, and `hlc.rb` and fails when any of them multiplies numbers, uses `**`, or writes a ten-digit integer.
+- A model's file is compiled too. `sync_file max_size:` there must stay under two gigabytes; a larger limit goes in `config.max_file_size` (`config/initializers/` is never staged into the browser app by `InstantRecord::Compiler::AppStage`). `docs/guides/files.md` states this rule.
 
 ## How to look
 
@@ -31,4 +31,4 @@ In a page, `window.__spinel.worker` posts `instant_record.debug` messages: a `sy
 
 ## When this applies
 
-Before adding a constant or a default to any file on `vendor_gem.py`'s COPY list, or to a model: a size in bytes, a time in milliseconds since 1970, a count multiplied up. After such a change, open a compiled build in a browser with no database and see that it is sent its rows, not only that it builds.
+Before adding a constant or a default to any file on `InstantRecord::Compiler::GemVendor::COPY` (`lib/instant_record/compiler/gem_vendor.rb`), or to a model: a size in bytes, a time in milliseconds since 1970, a count multiplied up. After such a change, open a compiled build in a browser with no database and see that it is sent its rows, not only that it builds.
