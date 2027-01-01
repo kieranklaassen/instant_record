@@ -11,9 +11,11 @@ Date: 2026-12-13. Plan: `docs/plans/2026-12-13-0858-feat-iphone-demo-app-plan.md
 - **What the app shows of someone goes with their rows.** Notices of refused writes and what was typed in a form are not rows. Both were still there for the next person. Look for anything the host itself keeps when the asker changes.
 - **A `URLSession` drops a header set by hand when it follows a redirect.** It sends it on, to another server too. `CredentialsStayHome` takes it off.
 
-## The compiler reads `sync_window` as text
+## The compiler reads `sync_window` statically unless asked through Rails
 
-`sync_window limit: PAGE_SIZE` works in Rails and leaves the window out of the compiled app without a word: the tracer takes a number written in place and nothing else. The phone then asks for no older messages. The Rails tests passed, and only the tests against a compiled host failed. Write the number there, and look in the manifest (`sync_window`) when a window seems to be missing.
+Originally `sync_window limit: PAGE_SIZE` worked in Rails and silently dropped the window in a compiled app because the tracer only accepted an inline integer literal, leaving the phone asking for no older messages while CRuby tests still passed.
+
+Now `ReachabilityTracer::FileVisitor#extract_sync_window` (`lib/instant_record/compiler/reachability_tracer/file_visitor.rb`) accepts either an integer literal or a constant assigned a literal in the same file (such as `PAGE_SIZE = 50` in `demo/app/models/message.rb`), and `AppStage.stage` (`lib/instant_record/compiler/app_stage.rb`) raises a `BuildError` instead of silently omitting an unreadable `sync_window` unless `sync_windows:` is supplied from the loaded app (as `bin/rails instant_record:compile` does). Keep `sync_window` limits to a literal or same-file constant for standalone builds, and inspect the build manifest's `sync_window` entries when a window behaves unexpectedly.
 
 ## How to check
 
